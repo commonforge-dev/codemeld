@@ -3,6 +3,7 @@ package tui
 import (
 	"slices"
 
+	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
 
@@ -45,10 +46,8 @@ func (a *App) OpenEffortPicker() { a.openEffortPicker() }
 // paths and never needs to poll this.
 func (a *App) EffortPickerOpen() bool { return a.effortPickerOpen }
 
-func (a *App) buildEffortPicker(rows []string, initial int, current string) (tview.Primitive, *tview.List) {
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+func (a *App) buildEffortPicker(rows []string, initial int, current string) (tview.Primitive, *wrapList) {
+	list := newWrapList()
 	for _, e := range rows {
 		list.AddItem(e, "", 0, nil)
 	}
@@ -65,6 +64,10 @@ func (a *App) buildEffortPicker(rows []string, initial int, current string) (tvi
 		AddItem(list, len(rows), 0, true)
 	body.SetBorder(true)
 	body.SetTitle(" reasoning effort ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		list.fitIn(body, width-2, height-2)
+		return x + 1, y + 1, max(0, width-2), max(0, height-2)
+	})
 	return body, list
 }
 
@@ -73,7 +76,7 @@ func (a *App) confirmEffortSelection(level, current string, noReasoningOnly bool
 	if noReasoningOnly && level == current {
 		return
 	}
-	if _, err := a.effortDeps.Applier.Apply(level); err != nil {
+	if err := a.effortDeps.Applier.Apply(level); err != nil {
 		a.Notice(err.Error())
 		return
 	}

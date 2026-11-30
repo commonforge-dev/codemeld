@@ -911,19 +911,27 @@ func TestFilePicker_FieldArrowsMoveSelectionClamped(t *testing.T) {
 	}
 }
 
-func TestFilePicker_ListSelectConfirmsHighlighted(t *testing.T) {
+func TestFilePicker_ClickOnARowChoosesNothing(t *testing.T) {
 	a := New(nil)
 	withFileRefSources(t, a, "main.go")
-	_, sess := openFilePickerWithRows(t, a, "", "a.go", "b.go")
-	sess.list.SetCurrentItem(1)
+	field, sess := openFilePickerWithRows(t, a, "", "a.go", "b.go")
+	h := newAppHarnessFor(t, a, 80, 24)
+	defer h.stop()
 
-	sess.list.InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(tview.Primitive) {})
+	var x, y int
+	a.app.QueueUpdate(func() { x, y, _, _ = sess.list.GetInnerRect() })
+	liveClickSettled(t, h, x+1, y+1)
 
-	if got := a.input.GetText(); got != "@b.go" {
-		t.Errorf("input = %q, want %q (list selection confirms the highlighted candidate)", got, "@b.go")
-	}
-	if a.filePickerOpen || a.pages.HasPage(filePickerPage) {
-		t.Error("picker still mounted after a list selection")
+	var input string
+	var open bool
+	var current int
+	var focus tview.Primitive
+	a.app.QueueUpdate(func() {
+		input, focus, current = a.input.GetText(), a.app.GetFocus(), sess.list.GetCurrentItem()
+		open = a.filePickerOpen && a.pages.HasPage(filePickerPage)
+	})
+	if input != "@" || !open || current != 0 || focus != field {
+		t.Errorf("after a click on the second row: input %q, open %v, current %d, focus %T; want %q, the picker open on row 0 with the query field focused", input, open, current, focus, "@")
 	}
 }
 

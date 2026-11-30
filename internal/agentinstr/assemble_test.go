@@ -512,7 +512,7 @@ func TestBasePrompt_PlanModeChangeContract(t *testing.T) {
 		"Label every such proposal as not applied",
 		"the target file remains unchanged",
 		"never claim it was written or applied",
-		"to apply any change, the user must first exit Plan mode",
+		"to apply a change to the project's files, the user must first exit Plan mode",
 	} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("Plan base prompt missing the proposal-versus-application wording %q\n--- got ---\n%s", want, plan)
@@ -559,7 +559,7 @@ func TestPlanPromptForbidsArbitraryShell(t *testing.T) {
 	plan := BasePrompt(mode.Plan)
 	for _, want := range []string{
 		"Do not reach for arbitrary `bash`, a `python3 -c` or other interpreter, a script, a package manager, or a version-control command outside an admitted read-only form",
-		"Plan mode denies arbitrary executable commands because they can mutate state",
+		"Plan mode is for investigation and makes no changes",
 	} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("Plan base prompt dropped the arbitrary-shell prohibition wording %q\n--- got ---\n%s", want, plan)

@@ -9,6 +9,7 @@ package tui
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -336,28 +337,75 @@ func TestSlashPicker_FieldTabConfirms(t *testing.T) {
 	}
 }
 
-// TestSlashPicker_ListSelectConfirms drives the list's SetSelectedFunc callback — the path a mouse
-// click on a row fires — by sending Enter through the list's own input handler. It proves the
-// mouse/list seam submits the canonical command like Enter. Dropping the list.SetSelectedFunc
-// callback in buildSlashPicker fails this test.
-func TestSlashPicker_ListSelectConfirms(t *testing.T) {
+func noopSlashHandler(CommandContext, []string) error { return nil }
+
+// liveClickAt can return after the press is drawn, before the release that fires the click is handled.
+func liveClickSettled(t *testing.T, h *appHarness, x, y int) {
+	t.Helper()
+	for _, button := range []tcell.ButtonMask{tcell.Button1, tcell.ButtonNone} {
+		h.dropStaleDraw()
+		h.screen.InjectMouse(x, y, button, tcell.ModNone)
+		h.waitDraw()
+	}
+}
+
+func TestSlashPicker_RowWiderThanTheBoxWrapsWhole(t *testing.T) {
 	a := New(nil)
-	a.SetRegistry(BuildRegistry(nil))
+	desc := "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"
+	a.SetRegistry(MustNewRegistry([]Command{{Name: "wide", Description: desc, Phase: PhaseOne, Handler: noopSlashHandler}}))
+	focusedSlashField(t, a)
+
+	screen := drawPrimitive(t, a.pages, 80, 24)
+
+	x, y, w, h := a.slashPicker.list.GetInnerRect()
+	want := "/wide " + desc
+	if len(want) <= w {
+		t.Fatalf("row %q fits the %d-column list; the fixture must be wider than the box", want, w)
+	}
+	cells, sw, _ := screen.GetContents()
+	var b strings.Builder
+	for row := y; row < y+h; row++ {
+		for col := x; col < x+w; col++ {
+			if r := cells[row*sw+col].Runes; len(r) > 0 {
+				b.WriteString(string(r))
+			} else {
+				b.WriteRune(' ')
+			}
+		}
+		b.WriteRune(' ')
+	}
+	if flat := strings.Join(strings.Fields(b.String()), " "); !strings.Contains(flat, want) {
+		t.Errorf("list shows %q, want the whole row %q", flat, want)
+	}
+}
+
+func TestSlashPicker_ClickOnARowChoosesNothing(t *testing.T) {
+	a := New(nil)
+	a.SetRegistry(MustNewRegistry([]Command{
+		{Name: "alpha", Description: "first", Phase: PhaseOne, Handler: noopSlashHandler},
+		{Name: "bravo", Description: "second", Phase: PhaseOne, Handler: noopSlashHandler},
+	}))
 	got := recordSlashSubmit(a, true)
 	field := focusedSlashField(t, a)
-	field.SetText("sett") // narrows the list to the single settings row
+	h := newAppHarnessFor(t, a, 80, 24)
+	defer h.stop()
 
-	sess := a.slashPicker
-	sess.list.InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(tview.Primitive) {})
+	var x, y int
+	a.app.QueueUpdate(func() { x, y, _, _ = a.slashPicker.list.GetInnerRect() })
+	liveClickSettled(t, h, x+1, y+1)
 
-	if !slices.Equal(*got, []string{"/settings"}) {
-		t.Errorf("submitted = %v, want [/settings] (list selection must submit the canonical command once)", *got)
-	}
-	if txt := a.input.GetText(); txt != "" {
-		t.Errorf("input = %q, want empty (accepted submit clears the input)", txt)
-	}
-	if a.slashPickerOpen || a.pages.HasPage(slashPickerPage) {
-		t.Error("picker still open after list selection confirmed a command")
+	var submitted []string
+	open, current := false, -1
+	var focus tview.Primitive
+	a.app.QueueUpdate(func() {
+		submitted, focus = slices.Clone(*got), a.app.GetFocus()
+		open = a.slashPickerOpen && a.pages.HasPage(slashPickerPage)
+		if a.slashPicker != nil {
+			current = a.slashPicker.list.GetCurrentItem()
+		}
+	})
+	if len(submitted) != 0 || !open || current != 0 || focus != field {
+		t.Errorf("after a click on the second row: submitted %v, open %v, current %d, focus %T; want nothing submitted, the picker open on row 0 with the query field focused", submitted, open, current, focus)
 	}
 }
 

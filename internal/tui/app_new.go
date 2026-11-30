@@ -30,18 +30,6 @@ func applyTheme() {
 	tview.Styles.ContrastBackgroundColor = tcell.ColorDefault
 }
 
-// applyPickerListColors keeps a focusable list's cursor row visible after the
-// terminal-default theme change. Defaulting PrimaryTextColor makes tview.List's
-// default selected-row style (it snapshots Bg = PrimaryTextColor) invisible, so the
-// main text is set to inherit the terminal foreground and the selected row is drawn
-// with reverse video — inverting the terminal's own fg/bg — so the highlight carries
-// no fixed color and reads on both light and dark terminals. Call it on every
-// focusable tview.List the TUI constructs.
-func applyPickerListColors(l *tview.List) {
-	l.SetMainTextColor(tcell.ColorDefault)
-	l.SetSelectedStyle(tcell.StyleDefault.Reverse(true))
-}
-
 // overlayBackground wraps a page-mounted overlay's root primitive so the whole
 // page rectangle is painted with opaque terminal-default spaces before the
 // overlay is drawn over it. tview.Flex roots set their box to dontClear, so a

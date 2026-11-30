@@ -129,7 +129,7 @@ func jsonReply(status int, body string) *http.Response {
 
 func initializeBody(id json.RawMessage) string {
 	return envelope(id, map[string]any{
-		"protocolVersion": mcp.LATEST_PROTOCOL_VERSION,
+		"protocolVersion": mcp.LATEST_LEGACY_PROTOCOL_VERSION,
 		"capabilities":    map[string]any{},
 		"serverInfo":      map[string]any{"name": "exa", "version": "1"},
 	})

@@ -387,11 +387,12 @@ func (j *Journal) openAncestor(pr *pathRecord) (*os.File, error) {
 }
 
 func (j *Journal) openAncestorAt(pr *pathRecord, location string) (*os.File, error) {
-	rel, err := filepath.Rel(j.projectRoot, location)
+	root := j.rootFor(location)
+	rel, err := filepath.Rel(root, location)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, fmt.Errorf("subagent: %s is not inside the project directory %s", location, j.projectRoot)
+		return nil, fmt.Errorf("subagent: %s is not inside the project directory %s or a writable folder", location, j.projectRoot)
 	}
-	dir, err := openDirNoFollow(j.projectRoot)
+	dir, err := openRootNoFollow(root, append([]string{j.projectRoot}, j.rec.Roots...))
 	if err != nil {
 		return nil, err
 	}
@@ -420,6 +421,18 @@ func (j *Journal) openAncestorAt(pr *pathRecord, location string) (*os.File, err
 		return nil, fmt.Errorf("subagent: %s is no longer the directory that was snapshotted", pr.Ancestor)
 	}
 	return dir, nil
+}
+
+func (j *Journal) rootFor(location string) string {
+	root := j.projectRoot
+	found := permissions.IsDescendantOrEqual(location, root)
+	for i := range j.rec.Paths {
+		r := j.rec.Paths[i].Root
+		if r != "" && permissions.IsDescendantOrEqual(location, r) && (!found || len(filepath.Clean(r)) > len(filepath.Clean(root))) {
+			root, found = r, true
+		}
+	}
+	return root
 }
 
 func (j *Journal) deletedByChild(path string) bool {

@@ -89,23 +89,22 @@ func (c *providerModelCatalogFake) SupportedEfforts(provider, modelID string) []
 func (c *providerModelCatalogFake) SettingsTarget() ModelSettingsTarget { return c.target }
 
 // providerModelApplierFake records the provider/id/effort ApplyProviderModel was
-// called with and returns a preset result/error so picker behavior can be asserted
+// called with and returns a preset error so picker behavior can be asserted
 // without persistence.
 type providerModelApplierFake struct {
 	calls       int
 	gotProvider string
 	gotID       string
 	gotEffort   string
-	result      ModelApplyResult
 	err         error
 }
 
-func (a *providerModelApplierFake) ApplyProviderModel(provider, modelID, effort string) (ModelApplyResult, error) {
+func (a *providerModelApplierFake) ApplyProviderModel(provider, modelID, effort string) error {
 	a.calls++
 	a.gotProvider = provider
 	a.gotID = modelID
 	a.gotEffort = effort
-	return a.result, a.err
+	return a.err
 }
 
 // selectedModelCatalog is the default fixture: active selection openai/gpt-5 at
@@ -780,25 +779,6 @@ func TestModelPicker_ConfirmApplyErrorSurfaced(t *testing.T) {
 	}
 }
 
-func TestModelPicker_ConfirmEmitsNoCrossModeMarkerNotice(t *testing.T) {
-	a := New(nil)
-	applier := &providerModelApplierFake{result: ModelApplyResult{MarkerCreated: true, MarkerPath: "/work/proj/.codemeld/settings.yaml"}}
-	a.SetModelPickerDeps(ModelPickerDeps{Catalog: selectedModelCatalog(), Applier: applier})
-
-	a.confirmModelSelection(ProviderModel{Provider: "openai", ModelID: "gpt-5"}, "high")
-
-	got := a.TranscriptText()
-	if !strings.Contains(got, "• model set to openai — gpt-5 (effort: high)") {
-		t.Errorf("transcript = %q, want the confirmation line", got)
-	}
-	if strings.Contains(got, "/work/proj/.codemeld/settings.yaml") || strings.Contains(got, "project root") {
-		t.Errorf("transcript = %q, want no project-root-marker line", got)
-	}
-	if a.transcript.notice != "" {
-		t.Errorf("notice = %q, want no project-root-marker notice", a.transcript.notice)
-	}
-}
-
 // Non-banner App.Append output must be escaped so tag-like text in a confirmation
 // line renders literally rather than being swallowed as a tview style
 // tag now that the transcript has dynamic colors enabled. Removing the
@@ -806,7 +786,7 @@ func TestModelPicker_ConfirmEmitsNoCrossModeMarkerNotice(t *testing.T) {
 // would be parsed as a (rejected) color tag and vanish from the visible text.
 func TestModelPicker_ConfirmEscapesTagLikeText(t *testing.T) {
 	a := New(nil)
-	applier := &providerModelApplierFake{result: ModelApplyResult{MarkerCreated: true, MarkerPath: "/work/[red]proj/.codemeld/settings.yaml"}}
+	applier := &providerModelApplierFake{}
 	a.SetModelPickerDeps(ModelPickerDeps{Catalog: selectedModelCatalog(), Applier: applier})
 
 	a.confirmModelSelection(ProviderModel{Provider: "[red]openai", ModelID: "gpt-5"}, "high")
@@ -814,9 +794,6 @@ func TestModelPicker_ConfirmEscapesTagLikeText(t *testing.T) {
 	got := a.TranscriptText()
 	if !strings.Contains(got, "[red]openai") {
 		t.Errorf("transcript = %q, want the literal [red]openai (tag syntax escaped, not parsed)", got)
-	}
-	if strings.Contains(got, "/work/[red]proj/.codemeld/settings.yaml") {
-		t.Errorf("transcript = %q, want no marker path", got)
 	}
 }
 

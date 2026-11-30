@@ -316,11 +316,19 @@ type generalAgentBinding struct {
 var _ subagent.ActivitySink = (*tui.App)(nil)
 
 func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turnStore func() *sessions.Store, home, processCWD string, guard securitystate.Policy) subagenttool.Deps {
+	writable := newWritableFoldersReader(cache)
 	deps := subagenttool.Deps{
 		Home:        home,
 		LaunchDir:   processCWD,
 		ProjectRoot: cache.ProjectRoot(),
 		Store:       turnStore,
+		WritableFolders: func(ctx context.Context) []string {
+			constrained := b.confinement != nil && b.confinement.constrained
+			if !constrained || b.confinement.currentMode(ctx) != string(mode.AutoEdits) {
+				return nil
+			}
+			return liveWritableFolders(constrained, guard.Blocked.Current().Degraded(), writable)
+		},
 		Snapshot: func(ctx context.Context) (subagenttool.Snapshot, bool) {
 			parent, ok := b.parent.current()
 			if !ok {
@@ -634,7 +642,7 @@ func (d *productionToolDispatcher) prepareGeneralAgents(calls []turn.AssembledTo
 		if err != nil {
 			continue
 		}
-		prepared, err := dispatch.PrepareTool(context.Background(), call.Name, args, d.home, d.processCWD, d.registry, d.guard)
+		prepared, err := dispatch.PrepareTool(d.pinMode(context.Background()), call.Name, args, d.home, d.processCWD, d.registry, d.guard)
 		if err != nil || !prepared.GeneralAgentPrepared() {
 			continue
 		}

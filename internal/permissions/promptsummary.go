@@ -136,6 +136,14 @@ func BoundPromptFact(value string) string {
 	return b.String()
 }
 
+// A host longer than a DNS name (253 bytes) cannot resolve, so only then may it be cut.
+func PromptHostFact(host string) string {
+	if len(host) <= 253 {
+		return SingleLineControlEscape(host)
+	}
+	return BoundPromptFact(host)
+}
+
 // VisibleControlEscape renders untrusted request text for a terminal that has no scrollback
 // discipline of its own: every ASCII or C1 control other than a line feed or tab becomes a
 // visible escape, so a request cannot conceal, clear, or reposition what the prompt

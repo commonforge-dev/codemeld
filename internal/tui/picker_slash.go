@@ -41,7 +41,7 @@ type slashPickerSession struct {
 	candidates []slashCandidate
 	query      string
 	shown      []slashCandidate
-	list       *tview.List
+	list       *wrapList
 }
 
 // slashPickerCandidates reads the registry's commands in source order as picker candidates,
@@ -80,14 +80,9 @@ func (a *App) openSlashPicker(slashByte int) {
 // ↑/↓ move the list selection, Enter/Tab confirm the highlighted command, ESC dismisses leaving
 // the typed '/'+query literal. It returns the primitive to page in and the field to focus.
 func (a *App) buildSlashPicker(sess *slashPickerSession) (tview.Primitive, *tview.InputField) {
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	sess.list = list
 	a.refreshSlashPicker(sess)
-	// Fires on a mouse click of a row (the field keeps keyboard focus, so Enter/Tab are routed
-	// through slashPickerFieldKeys); kept so the picker is usable with the mouse too.
-	list.SetSelectedFunc(func(int, string, string, rune) { a.confirmSlashCommand() })
 
 	field := tview.NewInputField()
 	field.SetLabel(slashRefLabel)

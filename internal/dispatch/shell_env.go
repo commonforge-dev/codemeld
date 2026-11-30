@@ -220,7 +220,7 @@ func gitAutoArgv(argv []string) []string {
 	out := append(append([]string{argv[0]}, gitAutoFlags...), argv[1:]...)
 	at := 1 + len(gitAutoFlags)
 	for at < len(out) {
-		if out[at] == "-C" {
+		if out[at] == "-C" || out[at] == "-c" {
 			at += 2
 		} else if strings.HasPrefix(out[at], "-C=") {
 			at++
@@ -228,10 +228,31 @@ func gitAutoArgv(argv []string) []string {
 			break
 		}
 	}
-	if at < len(out) && (out[at] == "diff" || out[at] == "log" || out[at] == "show") {
-		out = slices.Insert(out, at+1, "--no-ext-diff", "--no-textconv")
+	if at < len(out) && (out[at] == "diff" || out[at] == "log" || out[at] == "show" || out[at] == "blame") {
+		// The disabling pair follows each enabling-looking token instead of replacing it, so a token that is
+		// really an option value keeps its role. Admission refuses an enabling-looking token after `--`.
+		rewritten := slices.Concat(out[:at+1], []string{"--no-ext-diff", "--no-textconv"})
+		for i, tok := range out[at+1:] {
+			if tok == "--" {
+				rewritten = append(rewritten, out[at+1+i:]...)
+				break
+			}
+			rewritten = append(rewritten, tok)
+			if enablesGitDiffDriver(tok) {
+				rewritten = append(rewritten, "--no-ext-diff", "--no-textconv")
+			}
+		}
+		out = rewritten
 	}
 	return out
+}
+
+func enablesGitDiffDriver(tok string) bool {
+	name, _, _ := strings.Cut(tok, "=")
+	if len(name) <= 2 {
+		return false
+	}
+	return strings.HasPrefix("--ext-diff", name) || (strings.HasPrefix("--textconv", name) && name != "--text")
 }
 
 func execEnvWithout(assignments []string, excluded ...string) []string {

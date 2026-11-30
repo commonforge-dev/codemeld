@@ -1069,10 +1069,22 @@ func inWritableFolder(req MatchRequest, mc ModeContext) bool {
 	if !mc.ExecutionConstrained || req.Kind != subjectKindTool {
 		return false
 	}
-	if mc.ToolName != toolNameEdit && mc.ToolName != toolNameCreate && mc.ToolName != toolNameMkdir {
-		return false
+	inFolder := func(path string) bool {
+		return slices.ContainsFunc(mc.WritableFolders, func(root string) bool { return isInProject(path, root) })
 	}
-	return slices.ContainsFunc(mc.WritableFolders, func(root string) bool { return isInProject(mc.TargetPath, root) })
+	switch mc.ToolName {
+	case toolNameEdit, toolNameCreate, toolNameMkdir:
+		return inFolder(mc.TargetPath)
+	case toolNameMove:
+		endpoint := func(path string) bool {
+			if slices.ContainsFunc(append([]string{mc.ProjectRoot}, mc.WritableFolders...), func(root string) bool { return filepath.Clean(path) == filepath.Clean(root) }) {
+				return false
+			}
+			return isInProject(path, mc.ProjectRoot) || inFolder(path)
+		}
+		return endpoint(mc.MoveSource) && endpoint(mc.MoveDestination)
+	}
+	return false
 }
 
 func sandboxedVCSWrite(req MatchRequest, mc ModeContext) bool {

@@ -427,7 +427,7 @@ func renderHostPreview(req PromptRequest) string {
 }
 
 func hostFactLines(req PromptRequest) []string {
-	lines := []string{"", "Host: " + permissions.BoundPromptFact(req.Host)}
+	lines := []string{"", "Host: " + permissions.PromptHostFact(req.Host)}
 	if req.DirectHTTPFallback {
 		lines = append(lines, hostDirectHTTPDisclosure)
 	}
@@ -757,7 +757,7 @@ func newPromptDivider() *tview.Box {
 	return d
 }
 
-func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDecision) (tview.Primitive, *tview.List) {
+func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDecision) (tview.Primitive, *wrapList) {
 	// The tool-call preview (Action + Subject + Body) is the only block that may
 	// overflow, so it gets the flexible, scrollable region. The facts below
 	// stay non-scrolling and always visible, sized to their wrapped row count.
@@ -778,15 +778,14 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 
 	opts := promptOptionsFor(req)
 
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	list.SetMainTextStyle(tcell.StyleDefault.Bold(true))
 	list.SetSelectedStyle(tcell.StyleDefault.Reverse(true).Bold(true))
 	for _, o := range opts {
 		list.AddItem(promptRowLabel(o), "", 0, nil)
 	}
 	list.SetCurrentItem(0)
+	requestShown := false
 	selectOption := func(index int) {
 		// For a direct-command subject a grant-creating selection
 		// (session/folder/global) must route through the subject-scope sub-choice
@@ -794,6 +793,9 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 		// finalize immediately. The callback runs on the tview event loop, so the
 		// chooser mutates pages/focus directly (no QueueUpdateDraw).
 		opt := opts[index].Option
+		if !requestShown && opt != OptionDeny {
+			return
+		}
 		if opt == OptionDeny {
 			// Deny creates no grant, so the subject-scope sub-choice
 			// never applies. Deny is a single action: it finalizes immediately
@@ -864,8 +866,10 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 			return nil
 		case tcell.KeyRune:
 			if index, ok := promptMnemonicIndex(opts, ev.Rune()); ok {
-				list.SetCurrentItem(index)
-				selectOption(index)
+				if requestShown || opts[index].Option == OptionDeny {
+					list.SetCurrentItem(index)
+					selectOption(index)
+				}
 				return nil
 			}
 		}
@@ -877,9 +881,9 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 	// overlay height instead of being clipped to one row per logical line; PgUp/PgDn
 	// reach any remainder when the terminal is too short. The single divider sits
 	// *above* the facts, so the screen reads as the question (preview) above its
-	// answer (facts + choices). The facts block is sized to its wrapped row count (the
-	// draw hook below keeps it in step with the live width) and the option list to
-	// len(opts), so both stay fully visible below the divider without scrolling.
+	// answer (facts + choices). The facts block and the option list are sized to their
+	// wrapped row counts (the draw hook below keeps them in step with the live width), so
+	// both stay visible below the divider.
 	divider := newPromptDivider()
 	body := tview.NewFlex().
 		SetDirection(tview.FlexRow).
@@ -908,11 +912,13 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 	}
 	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
 		innerWidth, innerHeight := width-2, height-2
+		requestShown = false
 		if innerWidth > 0 {
 			// The choices and one preview row are reserved before anything else. The
 			// below-list explanation and then the divider give their rows back, in that
 			// order, when the summary and request-shape rows would not otherwise both fit.
-			avail := max(0, innerHeight-len(opts)-1)
+			listRows := list.fitIn(body, innerWidth, max(0, innerHeight-1))
+			avail := max(0, innerHeight-listRows-1)
 			noteRows, dividerRows := 0, 1
 			if note != nil {
 				noteRows = 1
@@ -941,12 +947,13 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 				// Beyond its reserved row the note may use whatever the facts left over,
 				// so a roomy terminal still shows the whole explanation.
 				noteRows = min(len(wrapRows(noteText, innerWidth)),
-					max(noteRows, innerHeight-len(opts)-dividerRows-rows-1))
+					max(noteRows, innerHeight-listRows-dividerRows-rows-1))
 				if noteRows != currentNoteRows {
 					currentNoteRows = noteRows
 					body.ResizeItem(note, noteRows, 0)
 				}
 			}
+			requestShown = rows >= promptSummaryKeepRows && innerHeight-listRows-dividerRows-rows-noteRows > 0
 		}
 		return x + 1, y + 1, max(0, width-2), max(0, height-2)
 	})
@@ -1188,18 +1195,20 @@ func (a *App) networkPromptValid(p *networkPrompt) bool {
 	return p.ctx.Err() == nil && !a.shuttingDown()
 }
 
-func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *tview.List) {
+func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *wrapList) {
 	facts := tview.NewTextView()
 	facts.SetDynamicColors(false)
 	facts.SetWrap(true)
 	facts.SetWordWrap(true)
-	lines := []string{
-		"Host: " + permissions.BoundPromptFact(p.host),
+	identity := []string{
+		"Host: " + permissions.PromptHostFact(p.host),
 		"Port: " + p.port,
+	}
+	lines := append(slices.Clone(identity),
 		"",
 		"The command can send data to this host.",
 		"allow for this session — applies to this exact host and port until codemeld exits.",
-	}
+	)
 	options := networkOptionsInOrder
 	if p.project {
 		options = networkProjectOptionsInOrder
@@ -1207,8 +1216,9 @@ func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *tview.List
 	}
 	lines = append(lines, "allow everywhere — saves this exact host and port in your global settings for every project.")
 	if p.dest != "" {
+		identity = []string{"Destination: " + permissions.SingleLineControlEscape(p.dest)}
 		lines = []string{
-			"Destination: " + permissions.SingleLineControlEscape(p.dest),
+			identity[0],
 			"",
 			"The command can send data to this destination.",
 			"allow for this session — applies to this exact destination until codemeld exits.",
@@ -1216,16 +1226,20 @@ func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *tview.List
 		options = connectOptionsInOrder
 	}
 	facts.SetText(strings.Join(lines, "\n"))
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	identityShown := false
+	answer := func(opt PromptOption) {
+		if identityShown || opt == OptionDeny {
+			a.answerNetworkPrompt(p, opt)
+		}
+	}
+	list := newWrapList()
 	list.SetMainTextStyle(tcell.StyleDefault.Bold(true))
 	list.SetSelectedStyle(tcell.StyleDefault.Reverse(true).Bold(true))
 	for _, o := range options {
 		list.AddItem(promptRowLabel(o), "", 0, nil)
 	}
 	list.SetSelectedFunc(func(index int, _ string, _ string, _ rune) {
-		a.answerNetworkPrompt(p, options[index].Option)
+		answer(options[index].Option)
 	})
 	list.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
 		switch ev.Key() {
@@ -1250,7 +1264,7 @@ func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *tview.List
 			return nil
 		case tcell.KeyRune:
 			if index, ok := promptMnemonicIndex(options, ev.Rune()); ok {
-				a.answerNetworkPrompt(p, options[index].Option)
+				answer(options[index].Option)
 				return nil
 			}
 		}
@@ -1263,6 +1277,15 @@ func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *tview.List
 		AddItem(list, len(options), 0, true)
 	body.SetBorder(true)
 	body.SetTitle(" network access ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		reserved := 0
+		for _, line := range identity {
+			reserved += len(tview.WordWrap(tview.Escape(line), width-2))
+		}
+		identityShown = width > 2 && height-3 >= reserved
+		list.fitIn(body, width-2, max(0, height-3-reserved))
+		return x + 1, y + 1, max(0, width-2), max(0, height-2)
+	})
 	return body, list
 }
 
@@ -1288,7 +1311,7 @@ func (a *App) showScopeChooser(req PromptRequest, opt PromptOption, decisionCh c
 	a.app.SetFocus(list)
 }
 
-func (a *App) buildScopeChooser(req PromptRequest, opt PromptOption, decisionCh chan<- PromptDecision) (tview.Primitive, *tview.List) {
+func (a *App) buildScopeChooser(req PromptRequest, opt PromptOption, decisionCh chan<- PromptDecision) (tview.Primitive, *wrapList) {
 	sc, _ := buildScopeChooserRows(req.CanonicalProgram, req.CanonicalArgs, a.home)
 	opts := sc.options
 
@@ -1298,9 +1321,7 @@ func (a *App) buildScopeChooser(req PromptRequest, opt PromptOption, decisionCh 
 	info.SetWordWrap(true)
 	info.SetText(scopeChooserHelp(opts, opt == OptionAlwaysOutside))
 
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	for _, so := range opts {
 		list.AddItem(so.Label, "", 0, nil)
 	}
@@ -1331,6 +1352,10 @@ func (a *App) buildScopeChooser(req PromptRequest, opt PromptOption, decisionCh 
 		AddItem(list, len(opts), 0, true)
 	body.SetBorder(true)
 	body.SetTitle(" subject scope ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		list.fitIn(body, width-2, height-2)
+		return x + 1, y + 1, max(0, width-2), max(0, height-2)
+	})
 	return body, list
 }
 
@@ -1344,7 +1369,7 @@ func scopeBoundaryStep(ev *tcell.EventKey) (int, bool) {
 	return 0, false
 }
 
-func (a *App) showProgramConfirm(req PromptRequest, opt PromptOption, subject string, decisionCh chan<- PromptDecision, scopeList *tview.List) {
+func (a *App) showProgramConfirm(req PromptRequest, opt PromptOption, subject string, decisionCh chan<- PromptDecision, scopeList tview.Primitive) {
 	body, list := a.buildProgramConfirm(req, opt, subject, decisionCh, scopeList)
 	a.pages.AddPage(promptScopeConfirmPage, wrapOverlayPage(body), true, true)
 	a.app.SetFocus(list)
@@ -1357,7 +1382,7 @@ func (a *App) showProgramConfirm(req PromptRequest, opt PromptOption, subject st
 // only — confirm still finalizes the same `<program> :*` stored subject and cancel
 // still creates no grant. It returns the body primitive and the list to focus so the
 // rendered copy can be exercised directly through the real classifier path.
-func (a *App) buildProgramConfirm(req PromptRequest, opt PromptOption, subject string, decisionCh chan<- PromptDecision, scopeList *tview.List) (tview.Primitive, *tview.List) {
+func (a *App) buildProgramConfirm(req PromptRequest, opt PromptOption, subject string, decisionCh chan<- PromptDecision, scopeList tview.Primitive) (tview.Primitive, *wrapList) {
 	return a.buildProgramConfirmList(
 		req.CanonicalProgram,
 		programGrantEffect(req, opt, subject),
@@ -1406,7 +1431,7 @@ func runFolderCoverage(req PromptRequest) string {
 // widget serves both the direct-command finalize-or-cancel flow and the
 // simple-compound per-stage advance-or-return flow; the classification only sets the
 // copy and never decides what confirm or cancel do.
-func (a *App) buildProgramConfirmList(program, effect string, outside bool, onConfirm, onCancel func()) (tview.Primitive, *tview.List) {
+func (a *App) buildProgramConfirmList(program, effect string, outside bool, onConfirm, onCancel func()) (tview.Primitive, *wrapList) {
 	info := tview.NewTextView()
 	info.SetDynamicColors(false)
 	text := programConfirmWarning(permissions.IsDestructiveProgram(program), outside)
@@ -1415,9 +1440,7 @@ func (a *App) buildProgramConfirmList(program, effect string, outside bool, onCo
 	}
 	info.SetText(text)
 
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	confirm := "Confirm program-wide grant"
 	if outside {
 		confirm = "Save program-wide pattern"
@@ -1440,6 +1463,10 @@ func (a *App) buildProgramConfirmList(program, effect string, outside bool, onCo
 		AddItem(list, 2, 0, true)
 	body.SetBorder(true)
 	body.SetTitle(" confirm program scope ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		list.fitIn(body, width-2, height-2)
+		return x + 1, y + 1, max(0, width-2), max(0, height-2)
+	})
 	return body, list
 }
 
@@ -1447,7 +1474,7 @@ func (a *App) buildProgramConfirmList(program, effect string, outside bool, onCo
 // only promptScopeConfirmPage and restores focus to the scope-chooser list without
 // sending any decision, so PromptUser stays blocked and the user can pick a
 // different scope or back out (no program-wide grant is created).
-func (a *App) cancelProgramConfirm(scopeList *tview.List) {
+func (a *App) cancelProgramConfirm(scopeList tview.Primitive) {
 	a.pages.RemovePage(promptScopeConfirmPage)
 	a.app.SetFocus(scopeList)
 }
@@ -1498,7 +1525,7 @@ func (a *App) showCompoundStage(req PromptRequest, opt PromptOption, stages []co
 // confirm step, which on confirm advances and on cancel returns to this
 // stage with no decision. Each row carries the canonical stored subject from the
 // shared subject helpers; the display labels never become stored subjects.
-func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []compoundStageScope, idx int, chosen []string, decisionCh chan<- PromptDecision) (tview.Primitive, *tview.List) {
+func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []compoundStageScope, idx int, chosen []string, decisionCh chan<- PromptDecision) (tview.Primitive, *wrapList) {
 	stage := stages[idx]
 	// The bare program token (not the full stage command) classifies the confirm
 	// copy; req.Compound.Stages is parallel to stages, so index idx lines up.
@@ -1508,9 +1535,7 @@ func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []c
 	info.SetDynamicColors(false)
 	info.SetText(compoundStageHeader(idx, len(stages), stage.Command) + "\n\n" + compoundStageScopeHelp(stage))
 
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	for _, so := range stage.Options {
 		list.AddItem(so.Label, "", 0, nil)
 	}
@@ -1538,6 +1563,10 @@ func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []c
 		AddItem(list, len(stage.Options), 0, true)
 	body.SetBorder(true)
 	body.SetTitle(" compound subject scope ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		list.fitIn(body, width-2, height-2)
+		return x + 1, y + 1, max(0, width-2), max(0, height-2)
+	})
 	return body, list
 }
 
@@ -1546,7 +1575,7 @@ func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []c
 // runs onConfirm (which advances the compound flow); cancel removes only the step and
 // restores focus to the stage's list without sending any decision, so no grant is
 // created and the user can pick a different scope.
-func (a *App) showCompoundProgramConfirm(program string, onConfirm func(), stageList *tview.List) {
+func (a *App) showCompoundProgramConfirm(program string, onConfirm func(), stageList tview.Primitive) {
 	body, list := a.buildProgramConfirmList(
 		program,
 		"",

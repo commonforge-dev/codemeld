@@ -138,7 +138,7 @@ type preparedGeneralAgentTool interface {
 	// schedulerTargets adds the missing directories the child's authorized creates would make to
 	// the declared write and delete leaves, move endpoints, and directories. It is ordering data and never
 	// part of the child's ceiling.
-	PrepareGeneralAgent(args map[string]any) (instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, schedulerTargets []string, err error)
+	PrepareGeneralAgent(ctx context.Context, args map[string]any) (instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, schedulerTargets []string, err error)
 	InvokeWithPreparedGeneralAgent(ctx context.Context, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool) (tools.Result, error)
 }
 
@@ -466,7 +466,7 @@ func prepareTool(ctx context.Context, name string, args map[string]any, home str
 	}
 
 	if generalAgentTool, ok := tool.(preparedGeneralAgentTool); ok {
-		instruction, write, remove, moves, dirs, schedulerTargets, err := generalAgentTool.PrepareGeneralAgent(args)
+		instruction, write, remove, moves, dirs, schedulerTargets, err := generalAgentTool.PrepareGeneralAgent(ctx, args)
 		if err != nil {
 			// A declaration that does not resolve leaves the call with no candidate, which is an
 			// unbounded child rather than a subset of anything. Whether a ceiling is judging the call is

@@ -3351,3 +3351,91 @@ func TestSettingsPicker_OutsideRemoveIgnoresGrantHeaderAndUnreadableRows(t *test
 		})
 	}
 }
+
+func overlayText(s tcell.SimulationScreen) string {
+	rows := screenRows(s)
+	for i, row := range rows {
+		rows[i] = strings.TrimSpace(strings.NewReplacer("│", "", "║", "").Replace(row))
+	}
+	return strings.Join(rows, " ")
+}
+
+func clickPages(a *App, x, y int) {
+	ev := tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone)
+	for _, action := range []tview.MouseAction{tview.MouseLeftDown, tview.MouseLeftUp, tview.MouseLeftClick} {
+		a.pages.MouseHandler()(action, ev, func(p tview.Primitive) { a.app.SetFocus(p) })
+	}
+}
+
+func clickListRow(t *testing.T, a *App, list *wrapList, row int) {
+	t.Helper()
+	drawPrimitive(t, a.pages, 80, 24)
+	x, y, _, _ := list.GetInnerRect()
+	clickPages(a, x+1, y+row)
+}
+
+func TestSettingsPicker_LongGrantWrapsWholeAt80x24(t *testing.T) {
+	const subject = "go test ./internal/permissions/broker/sandbox -run TestLandlockDeniesWritesOutsideTheProjectRoot -count=1 [red]alert"
+	a := New(nil)
+	openEntryPicker(a, []permissions.PermissionEntry{{Kind: "literal", Subject: subject, PathScope: "*", GrantKind: "global"}}, nil, nil)
+	if got := overlayText(drawPrimitive(t, a.pages, 80, 24)); !strings.Contains(got, subject) {
+		t.Fatalf("screen does not show the whole subject %q:\n%s", subject, got)
+	}
+}
+
+func TestSettingsPicker_ClickOnARowChangesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		open           func(a *App)
+		current, other int
+	}{
+		{"folders footer", func(a *App) {
+			a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
+				Share: func(PermissionRow) ShareResult { return ShareResult{} }, Approved: true,
+			}, SessionSettings{})
+			a.stepSettingsTab(1)
+		}, 1, 0},
+		{"openrouter help", func(a *App) { openSettingsPickerOnTab(a, "default", permTabIndexOpenRouter) }, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			tc.open(a)
+			pp := a.settingsPicker
+			pp.list.SetCurrentItem(tc.current)
+			footer, help := pp.footer.GetText(false), permissionsHelp(a)
+			clickListRow(t, a, pp.list, tc.other)
+			if got := pp.list.GetCurrentItem(); got != tc.current {
+				t.Errorf("current row = %d after a click on row %d, want %d", got, tc.other, tc.current)
+			}
+			if got := pp.footer.GetText(false); got != footer {
+				t.Errorf("footer = %q after the click, want %q", got, footer)
+			}
+			if got := permissionsHelp(a); got != help {
+				t.Errorf("row help = %q after the click, want %q", got, help)
+			}
+		})
+	}
+}
+
+func TestSettingsPicker_ClickOnTheFooterKeepsKeysOnTheList(t *testing.T) {
+	a := New(nil)
+	a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
+		Share: func(PermissionRow) ShareResult { return ShareResult{} }, Approved: true,
+	}, SessionSettings{})
+	a.stepSettingsTab(1)
+	pp := a.settingsPicker
+	pp.list.SetCurrentItem(0)
+	before := pp.footer.GetText(false)
+
+	drawPrimitive(t, a.pages, 80, 24)
+	x, y, _, _ := pp.footer.GetRect()
+	clickPages(a, x+1, y)
+	a.app.GetFocus().InputHandler()(tcell.NewEventKey(tcell.KeyDown, 0, tcell.ModNone), func(p tview.Primitive) { a.app.SetFocus(p) })
+
+	if got := pp.list.GetCurrentItem(); got != 1 {
+		t.Errorf("current row = %d after Down, want 1", got)
+	}
+	if got := pp.footer.GetText(false); got == before {
+		t.Errorf("footer stayed %q after Down onto a row with a different footer", got)
+	}
+}

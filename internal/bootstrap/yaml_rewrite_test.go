@@ -73,7 +73,7 @@ func TestYAMLRewrite_GlobalLastUsedMirror_PreservesUserBytes(t *testing.T) {
 	active := selectedState()
 
 	deps := newModelPickerDeps(ctx, app, cache, active, nil, home, "/launch")
-	if _, err := deps.Applier.ApplyProviderModel("openai", "gpt-5.5-pro", "high"); err != nil {
+	if err := deps.Applier.ApplyProviderModel("openai", "gpt-5.5-pro", "high"); err != nil {
 		t.Fatalf("ApplyProviderModel: %v", err)
 	}
 
@@ -126,7 +126,7 @@ func TestYAMLRewrite_ProjectModelActive_PreservesUserBytes(t *testing.T) {
 	active := selectedState()
 
 	deps := newModelPickerDeps(ctx, app, cache, active, nil, home, "/launch")
-	if _, err := deps.Applier.ApplyProviderModel("openai", "gpt-5.5-pro", "high"); err != nil {
+	if err := deps.Applier.ApplyProviderModel("openai", "gpt-5.5-pro", "high"); err != nil {
 		t.Fatalf("ApplyProviderModel: %v", err)
 	}
 

@@ -57,17 +57,7 @@ type EffortApplier interface {
 	// to picker or picker_degraded (ending any resume carve-out). A
 	// non-nil error is reserved for an internal append/flush failure the handler
 	// must surface; persistence failures are not reported as errors here.
-	Apply(level string) (EffortApplyResult, error)
-}
-
-// EffortApplyResult: MarkerCreated is true only under launch-dir-only mode when
-// the model.active write created the launch directory's .codemeld/settings.yaml that did not exist
-// before; MarkerPath is that file's absolute path, named in the cross-mode marker
-// disclosure. The persist-failure notice and the
-// source-state update are already handled inside Apply.
-type EffortApplyResult struct {
-	MarkerCreated bool
-	MarkerPath    string
+	Apply(level string) error
 }
 
 // EffortDeps gathers the injectable capabilities NewEffortHandler closes over, so
@@ -129,7 +119,7 @@ func NewEffortHandler(deps EffortDeps) HandlerFunc {
 		if err := ctx.AppendSlashCommand(OutcomeSuccess, ""); err != nil {
 			return err
 		}
-		if _, err := deps.Applier.Apply(level); err != nil {
+		if err := deps.Applier.Apply(level); err != nil {
 			return err
 		}
 		// Live-update the persistent status-line footer to the new effort
@@ -170,7 +160,7 @@ func unsupportedEffortNotice(level string, supported []string) string {
 }
 
 // RenderCrossModeMarkerNotice returns the one-line cross-mode marker disclosure
-// (reused by /model and the permission-prompt folder option).
+// (reused by the permission-prompt folder option).
 // Under launch-dir-only mode, when a write creates a
 // .codemeld/settings.yaml that did not exist before, this warns that the file
 // will mark the launch directory as a project root if discovery.boundary is

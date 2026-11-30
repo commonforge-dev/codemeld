@@ -823,10 +823,10 @@ func (s *modelPickerSession) dataIndex(row int) int {
 	return s.dataByRow[row]
 }
 
-// applyPickerTableColors mirrors applyPickerListColors for the model table: under the
-// terminal-default theme, tview.Table's default selected style is invisible, so the
-// selected row is drawn with reverse video — inverting the terminal's own fg/bg — so
-// the cursor carries no fixed color and reads on light and dark terminals.
+// applyPickerTableColors: under the terminal-default theme, tview.Table's default
+// selected style is invisible, so the selected row is drawn with reverse video —
+// inverting the terminal's own fg/bg — so the cursor carries no fixed color and reads
+// on light and dark terminals.
 func applyPickerTableColors(t *tview.Table) {
 	t.SetSelectedStyle(tcell.StyleDefault.Reverse(true))
 }
@@ -921,7 +921,7 @@ func renderInlineEffort(supported []string, selected string) string {
 func (a *App) confirmModelSelection(row ProviderModel, effort string) {
 	a.dismissModelPicker()
 	seq := a.NoticeSeq()
-	if _, err := a.modelPickerDeps.Applier.ApplyProviderModel(row.Provider, row.ModelID, effort); err != nil {
+	if err := a.modelPickerDeps.Applier.ApplyProviderModel(row.Provider, row.ModelID, effort); err != nil {
 		a.Notice(err.Error())
 		return
 	}

@@ -4406,3 +4406,140 @@ func TestJournalSchema_PromotesTheCompletionMarkerAndNeverLowersIt(t *testing.T)
 		t.Fatalf("schema_version = %d after later flushes, want 6 kept", got)
 	}
 }
+
+func seedIn(t *testing.T, root, rel, content string) string {
+	t.Helper()
+	path := filepath.Join(root, rel)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("seed %s: %v", path, err)
+	}
+	return path
+}
+
+func (f *fixture) openWritableWrites(t *testing.T) (j *Journal, edited, created, writable string) {
+	t.Helper()
+	writable = realDir(t, t.TempDir())
+	edited = seedIn(t, writable, "a.txt", "ORIGINAL\n")
+	created = filepath.Join(writable, "made", "new.txt")
+	j = f.openConfig(t, JournalConfig{Declared: []string{edited, created}, WritableRoots: []string{writable}})
+	mustSucceed(t, f.childEdit(t, j, edited, "ORIGINAL", "CHILD"))
+	mustSucceed(t, f.childCreate(t, j, created, "CHILD MADE THIS\n"))
+	assertContent(t, edited, "CHILD\n")
+	assertContent(t, created, "CHILD MADE THIS\n")
+	return j, edited, created, writable
+}
+
+func (f *fixture) openTreeMovesIntoWritableRoot(t *testing.T) (j *Journal, tree, leaf, writable string) {
+	t.Helper()
+	writable = realDir(t, t.TempDir())
+	leaf = f.seedMode(t, "tree/leaf", "LEAF\n", 0o600)
+	tree = f.dir(t, "tree", 0o750)
+	leafTo, treeTo := filepath.Join(writable, "leaf"), filepath.Join(writable, "tree")
+	j = f.openConfig(t, JournalConfig{DeclaredMoves: []permissions.MovePair{pairOf(leaf, leafTo), pairOf(tree, treeTo)}, WritableRoots: []string{writable}})
+	f.mustMove(t, j, leaf, leafTo)
+	f.mustMove(t, j, tree, treeTo)
+	assertContent(t, filepath.Join(writable, "leaf"), "LEAF\n")
+	return j, tree, leaf, writable
+}
+
+func assertTreeMovesUndone(t *testing.T, tree, leaf, writable string) {
+	t.Helper()
+	assertDir(t, tree, 0o750)
+	assertFile(t, leaf, "LEAF\n", 0o600)
+	assertGone(t, filepath.Join(writable, "leaf"))
+	assertGone(t, filepath.Join(writable, "tree"))
+}
+
+func TestJournalRollback_RestoresAChangedAndACreatedFileInAWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	j, edited, created, writable := f.openWritableWrites(t)
+
+	outcome := j.Finish(ReasonCancelled)
+
+	assertCleanOutcome(t, j, outcome)
+	assertFile(t, edited, "ORIGINAL\n", 0o644)
+	assertGone(t, created)
+	assertGone(t, filepath.Join(writable, "made"))
+}
+
+func TestJournalRollback_UndoesMovesFromTheProjectIntoAWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	j, tree, leaf, writable := f.openTreeMovesIntoWritableRoot(t)
+
+	outcome := j.Finish(ReasonCancelled)
+
+	assertCleanOutcome(t, j, outcome)
+	assertTreeMovesUndone(t, tree, leaf, writable)
+}
+
+func TestOpenJournal_RefusesAPathOutsideEveryRootOrThroughASymlinkInAWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	writable := realDir(t, t.TempDir())
+	outside := realDir(t, t.TempDir())
+	seedIn(t, outside, "b.txt", "OUTSIDE\n")
+	if err := os.Symlink(outside, filepath.Join(writable, "sub")); err != nil {
+		t.Fatalf("plant the symlinked component: %v", err)
+	}
+	cases := []struct {
+		target string
+		want   string
+	}{
+		{filepath.Join(outside, "b.txt"), "is not inside"},
+		{filepath.Join(writable+"-old", "b.txt"), "is not inside"},
+		{filepath.Join(writable, "sub", "b.txt"), filepath.Join(writable, "sub") + " is not a directory"},
+		{filepath.Join(writable, "sub", "deep", "c.txt"), filepath.Join(writable, "sub") + " is not a directory"},
+	}
+	for _, tc := range cases {
+		_, err := OpenJournal(JournalConfig{Home: f.home, ProjectRoot: f.project, Invocation: f.invocation(), Declared: []string{tc.target}, WritableRoots: []string{writable}})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("OpenJournal(%s) = %v, want a refusal containing %q", tc.target, err, tc.want)
+		}
+		assertGone(t, filepath.Join(f.home, ".codemeld", journalsDirName))
+	}
+}
+
+func TestOpenJournal_RefusesAJournalInsideAWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	target := f.seed(t, "a.txt", "x")
+
+	_, err := OpenJournal(JournalConfig{Home: f.home, ProjectRoot: f.project, Invocation: f.invocation(), Declared: []string{target}, WritableRoots: []string{f.home}})
+
+	if err == nil {
+		t.Fatal("OpenJournal placed a journal inside a writable root")
+	}
+	assertGone(t, filepath.Join(f.home, ".codemeld"))
+}
+
+func (f *fixture) openNestedRootsThenSwapTheMiddle(t *testing.T) (j *Journal, escaped string) {
+	t.Helper()
+	outer := realDir(t, t.TempDir())
+	inner := filepath.Join(outer, "a", "b")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	top := seedIn(t, outer, "top.txt", "TOP\n")
+	file := seedIn(t, inner, "file.txt", "ORIGINAL\n")
+	j = f.openConfig(t, JournalConfig{Declared: []string{top, file}, WritableRoots: []string{outer, inner}})
+	mustSucceed(t, f.childEdit(t, j, file, "ORIGINAL", "CHILD"))
+	outside := filepath.Join(realDir(t, t.TempDir()), "a")
+	if err := os.Rename(filepath.Join(outer, "a"), outside); err != nil {
+		t.Fatalf("move the middle folder out: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(outer, "a")); err != nil {
+		t.Fatalf("plant the symlink: %v", err)
+	}
+	return j, filepath.Join(outside, "b", "file.txt")
+}
+
+func TestJournalRollback_DoesNotFollowASymlinkedFolderAboveANestedWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	j, escaped := f.openNestedRootsThenSwapTheMiddle(t)
+
+	outcome := j.Finish(ReasonCancelled)
+
+	if outcome.JournalPath == "" || len(outcome.Unrecovered) == 0 {
+		t.Fatalf("outcome = %+v, want the journal retained", outcome)
+	}
+	assertContent(t, escaped, "CHILD\n")
+	assertRecordPresent(t, j)
+}

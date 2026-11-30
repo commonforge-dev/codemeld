@@ -139,6 +139,15 @@ func TestStageNeedsShell(t *testing.T) {
 	}
 }
 
+func TestStageNeedsShell_UntokenizableSourceNeedsTheShell(t *testing.T) {
+	for _, source := range []string{"echo 'a", `echo "a`, `echo a\`} {
+		stage := StageNormalization{Source: source, Tokens: []string{"echo", "a"}}
+		if !StageNeedsShell(stage, t.TempDir()) {
+			t.Fatalf("StageNeedsShell(%q) = false, want true", source)
+		}
+	}
+}
+
 // TestSplitCommand_CdPrefixOperatorBypass guards against a construct smuggled into the `cd <path>`
 // prefix. tokenizeShell splits only on whitespace, so a path token such as `foo;bar` or `$(pwd)`
 // looks like a single word; the prefix must not be stripped (CdHint stays empty) and the construct

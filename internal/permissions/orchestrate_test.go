@@ -6218,13 +6218,58 @@ func TestModePostureConstrainedAutoFileTools(t *testing.T) {
 			wantUnhandled(t, req, mc)
 		}
 	})
-	t.Run("move is not widened", func(t *testing.T) {
-		mc := moveAutoMode(inRoot, scopeProj+"/b.txt")
+}
+
+func TestModePostureConstrainedAutoMoveWithWritableFolders(t *testing.T) {
+	inRoot := scopeProj + "/a.txt"
+	inWritable := scopeWritable + "/a.txt"
+	constrainedMove := func(source, destination string) ModeContext {
+		mc := moveAutoMode(source, destination)
 		mc.ExecutionConstrained = true
 		mc.WritableFolders = []string{scopeWritable}
-		wantModeAutoAllow(t, moveReq(), mc)
-		mc.MoveDestination = inWritable
+		return mc
+	}
+	for _, tc := range []struct{ name, source, destination string }{
+		{"within the project", inRoot, scopeProj + "/b.txt"},
+		{"project to writable folder", inRoot, inWritable},
+		{"writable folder to project", inWritable, inRoot},
+		{"within a writable folder", inWritable, scopeWritable + "/sub/b.txt"},
+	} {
+		t.Run("allows "+tc.name, func(t *testing.T) {
+			wantModeAutoAllow(t, moveReq(), constrainedMove(tc.source, tc.destination))
+		})
+	}
+	for _, tc := range []struct{ name, source, destination string }{
+		{"source outside every root", "/home/u/other/a.txt", inWritable},
+		{"destination outside every root", inWritable, "/home/u/other/a.txt"},
+		{"destination in a name-prefix sibling", inRoot, "/home/u/shared-old/a.txt"},
+		{"source is the writable root", scopeWritable, scopeProj + "/shared"},
+		{"destination is the writable root", inRoot, scopeWritable},
+		{"destination is the writable root with a trailing slash", inRoot, scopeWritable + "/"},
+		{"source is the project root", scopeProj, scopeWritable + "/proj"},
+	} {
+		t.Run("leaves unhandled "+tc.name, func(t *testing.T) {
+			wantUnhandled(t, moveReq(), constrainedMove(tc.source, tc.destination))
+		})
+	}
+	t.Run("leaves unhandled without a sandbox", func(t *testing.T) {
+		mc := constrainedMove(inRoot, inWritable)
+		mc.ExecutionConstrained = false
 		wantUnhandled(t, moveReq(), mc)
+	})
+	t.Run("leaves unhandled when the folder is not declared", func(t *testing.T) {
+		mc := constrainedMove(inRoot, inWritable)
+		mc.WritableFolders = []string{"/home/u/elsewhere"}
+		wantUnhandled(t, moveReq(), mc)
+	})
+	t.Run("build still prompts", func(t *testing.T) {
+		mc := constrainedMove(inRoot, inWritable)
+		mc.Mode = "build"
+		f := newFixture(choose(PromptAllowOnce), nil)
+		mustAuthorizeMode(t, moveReq(), mc, f.deps)
+		if f.cap.prompts != 1 {
+			t.Fatalf("prompts = %d, want 1", f.cap.prompts)
+		}
 	})
 }
 
@@ -7914,6 +7959,14 @@ func storeWriteCases() []storeWriteCase {
 		storeWriteCase{"move source containing a store", dirStoreLayout, toolNameMove,
 			func(l storeLayout) []string {
 				return []string{filepath.Join(l.proj, "repo"), filepath.Join(l.proj, "repo2")}
+			}},
+		storeWriteCase{"move from the project into a writable folder store", dirStoreLayout, toolNameMove,
+			func(l storeLayout) []string {
+				return []string{filepath.Join(l.proj, "x"), filepath.Join(l.writable[2], ".git", "config")}
+			}},
+		storeWriteCase{"move out of a writable folder store into the project", dirStoreLayout, toolNameMove,
+			func(l storeLayout) []string {
+				return []string{filepath.Join(l.writable[2], ".git", "config"), filepath.Join(l.proj, "x")}
 			}},
 		storeWriteCase{"move away from worktree pointer file", worktreeLayout, toolNameMove,
 			func(l storeLayout) []string {

@@ -1242,12 +1242,6 @@ func TestRedactCredentials_SkipsEmptySecrets(t *testing.T) {
 	}
 }
 
-func TestChatGPTCodexClientVersionPinned(t *testing.T) {
-	if chatGPTCodexClientVersion != "0.172.0" {
-		t.Fatalf("chatGPTCodexClientVersion = %q, want 0.172.0", chatGPTCodexClientVersion)
-	}
-}
-
 func useCodexVersionServer(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(h)
@@ -1274,7 +1268,7 @@ func chatGPTToServer(t *testing.T, discovery *httptest.Server) *http.Client {
 }
 
 func TestRefreshChatGPTModelCache_SendsHighestClientVersion(t *testing.T) {
-	const pinned = "0.172.0"
+	const pinned = chatGPTCodexClientVersion
 	jsonVersion := func(v string) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

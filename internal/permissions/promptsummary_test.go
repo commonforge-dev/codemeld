@@ -553,3 +553,18 @@ func TestPromptSummary_BatchUnionAndFallback(t *testing.T) {
 		t.Fatalf("batch fallback sentence hides the stage count: %q", mixed.Sentence)
 	}
 }
+
+func TestPromptHostFact_ShowsADNSLengthHostWholeAndCutsALongerOne(t *testing.T) {
+	label := strings.Repeat("a", 62) + "."
+	atLimit := strings.Repeat(label, 5)[:253]
+	if got := PromptHostFact(atLimit); got != atLimit {
+		t.Fatalf("a 253-byte host = %q, want it whole", got)
+	}
+	over := atLimit + "b"
+	if got, want := PromptHostFact(over), over[:120]+"…"; got != want {
+		t.Fatalf("a 254-byte host = %q, want its first 120 code points and an ellipsis %q", got, want)
+	}
+	if got, want := PromptHostFact("a\x1b[2J\u009b.example"), `a\x1B[2J\u009B.example`; got != want {
+		t.Fatalf("host controls = %q, want %q", got, want)
+	}
+}

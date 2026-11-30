@@ -118,7 +118,7 @@ func (f *fakeGeneralAgentTool) Name() string              { return f.name }
 func (f *fakeGeneralAgentTool) SubjectKind() string       { return "tool" }
 func (f *fakeGeneralAgentTool) Advertise() tools.Metadata { return tools.Metadata{} }
 
-func (f *fakeGeneralAgentTool) PrepareGeneralAgent(map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, []string, error) {
+func (f *fakeGeneralAgentTool) PrepareGeneralAgent(context.Context, map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, []string, error) {
 	if f.prepareErr != nil {
 		return "", nil, nil, nil, nil, nil, f.prepareErr
 	}

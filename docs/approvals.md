@@ -17,12 +17,12 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 |---|---|---|---|
 | **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
 | **Build** (default) | Allowed | Asked, unless a saved approval covers the request | Sandboxed where available, with Auto edits' reach for files, [history stores](#history-stores) and network; asked unless read-only or already approved, as without the sandbox |
-| **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
+| **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
 
 - Auto edits approves only a target that is inside the project after symlinks are resolved, apart
   from the declared folders in [Writing outside the project](#writing-outside-the-project). A move
-  needs both ends inside the project. A delete of the project folder or a declared folder itself is
-  asked.
+  needs each end inside the project or one of those declared folders, and a move of a declared
+  folder itself is asked. A delete of the project folder or a declared folder itself is asked.
 - Declared file scopes resolve first. Otherwise, in Auto edits, an `edit`, `create`, `mkdir`,
   `delete` or `move` call asks even when a saved grant or a turn approval would cover it if its
   target is inside a [protected history store](#history-stores) at the project root or a declared
@@ -138,8 +138,15 @@ exception is a folder you declare in the project's `writable_folders`: in Auto e
 commands are sandboxed, no settings file is broken and the project's settings were admitted by
 [project approval](#project-approval-for-cloned-repositories) at launch, create, edit and make-folder inside a
 declared folder run without asking, and so does a delete inside it, though not of the declared
-folder itself (`sandboxedDelete`, `internal/permissions/orchestrate.go`). A declared folder never
-approves a move.
+folder itself (`sandboxedDelete`, `internal/permissions/orchestrate.go`). Under the same
+conditions, a move with each end inside the project or a declared folder runs without asking, in
+either direction, but not a move of the declared folder itself or of the project folder
+(`inWritableFolder`).
+
+Under the same conditions, a parent in Auto edits may also hand a child agent exact files, folders
+and moves inside a declared folder through `general_agent`'s `files`, `files_mkdir` and
+`files_move`, read from `writable_folders` at each call (`internal/subagenttool/tool.go`). A child's
+`files_delete` stays inside the project.
 
 The `/settings` folders tab lists, adds and removes `writable_folders` entries in the project's
 `.codemeld/settings.yaml` (`writableFolders` in `internal/bootstrap/writabledeps.go`) and marks each

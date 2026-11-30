@@ -284,7 +284,7 @@ func (p *terminalPrompter) renderNetwork(host, port string) {
 	defer p.outMu.Unlock()
 	_, _ = fmt.Fprintln(p.out)
 	_, _ = fmt.Fprintln(p.out, "codemeld: approval required for a network request (nothing pre-authorized it)")
-	_, _ = fmt.Fprintf(p.out, "  host: %s\n", fact(host))
+	_, _ = fmt.Fprintf(p.out, "  host: %s\n", permissions.PromptHostFact(host))
 	_, _ = fmt.Fprintf(p.out, "  port: %s\n", fact(port))
 	_, _ = fmt.Fprintln(p.out, "  the command can send data to this host")
 	_, _ = fmt.Fprintln(p.out, "  [1] allow once          — allow this request; the next request to this host asks again")
@@ -481,7 +481,7 @@ func (p *terminalPrompter) renderHost(req permissions.MatchRequest, disp dispatc
 	if disp.HostRequest != "" {
 		_, _ = fmt.Fprintf(p.out, "  request: %s\n", visible(disp.HostRequest))
 	}
-	_, _ = fmt.Fprintf(p.out, "  host: %s\n", fact(req.Host))
+	_, _ = fmt.Fprintf(p.out, "  host: %s\n", permissions.PromptHostFact(req.Host))
 	if disp.DirectHTTPFallback {
 		_, _ = fmt.Fprintf(p.out, "  %s\n", hostDirectHTTPDisclosure)
 	}

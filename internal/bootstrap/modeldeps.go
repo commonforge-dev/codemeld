@@ -51,17 +51,12 @@ type modelApplier struct{ pickerApply }
 // source. The handler only calls it after ActiveSelection reported a selection, so
 // a missing one here is a wiring bug surfaced as an error rather than a silent
 // no-op — mirroring effortApplier.Apply.
-func (a modelApplier) Apply(modelID, effort string) (tui.ModelApplyResult, error) {
+func (a modelApplier) Apply(modelID, effort string) error {
 	sel, _, ok := a.active.Current()
 	if !ok {
-		return tui.ModelApplyResult{}, fmt.Errorf("bootstrap: /model apply with no active model selection")
+		return fmt.Errorf("bootstrap: /model apply with no active model selection")
 	}
-	newSel := model.Selection{Provider: sel.Provider, ID: modelID, Effort: effort}
-	created, path, err := a.apply(newSel, sel)
-	if err != nil {
-		return tui.ModelApplyResult{}, err
-	}
-	return tui.ModelApplyResult{MarkerCreated: created, MarkerPath: path}, nil
+	return a.apply(model.Selection{Provider: sel.Provider, ID: modelID, Effort: effort}, sel)
 }
 
 // providerModelCatalog is the production tui.ProviderModelCatalog for the CTRL-M
@@ -136,17 +131,13 @@ type providerModelApplier struct{ pickerApply }
 // The picker opens even with no model selected, so when ActiveState.Current
 // reports none it passes a nil prior — model_changed then omits the prior fields
 // (first-pick path); otherwise the current selection is the prior.
-func (a providerModelApplier) ApplyProviderModel(provider, modelID, effort string) (tui.ModelApplyResult, error) {
+func (a providerModelApplier) ApplyProviderModel(provider, modelID, effort string) error {
 	newSel := model.Selection{Provider: provider, ID: modelID, Effort: effort}
 	var prior *model.Selection
 	if sel, _, ok := a.active.Current(); ok {
 		prior = &sel
 	}
-	created, path, err := a.applySelection(newSel, prior)
-	if err != nil {
-		return tui.ModelApplyResult{}, err
-	}
-	return tui.ModelApplyResult{MarkerCreated: created, MarkerPath: path}, nil
+	return a.applySelection(newSel, prior)
 }
 
 type providerModelFavorites struct{ cache *config.Cache }

@@ -814,3 +814,17 @@ func TestBlockedDestination_PathRendersLiterallyAndReachesAddRaw(t *testing.T) {
 		t.Errorf("AddPath = %q, want the raw %q", paths, raw)
 	}
 }
+
+func TestBlockedPicker_ClickOnARowChangesNothing(t *testing.T) {
+	a := New(nil)
+	rec := openRecordedBlocked(a, true)
+	list := a.blockedPicker.list
+	list.SetCurrentItem(blockedItemGlobal)
+	clickListRow(t, a, list, blockedItemMissing)
+	if got := list.GetCurrentItem(); got != blockedItemGlobal {
+		t.Errorf("current row = %d after a click on row %d, want %d", got, blockedItemMissing, blockedItemGlobal)
+	}
+	if a.pages.HasPage(blockedConfirmPage) || len(rec.removed)+len(rec.added)+len(rec.addedAll) != 0 {
+		t.Errorf("confirm open = %v, removed = %v, added = %v, added all = %v; want nothing", a.pages.HasPage(blockedConfirmPage), rec.removed, rec.added, rec.addedAll)
+	}
+}

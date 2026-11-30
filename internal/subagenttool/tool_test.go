@@ -534,7 +534,7 @@ func TestGeneralAgent_RefusesMalformedCallsBeforeAnyChildTurn(t *testing.T) {
 			return map[string]any{instructionsArg: "do it", filesArg: []any{"a.txt", 3}}
 		}, want: `argument "files"[1] must be a string`},
 		{name: "empty file entry", args: func(string) map[string]any { return callArgs("do it", "  ") }, want: `argument "files"[0] must not be empty`},
-		{name: "absolute file entry", args: func(string) map[string]any { return callArgs("do it", "/etc/passwd") }, want: "must be relative"},
+		{name: "absolute file entry outside the project", args: func(string) map[string]any { return callArgs("do it", "/etc/passwd") }, want: "outside the project"},
 		{name: "home-relative file entry", args: func(string) map[string]any { return callArgs("do it", "~/secrets.txt") }, want: "must not be home-relative"},
 		{name: "out-of-project file entry", args: func(string) map[string]any { return callArgs("do it", "../escape.txt") }, want: "outside the project"},
 		{
@@ -583,7 +583,7 @@ func TestGeneralAgent_RefusesMalformedCallsBeforeAnyChildTurn(t *testing.T) {
 func TestGeneralAgent_PrepareCanonicalizesWithoutStartingAChild(t *testing.T) {
 	h := newHarness(t)
 
-	instruction, declared, remove, _, _, targets, err := h.tool().PrepareGeneralAgent(callArgs("do it", "a.txt", "dir/sub/b.txt"))
+	instruction, declared, remove, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "a.txt", "dir/sub/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -619,11 +619,11 @@ func TestGeneralAgent_PrepareCanonicalizesWithoutStartingAChild(t *testing.T) {
 func TestGeneralAgent_PrepareSharesTheMissingParentOfDisjointLeaves(t *testing.T) {
 	h := newHarness(t)
 
-	_, declaredA, _, _, _, targetsA, err := h.tool().PrepareGeneralAgent(callArgs("first", "shared/a.txt"))
+	_, declaredA, _, _, _, targetsA, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("first", "shared/a.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
-	_, declaredB, _, _, _, targetsB, err := h.tool().PrepareGeneralAgent(callArgs("second", "shared/b.txt"))
+	_, declaredB, _, _, _, targetsB, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("second", "shared/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -639,7 +639,7 @@ func TestGeneralAgent_PrepareSharesTheMissingParentOfDisjointLeaves(t *testing.T
 	if err := os.MkdirAll(shared, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	_, _, _, _, _, targetsExisting, err := h.tool().PrepareGeneralAgent(callArgs("third", "shared/c.txt"))
+	_, _, _, _, _, targetsExisting, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("third", "shared/c.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -651,7 +651,7 @@ func TestGeneralAgent_PrepareSharesTheMissingParentOfDisjointLeaves(t *testing.T
 func TestGeneralAgent_PreparedTargetsAreNotSharedBetweenCalls(t *testing.T) {
 	h := newHarness(t)
 
-	_, _, _, _, _, first, err := h.tool().PrepareGeneralAgent(callArgs("do it", "dir/sub/b.txt"))
+	_, _, _, _, _, first, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "dir/sub/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -659,7 +659,7 @@ func TestGeneralAgent_PreparedTargetsAreNotSharedBetweenCalls(t *testing.T) {
 	for i := range first {
 		first[i] = filepath.Join(h.dir, "elsewhere.txt")
 	}
-	_, _, _, _, _, second, err := h.tool().PrepareGeneralAgent(callArgs("do it", "dir/sub/b.txt"))
+	_, _, _, _, _, second, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "dir/sub/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -671,7 +671,7 @@ func TestGeneralAgent_PreparedTargetsAreNotSharedBetweenCalls(t *testing.T) {
 func TestGeneralAgent_PreparationRefusalCarriesTheInBandCorrective(t *testing.T) {
 	h := newHarness(t)
 
-	_, _, _, _, _, _, err := h.tool().PrepareGeneralAgent(callArgs("do it", " "))
+	_, _, _, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", " "))
 	var refusal *PreparationError
 	if !errors.As(err, &refusal) {
 		t.Fatalf("PrepareGeneralAgent error = %v, want a *PreparationError", err)
@@ -1585,7 +1585,7 @@ func TestGeneralAgent_PrepareAcceptsEveryDeleteDeclarationForm(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, write, remove, _, _, targets, err := h.tool().PrepareGeneralAgent(declareArgs("do it", nil, []string{tc.remove}))
+			_, write, remove, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", nil, []string{tc.remove}))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want a delete-only declaration accepted", err)
 			}
@@ -1618,7 +1618,7 @@ func TestGeneralAgent_OmittedAndSuppliedEmptyListsStayDistinct(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, write, remove, _, _, _, err := newHarness(t).tool().PrepareGeneralAgent(tc.args)
+			_, write, remove, _, _, _, err := newHarness(t).tool().PrepareGeneralAgent(context.Background(), tc.args)
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 			}
@@ -1632,7 +1632,7 @@ func TestGeneralAgent_OmittedAndSuppliedEmptyListsStayDistinct(t *testing.T) {
 func TestGeneralAgent_SchedulerTargetsCoverTheWriteAndDeleteUnionOnce(t *testing.T) {
 	h := newHarness(t)
 
-	_, _, _, _, _, targets, err := h.tool().PrepareGeneralAgent(declareArgs("do it", []string{"both.txt", "dir/new.txt"}, []string{"both.txt", "gone.txt"}))
+	_, _, _, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"both.txt", "dir/new.txt"}, []string{"both.txt", "gone.txt"}))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -2538,7 +2538,7 @@ func TestGeneralAgent_PrepareResolvesMovePairsByTheMoveToolsEndpointContract(t *
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, moves, _, targets, err := h.tool().PrepareGeneralAgent(moveDeclareArgs("do it", nil, tc.pair))
+			_, _, _, moves, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), moveDeclareArgs("do it", nil, tc.pair))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want a move-only declaration accepted", err)
 			}
@@ -2551,11 +2551,11 @@ func TestGeneralAgent_PrepareResolvesMovePairsByTheMoveToolsEndpointContract(t *
 		})
 	}
 
-	_, _, _, omitted, _, _, err := h.tool().PrepareGeneralAgent(declareArgs("do it", []string{"a.txt"}, nil))
+	_, _, _, omitted, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"a.txt"}, nil))
 	if err != nil || omitted != nil {
 		t.Fatalf("omitted files_move = %#v (err=%v), want nil", omitted, err)
 	}
-	_, _, _, empty, _, _, err := h.tool().PrepareGeneralAgent(moveDeclareArgs("do it", []string{"a.txt"}))
+	_, _, _, empty, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), moveDeclareArgs("do it", []string{"a.txt"}))
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("supplied empty files_move = %#v (err=%v), want a non-nil empty set", empty, err)
 	}
@@ -2777,7 +2777,7 @@ func TestGeneralAgent_PrepareResolvesEveryDirectorySpellingToItsCanonicalTarget(
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, _, dirs, targets, err := h.tool().PrepareGeneralAgent(mkdirDeclareArgs("do it", []string{"a.txt"}, tc.spelling))
+			_, _, _, _, dirs, targets, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, tc.spelling))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want the directory accepted", err)
 			}
@@ -2790,15 +2790,15 @@ func TestGeneralAgent_PrepareResolvesEveryDirectorySpellingToItsCanonicalTarget(
 		})
 	}
 
-	_, _, _, _, dirs, _, err := h.tool().PrepareGeneralAgent(mkdirDeclareArgs("do it", []string{"a.txt"}, "made/sub", "./made/sub/", made))
+	_, _, _, _, dirs, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, "made/sub", "./made/sub/", made))
 	if err != nil || !reflect.DeepEqual(dirs, map[string]bool{made: true}) {
 		t.Fatalf("equivalent spellings = %v (err=%v), want one canonical entry %s", dirs, err, made)
 	}
-	_, _, _, _, omitted, _, err := h.tool().PrepareGeneralAgent(declareArgs("do it", []string{"a.txt"}, nil))
+	_, _, _, _, omitted, _, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"a.txt"}, nil))
 	if err != nil || omitted != nil {
 		t.Fatalf("omitted files_mkdir = %#v (err=%v), want nil", omitted, err)
 	}
-	_, _, _, _, empty, _, err := h.tool().PrepareGeneralAgent(mkdirDeclareArgs("do it", []string{"a.txt"}))
+	_, _, _, _, empty, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}))
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("supplied empty files_mkdir = %#v (err=%v), want a non-nil empty set", empty, err)
 	}
@@ -2813,7 +2813,7 @@ func TestGeneralAgent_SchedulerTargetsAddTheMissingParentsOfDeclaredDirectoriesA
 		t.Fatalf("MkdirAll: %v", err)
 	}
 
-	_, _, _, _, dirs, targets, err := h.tool().PrepareGeneralAgent(mkdirDeclareArgs("do it", []string{"a.txt"}, "x/y", "x/z", "work/new"))
+	_, _, _, _, dirs, targets, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, "x/y", "x/z", "work/new"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -2949,7 +2949,7 @@ func TestGeneralAgent_StartsADirectoryOnlyChildAndRecordsItsDirectories(t *testi
 				return d
 			}
 
-			instruction, write, remove, moves, dirs, _, err := h.tool().PrepareGeneralAgent(mkdirDeclareArgs("make it", nil, "made/sub"))
+			instruction, write, remove, moves, dirs, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("make it", nil, "made/sub"))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want a directory-only delegate admitted", err)
 			}
@@ -3334,7 +3334,7 @@ func TestGeneralAgent_PathFreeLookAlikesAreNeverAReadOnlyChild(t *testing.T) {
 			h := newHarness(t, streamRound(contentChunk("done"), finishChunk()))
 			writeWithMode(t, filepath.Join(h.dir, "src.txt"), "x\n", 0o644)
 
-			_, write, remove, moves, dirs, _, perr := h.tool().PrepareGeneralAgent(tc.args)
+			_, write, remove, moves, dirs, _, perr := h.tool().PrepareGeneralAgent(context.Background(), tc.args)
 			if perr == nil && len(write)+len(remove)+len(moves)+len(dirs) == 0 {
 				t.Fatal("PrepareGeneralAgent accepted the call with no declared path, want a refusal or a declaration")
 			}
@@ -3430,5 +3430,316 @@ func TestGeneralAgent_ReadOnlyChildRunsBuiltinGitReadsWithoutRepositoryConfigure
 				t.Fatalf("a child-run git read ran the program configured in %s (marker stat err=%v)", key, err)
 			}
 		})
+	}
+}
+
+type writableLayout struct {
+	h        *harness
+	project  string
+	writable string
+	sibling  string
+	outside  string
+	folders  []string
+}
+
+func newWritableLayout(t *testing.T) *writableLayout {
+	t.Helper()
+	h := newHarness(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	l := &writableLayout{h: h, project: h.dir, writable: filepath.Join(parent, "notes"), sibling: filepath.Join(parent, "notes-old"), outside: filepath.Join(parent, "elsewhere")}
+	for _, dir := range []string{l.writable, l.sibling, l.outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+	}
+	h.deps.Home = parent
+	l.folders = []string{l.writable}
+	h.deps.WritableFolders = func(context.Context) []string { return slices.Clone(l.folders) }
+	return l
+}
+
+func TestGeneralAgent_AcceptsPathsInsideAWritableFolder(t *testing.T) {
+	l := newWritableLayout(t)
+	writeWithMode(t, filepath.Join(l.project, "a.txt"), "A\n", 0o644)
+	writeWithMode(t, filepath.Join(l.writable, "b.txt"), "B\n", 0o644)
+	writeWithMode(t, filepath.Join(l.writable, "c.txt"), "C\n", 0o644)
+	args := moveDeclareArgs("do it", []string{filepath.Join(l.writable, "t.md"), "local.txt"},
+		[2]string{"a.txt", filepath.Join(l.writable, "a.txt")},
+		[2]string{filepath.Join(l.writable, "b.txt"), "b.txt"},
+		[2]string{"~/notes/c.txt", filepath.Join(l.writable, "d.txt")},
+	)
+	args[filesMkdirArg] = []any{filepath.Join(l.writable, "made"), "~/notes/also"}
+
+	_, write, _, moves, dirs, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), args)
+	if err != nil {
+		t.Fatalf("PrepareGeneralAgent error = %v, want writable-folder paths accepted", err)
+	}
+	wantWrite := map[string]bool{filepath.Join(l.writable, "t.md"): true, filepath.Join(l.project, "local.txt"): true}
+	if !reflect.DeepEqual(write, wantWrite) {
+		t.Fatalf("write declaration = %v, want %v", write, wantWrite)
+	}
+	wantMoves := map[permissions.MovePair]bool{
+		{Source: filepath.Join(l.project, "a.txt"), Destination: filepath.Join(l.writable, "a.txt")}:  true,
+		{Source: filepath.Join(l.writable, "b.txt"), Destination: filepath.Join(l.project, "b.txt")}:  true,
+		{Source: filepath.Join(l.writable, "c.txt"), Destination: filepath.Join(l.writable, "d.txt")}: true,
+	}
+	if !reflect.DeepEqual(moves, wantMoves) {
+		t.Fatalf("move declaration = %v, want %v", moves, wantMoves)
+	}
+	wantDirs := map[string]bool{filepath.Join(l.writable, "made"): true, filepath.Join(l.writable, "also"): true}
+	if !reflect.DeepEqual(dirs, wantDirs) {
+		t.Fatalf("directory declaration = %v, want %v", dirs, wantDirs)
+	}
+}
+
+func TestGeneralAgent_ReadsTheWritableFoldersOnEveryCall(t *testing.T) {
+	l := newWritableLayout(t)
+	args := callArgs("do it", filepath.Join(l.writable, "t.md"))
+	tool := l.h.tool()
+
+	l.folders = nil
+	if _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err == nil || !strings.Contains(err.Error(), "outside the project") {
+		t.Fatalf("with no writable folder, error = %v, want the out-of-project refusal", err)
+	}
+	l.folders = []string{l.writable}
+	if _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err != nil {
+		t.Fatalf("after the folder was added, error = %v, want it accepted", err)
+	}
+	l.folders = nil
+	if _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err == nil || !strings.Contains(err.Error(), "outside the project") {
+		t.Fatalf("after the folder was removed, error = %v, want the out-of-project refusal", err)
+	}
+}
+
+func TestGeneralAgent_RefusesPathsThatLeaveTheAllowedFolders(t *testing.T) {
+	cases := []struct {
+		name string
+		seed func(t *testing.T, l *writableLayout)
+		args func(l *writableLayout) map[string]any
+		want string
+	}{
+		{name: "a ../ escape from the project", args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", "../escape.txt")
+		}, want: "outside the project"},
+		{name: "a ../ escape from the writable folder", args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", l.writable+"/../escape.txt")
+		}, want: "outside the project"},
+		{name: "a ../ escape in a files_mkdir entry", args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, l.writable+"/../escape")
+		}, want: "not inside the project below its root"},
+		{name: "a ../ escape in a files_move destination", args: func(l *writableLayout) map[string]any {
+			return moveDeclareArgs("do it", nil, [2]string{"a.txt", l.writable + "/../escape.txt"})
+		}, want: "outside the project"},
+		{name: "a files entry through an in-project symlink into the writable folder", seed: linkProjectToWritable, args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", "innotes/t.md")
+		}, want: "outside the launch folder"},
+		{name: "a files_mkdir entry through an in-project symlink into the writable folder", seed: linkProjectToWritable, args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, "innotes/made")
+		}, want: "resolves through a symlink"},
+		{name: "a files_move destination through an in-project symlink into the writable folder", seed: linkProjectToWritable, args: func(l *writableLayout) map[string]any {
+			return moveDeclareArgs("do it", nil, [2]string{"a.txt", filepath.Join(l.project, "innotes", "a.txt")})
+		}, want: "resolves through a symlink"},
+		{name: "a files entry through a writable-folder symlink pointing outside it", seed: linkWritableOut, args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", filepath.Join(l.writable, "out", "t.md"))
+		}, want: "outside the project"},
+		{name: "a files entry through a writable-folder symlink pointing into the project", seed: linkWritableToProject, args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", filepath.Join(l.writable, "proj", "t.md"))
+		}, want: "resolves through a symlink"},
+		{name: "a files_mkdir entry through a writable-folder symlink pointing into the project", seed: linkWritableToProject, args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, filepath.Join(l.writable, "proj", "made"))
+		}, want: "resolves through a symlink"},
+		{name: "a files entry in a name-prefix sibling", args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", filepath.Join(l.sibling, "t.md"))
+		}, want: "outside the project"},
+		{name: "a files_mkdir entry in a name-prefix sibling", args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, "~/notes-old/made")
+		}, want: "not inside the project below its root"},
+		{name: "a files_move source in a name-prefix sibling", seed: func(t *testing.T, l *writableLayout) {
+			writeWithMode(t, filepath.Join(l.sibling, "s.txt"), "S\n", 0o644)
+		}, args: func(l *writableLayout) map[string]any {
+			return moveDeclareArgs("do it", nil, [2]string{filepath.Join(l.sibling, "s.txt"), filepath.Join(l.writable, "s.txt")})
+		}, want: "outside the project"},
+		{name: "a home-relative files entry inside the writable folder", args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", "~/notes/t.md")
+		}, want: "must not be home-relative"},
+		{name: "the writable folder itself as a files entry", args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", l.writable)
+		}, want: "outside the project"},
+		{name: "the writable folder itself as a files_mkdir entry", args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, l.writable+"/")
+		}, want: "not inside the project below its root"},
+		{name: "a writable folder nested in another as a files entry", seed: nestWritable, args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", filepath.Join(l.writable, "inner"))
+		}, want: "outside the project"},
+		{name: "a writable folder nested in another as a files_mkdir entry", seed: nestWritable, args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, filepath.Join(l.writable, "inner"))
+		}, want: "not inside the project below its root"},
+		{name: "a writable folder inside the project as a files entry", seed: nestWritableInProject, args: func(l *writableLayout) map[string]any {
+			return callArgs("do it", filepath.Join(l.project, "inner"))
+		}, want: "outside the project"},
+		{name: "a writable folder inside the project as a files_mkdir entry", seed: nestWritableInProject, args: func(l *writableLayout) map[string]any {
+			return mkdirDeclareArgs("do it", nil, filepath.Join(l.project, "inner"))
+		}, want: "not inside the project below its root"},
+		{name: "the writable folder itself as a files_move source", args: func(l *writableLayout) map[string]any {
+			return moveDeclareArgs("do it", nil, [2]string{l.writable, filepath.Join(l.project, "notes")})
+		}, want: "outside the project"},
+		{name: "a files_delete entry in the writable folder", seed: func(t *testing.T, l *writableLayout) {
+			writeWithMode(t, filepath.Join(l.writable, "gone.txt"), "G\n", 0o644)
+		}, args: func(l *writableLayout) map[string]any {
+			return declareArgs("do it", nil, []string{filepath.Join(l.writable, "gone.txt")})
+		}, want: "outside the project"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newWritableLayout(t)
+			writeWithMode(t, filepath.Join(l.project, "a.txt"), "A\n", 0o644)
+			if tc.seed != nil {
+				tc.seed(t, l)
+			}
+
+			res, err := l.h.tool().Invoke(t.Context(), tc.args(l))
+			if err != nil {
+				t.Fatalf("Invoke error = %v, want an in-band refusal", err)
+			}
+			if res.ExitCode == 0 || !strings.Contains(string(res.Stderr), tc.want) {
+				t.Fatalf("result = %+v (stderr %q), want a refusal naming %q", res, res.Stderr, tc.want)
+			}
+			if l.h.snapshotted != 0 || len(l.h.client.requests) != 0 {
+				t.Fatalf("snapshots = %d, provider requests = %d; want no child started", l.h.snapshotted, len(l.h.client.requests))
+			}
+		})
+	}
+}
+
+func nestWritable(t *testing.T, l *writableLayout) {
+	t.Helper()
+	addWritable(t, l, filepath.Join(l.writable, "inner"))
+}
+
+func nestWritableInProject(t *testing.T, l *writableLayout) {
+	t.Helper()
+	addWritable(t, l, filepath.Join(l.project, "inner"))
+}
+
+func addWritable(t *testing.T, l *writableLayout, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	l.folders = append(l.folders, dir)
+}
+
+func TestGeneralAgent_AcceptsPathsBelowANestedWritableFolder(t *testing.T) {
+	for name, seed := range map[string]func(*testing.T, *writableLayout){"in a writable folder": nestWritable, "in the project": nestWritableInProject} {
+		t.Run(name, func(t *testing.T) {
+			l := newWritableLayout(t)
+			seed(t, l)
+			inner := l.folders[len(l.folders)-1]
+			args := callArgs("do it", filepath.Join(inner, "t.md"))
+			args[filesMkdirArg] = []any{filepath.Join(inner, "made")}
+
+			_, write, _, _, dirs, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), args)
+			if err != nil {
+				t.Fatalf("PrepareGeneralAgent error = %v, want paths below the nested folder accepted", err)
+			}
+			if want := map[string]bool{filepath.Join(inner, "t.md"): true}; !reflect.DeepEqual(write, want) {
+				t.Fatalf("write declaration = %v, want %v", write, want)
+			}
+			if want := map[string]bool{filepath.Join(inner, "made"): true}; !reflect.DeepEqual(dirs, want) {
+				t.Fatalf("directory declaration = %v, want %v", dirs, want)
+			}
+		})
+	}
+}
+
+func linkProjectToWritable(t *testing.T, l *writableLayout) {
+	t.Helper()
+	if err := os.Symlink(l.writable, filepath.Join(l.project, "innotes")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+}
+
+func linkWritableOut(t *testing.T, l *writableLayout) {
+	t.Helper()
+	if err := os.Symlink(l.outside, filepath.Join(l.writable, "out")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+}
+
+func linkWritableToProject(t *testing.T, l *writableLayout) {
+	t.Helper()
+	if err := os.Symlink(l.project, filepath.Join(l.writable, "proj")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+}
+
+func TestGeneralAgent_AcceptsASymlinkedSpellingOfTheWritableFolder(t *testing.T) {
+	l := newWritableLayout(t)
+	alias := filepath.Join(l.h.deps.Home, "notes-link")
+	if err := os.Symlink(l.writable, alias); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	_, write, _, _, _, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", filepath.Join(alias, "t.md")))
+	if err != nil {
+		t.Fatalf("PrepareGeneralAgent error = %v, want a path through a link outside every allowed folder judged by where it resolves", err)
+	}
+	if want := map[string]bool{filepath.Join(l.writable, "t.md"): true}; !reflect.DeepEqual(write, want) {
+		t.Fatalf("write declaration = %v, want the resolved target %v", write, want)
+	}
+}
+
+func TestGeneralAgent_KeepsAndUndoesWritesInAWritableFolder(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		t.Run(fmt.Sprintf("complete=%v", complete), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			l := newWritableLayout(t)
+			l.h.deps.Home = t.TempDir()
+			target := filepath.Join(l.writable, "t.md")
+			l.h.client.rounds = []func() (provider.Response, error){
+				streamRound(toolCallChunkWithArgs("call_1", "create", fmt.Sprintf(`{"path":%q,"content":"CHILD\n"}`, target))),
+				streamRound(contentChunk("done"), finishChunk()),
+			}
+			l.h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+				d := &writingDispatcher{create: filetools.NewCreateTool(l.h.deps.Home, l.project, l.project)}
+				if !complete {
+					d.onCall = cancel
+				}
+				return d
+			}
+
+			res, err := l.h.tool().Invoke(ctx, callArgs("write it", target))
+			if err != nil {
+				t.Fatalf("Invoke error = %v, want nil", err)
+			}
+			if strings.Contains(string(res.Stderr), "could not be made undoable") {
+				t.Fatalf("stderr = %q, want the journal to cover the writable folder", res.Stderr)
+			}
+			data, rerr := os.ReadFile(target)
+			if complete && (rerr != nil || string(data) != "CHILD\n") {
+				t.Fatalf("%s = %q (err=%v), want the completed child's write kept; out=%q err=%q", target, data, rerr, res.Stdout, res.Stderr)
+			}
+			if !complete && !os.IsNotExist(rerr) {
+				t.Fatalf("%s still exists (err=%v), want the cancelled child's write undone", target, rerr)
+			}
+		})
+	}
+}
+
+func TestGeneralAgent_AWritableFolderHoldingTheCodemeldHomeDoesNotStopAProjectOnlyChild(t *testing.T) {
+	l := newWritableLayout(t)
+	l.h.deps.Home = filepath.Join(l.writable, "home")
+	if err := os.MkdirAll(l.h.deps.Home, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	l.h.client.rounds = []func() (provider.Response, error){streamRound(contentChunk("done"), finishChunk())}
+
+	res, err := l.h.tool().Invoke(t.Context(), callArgs("do it", "a.txt"))
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Invoke = %+v (stderr %q, err %v), want a project-only child started", res, res.Stderr, err)
 	}
 }

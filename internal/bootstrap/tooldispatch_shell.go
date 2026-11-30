@@ -325,6 +325,7 @@ func (r *shellEventRunner) execBoundedPrepared(ctx context.Context, original, sp
 		StderrTotal:       noted.StderrTotal,
 	}, r.cap))
 	if runErr != nil || endErr != nil {
+		failure.forget()
 		return runner.RunResult{}, nil, errors.Join(runErr, endErr)
 	}
 	return res, failure, nil

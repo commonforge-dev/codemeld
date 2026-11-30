@@ -113,7 +113,7 @@ func (b *Backend) searchOnce(ctx context.Context, query string) ([]webresearch.C
 		return nil, classify(err)
 	}
 	var init mcp.InitializeRequest
-	init.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+	init.Params.ProtocolVersion = mcp.LATEST_LEGACY_PROTOCOL_VERSION
 	init.Params.ClientInfo = mcp.Implementation{Name: "codemeld", Version: "1"}
 	if _, err := c.Initialize(ctx, init); err != nil {
 		return nil, classify(err)

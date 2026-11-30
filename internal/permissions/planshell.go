@@ -249,15 +249,19 @@ var commandPolicies = map[string]commandPolicy{
 				{flag: "--textconv", safeSpellings: []string{"--text"}}, // runs the config-defined textconv program
 				{flag: "--ext-grep"}, // hidden compat flag that permits calling the external grep(1)
 			},
-			"diff": {{flag: "--textconv", safeSpellings: []string{"--text"}}},
-			"log":  {{flag: "--textconv", safeSpellings: []string{"--text"}}},
-			"show": {{flag: "--textconv", safeSpellings: []string{"--text"}}},
+			"blame": {{flag: "--textconv", safeSpellings: []string{"--text"}}},
+			"diff":  {{flag: "--textconv", safeSpellings: []string{"--text"}}},
+			"log":   {{flag: "--textconv", safeSpellings: []string{"--text"}}},
+			"show":  {{flag: "--textconv", safeSpellings: []string{"--text"}}},
 			// cat-file has no `--text` of its own, so every prefix of either flag runs a program.
 			"cat-file": {{flag: "--filters"}, {flag: "--textconv"}},
 			"help":     {{flag: "-w"}, {flag: "--web"}}, // `git help -w <cmd>` opens the manual in a browser — network egress
 		},
 		subcommandArgs: map[string]func([]string, int) bool{
 			"check-ignore": gitCheckIgnoreArgsReadOnly,
+			"diff":         gitDiffArgsReadOnly,
+			"log":          gitDiffArgsReadOnly,
+			"show":         gitDiffArgsReadOnly,
 		},
 	},
 	"jj": {
@@ -513,6 +517,18 @@ func gitCheckIgnoreArgsReadOnly(tokens []string, start int) bool {
 		}
 	}
 	return noIndex
+}
+
+var gitExtDiffFlag = []scopedDenyFlag{{flag: "--ext-diff"}}
+
+// The dispatcher disables a driver-enabling flag by appending `--no-ext-diff` after it, which it does
+// only before the first `--`: after it the token is a filename unless `git diff --no-index` let an
+// option consume the `--`, and only Git's option table could tell the two apart.
+func gitDiffArgsReadOnly(tokens []string, start int) bool {
+	dash := slices.Index(tokens[start:], "--")
+	return dash < 0 || !slices.ContainsFunc(tokens[start+dash+1:], func(tok string) bool {
+		return stageMatchesScopedDenyFlag(tok, gitExtDiffFlag)
+	})
 }
 
 func (p commandPolicy) stageReadOnly(tokens []string) bool {

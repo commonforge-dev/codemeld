@@ -273,19 +273,6 @@ func (o *questionOptions) move(delta int) {
 	o.SetCurrentItem(next)
 }
 
-func (o *questionOptions) optionAt(y int) int {
-	_, top, _, height := o.GetInnerRect()
-	if y < top || y >= top+height {
-		return -1
-	}
-	row, _ := o.GetScrollOffset()
-	line := y - top + row
-	if line < 0 || line >= len(o.owner) {
-		return -1
-	}
-	return o.owner[line]
-}
-
 func (o *questionOptions) MouseHandler() func(tview.MouseAction, *tcell.EventMouse, func(tview.Primitive)) (bool, tview.Primitive) {
 	return func(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
 		x, y := event.Position()
@@ -293,15 +280,6 @@ func (o *questionOptions) MouseHandler() func(tview.MouseAction, *tcell.EventMou
 			return false, nil
 		}
 		switch action {
-		case tview.MouseLeftClick, tview.MouseLeftDoubleClick:
-			if index := o.optionAt(y); index >= 0 {
-				setFocus(o)
-				o.SetCurrentItem(index)
-				if o.block.form.actOnClick(o.block, index) {
-					o.block.choose(index)
-				}
-			}
-			return true, nil
 		case tview.MouseScrollUp:
 			o.scrollBy(-1)
 			return true, nil

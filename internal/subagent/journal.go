@@ -120,6 +120,7 @@ type dirRecord struct {
 
 type pathRecord struct {
 	Path      string           `json:"path"`
+	Root      string           `json:"root,omitempty"`
 	Ancestor  string           `json:"ancestor"`
 	Suffix    []string         `json:"suffix"`
 	ParentDev uint64           `json:"parent_dev"`
@@ -197,6 +198,7 @@ type journalRecord struct {
 	DirDev        uint64         `json:"dir_dev"`
 	DirIno        uint64         `json:"dir_ino"`
 	Paths         []pathRecord   `json:"paths"`
+	Roots         []string       `json:"roots,omitempty"`
 	MovePairs     []movePair     `json:"move_pairs,omitempty"`
 	// Moves holds every move this child made, in the order it made them.
 	Moves       []moveRecord  `json:"moves,omitempty"`
@@ -266,6 +268,7 @@ type JournalConfig struct {
 	DeclaredDelete []string
 	DeclaredMoves  []permissions.MovePair
 	DeclaredDirs   []string
+	WritableRoots  []string
 	Parent         *Journal
 }
 
@@ -335,11 +338,11 @@ func OpenJournal(cfg JournalConfig) (*Journal, error) {
 	folderDir := sessions.FolderDirName(cfg.ProjectRoot)
 	components := []string{codemeldHome, journalsDirName, folderDir, cfg.Invocation}
 	dirPath := filepath.Join(append([]string{cfg.Home}, components...)...)
-	if err := refuseUnsafeJournalLocation(dirPath, cfg.ProjectRoot, declared); err != nil {
+	if err := refuseUnsafeJournalLocation(dirPath, cfg.ProjectRoot, cfg.WritableRoots, declared); err != nil {
 		return nil, err
 	}
 
-	paths, err := snapshotDeclared(cfg.ProjectRoot, declared, deletable, movable, mkdirable)
+	paths, err := snapshotDeclared(cfg.ProjectRoot, cfg.WritableRoots, declared, deletable, movable, mkdirable)
 	if err != nil {
 		return nil, err
 	}
@@ -364,6 +367,7 @@ func OpenJournal(cfg JournalConfig) (*Journal, error) {
 			Invocation:    cfg.Invocation,
 			Lifecycle:     lifecycleActive,
 			Paths:         paths,
+			Roots:         cfg.WritableRoots,
 			MovePairs:     pairs,
 		},
 	}
@@ -448,9 +452,14 @@ func unionPaths(lists ...[]string) []string {
 // a project that is the user's home, or one that already contains the codemeld home — before any
 // journal storage is created. A declared write target that equals or contains the journal directory is
 // refused for the same reason: the child could then rewrite its own rollback record.
-func refuseUnsafeJournalLocation(dirPath, projectRoot string, declared []string) error {
+func refuseUnsafeJournalLocation(dirPath, projectRoot string, writableRoots, declared []string) error {
 	if permissions.IsDescendantOrEqual(dirPath, projectRoot) {
 		return fmt.Errorf("subagent: the child agent journal directory %s is inside the project, so a rollback record cannot be kept out of the working copy", dirPath)
+	}
+	for _, root := range writableRoots {
+		if permissions.IsDescendantOrEqual(dirPath, root) {
+			return fmt.Errorf("subagent: the child agent journal directory %s is inside the writable folder %s, so a rollback record cannot be kept apart from the files it restores", dirPath, root)
+		}
 	}
 	for _, target := range declared {
 		if permissions.IsDescendantOrEqual(dirPath, target) {
@@ -462,11 +471,12 @@ func refuseUnsafeJournalLocation(dirPath, projectRoot string, declared []string)
 
 // snapshotDeclared refuses rather than truncates at a cap: a snapshot cut short would restore a
 // corrupted file.
-func snapshotDeclared(projectRoot string, declared []string, deletable, movable, mkdirable map[string]bool) ([]pathRecord, error) {
+func snapshotDeclared(projectRoot string, writableRoots, declared []string, deletable, movable, mkdirable map[string]bool) ([]pathRecord, error) {
 	var total int64
 	out := make([]pathRecord, 0, len(declared))
 	for _, target := range declared {
-		dir, ancestor, suffix, err := openDeepestExisting(projectRoot, target)
+		root := snapshotRoot(projectRoot, writableRoots, target)
+		dir, ancestor, suffix, err := openDeepestExisting(root, target, append([]string{projectRoot}, writableRoots...))
 		if err != nil {
 			return nil, err
 		}
@@ -484,9 +494,29 @@ func snapshotDeclared(projectRoot string, declared []string, deletable, movable,
 			return nil, fmt.Errorf("subagent: the declared paths hold more than the %d bytes a child agent journal can snapshot in total", int64(maxSnapshotBytesTotal))
 		}
 		rec.LastKnown = rec.Pre
+		if root != projectRoot {
+			rec.Root = root
+		}
 		out = append(out, rec)
 	}
 	return out, nil
+}
+
+func snapshotRoot(projectRoot string, writableRoots []string, target string) string {
+	if strictlyInside(target, projectRoot) {
+		return projectRoot
+	}
+	root := projectRoot
+	for _, w := range writableRoots {
+		if strictlyInside(target, w) && (root == projectRoot || len(filepath.Clean(w)) > len(filepath.Clean(root))) {
+			root = w
+		}
+	}
+	return root
+}
+
+func strictlyInside(path, root string) bool {
+	return filepath.Clean(path) != filepath.Clean(root) && permissions.IsDescendantOrEqual(path, root)
 }
 
 // snapshotUnder establishes absence by descriptor traversal when the immediate parent is itself
@@ -571,22 +601,22 @@ func readEntryState(dir *os.File, name string) (fileState, error) {
 	}
 }
 
-// openDeepestExisting descends from the authorized project root one component at a time, each opened
+// openDeepestExisting descends from the authorized root one component at a time, each opened
 // O_DIRECTORY|O_NOFOLLOW from the descriptor above it, and returns the deepest existing directory's
 // held descriptor, its path, and the components missing beneath it, leaf last. Resolving the ancestor
 // by pathname instead would let a component swapped for a symlink after the walk redirect the snapshot
 // outside the root.
-func openDeepestExisting(projectRoot, target string) (*os.File, string, []string, error) {
-	rel, err := filepath.Rel(projectRoot, target)
+func openDeepestExisting(root, target string, authorized []string) (*os.File, string, []string, error) {
+	rel, err := filepath.Rel(root, target)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, "", nil, fmt.Errorf("subagent: declared path %s is not inside the project directory %s", target, projectRoot)
+		return nil, "", nil, fmt.Errorf("subagent: declared path %s is not inside the project directory %s or a writable folder", target, root)
 	}
 	segs := strings.Split(rel, string(filepath.Separator))
-	dir, err := openDirNoFollow(projectRoot)
+	dir, err := openRootNoFollow(root, authorized)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("subagent: cannot open %s to snapshot %s: %w", projectRoot, target, err)
+		return nil, "", nil, fmt.Errorf("subagent: cannot open %s to snapshot %s: %w", root, target, err)
 	}
-	ancestor := projectRoot
+	ancestor := root
 	for i := range segs[:len(segs)-1] {
 		next, oErr := openSubdirNoFollow(dir, segs[i])
 		if oErr == nil {
@@ -666,6 +696,34 @@ func ensureDirComponent(parent *os.File, name string, exclusive bool) (*os.File,
 		}
 	}
 	return os.NewFile(uintptr(fd), name), nil
+}
+
+// A root inside another authorized root is reached from the outermost one, one component at a time, so
+// a component inside that outer root swapped for a symlink cannot carry the root elsewhere.
+func openRootNoFollow(root string, authorized []string) (*os.File, error) {
+	base := filepath.Clean(root)
+	for _, a := range authorized {
+		if a != "" && permissions.IsDescendantOrEqual(root, a) && len(filepath.Clean(a)) < len(base) {
+			base = filepath.Clean(a)
+		}
+	}
+	dir, err := openDirNoFollow(base)
+	if err != nil {
+		return nil, err
+	}
+	rel, _ := filepath.Rel(base, root)
+	if rel == "." {
+		return dir, nil
+	}
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		next, oErr := openSubdirNoFollow(dir, seg)
+		_ = dir.Close() //nolint:errcheck // read-only intermediate descriptor; the descent holds the next one
+		if oErr != nil {
+			return nil, oErr
+		}
+		dir = next
+	}
+	return dir, nil
 }
 
 func openDirNoFollow(path string) (*os.File, error) {

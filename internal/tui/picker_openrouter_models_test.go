@@ -996,3 +996,33 @@ func TestOpenRouterModels_AddPageSwallowsClicksOnTheTableBehind(t *testing.T) {
 		t.Errorf("after a click on a table row: selected %q, focus %T; want %q and the add filter", selected, focus, maxPriceModelID)
 	}
 }
+
+func TestOpenRouterModels_ClickOnAnAddRowChoosesNothing(t *testing.T) {
+	a := New(nil)
+	f := maxPriceSettings(capsFixture())
+	f.models = []string{"openai/gpt-5", "qwen/qwen3-max"}
+	openModelsTable(t, a, f)
+	tableKey(a, runeKey('a'))
+	field := a.app.GetFocus()
+	if _, ok := field.(*tview.InputField); !ok || !a.pages.HasPage(openRouterModelsAddPage) {
+		t.Fatal("a opened no focused add page")
+	}
+	list := a.settingsPicker.models.addList
+	h := newAppHarnessFor(t, a, 80, 24)
+	defer h.stop()
+
+	var x, y int
+	a.app.QueueUpdate(func() { x, y, _, _ = list.GetInnerRect() })
+	liveClickSettled(t, h, x+1, y+1)
+
+	var editing, open bool
+	var current int
+	var focus tview.Primitive
+	a.app.QueueUpdate(func() {
+		editing, open = a.settingsPicker.maxPrice != nil, a.pages.HasPage(openRouterModelsAddPage)
+		current, focus = list.GetCurrentItem(), a.app.GetFocus()
+	})
+	if editing || !open || current != 0 || focus != field || len(f.wrote) != 0 {
+		t.Errorf("after a click on the second row: editor open %v, add page open %v, current %d, focus %T, writes %v; want the add picker open on row 0 with its filter focused", editing, open, current, focus, f.wrote)
+	}
+}

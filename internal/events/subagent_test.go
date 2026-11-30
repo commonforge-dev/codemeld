@@ -348,6 +348,34 @@ func TestEmitChildAgent_RefusesPathsOutsideTheProjectRoot(t *testing.T) {
 	}
 }
 
+func TestEmitChildAgent_AcceptsPathsBelowAGivenWritableRootOnly(t *testing.T) {
+	const writable = "/home/u/tasks"
+	invocation := ids.NewV7()
+
+	start := validChildStart(invocation)
+	start.DeclaredPaths = []string{writable + "/t.md"}
+	start.DeclaredMovePairs = []ChildMovePair{{Source: childRoot + "/a.txt", Destination: writable + "/a.txt"}}
+	start.DeclaredDirs = []string{writable + "/made"}
+	if err := EmitChildAgentStart(newStore(), childRoot, start, writable); err != nil {
+		t.Fatalf("EmitChildAgentStart() error = %v, want paths below the writable root recorded", err)
+	}
+	if err := EmitChildAgentStart(newStore(), childRoot, start); err == nil {
+		t.Fatal("EmitChildAgentStart() = nil error, want a writable-folder path refused when no writable root is given")
+	}
+	end := validChildEnd(invocation)
+	end.WrittenPaths = []string{writable + "/t.md"}
+	if err := EmitChildAgentEnd(newStore(), childRoot, end, writable); err != nil {
+		t.Fatalf("EmitChildAgentEnd() error = %v, want a written path below the writable root recorded", err)
+	}
+	for _, path := range []string{writable, writable + "-old/t.md"} {
+		refused := validChildStart(invocation)
+		refused.DeclaredPaths = []string{path}
+		if err := EmitChildAgentStart(newStore(), childRoot, refused, writable); err == nil {
+			t.Fatalf("EmitChildAgentStart(%q) = nil error, want the writable root itself and a name-prefix sibling refused", path)
+		}
+	}
+}
+
 func TestChildInstructionDigest_IsBoundedAndTextFree(t *testing.T) {
 	instruction := strings.Repeat("secret plan ", 4096)
 	digest := ChildInstructionDigest(instruction)

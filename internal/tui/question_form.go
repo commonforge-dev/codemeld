@@ -214,10 +214,8 @@ func (f *questionForm) clarification() string {
 	return strings.TrimSpace(f.clarifyField.GetText())
 }
 
-// questionOverlay makes the mounted form modal to the mouse. A list acts on the click
-// action, not the button-down that precedes it, so an unconsumed down would fall through
-// the overlay page to the input area underneath, which takes focus and captures the rest
-// of the gesture — the click would then never reach the option row it landed on.
+// questionOverlay makes the mounted form modal to the mouse: an unconsumed button-down would
+// fall through to the input area underneath, which then takes focus and captures the gesture.
 type questionOverlay struct {
 	*tview.Flex
 	form *questionForm
@@ -232,28 +230,12 @@ func (o *questionOverlay) Draw(screen tcell.Screen) {
 
 func (o *questionOverlay) MouseHandler() func(tview.MouseAction, *tcell.EventMouse, func(tview.Primitive)) (bool, tview.Primitive) {
 	return func(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
-		// tview reports the second of two quick clicks as a double click wherever it
-		// lands, and lists and buttons act only on a plain click, so every click inside
-		// the form has to arrive as one or a fast user's second choice is dropped. The flag
-		// carries what the rewrite would otherwise erase: whether a row is being asked to
-		// act twice within the double-click interval (see actOnClick).
-		click := action == tview.MouseLeftClick || action == tview.MouseLeftDoubleClick
+		// tview reports the second of two quick clicks as a double click wherever it lands, and
+		// buttons act only on a plain click.
 		if action == tview.MouseLeftDoubleClick {
 			action = tview.MouseLeftClick
-			o.form.repeatClick = true
-		}
-		if click {
-			o.form.thisClick = questionRow{}
 		}
 		consumed, capture := o.Flex.MouseHandler()(action, event, setFocus)
-		o.form.repeatClick = false
-		if click {
-			// Whatever this click chose — a row, or nothing, because it went to a button, a
-			// custom field or blank space — is what the next click can repeat. Carrying a row
-			// across an intervening click would suppress a later genuine click on it, since
-			// tview keeps classifying by time no matter what was clicked in between.
-			o.form.lastClick = o.form.thisClick
-		}
 		if consumed {
 			return consumed, capture
 		}

@@ -621,66 +621,19 @@ func TestQuestionSelection_HighlightsTheDraggedRange(t *testing.T) {
 	}
 }
 
-func TestQuestionSelection_ZeroMovementPressStillChoosesItsRow(t *testing.T) {
+func TestQuestionSelection_ZeroMovementPressChoosesAndCopiesNothing(t *testing.T) {
 	spec := QuestionSpec{ID: "q", Prompt: "Pick one", Options: []string{"Local disk", "Object store"}}
-
-	t.Run("a click on an option row chooses it", func(t *testing.T) {
-		a, o, captured := qsOpen(t, spec, 120, 30)
-		x, y := qsAt(o, o.starts[1], 1)
-		if !qsFullClick(a, x, y, tview.MouseLeftClick) {
-			t.Fatal("the click-class action was consumed before the overlay saw it")
-		}
-		if !a.questionForm.blocks[0].chosen[1] {
-			t.Fatal("a zero-movement click did not choose the row it landed on")
-		}
-		if len(*captured) != 0 {
-			t.Fatalf("osc52 sink = %d copies after a click, want none", len(*captured))
-		}
-	})
-
-	t.Run("a click on a wrapped continuation line chooses its row", func(t *testing.T) {
-		const label = "Store every session under the shared object store instead"
-		a, o, _ := qsOpen(t, QuestionSpec{ID: "q", Prompt: "Pick one", Options: []string{"Local disk", label}}, 34, 30)
-		first, last := o.starts[1], o.lastLineOf(1)
-		if last <= first {
-			t.Fatalf("label rendered on %d row(s); the continuation case is not covered", last-first+1)
-		}
-		x, y := qsAt(o, last, 1)
-		if !qsFullClick(a, x, y, tview.MouseLeftClick) {
-			t.Fatal("the click-class action was consumed before the overlay saw it")
-		}
-		if !a.questionForm.blocks[0].chosen[1] {
-			t.Fatal("a click on a continuation line did not choose its row")
-		}
-	})
-}
-
-// The second of two rapid clicks arrives as a double-click action wherever it lands, so
-// the drag routing must leave actOnClick's verdict on it untouched.
-func TestQuestionSelection_RapidClickPairKeepsRowSemantics(t *testing.T) {
-	spec := QuestionSpec{ID: "q", Prompt: "Pick some", Options: []string{"Linux", "macOS"}, MultiSelect: true}
-
-	t.Run("the second click acts on a different row", func(t *testing.T) {
-		a, o, _ := qsOpen(t, spec, 120, 30)
-		x, y := qsAt(o, o.starts[0], 1)
-		qsFullClick(a, x, y, tview.MouseLeftClick)
-		x, y = qsAt(o, o.starts[1], 1)
-		qsFullClick(a, x, y, tview.MouseLeftDoubleClick)
-		chosen := a.questionForm.blocks[0].chosen
-		if !chosen[0] || !chosen[1] {
-			t.Fatalf("chosen = %v, want both rows chosen", chosen)
-		}
-	})
-
-	t.Run("the second click does not re-toggle the same row", func(t *testing.T) {
-		a, o, _ := qsOpen(t, spec, 120, 30)
-		x, y := qsAt(o, o.starts[0], 1)
-		qsFullClick(a, x, y, tview.MouseLeftClick)
-		qsFullClick(a, x, y, tview.MouseLeftDoubleClick)
-		if !a.questionForm.blocks[0].chosen[0] {
-			t.Fatal("the rapid second click on the same row turned it back off")
-		}
-	})
+	a, o, captured := qsOpen(t, spec, 120, 30)
+	x, y := qsAt(o, o.starts[1], 1)
+	if !qsFullClick(a, x, y, tview.MouseLeftClick) {
+		t.Fatal("the click-class action was consumed before the overlay saw it")
+	}
+	if chosen := a.questionForm.blocks[0].chosen; slices.Contains(chosen, true) {
+		t.Fatalf("chosen = %v after a zero-movement press, want nothing chosen", chosen)
+	}
+	if len(*captured) != 0 {
+		t.Fatalf("osc52 sink = %d copies after a click, want none", len(*captured))
+	}
 }
 
 func TestQuestionSelection_DragOwnsItsReleaseAndClickAction(t *testing.T) {
@@ -742,12 +695,12 @@ func TestQuestionSelection_DragOwnsItsReleaseAndClickAction(t *testing.T) {
 		qsRelease(a, nil)
 		// The drag produced no click-class action at all, so the arming must fall away on
 		// the next press rather than swallowing the click that follows it.
-		cx, cy := qsAt(o, o.starts[1], 1)
-		if !qsFullClick(a, cx, cy, tview.MouseLeftClick) {
+		bx, by, _, _ := a.questionForm.cancel.GetRect()
+		if !qsFullClick(a, bx+1, by, tview.MouseLeftClick) {
 			t.Fatal("a genuine click after a drag was suppressed")
 		}
-		if !a.questionForm.blocks[0].chosen[1] {
-			t.Fatal("a genuine click after a drag did not choose its row")
+		if a.QuestionFormOpen() {
+			t.Fatal("a genuine click on Cancel after a drag did not close the form")
 		}
 	})
 }

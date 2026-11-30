@@ -3,6 +3,7 @@ package permissions
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -87,10 +88,18 @@ func LiteralRewriteAsks(stage StageNormalization, runDir string) bool {
 // assignments and a normalized env prefix never count.
 func StageNeedsShell(stage StageNormalization, runDir string) bool {
 	raw, err := tokenizeShell(stage.Source)
-	if err != nil || len(raw) < len(stage.Tokens) {
+	if err != nil {
+		return true
+	}
+	if len(raw) < len(stage.Tokens) {
 		return false
 	}
 	return tokensNeedShell(raw[len(raw)-len(stage.Tokens):], stage, runDir)
+}
+
+func StageForcesShell(stage StageNormalization) bool {
+	raw, err := tokenizeShell(stage.Source)
+	return err != nil || slices.ContainsFunc(raw, func(token ShellToken) bool { return strings.HasPrefix(token.Raw, "#") })
 }
 
 func tokensNeedShell(raw []ShellToken, stage StageNormalization, runDir string) bool {

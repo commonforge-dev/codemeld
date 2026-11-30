@@ -131,31 +131,6 @@ type questionForm struct {
 	contextText   string
 	contextWidth  int
 	contextHeight int
-
-	repeatClick bool
-	lastClick   questionRow
-	thisClick   questionRow
-}
-
-// questionRow names the option row a click chose. The zero value says the click was handled
-// somewhere else in the form — a button, a custom field, blank space — which is why the
-// identity is a value rather than a pair of fields: only a row that a click actually chose
-// can be repeated by the click that follows it.
-type questionRow struct {
-	block *questionBlock
-	index int
-}
-
-// actOnClick reports whether this click chooses the row, or is the second half of a double
-// click on the row the first half already chose. There is no double-click gesture in the
-// form — one click selects the row and its option — but tview classifies a click as a
-// double by *time alone*, so two quick clicks on different rows arrive the same way as two
-// on one row. The second must therefore still act on a different row, and must not act again
-// on the same one, which would toggle a checkbox back off or close an open custom answer and
-// discard its text.
-func (f *questionForm) actOnClick(b *questionBlock, index int) bool {
-	f.thisClick = questionRow{block: b, index: index}
-	return !f.repeatClick || f.lastClick != f.thisClick
 }
 
 // questionStage is a column flex holding the position counter and the one question being

@@ -3,6 +3,10 @@ go = "1.26.11"
 "go:golang.org/x/vuln/cmd/govulncheck" = "v1.6.0"
 "go:github.com/mibk/dupl" = "v1.1.0"
 
+[env]
+# Go's VCS stamping runs `hg pull` against the remote on every build in a Mercurial checkout.
+GOFLAGS = "-buildvcs=false"
+
 # Machine-local, non-portable config (the process-tooling scripts PATH entry and
 # the personal scratch-build task) lives in the hgignored mise.local.toml, not here,
 # so the shipping mise.toml carries no developer-machine paths. mise merges

@@ -60,7 +60,7 @@ func (r openRouterModelRow) cells() []string {
 type openRouterModelsTable struct {
 	table   *tview.Table
 	rows    []openRouterModelRow
-	addList *tview.List
+	addList *wrapList
 	addIDs  []string
 }
 
@@ -217,10 +217,8 @@ func (a *App) showOpenRouterModelAdd() {
 	m := a.settingsPicker.models
 	candidates := a.openRouterAddCandidates()
 
-	list := tview.NewList()
+	list := newWrapList()
 	list.SetUseStyleTags(false, false)
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
 	m.addList = list
 
 	field := tview.NewInputField()

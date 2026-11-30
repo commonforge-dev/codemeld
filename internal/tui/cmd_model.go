@@ -50,17 +50,7 @@ type ModelApplier interface {
 	// picker_degraded (ending any resume carve-out). A non-nil error is
 	// reserved for an internal append/flush failure the handler must surface;
 	// persistence failures are not reported as errors here.
-	Apply(modelID, effort string) (ModelApplyResult, error)
-}
-
-// ModelApplyResult mirrors EffortApplyResult: MarkerCreated is true only under
-// launch-dir-only mode when the model.active write created a .codemeld/settings.yaml that did not
-// exist before, and MarkerPath is that file's absolute path, named in the
-// cross-mode marker disclosure. The persist-failure
-// notice and the source-state update are already handled inside Apply.
-type ModelApplyResult struct {
-	MarkerCreated bool
-	MarkerPath    string
+	Apply(modelID, effort string) error
 }
 
 // ModelDeps gathers the injectable capabilities NewModelHandler closes over, so
@@ -153,7 +143,7 @@ func NewModelHandler(deps ModelDeps) HandlerFunc {
 		if deps.NoticeSeq != nil {
 			seq = deps.NoticeSeq()
 		}
-		if _, err := deps.Applier.Apply(id, newEffort); err != nil {
+		if err := deps.Applier.Apply(id, newEffort); err != nil {
 			return err
 		}
 		// Clear any stale pinned notice now that the model change has applied,
@@ -261,11 +251,10 @@ type ProviderModelCatalog interface {
 // dispatch /model and must not append a slash_command event.
 type ProviderModelApplier interface {
 	// ApplyProviderModel persists Selection{provider, modelID, effort} as
-	// model.active and returns the cross-mode marker outcome the
-	// picker must disclose. A non-nil error is reserved for an internal append/flush
+	// model.active. A non-nil error is reserved for an internal append/flush
 	// failure the picker must surface; persistence failures are not reported as
 	// errors here.
-	ApplyProviderModel(provider, modelID, effort string) (ModelApplyResult, error)
+	ApplyProviderModel(provider, modelID, effort string) error
 }
 
 type ModelRefreshOutcome int

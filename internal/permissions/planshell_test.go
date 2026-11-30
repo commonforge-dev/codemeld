@@ -424,6 +424,7 @@ func TestVCSReadOnlySubcommandSetsAreCurated(t *testing.T) {
 		},
 		"git": {
 			"grep":     {{flag: "-O"}, {flag: "--open-files-in-pager"}, textconv, {flag: "--ext-grep"}},
+			"blame":    {textconv},
 			"diff":     {textconv},
 			"log":      {textconv},
 			"show":     {textconv},
@@ -454,7 +455,7 @@ func TestVCSReadOnlySubcommandSetsAreCurated(t *testing.T) {
 	}
 	wantSubcommandArgs := map[string][]string{
 		"hg":  {"bookmark", "bookmarks", "branch", "id", "identify", "phase", "resolve"},
-		"git": {"check-ignore"},
+		"git": {"check-ignore", "diff", "log", "show"},
 	}
 	for name, policy := range commandPolicies {
 		got := make([]string, 0, len(policy.subcommandArgs))
@@ -555,6 +556,9 @@ func TestClassifyReadOnlyShellVCSReadOnly(t *testing.T) {
 		"git -C /dir diff -O order",
 		"git grep --text x",
 		"git diff --text",
+		"git diff --ext-diff",
+		"git diff --ext-diff -G --ext-diff -- --no-textconv",
+		"git diff -- --no-ext-diff",
 		"git log --text",
 		"git show --text",
 		"git -C /dir grep --text x",
@@ -771,6 +775,9 @@ func TestClassifyReadOnlyShellVCSMutating(t *testing.T) {
 		"git -C /dir grep --textcon x", "git grep --textconv=x y",
 		"git diff --textconv", "git log --textconv", "git show --textconv",
 		"git diff --textcon", "git log --textc", "git show --tex",
+		// git --ext-diff after `--`: a filename, or an option once `--no-index` lets a value consume the `--`
+		"git diff -- --ext-diff", "git diff --no-index -G -- --ext-diff a b", "git log -- --ext",
+		"git show HEAD -- --ext-diff=x", "git -C /dir diff -- --ext-d",
 		// git grep --ext-grep and its abbreviations
 		"git grep --ext-grep x", "git grep --ext-gre x", "git grep --ext-g x", "git grep --ext- x",
 		"git grep --ext x", "git -C /dir grep --ext-g x",
@@ -850,6 +857,10 @@ func TestGitDenyFlagAbbreviationVerdicts(t *testing.T) {
 		{"grep", "--ext-grep"}: {
 			mutating: []string{"git grep --ext-grep x", "git grep --ext-gre x", "git grep --ext- x"},
 			readOnly: []string{"git grep --extended-regexp x", "git grep --exte x"},
+		},
+		{"blame", "--textconv"}: {
+			mutating: []string{"git blame --textconv f", "git blame -- f --textconv", "git blame -- --textconv"},
+			readOnly: []string{"git blame --text f", "git blame f"},
 		},
 		{"diff", "--textconv"}: {mutating: []string{"git diff --textconv"}, readOnly: []string{"git diff --text"}},
 		{"log", "--textconv"}:  {mutating: []string{"git log --textconv"}, readOnly: []string{"git log --text"}},

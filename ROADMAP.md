@@ -12,6 +12,15 @@
 ## Ongoing
 
 ## Completed
+- **0.4.16 Beta November 2026:**
+  - Fix for the v0.4.15 known issue with external diff programs in read-only Git commands
+  - Fix for the v0.4.15 known issue with the scope chooser: long choices wrap instead of being cut off
+  - Security fix: Build no longer runs the text after a # comment in a shell command
+  - Security fix: the web research adapter uses a fixed mcp-go release (GO-2026-6911)
+  - Menus and question screens wrap long rows instead of cutting them off; clicking a row no longer selects it
+  - Plan and Build mode prompts corrected for the sandbox, Plan-mode denials, wildcards and follow-up questions
+  - Child agents can be given exact files, folders and moves inside declared writable folders in Auto edits
+  - Auto edits moves where both ends are in the project or a declared writable folder run without asking
 - **0.4.15 Beta November 2026:**
   - Build can run matching commands listed in admitted project settings.local.yaml outside the sandbox, subject to ordinary authorization and supported command forms
   - Fewer repeat prompts: saved approvals for piped or chained commands still apply when error output is merged
@@ -24,7 +33,7 @@
   - Security fix: read-only Git dispatch suppresses repository-configured fsmonitor, pager, external diff and textconv programs; other configured programs are not isolated
   - The model is told when a command's output, or what was piped into it, was cut at the output limit
 - **0.4.14 Beta — November 2026:**
-  - ChatGPT models keep working when OpenAI updates its client version
+  - ChatGPT models: codemeld looks up OpenAI's current client version and falls back to the last version it saved, or a built-in one, if the lookup fails
   - Folders that sandboxed commands may write to can be added and removed in settings
   - Headless runs can use a model from a provider whose models codemeld hasn't loaded yet
   - How long codemeld waits for a model that sends nothing is configurable
@@ -33,8 +42,8 @@
   - Security fix: directory tools that walk the project folder itself or a folder outside the project can no longer be led into a blocked folder by a link swapped in after the blocked check
   - When a sandboxed command fails because it wrote outside the allowed folders, codemeld tells you which folder and how to allow it
 - **0.4.13 Beta — November 2026:**
-  - Sandboxed Auto edits can amend the last commit without asking, until it has been pushed
-  - Build mode runs the commands you approve inside the sandbox; when one fails, codemeld says which folder was refused and can run it once outside the sandbox after asking
+  - Sandboxed Auto edits can amend the last commit without asking, unless the local repository shows it has been shared (pushed or public)
+  - Build mode runs the commands you approve inside the sandbox, except ones on your saved outside-sandbox list; when a command fails on a write codemeld can identify, it names the refused folder and can run the command once outside the sandbox after asking
   - Fix for the v0.4.12 known issue with reading files
 - **0.4.12 Beta — November 2026:**
   - Sandboxed commands can connect to local services you approve, such as a database or a test's own server
@@ -60,14 +69,14 @@
   - Declare a model's context window: codemeld shows the session's input and output tokens against it and warns when a turn's input, added up over its rounds, reaches 90% of it
   - Explanation line for each OpenRouter and general setting
   - Fewer permission prompts: a read-only shell command can run once without asking, after codemeld's structural checks and a SYSTEMONE read-only judgement
-  - Fewer prompts in sandboxed Auto edits: any shell command runs, and files in allowed folders can be deleted, without asking; network access and history rewrites still ask
+  - Fewer prompts in sandboxed Auto edits: any shell command runs, and files in allowed folders can be deleted, without asking; history-rewrite commands also run but cannot write the project's protected history, and network access still asks
   - Read-only child agents: hand read-only work to a child agent in any mode, Plan included
-  - Sandboxed shell commands work more often: git runs while ~/.gitconfig is blocked, commands see your environment minus secrets, and mise, cargo and uv can start other programs
+  - Sandboxed shell commands work more often: git runs while ~/.gitconfig is blocked, commands get your environment with secret-looking variables and credential URLs removed (not every secret can be recognised), and mise, cargo and uv can start other programs
   - Shell commands time out instead of running forever
   - Skills, usable from slash commands and by the model
 
 - **0.4.6 Alpha — October 2026:**
-  - Auto asks before more forms of delete and history-rewrite commands
+  - Auto recognizes more forms of delete and history-rewrite commands and asks before them when commands run without the sandbox
   - Child agents are authorized by the operations they declare, and report what was refused
   - Child agents can create the folders they declare
   - Clearer agent questions: context on its own screen and a description for each option
@@ -78,7 +87,7 @@
 
 - **0.4.5 Alpha — October 2026:**
   Permission updates:
-  - Blocked paths: a `blocked_paths` setting lists files and folders that codemeld's file and search tools and sandboxed commands never read; `~/.codemeld` is always blocked to them, and changes to the list apply while codemeld runs
+  - Blocked paths: a `blocked_paths` setting lists files and folders that codemeld's file and search tools and sandboxed commands never read; `~/.codemeld` is blocked to them, except that sandboxed commands can read global skills, and changes to the list apply while codemeld runs
   - Folder trust replaced by the approved-projects list
   - Headless shell denials tell the model how to retry with a read-only command
   - Linux sandbox for shell commands, so Auto and Plan run project commands without asking (they ask again while a settings file is broken)
@@ -93,13 +102,13 @@
   - Codemeld run prints only the final answer on stdout; tool-round narration goes to stderr
   - Codemeld sessions list lists recorded sessions without opening the resume picker (--all for every folder, --json)
   - OpenRouter routing controls: sort order (including best value), per-model max-price caps, data collection, `require_parameters`, and a record of which upstream provider served each reply, an estimated price for each sort mode, and a clear error naming the filters when they exclude every provider
-  - Provider prompt caching
+  - Prompt-cache hints sent to providers that support them
   - Reply footer shows completion time
   - Resume pickers show session times in local time
   - Send messages before complete turn finishes
   - Session retention days editable in /settings
   - Session titles: a session is titled from its first message, and streaming-only providers and `codemeld run` get a model-generated title after the first turn (`--title` turns the headless request off)
-  - Status line shows sandbox: on/off/unavailable for the current mode, explained in /help and CLI help
+  - Status line shows sandbox: on or sandbox: unavailable for the current mode, explained in /help and CLI help
   - Streaming code-fence styling
 
 - **0.4 Alpha — August 2026:** Exa-backed web search and Web fetch. System prompt improvements.

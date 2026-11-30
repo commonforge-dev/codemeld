@@ -162,7 +162,7 @@ func pressFocusedEnter(a *App) { pressFocused(a, tcell.NewEventKey(tcell.KeyEnte
 
 func selectFocusedRow(t *testing.T, a *App, prefix string) {
 	t.Helper()
-	list, ok := a.app.GetFocus().(*tview.List)
+	list, ok := a.app.GetFocus().(rowList)
 	if !ok {
 		t.Fatalf("focus = %T, want a list", a.app.GetFocus())
 	}
@@ -326,6 +326,7 @@ func TestScopeChooser_HostileControlsThroughProgramConfirmation(t *testing.T) {
 				}
 				a := New(nil)
 				decc := mountHostilePrompt(a, req)
+				drawPrimitive(t, a.pages, hostileScreenWidth, hostileScreenHeight)
 
 				pressRune(a, flow.mnemonic)
 				requirePage(t, a, promptScopePage)
@@ -381,10 +382,11 @@ func TestScopeChooser_HostileControlsInThePathBoundary(t *testing.T) {
 			a := New(nil)
 			a.SetHome(home)
 			mountHostilePrompt(a, req)
+			drawPrimitive(t, a.pages, hostileScreenWidth, hostileScreenHeight)
 
 			pressRune(a, 's')
 			requirePage(t, a, promptScopePage)
-			list, ok := a.app.GetFocus().(*tview.List)
+			list, ok := a.app.GetFocus().(rowList)
 			if !ok {
 				t.Fatalf("focus = %T, want the scope list", a.app.GetFocus())
 			}
@@ -416,6 +418,7 @@ func TestCompoundChooser_HostileControlsInStageTokens(t *testing.T) {
 			req, _ := withHostileFacts(PromptRequest{Action: "Run command", Subject: marked("SU", hv.value), Kind: SubjectLiteralCommand, Compound: &sc}, hv.value)
 			a := New(nil)
 			decc := mountHostilePrompt(a, req)
+			drawPrimitive(t, a.pages, hostileScreenWidth, hostileScreenHeight)
 
 			pressRune(a, 's')
 			requirePage(t, a, promptCompoundPage)

@@ -36,20 +36,19 @@ func (m *modelCatalogFake) Models(provider string) []string {
 func (m *modelCatalogFake) SupportedEfforts(string, string) []string { return m.supported }
 
 // modelApplierFake records the id/effort Apply was called with and returns a
-// preset result/error so handler behavior can be asserted without persistence.
+// preset error so handler behavior can be asserted without persistence.
 type modelApplierFake struct {
 	calls     int
 	gotID     string
 	gotEffort string
-	result    ModelApplyResult
 	err       error
 }
 
-func (a *modelApplierFake) Apply(id, effort string) (ModelApplyResult, error) {
+func (a *modelApplierFake) Apply(id, effort string) error {
 	a.calls++
 	a.gotID = id
 	a.gotEffort = effort
-	return a.result, a.err
+	return a.err
 }
 
 // selectedCatalog is the default selected-model fixture: provider openai, active
@@ -378,22 +377,6 @@ func TestModel_UnsupportedNoticeRendersAllowlistInOrder(t *testing.T) {
 	want := "unsupported model gpt-9; supported models: o3, gpt-5, gpt-5-mini"
 	if len(host.notices) != 1 || host.notices[0] != want {
 		t.Errorf("notices = %v, want exactly [%q]", host.notices, want)
-	}
-}
-
-func TestModel_CreatedMarkerGivesNoNotice(t *testing.T) {
-	for _, result := range []ModelApplyResult{
-		{MarkerCreated: true, MarkerPath: "/work/proj/.codemeld/settings.yaml"},
-		{MarkerCreated: false},
-	} {
-		applier := &modelApplierFake{result: result}
-		host, res := dispatchModel(t, ModelDeps{Model: selectedCatalog(), Applier: applier}, "/model gpt-5-mini")
-		if res.Err != nil {
-			t.Fatalf("dispatch err = %v, want nil", res.Err)
-		}
-		if len(host.notices) != 0 {
-			t.Errorf("result %+v: notices = %v, want none", result, host.notices)
-		}
 	}
 }
 

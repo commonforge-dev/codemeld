@@ -122,9 +122,7 @@ func (a *App) OpenSystemOnePicker() {
 	}
 	current := deps.Current()
 	rows := deps.rowNames()
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	for _, name := range rows {
 		label := name
 		if c, ok := deps.choice(name); ok && !deps.HasKey(c.Provider) {
@@ -150,7 +148,8 @@ func (a *App) OpenSystemOnePicker() {
 	body.SetTitle(" System One ")
 	headerRows := 1
 	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
-		if n := len(wrapRows(status, width-2)); n > 0 && n != headerRows {
+		listRows := list.fitIn(body, width-2, height-2)
+		if n := min(len(wrapRows(status, width-2)), max(0, height-2-listRows)); n != headerRows {
 			headerRows = n
 			body.ResizeItem(header, n, 0)
 		}

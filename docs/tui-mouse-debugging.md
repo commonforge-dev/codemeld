@@ -108,13 +108,10 @@ evidence here.
 
 ### The gesture list
 
-- **Plain click on an actionable row** (click an option row).
-- **Rapid repeated clicks** (click a second row twice in quick succession — the second click must not
-  undo the first).
-- **Click on a continuation line of a wrapped row** (click the second rendered line of an option long
-  enough to wrap).
+- **Clicks on rows that must not react** (click an option row, its continuation line and its
+  description, once and twice fast: nothing is chosen and the cursor does not move).
 - **State round-trip across a view change** (step away from a multi-select with `Next ›` and back with
-  `‹ Prev`, then click a checked option to turn it off).
+  `‹ Prev`, then press Enter on a checked option to turn it off).
 - **Wheel over the content and over the surrounding frame** (wheel an over-tall question down and back
   up, with the pointer over the question and again over the stage around it).
 - **Boundary controls at both ends** (`‹ Prev` on the first question, `Next ›` on the last).

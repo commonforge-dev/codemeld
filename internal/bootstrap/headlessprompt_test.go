@@ -1804,7 +1804,7 @@ func TestTerminalPrompter_EscapesControlBytesInHostRequest(t *testing.T) {
 // The host prompt's tool and host are authorization facts and are bounded, while its request
 // text is the complete payload and stays lossless.
 func TestTerminalPrompter_BoundsHostFacts(t *testing.T) {
-	long := strings.Repeat("sub.", 60)
+	long := strings.Repeat("sub.", 64)
 	req := hostRequest("web_fetch\ntool", long+"example.test")
 	disp := dispatch.PromptDisplay{
 		Action:      dispatch.ActionRunTool,
@@ -1823,6 +1823,24 @@ func TestTerminalPrompter_BoundsHostFacts(t *testing.T) {
 	}
 	if strings.Contains(got, "  host: "+req.Host+"\n") {
 		t.Fatalf("host rendered without the 120-code-point bound:\n%s", got)
+	}
+}
+
+func TestTerminalPrompter_ShowsTwoHostsSharingALongPrefixWhole(t *testing.T) {
+	base := strings.Repeat("abcdefghi.", 19)
+	for _, host := range []string{base + "final-one1", base + "final-two2"} {
+		if len(host) != 200 {
+			t.Fatalf("test premise broken: host is %d characters, want 200", len(host))
+		}
+		var out bytes.Buffer
+		newTerminalPrompter(strings.NewReader(""), &out).renderNetwork(host, "443")
+		if want := "  host: " + host + "\n"; !strings.Contains(out.String(), want) {
+			t.Fatalf("network prompt lacks the whole host %q:\n%s", want, out.String())
+		}
+		got, _ := promptHost(t, "1\n", hostRequest("web_fetch", host), dispatch.PromptDisplay{Action: dispatch.ActionRunTool, Subject: "web_fetch"})
+		if want := "  host: " + host + "\n"; !strings.Contains(got, want) {
+			t.Fatalf("host prompt lacks the whole host %q:\n%s", want, got)
+		}
 	}
 }
 

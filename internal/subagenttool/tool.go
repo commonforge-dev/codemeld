@@ -19,12 +19,14 @@ import (
 	"codemeld.dev/codemeld/internal/filetools"
 	"codemeld.dev/codemeld/internal/ids"
 	"codemeld.dev/codemeld/internal/model"
+	"codemeld.dev/codemeld/internal/paths"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/subagent"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/turn"
+	"codemeld.dev/codemeld/internal/vcs"
 )
 
 const ToolName = "general_agent"
@@ -66,6 +68,9 @@ type Deps struct {
 	// Activity is the optional live surface for the child lifecycle. It is display-only: the
 	// durable record is the start/end pair below, and a nil sink changes nothing.
 	Activity subagent.ActivitySink
+	// WritableFolders returns the symlink-resolved writable folders a child may be handed paths in
+	// right now, or none when the agent whose mode ctx carries could not write them itself without asking.
+	WritableFolders func(context.Context) []string
 }
 
 type Tool struct {
@@ -111,7 +116,7 @@ func (t *Tool) Advertise() tools.Metadata {
 				filesArg: map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "Paths, relative to the launch directory and inside the project, that the child may create or edit. Absolute and ~-prefixed paths are refused. Optional; omit every path list for a read-only child.",
+					"description": "Paths that the child may create or edit, relative to the launch directory or absolute, inside the project or, in Auto edits, inside a declared writable folder. ~-prefixed paths are refused. Optional; omit every path list for a read-only child.",
 				},
 				filesDeleteArg: map[string]any{
 					"type":        "array",
@@ -129,12 +134,12 @@ func (t *Tool) Advertise() tools.Metadata {
 						"required":             []string{sourceKey, destinationKey},
 						"additionalProperties": false,
 					},
-					"description": "Moves inside the project that the child may make. Each pair names an existing source (a file or directory, not a symlink) and a destination that does not exist yet under an existing parent directory. A pair authorizes exactly that one move: not a move of its source anywhere else, not a write to its destination, and not a delete of its source. No path may be the source of one pair and the destination of another. Relative, absolute, ~ and ~/ paths are accepted. Optional; omit every path list for a read-only child.",
+					"description": "Moves that the child may make, each endpoint inside the project or, in Auto edits, inside a declared writable folder. Each pair names an existing source (a file or directory, not a symlink) and a destination that does not exist yet under an existing parent directory. A pair authorizes exactly that one move: not a move of its source anywhere else, not a write to its destination, and not a delete of its source. No path may be the source of one pair and the destination of another. Relative, absolute, ~ and ~/ paths are accepted. Optional; omit every path list for a read-only child.",
 				},
 				filesMkdirArg: map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "Directories inside the project, below its root, that the child may create with mkdir, along with any missing parent directories that mkdir makes on the way. A listed directory authorizes nothing inside it: a file beneath it still has to be listed in files. Relative, absolute, ~ and ~/ paths are accepted. Optional; omit every path list for a read-only child.",
+					"description": "Directories inside the project below its root or, in Auto edits, below a declared writable folder, that the child may create with mkdir, along with any missing parent directories that mkdir makes on the way. A listed directory authorizes nothing inside it: a file beneath it still has to be listed in files. Relative, absolute, ~ and ~/ paths are accepted. Optional; omit every path list for a read-only child.",
 				},
 			},
 			"required":             []string{instructionsArg},
@@ -155,15 +160,15 @@ func (e *PreparationError) Error() string { return ToolName + ": " + e.Reason }
 func (e *PreparationError) Result() tools.Result { return failResult(e.Reason) }
 
 func (t *Tool) Invoke(ctx context.Context, args map[string]any) (tools.Result, error) {
-	instruction, write, remove, moves, dirs, refusal := t.prepare(args)
+	instruction, write, remove, moves, dirs, refusal := t.prepare(ctx, args)
 	if refusal != nil {
 		return refusal.Result(), nil
 	}
 	return t.InvokeWithPreparedGeneralAgent(ctx, instruction, write, remove, moves, dirs)
 }
 
-func (t *Tool) PrepareGeneralAgent(args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, []string, error) {
-	instruction, write, remove, moves, dirs, refusal := t.prepare(args)
+func (t *Tool) PrepareGeneralAgent(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, []string, error) {
+	instruction, write, remove, moves, dirs, refusal := t.prepare(ctx, args)
 	if refusal != nil {
 		return "", nil, nil, nil, nil, nil, refusal
 	}
@@ -202,8 +207,8 @@ func schedulerTargets(write, remove map[string]bool, moves map[permissions.MoveP
 	return sortedPaths(targets)
 }
 
-func (t *Tool) prepare(args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *PreparationError) {
-	instruction, write, remove, moves, dirs, err := t.validate(args)
+func (t *Tool) prepare(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *PreparationError) {
+	instruction, write, remove, moves, dirs, err := t.validate(ctx, args)
 	if err != nil {
 		return "", nil, nil, nil, nil, &PreparationError{Reason: err.Error()}
 	}
@@ -215,6 +220,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 	if !ok {
 		return failResult("no model is resolvable, so no child agent can start"), nil
 	}
+	ctx = vcs.WithConfinementMode(ctx, snap.Mode)
 	invocation := ids.NewV7()
 	dispatcher := t.deps.NewDispatcher(permissions.ModeContext{
 		Mode:              snap.Mode,
@@ -238,10 +244,11 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 	}
 
 	readOnly := len(write)+len(remove)+len(moves)+len(dirs) == 0
+	roots := t.journalRoots(ctx, write, remove, moves, dirs)
 	var journal *subagent.Journal
 	if !readOnly {
 		var jerr error
-		journal, jerr = t.openJournal(ctx, write, remove, moves, dirs)
+		journal, jerr = t.openJournal(ctx, write, remove, moves, dirs, roots)
 		if jerr != nil {
 			return failResult("the child agent's changes could not be made undoable, so no child agent started: " + jerr.Error()), nil
 		}
@@ -250,7 +257,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 	// A failed start record stops the child, so the journal opened above has to be resolved by
 	// hand here: subagent.Run, which normally does it, is never reached.
 	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap)
-	if err := events.EmitChildAgentStart(store, t.deps.ProjectRoot, start); err != nil {
+	if err := events.EmitChildAgentStart(store, t.deps.ProjectRoot, start, roots...); err != nil {
 		if journal != nil {
 			journal.Finish(subagent.ReasonFailed)
 			journal.Close()
@@ -282,7 +289,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 		Activity:     t.deps.Activity,
 	})
 	end := childEndPayload(invocation, res, time.Since(started))
-	endErr := events.EmitChildAgentEnd(store, t.deps.ProjectRoot, end)
+	endErr := events.EmitChildAgentEnd(store, t.deps.ProjectRoot, end, roots...)
 	// The block closes from the in-process outcome even when the record could not be
 	// appended, so a session that lost its end record does not leave a child shown as running.
 	if t.deps.Activity != nil {
@@ -420,7 +427,7 @@ func sortedPaths(declared map[string]bool) []string {
 
 // openJournal snapshots the declared scope before the child is dispatched, linking a nested general_agent call's
 // journal to the one bound to ctx so the parent can absorb it deepest-first.
-func (t *Tool) openJournal(ctx context.Context, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool) (*subagent.Journal, error) {
+func (t *Tool) openJournal(ctx context.Context, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, roots []string) (*subagent.Journal, error) {
 	parent, _ := filetools.WriteJournalFromContext(ctx).(*subagent.Journal)
 	return subagent.OpenJournal(subagent.JournalConfig{
 		Home:           t.deps.Home,
@@ -430,8 +437,31 @@ func (t *Tool) openJournal(ctx context.Context, write, remove map[string]bool, m
 		DeclaredDelete: sortedPaths(remove),
 		DeclaredMoves:  sortedPairs(moves),
 		DeclaredDirs:   sortedPaths(dirs),
+		WritableRoots:  roots,
 		Parent:         parent,
 	})
+}
+
+// The journal refuses to keep its record inside any folder it is given, so it gets only the folders
+// this declaration needs: a writable folder holding the codemeld home must not stop a project-only child.
+func (t *Tool) journalRoots(ctx context.Context, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool) []string {
+	declared := slices.Concat(sortedPaths(write), sortedPaths(remove), sortedPaths(dirs))
+	for pair := range moves {
+		declared = append(declared, pair.Source, pair.Destination)
+	}
+	var used []string
+	for _, root := range t.writableRoots(ctx) {
+		if slices.ContainsFunc(declared, func(path string) bool {
+			return !strictlyInside(path, t.deps.ProjectRoot) && strictlyInside(path, root)
+		}) {
+			used = append(used, root)
+		}
+	}
+	return used
+}
+
+func strictlyInside(path, root string) bool {
+	return filepath.Clean(path) != filepath.Clean(root) && permissions.IsDescendantOrEqual(path, root)
 }
 
 func sortedPairs(declared map[permissions.MovePair]bool) []permissions.MovePair {
@@ -442,7 +472,7 @@ func sortedPairs(declared map[permissions.MovePair]bool) []permissions.MovePair 
 	return pairs
 }
 
-func (t *Tool) validate(args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, error) {
+func (t *Tool) validate(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, error) {
 	if err := rejectUnknownArgs(args); err != nil {
 		return "", nil, nil, nil, nil, err
 	}
@@ -473,8 +503,6 @@ func (t *Tool) validate(args map[string]any) (string, map[string]bool, map[strin
 		switch {
 		case strings.TrimSpace(raw) == "":
 			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesArg, i)
-		case filepath.IsAbs(raw):
-			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] %q must be relative to the launch directory", filesArg, i, raw)
 		case strings.HasPrefix(raw, "~"):
 			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] %q must not be home-relative", filesArg, i, raw)
 		}
@@ -492,25 +520,36 @@ func (t *Tool) validate(args map[string]any) (string, map[string]bool, map[strin
 			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesMkdirArg, i)
 		}
 	}
-	write, remove, err := filetools.ResolveDeclaredScopes(t.deps.Home, t.deps.LaunchDir, files, deletes)
+	roots := t.writableRoots(ctx)
+	write, err := t.resolveFiles(files, roots)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	_, remove, err := filetools.ResolveDeclaredScopes(t.deps.Home, t.deps.LaunchDir, nil, deletes)
 	if err != nil {
 		return "", nil, nil, nil, nil, fmt.Errorf("arguments %q and %q: %w", filesArg, filesDeleteArg, err)
-	}
-	if err := t.confine(filesArg, write); err != nil {
-		return "", nil, nil, nil, nil, err
 	}
 	if err := t.confine(filesDeleteArg, remove); err != nil {
 		return "", nil, nil, nil, nil, err
 	}
-	moves, err := t.resolveMoves(pairs, pairsGiven)
+	moves, err := t.resolveMoves(pairs, pairsGiven, roots)
 	if err != nil {
 		return "", nil, nil, nil, nil, err
 	}
-	dirs, err := t.resolveDirs(mkdirs, mkdirsGiven)
+	dirs, err := t.resolveDirs(mkdirs, mkdirsGiven, roots)
 	if err != nil {
 		return "", nil, nil, nil, nil, err
 	}
 	return instruction, suppliedSet(write, filesGiven), suppliedSet(remove, deletesGiven), moves, dirs, nil
+}
+
+const writableFolderNote = "; in Auto edits a path may also be inside a declared writable folder"
+
+func (t *Tool) writableRoots(ctx context.Context) []string {
+	if t.deps.WritableFolders == nil {
+		return nil
+	}
+	return t.deps.WritableFolders(ctx)
 }
 
 func (t *Tool) confine(arg string, declared map[string]bool) error {
@@ -522,7 +561,61 @@ func (t *Tool) confine(arg string, declared map[string]bool) error {
 	return nil
 }
 
-func (t *Tool) resolveMoves(pairs []permissions.MovePair, given bool) (map[permissions.MovePair]bool, error) {
+func (t *Tool) resolveFiles(files, roots []string) (map[string]bool, error) {
+	var write map[string]bool
+	for i, raw := range files {
+		resolved, _, err := filetools.ResolveDeclaredScopes(t.deps.Home, t.deps.LaunchDir, []string{raw}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("argument %q: %w", filesArg, err)
+		}
+		for target := range resolved {
+			label := fmt.Sprintf("%q[%d]", filesArg, i)
+			if !t.allowed(target, roots) {
+				return nil, fmt.Errorf("argument %s resolves %q outside the project%s", label, target, writableFolderNote)
+			}
+			if err := t.refuseCrossing(label, raw, target, roots); err != nil {
+				return nil, err
+			}
+			if write == nil {
+				write = make(map[string]bool, len(files))
+			}
+			write[target] = true
+		}
+	}
+	return write, nil
+}
+
+func (t *Tool) allowed(target string, roots []string) bool {
+	if slices.ContainsFunc(roots, func(root string) bool { return target == filepath.Clean(root) }) {
+		return false
+	}
+	return permissions.IsDescendantOrEqual(target, t.deps.ProjectRoot) ||
+		slices.ContainsFunc(roots, func(root string) bool { return permissions.IsDescendantOrEqual(target, root) })
+}
+
+// A symlink must not carry a declaration from one allowed folder into another.
+func (t *Tool) refuseCrossing(label, raw, target string, roots []string) error {
+	spelled, err := paths.Expand(t.deps.Home, raw)
+	if err != nil {
+		return nil
+	}
+	if !filepath.IsAbs(spelled) {
+		spelled = filepath.Join(t.deps.LaunchDir, spelled)
+	}
+	for _, alias := range []string{t.deps.ProjectRoot, t.deps.LaunchDir, normalizeRoot(t.deps.LaunchDir)} {
+		if permissions.IsDescendantOrEqual(spelled, alias) && !permissions.IsDescendantOrEqual(target, t.deps.ProjectRoot) {
+			return fmt.Errorf("argument %s %q is spelled inside the project but resolves through a symlink to %q", label, raw, target)
+		}
+	}
+	for _, root := range roots {
+		if permissions.IsDescendantOrEqual(spelled, root) && !permissions.IsDescendantOrEqual(target, root) {
+			return fmt.Errorf("argument %s %q is spelled inside the writable folder %q but resolves through a symlink to %q", label, raw, root, target)
+		}
+	}
+	return nil
+}
+
+func (t *Tool) resolveMoves(pairs []permissions.MovePair, given bool, roots []string) (map[permissions.MovePair]bool, error) {
 	if !given {
 		return nil, nil
 	}
@@ -533,9 +626,13 @@ func (t *Tool) resolveMoves(pairs []permissions.MovePair, given bool) (map[permi
 		if err != nil {
 			return nil, fmt.Errorf("argument %q[%d]: %w", filesMoveArg, i, err)
 		}
-		for _, endpoint := range []string{resolved.Source, resolved.Destination} {
-			if !permissions.IsDescendantOrEqual(endpoint, t.deps.ProjectRoot) {
-				return nil, fmt.Errorf("argument %q[%d] resolves %q outside the project", filesMoveArg, i, endpoint)
+		label := fmt.Sprintf("%q[%d]", filesMoveArg, i)
+		for _, endpoint := range [][2]string{{raw.Source, resolved.Source}, {raw.Destination, resolved.Destination}} {
+			if !t.allowed(endpoint[1], roots) {
+				return nil, fmt.Errorf("argument %s resolves %q outside the project%s", label, endpoint[1], writableFolderNote)
+			}
+			if err := t.refuseCrossing(label, endpoint[0], endpoint[1], roots); err != nil {
+				return nil, err
 			}
 		}
 		moves[permissions.MovePair{Source: resolved.Source, Destination: resolved.Destination}] = true
@@ -543,7 +640,7 @@ func (t *Tool) resolveMoves(pairs []permissions.MovePair, given bool) (map[permi
 	return moves, nil
 }
 
-func (t *Tool) resolveDirs(raw []string, given bool) (map[string]bool, error) {
+func (t *Tool) resolveDirs(raw []string, given bool, roots []string) (map[string]bool, error) {
 	if !given {
 		return nil, nil
 	}
@@ -554,8 +651,12 @@ func (t *Tool) resolveDirs(raw []string, given bool) (map[string]bool, error) {
 		if err != nil {
 			return nil, fmt.Errorf("argument %q[%d]: %w", filesMkdirArg, i, err)
 		}
-		if target == t.deps.ProjectRoot || !permissions.IsDescendantOrEqual(target, t.deps.ProjectRoot) {
-			return nil, fmt.Errorf("argument %q[%d] resolves %q, which is not inside the project below its root", filesMkdirArg, i, target)
+		label := fmt.Sprintf("%q[%d]", filesMkdirArg, i)
+		if target == t.deps.ProjectRoot || !t.allowed(target, roots) {
+			return nil, fmt.Errorf("argument %s resolves %q, which is not inside the project below its root%s", label, target, writableFolderNote)
+		}
+		if err := t.refuseCrossing(label, path, target, roots); err != nil {
+			return nil, err
 		}
 		dirs[target] = true
 	}
@@ -718,7 +819,7 @@ func (d *confinedDispatcher) Dispatch(ctx context.Context, call turn.AssembledTo
 
 func (t *Tool) nestedGeneralAgent(mode string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, invocation string) func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error) {
 	return func(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
-		nestedWrite, nestedDelete, nestedMoves, nestedDirs, resolved := t.nestedDeclaration(call.Arguments)
+		nestedWrite, nestedDelete, nestedMoves, nestedDirs, resolved := t.nestedDeclaration(ctx, call.Arguments)
 		dispatcher := t.deps.NewDispatcher(permissions.ModeContext{
 			Mode:                 mode,
 			ChildAgent:           true,
@@ -740,12 +841,12 @@ func (t *Tool) nestedGeneralAgent(mode string, write, remove map[string]bool, mo
 	}
 }
 
-func (t *Tool) nestedDeclaration(arguments string) (write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, resolved bool) {
+func (t *Tool) nestedDeclaration(ctx context.Context, arguments string) (write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, resolved bool) {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return nil, nil, nil, nil, false
 	}
-	_, write, remove, moves, dirs, err := t.validate(args)
+	_, write, remove, moves, dirs, err := t.validate(ctx, args)
 	if err != nil {
 		return nil, nil, nil, nil, false
 	}

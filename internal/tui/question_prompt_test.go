@@ -66,37 +66,6 @@ func pressList(l *questionOptions, key tcell.Key) {
 	l.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(tview.Primitive) {})
 }
 
-func clickRow(t *testing.T, a *App, l *questionOptions, index int) {
-	t.Helper()
-	showList(t, a, l)
-	x, y, ok := optionPoint(l, index)
-	if !ok {
-		t.Fatalf("option %d is outside the %d rendered rows", index, len(l.starts))
-	}
-	clickAt(t, a, x, y)
-}
-
-// optionPoint is where an option's first line is drawn. Options wrap, so the screen row
-// comes from the render map and the live scroll offset, not from the option's index. It
-// takes no *testing.T on purpose: callers run it on the event-loop goroutine, where a
-// t.Fatal would kill the loop and every later wait would time out instead of reporting.
-func optionPoint(l *questionOptions, index int) (x, y int, ok bool) {
-	if index < 0 || index >= len(l.starts) {
-		return 0, 0, false
-	}
-	ix, iy, _, _ := l.GetInnerRect()
-	offset, _ := l.GetScrollOffset()
-	return ix + 1, iy + l.starts[index] - offset, true
-}
-
-// showList brings the question owning l on screen. The form renders one question at a
-// time, so another question's last-drawn rect points at whatever replaced it.
-func showList(t *testing.T, a *App, l *questionOptions) {
-	t.Helper()
-	a.questionForm.focus(l)
-	drawPrimitive(t, a.pages, 120, 30)
-}
-
 func clickAt(t *testing.T, a *App, x, y int) {
 	t.Helper()
 	ev := tcell.NewEventMouse(x, y, tcell.Button1, tcell.ModNone)
@@ -532,7 +501,6 @@ func TestQuestionPrompt_SingleSelectKeepsOneOptionPerQuestion(t *testing.T) {
 		choose func(t *testing.T, a *App, l *questionOptions, index int)
 	}{
 		{"keyboard", func(t *testing.T, _ *App, l *questionOptions, index int) { chooseByKeyboard(t, l, index) }},
-		{"mouse", func(t *testing.T, a *App, l *questionOptions, index int) { clickRow(t, a, l, index) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
@@ -560,7 +528,6 @@ func TestQuestionPrompt_MultiSelectTogglesOnlyItsOwnOptions(t *testing.T) {
 		choose func(t *testing.T, a *App, l *questionOptions, index int)
 	}{
 		{"keyboard", func(t *testing.T, _ *App, l *questionOptions, index int) { chooseByKeyboard(t, l, index) }},
-		{"mouse", func(t *testing.T, a *App, l *questionOptions, index int) { clickRow(t, a, l, index) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
@@ -981,48 +948,16 @@ func liveClickAt(t *testing.T, h *appHarness, x, y int) {
 	h.waitDraw()
 }
 
-// liveClickRow clicks an option by its index in the question, translating through the
-// list's scroll offset so a clipped list is clicked where the option is actually drawn.
-// It then waits for the click's effect rather than for a draw: the two injected mouse
-// events produce draws of their own, so a draw can arrive before the click is acted on.
-func liveClickRow(t *testing.T, h *appHarness, question, option int) {
+// liveChooseByKeyboard expects the shown question's cursor on its first option.
+func liveChooseByKeyboard(t *testing.T, h *appHarness, option int) {
 	t.Helper()
-	liveShowQuestion(t, h, question)
-	var x, y, wasCurrent int
-	var wasChosen []bool
-	var ok bool
-	h.runDraw(func() {
-		block := h.a.questionForm.blocks[question]
-		x, y, ok = optionPoint(block.options, option)
-		wasCurrent = block.options.GetCurrentItem()
-		wasChosen = append([]bool(nil), block.chosen...)
-	})
-	if !ok {
-		t.Fatalf("option %d of question %d was not rendered", option, question)
+	for i := 0; i < option; i++ {
+		h.screen.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
 	}
-	liveClickAt(t, h, x, y)
-	waitOnLoop(t, h.a, fmt.Sprintf("the click on question %d option %d to land", question, option), func() bool {
-		block := h.a.questionForm.blocks[question]
-		return block.options.GetCurrentItem() != wasCurrent || !slices.Equal(block.chosen, wasChosen)
+	h.screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitOnLoop(t, h.a, fmt.Sprintf("Enter to choose option %d", option), func() bool {
+		return h.a.questionForm.focused.chosen[option]
 	})
-}
-
-// liveShowQuestion brings a question on screen the way a mouse-only user must: by clicking
-// Next until the stage shows it. Focusing the block directly would be a state change no
-// gesture can produce, which is what hid the missing mouse navigation for eight rounds.
-func liveShowQuestion(t *testing.T, h *appHarness, question int) {
-	t.Helper()
-	var at, count int
-	h.a.app.QueueUpdate(func() {
-		at, count = h.a.questionForm.focusedIndex(), len(h.a.questionForm.blocks)
-	})
-	for step := 0; at != question; step++ {
-		if step >= count {
-			t.Fatalf("clicking Next %d times never showed question %d", step, question)
-		}
-		at = (at + 1) % count
-		liveStepQuestion(t, h, nextControl, at)
-	}
 }
 
 func liveClickButton(t *testing.T, h *appHarness, button func(*questionForm) *tview.Button) {
@@ -1062,97 +997,11 @@ func liveWheel(t *testing.T, h *appHarness, x, y int, wheel tcell.ButtonMask) {
 	h.waitDraw()
 }
 
-func TestQuestionPrompt_LiveMouseClicksReachTheMountedForm(t *testing.T) {
-	defer func(interval time.Duration) { tview.DoubleClickInterval = interval }(tview.DoubleClickInterval)
-	tview.DoubleClickInterval = time.Millisecond
-
-	a := New(nil)
-	h := newAppHarnessFor(t, a, 120, 30)
-	a.running.Store(true)
-	defer a.running.Store(false)
-
-	resc := askLive(t, a, questionFixture())
-	h.runDraw(func() {})
-
-	liveClickRow(t, h, 0, 0)
-	liveClickRow(t, h, 0, 1)
-	liveClickRow(t, h, 1, 0)
-	liveClickRow(t, h, 1, 2)
-	liveClickRow(t, h, 1, 0)
-	h.screen.InjectKey(tcell.KeyCtrlS, 0, tcell.ModNone)
-
-	res := liveResult(t, a, resc)
-	h.stop()
-
-	if res.Cancelled {
-		t.Fatal("the live mouse submit came back cancelled")
-	}
-	if got := res.Answers[0].Selected; len(got) != 1 || got[0] != "Object store" {
-		t.Errorf("single-select answer = %v, want the second click to replace the first", got)
-	}
-	if got := res.Answers[1].Selected; len(got) != 1 || got[0] != "Windows" {
-		t.Errorf("multi-select answer = %v, want the toggled-off option gone and Windows kept", got)
-	}
-}
-
-// TestQuestionPrompt_MouseOnlyNavigationAnswersEveryQuestion is the property the form was
-// missing: one question is drawn at a time, so without a clickable route to the others a
-// pointer can only ever answer the first. Every step here is an injected click through the
-// mounted App.Run — no test-only focus call — so a route the mouse does not have cannot
-// make it pass.
-func TestQuestionPrompt_MouseOnlyNavigationAnswersEveryQuestion(t *testing.T) {
-	defer func(interval time.Duration) { tview.DoubleClickInterval = interval }(tview.DoubleClickInterval)
-	tview.DoubleClickInterval = time.Millisecond
-
-	a := New(nil)
-	h := newAppHarnessFor(t, a, 120, 30)
-	a.running.Store(true)
-	defer a.running.Store(false)
-
-	req := questionFixture()
-	resc := askLive(t, a, req)
-	h.runDraw(func() {})
-
-	liveClickRow(t, h, 0, 0)
-	liveStepQuestion(t, h, nextControl, 1)
-	if text := liveScreenText(t, h); !strings.Contains(text, "Question 2 of 3") || !strings.Contains(text, req.Questions[1].Prompt) {
-		t.Fatalf("clicking Next did not show question 2 and its counter:\n%s", text)
-	}
-	liveClickRow(t, h, 1, 0)
-	liveClickRow(t, h, 1, 2)
-	liveStepQuestion(t, h, nextControl, 2)
-	liveClickRow(t, h, 2, 1)
-
-	liveStepQuestion(t, h, prevControl, 1)
-	if text := liveScreenText(t, h); !strings.Contains(text, "Question 2 of 3") {
-		t.Fatalf("clicking Prev did not come back to question 2:\n%s", text)
-	}
-	liveClickRow(t, h, 1, 1)
-	liveClickSubmit(t, h)
-
-	res := liveResult(t, a, resc)
-	h.stop()
-
-	if res.Cancelled {
-		t.Fatal("the mouse-only pass came back cancelled")
-	}
-	if got := res.Answers[0].Selected; len(got) != 1 || got[0] != "Local disk" {
-		t.Errorf("question 1 answer = %v, want the clicked option kept while the mouse moved on", got)
-	}
-	want := []string{"Linux", "macOS", "Windows"}
-	if got := res.Answers[1].Selected; !slices.Equal(got, want) {
-		t.Errorf("question 2 answer = %v, want %v — the options clicked before and after leaving it", got, want)
-	}
-	if got := res.Answers[2].Selected; len(got) != 1 || got[0] != "codemeld go" {
-		t.Errorf("question 3 answer = %v, want the option only a mouse route could reach", got)
-	}
-}
-
-// TestQuestionPrompt_PrevAndNextWrapAtBothBoundaries pins the wrap itself, which the
-// interior steps of the mouse-only pass cannot: with endpoint clamping instead of the
-// modulo, Prev on the first question and Next on the last would simply do nothing and every
-// other mouse test would still pass. Neither wrap may cost an answer or a hand-scrolled
-// position, since the pointer has no other route between the ends of the set.
+// TestQuestionPrompt_PrevAndNextWrapAtBothBoundaries pins the wrap itself: with endpoint
+// clamping instead of the modulo, Prev on the first question and Next on the last would
+// simply do nothing and every other mouse test would still pass. Neither wrap may cost an
+// answer or a hand-scrolled position, since the pointer has no other route between the ends
+// of the set.
 func TestQuestionPrompt_PrevAndNextWrapAtBothBoundaries(t *testing.T) {
 	a := New(nil)
 	h := newAppHarnessFor(t, a, 20, 24)
@@ -1165,7 +1014,7 @@ func TestQuestionPrompt_PrevAndNextWrapAtBothBoundaries(t *testing.T) {
 	resc := askLive(t, a, req)
 	h.runDraw(func() {})
 
-	liveClickRow(t, h, 0, 0)
+	liveChooseByKeyboard(t, h, 0)
 	liveStepQuestion(t, h, prevControl, last)
 	if text := liveScreenText(t, h); !strings.Contains(text, fmt.Sprintf("Question %d of %d", last+1, len(req.Questions))) {
 		t.Fatalf("Prev on the first question did not wrap to the last one:\n%s", text)
@@ -1208,122 +1057,6 @@ func TestQuestionPrompt_PrevAndNextWrapAtBothBoundaries(t *testing.T) {
 
 	if got := res.Answers[0].Selected; !slices.Equal(got, []string{"Local disk"}) {
 		t.Errorf("question 1 answer = %v, want [Local disk] carried across both wraps", got)
-	}
-}
-
-// liveClickRepeat clicks the row that was just clicked, which tview reports as a double
-// click. It deliberately waits for no state change — the point is that this click changes
-// nothing — so the caller synchronizes on the next click that does act.
-func liveClickRepeat(t *testing.T, h *appHarness, question, option int) {
-	t.Helper()
-	var x, y int
-	var ok bool
-	h.runDraw(func() {
-		x, y, ok = optionPoint(h.a.questionForm.blocks[question].options, option)
-	})
-	if !ok {
-		t.Fatalf("option %d of question %d was not rendered", option, question)
-	}
-	liveClickAt(t, h, x, y)
-}
-
-// TestQuestionPrompt_RapidClicksActWithoutUndoingEachOther holds both halves of the rule at
-// once, with every click after the first classified as a double click: a quick click on a
-// new row or on a button still acts, and a quick click on the row just chosen does not act
-// again — one click selects the row and its option, and there is no second gesture that
-// unselects it.
-func TestQuestionPrompt_RapidClicksActWithoutUndoingEachOther(t *testing.T) {
-	defer func(interval time.Duration) { tview.DoubleClickInterval = interval }(tview.DoubleClickInterval)
-	tview.DoubleClickInterval = time.Hour
-
-	a := New(nil)
-	h := newAppHarnessFor(t, a, 120, 30)
-	a.running.Store(true)
-	defer a.running.Store(false)
-
-	req := questionFixture()
-	custom := len(req.Questions) - 1
-	customRow := len(req.Questions[custom].Options)
-	resc := askLive(t, a, req)
-	h.runDraw(func() {})
-
-	// tview alternates the classification: it resets its click clock after firing a double
-	// click, so with the interval this wide every second click is the double and every other
-	// one is plain. Each row below is therefore clicked at an odd position and repeated at
-	// the even one that follows, which is the pair a real double click produces; the
-	// `liveClickRow` calls that navigate first spend one click on `Next ›`, and that is what
-	// keeps the pairs aligned.
-	liveClickRow(t, h, 0, 1)              // 1: plain — chooses
-	liveClickRepeat(t, h, 0, 1)           // 2: double on the same row — must not act
-	liveClickRow(t, h, 1, 2)              // 3: Next, plain. 4: double on a new row — must act
-	liveClickRow(t, h, 1, 0)              // 5: plain — checks Linux
-	liveClickRepeat(t, h, 1, 0)           // 6: double on the same row — must not act
-	liveClickRow(t, h, custom, 0)         // 7: Next, plain. 8: double on a new row — must act
-	liveClickRow(t, h, custom, customRow) // 9: plain — opens the custom row
-	waitOnLoop(t, a, "the custom field to take the click", func() bool {
-		return a.app.GetFocus() == tview.Primitive(a.questionForm.blocks[custom].field)
-	})
-	for _, r := range "BSD only" {
-		h.screen.InjectKey(tcell.KeyRune, r, tcell.ModNone)
-	}
-	waitOnLoop(t, a, "the typed custom answer", func() bool {
-		return a.questionForm.blocks[custom].field.GetText() == "BSD only"
-	})
-	liveClickRepeat(t, h, custom, customRow) // 10: double on the same row — must not act
-	liveClickSubmit(t, h)                    // 11: plain
-
-	res := liveResult(t, a, resc)
-	h.stop()
-
-	if res.Cancelled {
-		t.Fatal("the rapid clicks cancelled instead of submitting")
-	}
-	if got := res.Answers[0].Selected; len(got) != 1 || got[0] != "Object store" {
-		t.Errorf("single-select answer = %v, want the clicked option to stay chosen through the repeat click", got)
-	}
-	if got := res.Answers[1].Selected; !slices.Equal(got, []string{"Linux", "Windows"}) {
-		t.Errorf("multi-select answer = %v, want both: the repeat click must leave Linux checked and the quick click on Windows must still act", got)
-	}
-	if got := res.Answers[custom].Custom; got != "BSD only" {
-		t.Errorf("custom answer = %q, want the repeat click to leave the custom row on and its text intact", got)
-	}
-}
-
-// TestQuestionPrompt_AControlClickBetweenTwoRowClicksLeavesTheRowClickable is the other
-// half of the repeat rule: a row is only repeated by the click *immediately* after it. tview
-// keeps classifying by time alone, so a click on a form control between two clicks on one
-// row still arrives as a double — and the second click on that row is then an ordinary
-// click, which a multi-select user makes whenever they turn an option back off.
-func TestQuestionPrompt_AControlClickBetweenTwoRowClicksLeavesTheRowClickable(t *testing.T) {
-	defer func(interval time.Duration) { tview.DoubleClickInterval = interval }(tview.DoubleClickInterval)
-	tview.DoubleClickInterval = time.Hour
-
-	a := New(nil)
-	h := newAppHarnessFor(t, a, 120, 30)
-	a.running.Store(true)
-	defer a.running.Store(false)
-
-	req := QuestionRequest{Questions: []QuestionSpec{{
-		ID: "targets", Prompt: "Which platforms must ship first?",
-		Options: []string{"Linux", "macOS", "Windows"}, MultiSelect: true,
-	}}}
-	resc := askLive(t, a, req)
-	h.runDraw(func() {})
-
-	liveClickRow(t, h, 0, 0)           // 1: plain — checks Linux
-	liveClickRow(t, h, 0, 1)           // 2: double on a new row — checks macOS
-	liveClickButton(t, h, nextControl) // 3: plain — Next, which wraps back to this question
-	liveClickRepeat(t, h, 0, 1)        // 4: double on macOS, but click 3 was not on that row
-	liveClickSubmit(t, h)              // 5: plain
-
-	res := liveResult(t, a, resc)
-	h.stop()
-
-	if res.Cancelled {
-		t.Fatal("the click sequence cancelled instead of submitting")
-	}
-	if got := res.Answers[0].Selected; !slices.Equal(got, []string{"Linux"}) {
-		t.Errorf("selected = %v, want [Linux]: the click after Next must toggle macOS back off", got)
 	}
 }
 
@@ -1374,14 +1107,14 @@ func TestQuestionPrompt_WheelReachesTheHiddenOptionsOfAnOverTallQuestion(t *test
 		t.Fatalf("wheeling over the clipped question did not reveal %q:\n%s", last, liveScreenText(t, h))
 	}
 
-	liveClickRow(t, h, 0, len(req.Questions[0].Options)-1)
+	liveChooseByKeyboard(t, h, len(req.Questions[0].Options)-1)
 	h.screen.InjectKey(tcell.KeyCtrlS, 0, tcell.ModNone)
 
 	res := liveResult(t, a, resc)
 	h.stop()
 
 	if got := res.Answers[0].Selected; len(got) != 1 || got[0] != last {
-		t.Errorf("answer = %v, want %q chosen by wheeling to it and clicking it", got, last)
+		t.Errorf("answer = %v, want %q chosen after wheeling to it", got, last)
 	}
 }
 
@@ -1420,7 +1153,7 @@ func TestQuestionPrompt_SubmitButtonDeliversFromEnterAndMouse(t *testing.T) {
 		defer a.running.Store(false)
 		resc := askLive(t, a, questionFixture())
 		h.runDraw(func() {})
-		liveClickRow(t, h, 0, 1)
+		liveChooseByKeyboard(t, h, 1)
 
 		liveClickSubmit(t, h)
 
@@ -1434,7 +1167,7 @@ func TestQuestionPrompt_SubmitButtonDeliversFromEnterAndMouse(t *testing.T) {
 			t.Error("clicking Submit cancelled instead of submitting")
 		}
 		if got := res.Answers[0].Selected; len(got) != 1 || got[0] != "Object store" {
-			t.Errorf("clicking Submit delivered %v, want the clicked option", got)
+			t.Errorf("clicking Submit delivered %v, want the chosen option", got)
 		}
 		if mounted {
 			t.Error("the form page outlived the Submit click")
@@ -1534,14 +1267,14 @@ func TestQuestionPrompt_MouseFocusSurvivesTheTerminalFocusRepair(t *testing.T) {
 	}()
 	waitOnLoop(t, a, "question form mount", func() bool { return a.pages.HasPage(questionFormPage) })
 
-	// Navigate to the last question, then hand focus to Submit, so the click below is what
-	// puts the keyboard back on that question's list. The repair has to follow the focus
-	// the mouse established, not the last one the form drove itself.
+	// Clicking Clarify while its entry is open leaves focus where only the press put it; the
+	// repair has to follow that focus, not Submit, which the form set itself.
 	a.app.QueueUpdateDraw(func() {
 		a.questionForm.focus(a.questionForm.blocks[last].options)
+		a.questionForm.toggleClarify()
 	})
 	waitOnLoop(t, a, "the last question to be shown", func() bool {
-		return a.questionForm.stage.shown == a.questionForm.blocks[last]
+		return a.questionForm.stage.shown == a.questionForm.blocks[last] && a.questionForm.clarifyOn
 	})
 	a.app.QueueUpdateDraw(func() { a.questionForm.focus(a.questionForm.submit) })
 	waitOnLoop(t, a, "focus to leave the question list", func() bool {
@@ -1550,19 +1283,14 @@ func TestQuestionPrompt_MouseFocusSurvivesTheTerminalFocusRepair(t *testing.T) {
 
 	var x, y int
 	waitOnLoop(t, a, "the mounted form to be drawn", func() bool {
-		options := a.questionForm.blocks[last].options
-		_, _, width, _ := options.GetInnerRect()
-		if width <= 0 || len(options.starts) == 0 {
-			return false
-		}
-		var ok bool
-		x, y, ok = optionPoint(options, 0)
-		return ok
+		bx, by, width, _ := a.questionForm.clarify.GetRect()
+		x, y = bx+1, by
+		return width > 0
 	})
 	screen.InjectMouse(x, y, tcell.Button1, tcell.ModNone)
 	screen.InjectMouse(x, y, tcell.ButtonNone, tcell.ModNone)
-	waitOnLoop(t, a, "the click to move focus onto the last question", func() bool {
-		return a.app.GetFocus() == tview.Primitive(a.questionForm.blocks[last].options)
+	waitOnLoop(t, a, "the click to close the entry and focus the Clarify button", func() bool {
+		return !a.questionForm.clarifyOn && a.app.GetFocus() == tview.Primitive(a.questionForm.clarify)
 	})
 
 	staleFocusOnInput(t, a)
@@ -1570,11 +1298,12 @@ func TestQuestionPrompt_MouseFocusSurvivesTheTerminalFocusRepair(t *testing.T) {
 		a.app.Stop()
 		t.Fatalf("post focus-gained event: %v", err)
 	}
-	waitOnLoop(t, a, "the terminal focus-gained event to restore the mouse-focused question", func() bool {
-		return a.app.GetFocus() == tview.Primitive(a.questionForm.blocks[last].options)
+	waitOnLoop(t, a, "the terminal focus-gained event to restore the mouse-focused button", func() bool {
+		return a.app.GetFocus() == tview.Primitive(a.questionForm.clarify)
 	})
 
 	staleFocusOnInput(t, a)
+	screen.InjectKey(tcell.KeyLeft, 0, tcell.ModNone)
 	screen.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
 	screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
 	screen.InjectKey(tcell.KeyCtrlS, 0, tcell.ModNone)
@@ -1598,7 +1327,7 @@ func TestQuestionPrompt_MouseFocusSurvivesTheTerminalFocusRepair(t *testing.T) {
 	}
 	want := req.Questions[last].Options[1]
 	if got := res.Answers[last].Selected; len(got) != 1 || got[0] != want {
-		t.Errorf("answer = %v, want %q — the keys after the repair reached the question the mouse focused", got, want)
+		t.Errorf("answer = %v, want %q — Left from the restored Clarify button reaches the last question", got, want)
 	}
 	for i, answer := range res.Answers[:last] {
 		if len(answer.Selected) != 0 {
@@ -2664,50 +2393,49 @@ func wrappedOptionQuestion() QuestionRequest {
 	}}}
 }
 
-// TestQuestionPrompt_ClickingAWrappedLineChoosesItsOption walks the one part of the click
-// map every other mouse test misses: options wrap, and a click on a continuation line has to
-// reach the option that owns it rather than the row above.
-func TestQuestionPrompt_ClickingAWrappedLineChoosesItsOption(t *testing.T) {
-	defer func(interval time.Duration) { tview.DoubleClickInterval = interval }(tview.DoubleClickInterval)
-	tview.DoubleClickInterval = time.Millisecond
+func TestQuestionPrompt_ClickingAnOptionLineChoosesNothing(t *testing.T) {
+	spec := wrappedOptionQuestion().Questions[0]
+	spec.OptionDescriptions = []string{"", "kept after the move"}
+	for _, target := range []struct{ name, text string }{
+		{"first line", "migrate every"},
+		{"continuation line", "freeze"},
+		{"description line", "kept after the move"},
+	} {
+		for _, click := range []struct {
+			name   string
+			action tview.MouseAction
+		}{
+			{"click", tview.MouseLeftClick},
+			{"double click", tview.MouseLeftDoubleClick},
+		} {
+			t.Run(target.name+"/"+click.name, func(t *testing.T) {
+				a, o, _ := qsOpen(t, spec, 44, 24)
+				form := a.questionForm
+				form.focus(form.submit)
+				rows := screenRows(drawPrimitive(t, a.pages, 44, 24))
+				first, cont, desc := rowContaining(rows, "migrate every"), rowContaining(rows, "freeze"), rowContaining(rows, "kept after the move")
+				if first < 0 || cont <= first || desc <= cont {
+					t.Fatalf("setup: second option at rows %d/%d/%d, want first line, continuation and description in order:\n%s", first, cont, desc, strings.Join(rows, "\n"))
+				}
+				y := rowContaining(rows, target.text)
+				if !qsFullClick(a, columnOf(rows[y], target.text), y, click.action) {
+					t.Fatal("the click never reached the form")
+				}
 
-	a := New(nil)
-	h := newAppHarnessFor(t, a, 44, 24)
-	a.running.Store(true)
-	defer a.running.Store(false)
-
-	req := wrappedOptionQuestion()
-	resc := askLive(t, a, req)
-	h.runDraw(func() {})
-
-	var x, y, owner int
-	h.runDraw(func() {
-		o := a.questionForm.blocks[0].options
-		ix, iy, _, _ := o.GetInnerRect()
-		offset, _ := o.GetScrollOffset()
-		row := o.starts[1] + 1
-		if row < len(o.owner) {
-			owner = o.owner[row]
-		} else {
-			owner = -1
+				if got := o.GetCurrentItem(); got != 0 {
+					t.Errorf("current option = %d, want the click to leave the cursor on 0", got)
+				}
+				if got := form.blocks[0].chosen; slices.Contains(got, true) {
+					t.Errorf("chosen = %v, want the click to choose nothing", got)
+				}
+				if focus := a.app.GetFocus(); focus != tview.Primitive(form.submit) {
+					t.Errorf("focus = %T, want the click to leave it on Submit", focus)
+				}
+				if !a.QuestionFormOpen() {
+					t.Error("the click closed the form")
+				}
+			})
 		}
-		x, y = ix+1, iy+row-offset
-	})
-	if owner != 1 {
-		t.Fatalf("setup: the second option's second rendered line belongs to option %d; the fixture must wrap at 44 columns", owner)
-	}
-
-	liveClickAt(t, h, x, y)
-	waitOnLoop(t, a, "the click on the wrapped line to choose its option", func() bool {
-		return a.questionForm.blocks[0].chosen[1]
-	})
-	liveClickSubmit(t, h)
-
-	res := liveResult(t, a, resc)
-	h.stop()
-
-	if got := res.Answers[0].Selected; !slices.Equal(got, []string{req.Questions[0].Options[1]}) {
-		t.Errorf("selected = %v, want only the option whose wrapped line was clicked", got)
 	}
 }
 
@@ -3385,25 +3113,6 @@ func TestQuestionPrompt_OptionDescriptionRendersDimUnderItsLabel(t *testing.T) {
 	}
 	if _, _, attrs := cells[label*width+columnOf(rows[label], "Local disk")].Style.Decompose(); attrs&tcell.AttrDim != 0 {
 		t.Error("the option label is dimmed; only its description is")
-	}
-}
-
-func TestQuestionPrompt_ClickingADescriptionRowChoosesItsOption(t *testing.T) {
-	a := New(nil)
-	results := openQuestions(t, a, describedQuestion())
-	o := a.questionForm.blocks[0].options
-	showList(t, a, o)
-
-	ix, iy, _, _ := o.GetInnerRect()
-	offset, _ := o.GetScrollOffset()
-	clickAt(t, a, ix+6, iy+o.lastLineOf(1)-offset)
-
-	if b := a.questionForm.blocks[0]; !b.chosen[1] || b.chosen[0] {
-		t.Fatalf("chosen = %v, want the option whose description row was clicked", b.chosen)
-	}
-	a.submitQuestionForm()
-	if got := waitResult(t, results).Answers[0].Selected; !slices.Equal(got, []string{"Object store"}) {
-		t.Errorf("selected = %q, want the label only", got)
 	}
 }
 

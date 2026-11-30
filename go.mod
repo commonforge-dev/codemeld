@@ -11,7 +11,7 @@ require (
 	github.com/gofrs/flock v0.13.1
 	github.com/google/uuid v1.6.0
 	github.com/landlock-lsm/go-landlock v0.10.1
-	github.com/mark3labs/mcp-go v0.58.0
+	github.com/mark3labs/mcp-go v1.5.1-0.20261109144041-2f5b9637ea84
 	github.com/openai/openai-go/v3 v3.52.0
 	github.com/rivo/tview v0.42.0
 	github.com/rivo/uniseg v0.4.7

@@ -112,7 +112,7 @@ type blockedListItem struct {
 type blockedPickerSession struct {
 	rows    []BlockedRow
 	items   []blockedListItem
-	list    *tview.List
+	list    *wrapList
 	remove  func(BlockedRow) string
 	add     func(BlockedRow) string
 	addAll  func([]BlockedRow) string
@@ -136,9 +136,7 @@ func (a *App) openBlockedPicker(rows []BlockedRow) {
 	a.blockedPickerOpen = true
 	a.blockedPickerPrev = a.app.GetFocus()
 
-	bp.list = tview.NewList()
-	bp.list.ShowSecondaryText(false)
-	applyPickerListColors(bp.list)
+	bp.list = newWrapList()
 	bp.list.SetInputCapture(a.blockedPickerKeys)
 	bp.setRows(rows)
 

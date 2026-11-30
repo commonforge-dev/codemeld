@@ -41,7 +41,7 @@ type filePickerSession struct {
 	home             string
 	query            string
 	shown            []string
-	list             *tview.List
+	list             *wrapList
 	searchGeneration uint64
 	searchCancel     context.CancelFunc
 	search           fileRefSearchFunc
@@ -83,14 +83,9 @@ func (a *App) openFilePicker(atByte int) {
 func (a *App) FilePickerOpen() bool { return a.filePickerOpen }
 
 func (a *App) buildFilePicker(sess *filePickerSession) (tview.Primitive, *tview.InputField) {
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+	list := newWrapList()
 	sess.list = list
 	a.renderFileRefPlaceholder(sess, fileRefIdleGuidance)
-	// Fires on a mouse click of a row (the field keeps keyboard focus, so Enter is routed
-	// through filePickerFieldKeys); kept so the picker is usable with the mouse too.
-	list.SetSelectedFunc(func(int, string, string, rune) { a.confirmFileRef() })
 
 	field := tview.NewInputField()
 	field.SetLabel(fileRefLabel)

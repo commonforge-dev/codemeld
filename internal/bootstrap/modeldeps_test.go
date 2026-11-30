@@ -578,7 +578,7 @@ func TestProviderModelApplier_CleanProviderSwitch_WritesActiveAndMirrors(t *test
 
 	deps := newModelPickerDeps(ctx, app, providerCache(t, projectRoot), active, nil, home, "/launch")
 
-	if _, err := deps.Applier.ApplyProviderModel("anthropic", "claude-x", "default"); err != nil {
+	if err := deps.Applier.ApplyProviderModel("anthropic", "claude-x", "default"); err != nil {
 		t.Fatalf("ApplyProviderModel error: %v", err)
 	}
 
@@ -644,7 +644,7 @@ func TestProviderModelApplier_FirstPick_NoPriorOmitsPriorFields(t *testing.T) {
 
 	deps := newModelPickerDeps(ctx, app, providerCache(t, projectRoot), active, nil, home, "/launch")
 
-	if _, err := deps.Applier.ApplyProviderModel("openai", "gpt-5.5", "high"); err != nil {
+	if err := deps.Applier.ApplyProviderModel("openai", "gpt-5.5", "high"); err != nil {
 		t.Fatalf("ApplyProviderModel error: %v", err)
 	}
 
@@ -714,7 +714,7 @@ func TestProviderModelApplier_ActiveWriteFailure_DegradesSkipsMirror(t *testing.
 
 			deps := newModelPickerDeps(ctx, app, providerCache(t, projectRoot), active, nil, home, "/launch")
 
-			if _, err := deps.Applier.ApplyProviderModel("anthropic", "claude-x", "default"); err != nil {
+			if err := deps.Applier.ApplyProviderModel("anthropic", "claude-x", "default"); err != nil {
 				t.Fatalf("ApplyProviderModel error: %v (a persistence degrade is not an internal error)", err)
 			}
 
@@ -787,7 +787,7 @@ func TestProviderModelApplier_SwitchIntoChatGPTPersistsStableId(t *testing.T) {
 
 	// Confirm openai-chatgpt/gpt-5.5: the same model id as the prior openai selection, so a
 	// stable-id-vs-display-name or provider-disambiguation bug surfaces here.
-	if _, err := deps.Applier.ApplyProviderModel("openai-chatgpt", "gpt-5.5", "medium"); err != nil {
+	if err := deps.Applier.ApplyProviderModel("openai-chatgpt", "gpt-5.5", "medium"); err != nil {
 		t.Fatalf("ApplyProviderModel error: %v", err)
 	}
 

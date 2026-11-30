@@ -191,7 +191,7 @@ func TestSystemOneHandler_BareWithOpenerOpensPickerSilently(t *testing.T) {
 	}
 }
 
-func openSystemOnePicker(t *testing.T, f *fakeSystemOne) (*App, *tview.List) {
+func openSystemOnePicker(t *testing.T, f *fakeSystemOne) (*App, *wrapList) {
 	t.Helper()
 	a := New(nil)
 	a.SetSystemOneDeps(f.deps())
@@ -199,14 +199,14 @@ func openSystemOnePicker(t *testing.T, f *fakeSystemOne) (*App, *tview.List) {
 	if !a.SystemOnePickerOpen() {
 		t.Fatal("System One picker did not open")
 	}
-	list, ok := a.app.GetFocus().(*tview.List)
+	list, ok := a.app.GetFocus().(*wrapList)
 	if !ok {
-		t.Fatalf("focused primitive = %T, want the picker's *tview.List", a.app.GetFocus())
+		t.Fatalf("focused primitive = %T, want the picker's *wrapList", a.app.GetFocus())
 	}
 	return a, list
 }
 
-func listRows(list *tview.List) []string {
+func listRows(list *wrapList) []string {
 	rows := make([]string, list.GetItemCount())
 	for i := range rows {
 		rows[i], _ = list.GetItemText(i)
@@ -330,7 +330,7 @@ func TestSystemOnePicker_RefusesToOpen(t *testing.T) {
 		if !a.SystemOnePickerOpen() {
 			t.Fatal("picker refused without the optional Status and Choices")
 		}
-		if got := listRows(a.app.GetFocus().(*tview.List)); !slices.Equal(got, []string{"off"}) {
+		if got := listRows(a.app.GetFocus().(*wrapList)); !slices.Equal(got, []string{"off"}) {
 			t.Errorf("rows = %q, want only off", got)
 		}
 	})
@@ -358,7 +358,7 @@ func TestSystemOnePicker_EscRestoresFocusWithoutWriting(t *testing.T) {
 	}
 }
 
-func pressPickerKeys(list *tview.List, keys ...tcell.Key) {
+func pressPickerKeys(list *wrapList, keys ...tcell.Key) {
 	for _, k := range keys {
 		list.InputHandler()(tcell.NewEventKey(k, 0, tcell.ModNone), func(tview.Primitive) {})
 	}
@@ -432,5 +432,30 @@ func TestSystemOnePicker_SelectRowForTestNeedsAnOpenPickerAndARow(t *testing.T) 
 	}
 	if !a.SelectSystemOneRowForTest("venice:jev-latest") || !slices.Equal(f.sets, []string{"venice:jev-latest"}) {
 		t.Errorf("sets = %v, want the row confirmed", f.sets)
+	}
+}
+
+func TestSystemOnePicker_LongRowWrapsWholeAndHeaderGivesWayFirst(t *testing.T) {
+	f := &fakeSystemOne{current: "off", keys: map[string]bool{"openrouter": true}, status: "System One check paused for this session: out of credits on venice"}
+	a, _ := openSystemOnePicker(t, f)
+	page := a.pages.GetPage(systemOnePickerPage)
+	rows := "offopenrouter:typesafe/jev-1.13venice:jev-latestnoAPIkey,run/connectveniceopenrouter:liquid/d1"
+	for _, height := range []int{30, 9} {
+		got := drawnPickerText(t, page, 30, height)
+		if !strings.HasSuffix(got, rows) || !strings.HasPrefix(got, "SystemOne:") {
+			t.Errorf("30x%d: drawn picker = %q\nwant the header's start, then every row whole, ending %q", height, got, rows)
+		}
+	}
+}
+
+func TestSystemOnePicker_ClickOnARowChangesNothing(t *testing.T) {
+	f := &fakeSystemOne{current: "off", keys: map[string]bool{"openrouter": true, "venice": true}}
+	a, list := openSystemOnePicker(t, f)
+	clickListRow(t, a, list, 2)
+	if got := list.GetCurrentItem(); got != 0 {
+		t.Errorf("current row = %d after a click on row 2, want 0", got)
+	}
+	if !a.SystemOnePickerOpen() || len(f.sets) != 0 || a.transcript.notice != "" {
+		t.Errorf("open = %v, sets = %v, notice = %q; want the picker open and nothing chosen", a.SystemOnePickerOpen(), f.sets, a.transcript.notice)
 	}
 }

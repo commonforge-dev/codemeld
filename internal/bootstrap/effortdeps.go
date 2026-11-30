@@ -8,8 +8,6 @@ package bootstrap
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/model"
@@ -53,26 +51,22 @@ func (m effortModel) SupportedEfforts(providerName, modelID string) []string {
 // WriteLastUsed directly: PersistPickerSelection already wraps them, so layering
 // them on top would double-write the settings files and reorder the events.
 type pickerApply struct {
-	active        *model.ActiveState
-	ui            tui.NoticeRenderer
-	store         func() *sessions.Store
-	ctx           context.Context
-	projectRoot   string
-	home          string
-	launchDirOnly bool
+	active      *model.ActiveState
+	ui          tui.NoticeRenderer
+	store       func() *sessions.Store
+	ctx         context.Context
+	projectRoot string
+	home        string
 }
 
 // apply persists newSel (prior is the selection it replaces) through the
 // transaction and records the resulting picker/picker_degraded source. It is the
 // concrete-prior entry point for /effort and /model, which always replace an
 // existing selection; the model picker's first-pick path uses applySelection with
-// a nil prior. It returns whether the per-project model.active write created a
-// launch-directory marker file that did not exist before, which the cross-mode
-// disclosure surfaces only under launch-dir-only mode. A
-// non-nil error is reserved for an internal append/flush failure; persistence
+// a nil prior. A non-nil error is reserved for an internal append/flush failure; persistence
 // failures are surfaced through events and notices inside PersistPickerSelection,
 // not as errors here.
-func (p pickerApply) apply(newSel, prior model.Selection) (markerCreated bool, markerPath string, err error) {
+func (p pickerApply) apply(newSel, prior model.Selection) error {
 	return p.applySelection(newSel, &prior)
 }
 
@@ -82,27 +76,13 @@ func (p pickerApply) apply(newSel, prior model.Selection) (markerCreated bool, m
 // non-nil prior is the selection newSel replaces. The model picker passes nil when
 // ActiveState.Current reports no selection (first-pick path); /effort and
 // /model always pass a concrete prior through apply.
-func (p pickerApply) applySelection(newSel model.Selection, prior *model.Selection) (markerCreated bool, markerPath string, err error) {
-	target := filepath.Join(p.projectRoot, ".codemeld", "settings.yaml")
-	_, statErr := os.Stat(target)
-	existedBefore := statErr == nil
-
+func (p pickerApply) applySelection(newSel model.Selection, prior *model.Selection) error {
 	res, err := model.PersistPickerSelection(p.ctx, p.store(), p.ui, newSel, prior, p.projectRoot, p.home)
 	if err != nil {
-		return false, "", err
+		return err
 	}
 	p.active.ApplyUserSelection(newSel, res.Degraded)
-
-	// The cross-mode marker disclosure applies only under launch-dir-only mode,
-	// where the per-project write lands in the launch directory and would mark it
-	// as a project root if discovery.boundary later flips to project-root. A
-	// degraded (failed) active write created nothing to disclose.
-	if p.launchDirOnly && !res.Degraded && !existedBefore {
-		if _, err := os.Stat(target); err == nil {
-			return true, target, nil
-		}
-	}
-	return false, "", nil
+	return nil
 }
 
 // effortApplier is the production tui.EffortApplier. Apply changes only the effort
@@ -112,15 +92,10 @@ type effortApplier struct{ pickerApply }
 // Apply persists level as the active model's effort. The handler only
 // calls it after ActiveSelection reported a selection, so a missing selection here
 // is a wiring bug surfaced as an error rather than a silent no-op.
-func (a effortApplier) Apply(level string) (tui.EffortApplyResult, error) {
+func (a effortApplier) Apply(level string) error {
 	sel, _, ok := a.active.Current()
 	if !ok {
-		return tui.EffortApplyResult{}, fmt.Errorf("bootstrap: /effort apply with no active model selection")
+		return fmt.Errorf("bootstrap: /effort apply with no active model selection")
 	}
-	newSel := model.Selection{Provider: sel.Provider, ID: sel.ID, Effort: level}
-	created, path, err := a.apply(newSel, sel)
-	if err != nil {
-		return tui.EffortApplyResult{}, err
-	}
-	return tui.EffortApplyResult{MarkerCreated: created, MarkerPath: path}, nil
+	return a.apply(model.Selection{Provider: sel.Provider, ID: sel.ID, Effort: level}, sel)
 }

@@ -129,9 +129,9 @@ func openedEffortPickerRows(t *testing.T, supported []string, current string) []
 	if !a.effortPickerOpen {
 		t.Fatalf("picker did not open for supported=%v", supported)
 	}
-	list, ok := a.app.GetFocus().(*tview.List)
+	list, ok := a.app.GetFocus().(*wrapList)
 	if !ok {
-		t.Fatalf("focused primitive = %T, want the picker's *tview.List", a.app.GetFocus())
+		t.Fatalf("focused primitive = %T, want the picker's *wrapList", a.app.GetFocus())
 	}
 	rows := make([]string, 0, list.GetItemCount())
 	for i := 0; i < list.GetItemCount(); i++ {
@@ -139,6 +139,21 @@ func openedEffortPickerRows(t *testing.T, supported []string, current string) []
 		rows = append(rows, text)
 	}
 	return rows
+}
+
+func TestEffortPicker_ClickOnARowAppliesNothing(t *testing.T) {
+	a := New(nil)
+	applier := &effortApplierFake{}
+	a.SetEffortDeps(EffortDeps{Model: selectedModel(), Applier: applier})
+	a.openEffortPicker()
+	list, ok := a.app.GetFocus().(*wrapList)
+	if !ok {
+		t.Fatalf("focused primitive = %T, want the picker's *wrapList", a.app.GetFocus())
+	}
+	clickListRow(t, a, list, 0)
+	if applier.calls != 0 || !a.effortPickerOpen || !a.pages.HasPage(effortPickerPage) {
+		t.Fatalf("after a click on a row: %d applies, open %v; want none and the picker open", applier.calls, a.effortPickerOpen)
+	}
 }
 
 func TestEffortPicker_NoCapabilityModelShowsOnlyNoReasoning(t *testing.T) {
@@ -296,24 +311,6 @@ func TestEffortPicker_LiteralDefaultRowAlwaysApplies(t *testing.T) {
 
 	if applier.calls != 1 || applier.gotLvl != "default" {
 		t.Errorf("Apply calls=%d level=%q, want 1 call with %q", applier.calls, applier.gotLvl, "default")
-	}
-}
-
-func TestEffortPicker_ConfirmEmitsNoCrossModeMarkerNotice(t *testing.T) {
-	a := New(nil)
-	applier := &effortApplierFake{result: EffortApplyResult{MarkerCreated: true, MarkerPath: "/work/proj/.codemeld/settings.yaml"}}
-	a.SetEffortDeps(EffortDeps{Model: selectedModel(), Applier: applier})
-
-	a.confirmEffortSelection("high", "medium", false)
-
-	if applier.calls != 1 {
-		t.Fatalf("Apply calls = %d, want 1", applier.calls)
-	}
-	if a.transcript.notice != "" {
-		t.Errorf("notice = %q, want no project-root-marker notice", a.transcript.notice)
-	}
-	if got := a.TranscriptText(); strings.Contains(got, "/work/proj/.codemeld/settings.yaml") {
-		t.Errorf("transcript = %q, want no project-root-marker line", got)
 	}
 }
 

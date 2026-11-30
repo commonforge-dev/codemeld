@@ -10,7 +10,7 @@ const connectPickerPage = "connect-picker"
 
 type connectPickerSession struct {
 	options  []ConnectProviderOption
-	list     *tview.List
+	list     *wrapList
 	onSelect func(id string)
 }
 
@@ -36,10 +36,8 @@ func (a *App) openConnectPicker(options []ConnectProviderOption, onSelect func(i
 	a.app.SetFocus(list)
 }
 
-func (a *App) buildConnectPicker(options []ConnectProviderOption) (tview.Primitive, *tview.List) {
-	list := tview.NewList()
-	list.ShowSecondaryText(false)
-	applyPickerListColors(list)
+func (a *App) buildConnectPicker(options []ConnectProviderOption) (tview.Primitive, *wrapList) {
+	list := newWrapList()
 	for _, option := range options {
 		list.AddItem(option.Label, "", 0, nil)
 	}
@@ -62,6 +60,10 @@ func (a *App) buildConnectPicker(options []ConnectProviderOption) (tview.Primiti
 		AddItem(list, len(options), 0, true)
 	body.SetBorder(true)
 	body.SetTitle(" connect provider ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		list.fitIn(body, width-2, height-2)
+		return x + 1, y + 1, max(0, width-2), max(0, height-2)
+	})
 	return body, list
 }
 

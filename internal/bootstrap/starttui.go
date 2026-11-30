@@ -59,12 +59,8 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.4.15"
+var codemeldVersion = "Beta 0.4.16"
 
-// discoveryLaunchDirOnly is the discovery.boundary value under which the
-// per-project model.active write lands in the launch directory, so the cross-mode
-// marker disclosure applies. config has no exported constant for it; this mirrors
-// the literal the config and vcs packages compare against.
 const discoveryLaunchDirOnly = "launch-dir-only"
 
 func newLaunchCache(result *BootstrapResult, composed map[string]any) (*config.Cache, error) {
@@ -1267,17 +1263,15 @@ func firstTurnTitleInputs(store *sessions.Store) (firstUser, firstAssistant stri
 }
 
 // newPickerApply builds the shared picker-apply transaction (effortdeps.go)
-// over the app's active-session reference and the run's config/model roots. The
-// cross-mode marker disclosure applies only under launch-dir-only discovery.
+// over the app's active-session reference and the run's config/model roots.
 func newPickerApply(ctx context.Context, app *tui.App, cache *config.Cache, active *model.ActiveState, home string) pickerApply {
 	return pickerApply{
-		active:        active,
-		ui:            app,
-		store:         app.ActiveStore,
-		ctx:           ctx,
-		projectRoot:   cache.ProjectRoot(),
-		home:          home,
-		launchDirOnly: cache.Discovery() == discoveryLaunchDirOnly,
+		active:      active,
+		ui:          app,
+		store:       app.ActiveStore,
+		ctx:         ctx,
+		projectRoot: cache.ProjectRoot(),
+		home:        home,
 	}
 }
 

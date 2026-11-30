@@ -6771,7 +6771,7 @@ func TestProductionDispatcher_InvalidGeneralAgentStaysASerialBarrier(t *testing.
 		want string
 	}{
 		{"null file list", map[string]any{"instructions": "do it", "files": nil}, "must be an array"},
-		{"absolute path", map[string]any{"instructions": "do it", "files": []any{"/etc/passwd"}}, "must be relative"},
+		{"absolute path outside the project", map[string]any{"instructions": "do it", "files": []any{"/etc/passwd"}}, "outside the project"},
 		{"out of project", map[string]any{"instructions": "do it", "files": []any{"../escaped.txt"}}, "outside the project"},
 		{"malformed argument", map[string]any{"instructions": "do it", "files": "out.txt"}, "must be an array"},
 	} {
@@ -7812,7 +7812,7 @@ func TestProductionDispatcher_MalformedTopLevelGeneralAgentStaysInBand(t *testin
 	}{
 		{"a null file list", map[string]any{"instructions": "do it", "files": nil}, "must be an array of strings"},
 		{"an empty path entry", map[string]any{"instructions": "do it", "files": []any{""}}, "must not be empty"},
-		{"an absolute path", map[string]any{"instructions": "do it", "files": []any{"/etc/passwd"}}, "must be relative"},
+		{"an absolute path outside the project", map[string]any{"instructions": "do it", "files": []any{"/etc/passwd"}}, "outside the project"},
 		{"a home-relative path", map[string]any{"instructions": "do it", "files": []any{"~/secrets.txt"}}, "must not be home-relative"},
 		{"a path outside the project", map[string]any{"instructions": "do it", "files": []any{"../escape.txt"}}, "outside the project"},
 		{"an unknown argument", map[string]any{"instructions": "do it", "files": []any{"a.txt"}, "model": "sonnet"}, `unexpected argument "model"`},
@@ -10974,5 +10974,316 @@ func TestGeneralAgentBinding_ChildConfinedWildcardRunsThroughTheShell(t *testing
 			}
 			requireConfinedLiteralWildcard(t, inner)
 		})
+	}
+}
+
+type writableChildHarness struct {
+	l          writableLaunch
+	modeActive *mode.ActiveState
+	store      *sessions.Store
+	d          *productionToolDispatcher
+	rounds     [][][]byte
+	onRequest  func(n int)
+	requests   int
+}
+
+func newWritableChildHarness(t *testing.T, constrained bool, projectYAML func(string) string) *writableChildHarness {
+	t.Helper()
+	l := gateWritableLaunch(t, declaredScopeDir(t), declaredScopeDir(t), true, projectYAML)
+	seedOpenAIDiscoveredModels(t, SettingsPath(l.home), []config.DiscoveredModel{discoveredWithEfforts("gpt-5.5", "high")})
+	cfg := map[string]any{}
+	for k, v := range l.composition.Config {
+		cfg[k] = v
+	}
+	for k, v := range headlessProviderConfig() {
+		cfg[k] = v
+	}
+	cache, err := config.NewCache(cfg, l.project, l.layerPaths, l.home)
+	if err != nil {
+		t.Fatalf("config.NewCache: %v", err)
+	}
+	h := &writableChildHarness{l: l, modeActive: mode.NewActiveState(mode.AutoEdits, mode.SourceUserCommand), store: mkStore(t)}
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		h.requests++
+		if h.onRequest != nil {
+			h.onRequest(h.requests)
+		}
+		next := [][]byte{contentChunk("done"), finishChunk("stop")}
+		if len(h.rounds) > 0 {
+			next, h.rounds = h.rounds[0], h.rounds[1:]
+		}
+		return provider.Response{Stream: newStream(next...)}, nil
+	}}
+	t.Cleanup(swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client }))
+	guard := mustProtectedStatePolicy(t, l.home, l.project, l.layers)
+	var conf *confinement
+	if constrained {
+		conf = withSessionTemp(t, &confinement{constrained: true, mode: liveMode(h.modeActive), blocked: guard.Blocked, projectRoot: l.project})
+	}
+	active := model.NewActiveState(&model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: "high"}, model.SourceProject)
+	parent := &parentTurnHolder{}
+	publishParentTurn(parent, active, h.modeActive)
+	turnStore := func() *sessions.Store { return h.store }
+	reg, err := realizeToolRegistry(&toolRegistryFactory{active: nil}, cache, turnStore, l.home, l.project, guard,
+		generalAgentBinding{parent: parent, notices: &recordingNotices{}, confinement: conf})
+	if err != nil {
+		t.Fatalf("realizeToolRegistry: %v", err)
+	}
+	auth := newHeadlessAuthorizer(cache, turnStore, h.modeActive, nil, &recordingNotices{})
+	auth.executionConstrained = constrained
+	auth.blocked = guard.Blocked
+	h.d = newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, l.home, l.project, turnStore, cache.MaxToolOutputBytes(), guard)
+	h.d.confinement = conf
+	return h
+}
+
+func (h *writableChildHarness) delegate(t *testing.T, args map[string]any) turn.ToolResult {
+	t.Helper()
+	res, err := h.d.Dispatch(context.Background(), structuredCall("g1", subagenttool.ToolName, args))
+	if err != nil {
+		t.Fatalf("general_agent Dispatch error = %v", err)
+	}
+	return res
+}
+
+func (h *writableChildHarness) childStarts(t *testing.T) int {
+	t.Helper()
+	return len(decodeStoreEvents[events.ChildAgentStart](t, h.store, events.KindChildAgentStart))
+}
+
+func childCreateRound(path, content string) [][]byte {
+	args, _ := json.Marshal(map[string]any{"path": path, "content": content})
+	return [][]byte{toolCallsChunk(toolFrag(0, "c1", filetools.CreateToolName, string(args)))}
+}
+
+func TestGeneralAgentBinding_ChildCreatesAFileInAWritableFolderInAutoEdits(t *testing.T) {
+	h := newWritableChildHarness(t, true, declaringWritableFolder)
+	target := filepath.Join(h.l.folder, "t640.md")
+	h.rounds = [][][]byte{childCreateRound(target, "task body\n")}
+
+	res := h.delegate(t, map[string]any{"instructions": "write the task", "files": []any{target}})
+
+	if res.Denied || !strings.Contains(res.Content, "child agent completed") {
+		t.Fatalf("general_agent result = %+v, want a completed child", res)
+	}
+	if got := mustReadFile(t, target); got != "task body\n" {
+		t.Fatalf("%s = %q, want the child's file on disk", target, got)
+	}
+	ends := decodeStoreEvents[events.ChildAgentEnd](t, h.store, events.KindChildAgentEnd)
+	if len(ends) != 1 || !slices.Equal(ends[0].WrittenPaths, []string{target}) {
+		t.Fatalf("child_agent_end records = %+v, want one naming the written file", ends)
+	}
+}
+
+func TestGeneralAgentBinding_WritableFolderPathIsRefusedBeforeTheChildStarts(t *testing.T) {
+	cases := []struct {
+		name        string
+		constrained bool
+		projectYAML func(string) string
+		arrange     func(t *testing.T, h *writableChildHarness) string
+	}{
+		{name: "build mode", constrained: true, projectYAML: declaringWritableFolder, arrange: func(t *testing.T, h *writableChildHarness) string {
+			h.modeActive.ApplyUserCommand(mode.Build)
+			return filepath.Join(h.l.folder, "t.md")
+		}},
+		{name: "a folder not in writable_folders", constrained: true, projectYAML: declaringWritableFolder, arrange: func(t *testing.T, h *writableChildHarness) string {
+			return filepath.Join(declaredScopeDir(t), "t.md")
+		}},
+		{name: "broken settings", constrained: true, projectYAML: declaringWritableFolder, arrange: func(t *testing.T, h *writableChildHarness) string {
+			rewriteSettings(t, SettingsPath(h.l.home), "blocked_paths: [\n")
+			return filepath.Join(h.l.folder, "t.md")
+		}},
+		{name: "execution not constrained", constrained: false, projectYAML: declaringWritableFolder, arrange: func(t *testing.T, h *writableChildHarness) string {
+			return filepath.Join(h.l.folder, "t.md")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newWritableChildHarness(t, tc.constrained, tc.projectYAML)
+			target := tc.arrange(t, h)
+			h.rounds = [][][]byte{childCreateRound(target, "body\n")}
+
+			res := h.delegate(t, map[string]any{"instructions": "write it", "files": []any{target}})
+
+			if !strings.Contains(res.Content, "outside the project") {
+				t.Fatalf("general_agent result = %+v, want the out-of-project refusal", res)
+			}
+			if n := h.childStarts(t); n != 0 {
+				t.Fatalf("child starts = %d, want 0", n)
+			}
+			if _, err := os.Lstat(target); !os.IsNotExist(err) {
+				t.Fatalf("%s exists (err=%v), want nothing written", target, err)
+			}
+		})
+	}
+}
+
+func TestGeneralAgentBinding_WritableFoldersAreReadOnEveryCall(t *testing.T) {
+	h := newWritableChildHarness(t, true, func(string) string { return writableFoldersYAML() })
+	settings := projectSettingsPath(h.l.project)
+	target := filepath.Join(h.l.folder, "t.md")
+	args := map[string]any{"instructions": "write it", "files": []any{target}}
+
+	if res := h.delegate(t, args); !strings.Contains(res.Content, "outside the project") {
+		t.Fatalf("before the folder is declared, result = %+v, want the out-of-project refusal", res)
+	}
+	rewriteSettings(t, settings, writableFoldersYAML(h.l.folder))
+	h.rounds = [][][]byte{childCreateRound(target, "body\n")}
+	if res := h.delegate(t, args); !strings.Contains(res.Content, "child agent completed") {
+		t.Fatalf("after the folder is declared, result = %+v, want a completed child", res)
+	}
+	if got := mustReadFile(t, target); got != "body\n" {
+		t.Fatalf("%s = %q, want the child's file", target, got)
+	}
+	rewriteSettings(t, settings, writableFoldersYAML())
+	if res := h.delegate(t, args); !strings.Contains(res.Content, "outside the project") {
+		t.Fatalf("after the folder is removed, result = %+v, want the out-of-project refusal", res)
+	}
+	if n := h.childStarts(t); n != 1 {
+		t.Fatalf("child starts = %d, want only the call made while the folder was declared", n)
+	}
+}
+
+func TestGeneralAgentBinding_ChildMovesAndMakesFoldersAcrossAWritableFolderWithoutAnApprover(t *testing.T) {
+	h := newWritableChildHarness(t, true, declaringWritableFolder)
+	project, folder := h.l.project, h.l.folder
+	for path, body := range map[string]string{
+		filepath.Join(project, "a.txt"): "A\n",
+		filepath.Join(folder, "b.txt"):  "B\n",
+		filepath.Join(folder, "c.txt"):  "C\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+	}
+	pairs := [][2]string{
+		{filepath.Join(project, "a.txt"), filepath.Join(folder, "a.txt")},
+		{filepath.Join(folder, "b.txt"), filepath.Join(project, "b.txt")},
+		{filepath.Join(folder, "c.txt"), filepath.Join(folder, "d.txt")},
+	}
+	made := filepath.Join(folder, "made")
+	var frags []string
+	var declared []any
+	for i, pair := range pairs {
+		frags = append(frags, toolFrag(i, fmt.Sprintf("m%d", i), filetools.MoveToolName, fmt.Sprintf(`{"source":%q,"destination":%q}`, pair[0], pair[1])))
+		declared = append(declared, map[string]any{"source": pair[0], "destination": pair[1]})
+	}
+	frags = append(frags, toolFrag(len(pairs), "d1", filetools.MkdirToolName, fmt.Sprintf(`{"path":%q}`, made)))
+	h.rounds = [][][]byte{{toolCallsChunk(frags...)}}
+
+	res := h.delegate(t, map[string]any{"instructions": "move them", "files_move": declared, "files_mkdir": []any{made}})
+
+	if res.Denied || !strings.Contains(res.Content, "child agent completed") {
+		t.Fatalf("general_agent result = %+v, want a completed child", res)
+	}
+	for _, pair := range pairs {
+		if _, err := os.Lstat(pair[0]); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists (err=%v), want it moved", pair[0], err)
+		}
+		if _, err := os.Lstat(pair[1]); err != nil {
+			t.Fatalf("%s missing (err=%v), want the moved file there", pair[1], err)
+		}
+	}
+	if info, err := os.Stat(made); err != nil || !info.IsDir() {
+		t.Fatalf("%s = %v (err=%v), want the declared directory made", made, info, err)
+	}
+
+	gone := filepath.Join(folder, "d.txt")
+	res = h.delegate(t, map[string]any{"instructions": "delete it", "files_delete": []any{gone}})
+	if !strings.Contains(res.Content, "outside the project") {
+		t.Fatalf("files_delete result = %+v, want the out-of-project refusal", res)
+	}
+	if _, err := os.Lstat(gone); err != nil {
+		t.Fatalf("%s missing (err=%v), want it kept", gone, err)
+	}
+}
+
+func nestedWritableRound(target string) [][]byte {
+	args, _ := json.Marshal(map[string]any{"instructions": "write it", "files": []any{target}})
+	return [][]byte{toolCallsChunk(toolFrag(0, "n1", subagenttool.ToolName, string(args)))}
+}
+
+func TestGeneralAgentBinding_AnAutoEditsChildDelegatesItsWritableFolderFileAfterTheTopLevelSwitchesToBuild(t *testing.T) {
+	h := newWritableChildHarness(t, true, declaringWritableFolder)
+	target := filepath.Join(h.l.folder, "t.md")
+	h.rounds = [][][]byte{nestedWritableRound(target), childCreateRound(target, "nested\n")}
+	h.onRequest = func(n int) {
+		if n == 1 {
+			h.modeActive.ApplyUserCommand(mode.Build)
+		}
+	}
+
+	res := h.delegate(t, map[string]any{"instructions": "delegate it", "files": []any{target}})
+
+	if res.Denied || !strings.Contains(res.Content, "child agent completed") {
+		t.Fatalf("general_agent result = %+v, want a completed child", res)
+	}
+	if got := mustReadFile(t, target); got != "nested\n" {
+		t.Fatalf("%s = %q, want the nested child's file on disk", target, got)
+	}
+	if n := h.childStarts(t); n != 2 {
+		t.Fatalf("child starts = %d, want the child and its nested child", n)
+	}
+}
+
+func TestGeneralAgentBinding_WritableFolderDeclarationsFollowTheCallersPinnedMode(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		live, pinned mode.Mode
+		accepted     bool
+	}{
+		{"an auto edits caller under a build top level", mode.Build, mode.AutoEdits, true},
+		{"a build caller under an auto edits top level", mode.AutoEdits, mode.Build, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newWritableChildHarness(t, true, declaringWritableFolder)
+			h.modeActive.ApplyUserCommand(tc.live)
+			target := filepath.Join(h.l.folder, "t.md")
+			registered, ok := h.d.registry.Lookup(subagenttool.ToolName)
+			if !ok {
+				t.Fatal("general_agent is not registered")
+			}
+			ctx := vcs.WithConfinementMode(context.Background(), string(tc.pinned))
+
+			_, write, _, _, _, _, err := registered.(*subagenttool.Tool).PrepareGeneralAgent(ctx, map[string]any{"instructions": "write it", "files": []any{target}})
+
+			if tc.accepted {
+				if err != nil || !write[target] {
+					t.Fatalf("PrepareGeneralAgent = %v, %v; want %s accepted", write, err, target)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "outside the project") {
+				t.Fatalf("PrepareGeneralAgent error = %v, want the out-of-project refusal", err)
+			}
+		})
+	}
+}
+
+func TestGeneralAgentBinding_ASwitchToBuildAfterPlanningStopsAWritableFolderChild(t *testing.T) {
+	h := newWritableChildHarness(t, true, declaringWritableFolder)
+	target := filepath.Join(h.l.folder, "t.md")
+	h.rounds = [][][]byte{childCreateRound(target, "body\n")}
+	unit := h.d.Plan([]turn.AssembledToolCall{structuredCall("g1", subagenttool.ToolName, map[string]any{"instructions": "write it", "files": []any{target}})}, 1).Units[0]
+	if slices.Equal(unit.Targets, []string{productionToolDispatchTarget}) {
+		t.Fatal("the general_agent call was planned as a serial barrier, want it prepared in Auto edits")
+	}
+	h.modeActive.ApplyUserCommand(mode.Build)
+
+	if unit.PreRun != nil {
+		if err := unit.PreRun(context.Background()); err != nil {
+			t.Fatalf("PreRun error = %v", err)
+		}
+	}
+	res, _ := unit.Run(context.Background())
+
+	if !res.Denied {
+		t.Fatalf("general_agent result = %+v, want it denied in Build", res)
+	}
+	if n := h.childStarts(t); n != 0 {
+		t.Fatalf("child starts = %d, want 0", n)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("%s exists (err=%v), want nothing written", target, err)
 	}
 }

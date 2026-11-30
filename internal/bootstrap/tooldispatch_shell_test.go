@@ -1813,3 +1813,35 @@ func TestProductionDispatcher_UndecomposedOrUnmatchedSpellingsAreNeitherRefusedN
 		})
 	}
 }
+
+func TestProductionDispatcher_FailedEndRecordForgetsTheRefusedSubject(t *testing.T) {
+	swapInvocationRefusals(t, []refusal{{Host: "a.test", Port: "80", Reason: "not approved (no one to ask)"}})
+	prompts := &scriptedPrompts{}
+	d, auth, inner := outsideBuildDispatcher(t, prompts)
+	auth.grants.AppendPermission(permissions.PermissionEntry{Kind: "direct", Subject: "touch :*", PathScope: d.processCWD, GrantKind: "folder"})
+	store := d.active()
+	failing := false
+	d.active = func() *sessions.Store {
+		if failing {
+			return nil
+		}
+		return store
+	}
+	inner.onBounded = func(cmdrunner.RunSpec) { failing = true }
+
+	_, err := d.Dispatch(context.Background(), bashCall("c1", "touch a"))
+	if err == nil || !strings.Contains(err.Error(), "nil store") {
+		t.Fatalf("Dispatch error = %v, want the end-record failure", err)
+	}
+	if len(auth.outside.subjects) != 0 || len(prompts.shown) != 0 {
+		t.Fatalf("remembered = %v, prompts = %d; want nothing remembered and no prompt", auth.outside.subjects, len(prompts.shown))
+	}
+
+	failing = false
+	inner.onBounded = nil
+	dispatchOutside(t, d, "touch a")
+	if len(prompts.shown) != 0 {
+		t.Fatalf("prompts = %+v, want the later identical call to run sandboxed with no outside prompt", prompts.shown)
+	}
+	wantRuns(t, inner, 0, 2)
+}

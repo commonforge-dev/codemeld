@@ -801,7 +801,7 @@ func TestPromptOverlay_LongLiteralCommandReachableInNarrowTerminal(t *testing.T)
 
 	// The option list still has focus and remains usable after scrolling.
 	focus := focusedPrimitive(h)
-	if _, ok := focus.(*tview.List); !ok {
+	if _, ok := focus.(*wrapList); !ok {
 		t.Errorf("option list lost focus while scrolling the info block; focus=%T", focus)
 	}
 
@@ -909,11 +909,14 @@ func TestPromptOverlay_MouseKeepsOptionListFocused(t *testing.T) {
 	}
 	select {
 	case decision := <-decisionCh:
-		if decision.Option != OptionAllowSession {
-			t.Fatalf("list click decision = %d, want OptionAllowSession", decision.Option)
-		}
+		t.Fatalf("list mouse-click chose option %d, want no decision", decision.Option)
 	default:
-		t.Fatal("list mouse-click did not select an option")
+	}
+	if got := list.GetCurrentItem(); got != 0 {
+		t.Fatalf("after list mouse-click, current row = %d, want 0", got)
+	}
+	if got := a.app.GetFocus(); got != list {
+		t.Fatalf("after list mouse-click, focus = %T, want prompt option list", got)
 	}
 }
 
@@ -964,7 +967,7 @@ func TestPromptOverlay_LongFactValueWrapsAndStaysVisible(t *testing.T) {
 		t.Fatalf("facts label scrolled off with the preview\n%s", after)
 	}
 	focus := focusedPrimitive(h)
-	if _, ok := focus.(*tview.List); !ok {
+	if _, ok := focus.(*wrapList); !ok {
 		t.Errorf("option list lost focus while scrolling; focus=%T", focus)
 	}
 
@@ -1017,7 +1020,7 @@ func TestPromptOverlay_BracketTagFactValueWrapsLiterally(t *testing.T) {
 		t.Fatalf("bracket-tag facts did not stay visible after preview scroll\n%s", after)
 	}
 	focus := focusedPrimitive(h)
-	if _, ok := focus.(*tview.List); !ok {
+	if _, ok := focus.(*wrapList); !ok {
 		t.Errorf("option list lost focus while scrolling; focus=%T", focus)
 	}
 
@@ -1133,11 +1136,18 @@ func focusedPrimitive(h *promptHarness) tview.Primitive {
 	return p
 }
 
+type rowList interface {
+	GetCurrentItem() int
+	GetItemCount() int
+	GetItemText(index int) (string, string)
+	SetCurrentItem(index int) *tview.List
+}
+
 func focusedListItem(h *promptHarness) (int, bool) {
 	current := -1
 	focused := false
 	h.a.app.QueueUpdate(func() {
-		list, ok := h.a.app.GetFocus().(*tview.List)
+		list, ok := h.a.app.GetFocus().(rowList)
 		if !ok {
 			return
 		}
@@ -1290,7 +1300,7 @@ func TestPromptUser_OffLoopSetupFocusesOptionListThroughLoop(t *testing.T) {
 	h.a.app.QueueUpdate(func() {
 		focused := h.a.app.GetFocus()
 		unchanged = focused == before
-		if list, ok := focused.(*tview.List); ok {
+		if list, ok := focused.(*wrapList); ok {
 			isList = true
 			label, _ = list.GetItemText(0)
 		}
@@ -1425,7 +1435,7 @@ func TestPromptUser_DirectCommandProgramCancel(t *testing.T) {
 		t.Fatalf("cancelling the program confirm produced a decision: %+v", d)
 	default:
 	}
-	if _, ok := focusedPrimitive(h).(*tview.List); !ok {
+	if _, ok := focusedPrimitive(h).(rowList); !ok {
 		h.a.app.Stop()
 		t.Fatalf("cancel did not restore focus to the scope chooser; focus=%T", focusedPrimitive(h))
 	}
@@ -2010,8 +2020,8 @@ func TestPromptUser_CompoundStaleFocusKeyRestoresChooser(t *testing.T) {
 		h.a.app.SetFocus(h.a.input)
 	})
 
-	if _, isList := focusedPrimitive(h).(*tview.List); isList {
-		h.t.Fatal("pre-key focus is a *tview.List; stale-focus state was not established")
+	if _, isList := focusedPrimitive(h).(rowList); isList {
+		h.t.Fatal("pre-key focus is a list; stale-focus state was not established")
 	}
 
 	h.key(tcell.KeyDown)
@@ -2160,7 +2170,7 @@ func TestPromptUser_CompoundProgramCancelReturnsToChooser(t *testing.T) {
 		t.Fatalf("cancelling the compound program confirm produced a decision: %+v", d)
 	default:
 	}
-	if _, ok := focusedPrimitive(h).(*tview.List); !ok {
+	if _, ok := focusedPrimitive(h).(rowList); !ok {
 		h.a.app.Stop()
 		t.Fatalf("cancel did not restore focus to the compound chooser; focus=%T", focusedPrimitive(h))
 	}
@@ -2439,7 +2449,7 @@ func TestPromptOverlay_FolderUnavailableExplanationBelowList(t *testing.T) {
 	listIdx, noteIdx := -1, -1
 	for i := 0; i < flex.GetItemCount(); i++ {
 		switch p := flex.GetItem(i).(type) {
-		case *tview.List:
+		case *wrapList:
 			listIdx = i
 		case *tview.TextView:
 			if strings.Contains(p.GetText(false), folderUnavailableExplanation) {
@@ -2478,7 +2488,7 @@ func TestPromptOverlay_DividerAboveFactsAndOptions(t *testing.T) {
 	previewIdx, dividerIdx, factsIdx, listIdx := -1, -1, -1, -1
 	for i := 0; i < flex.GetItemCount(); i++ {
 		switch p := flex.GetItem(i).(type) {
-		case *tview.List:
+		case *wrapList:
 			listIdx = i
 		case *tview.TextView:
 			if strings.Contains(p.GetText(false), "Run folder:") {
@@ -3168,7 +3178,7 @@ func (h *promptHarness) assertRunesInert(runes string, from int) {
 	h.typeText(runes)
 	h.key(tcell.KeyDown)
 	waitOnLoop(h.t, h.a, "inert runes "+runes+" reaching a list that stays open", func() bool {
-		list, ok := h.a.app.GetFocus().(*tview.List)
+		list, ok := h.a.app.GetFocus().(rowList)
 		return ok && list.GetCurrentItem() == from+1
 	})
 	select {
@@ -4095,7 +4105,7 @@ func TestPromptOverlay_OverCapTargetListReportsOmittedCount(t *testing.T) {
 }
 
 func TestRenderHostPreview_DoesNotRepeatHostInScrollableRegion(t *testing.T) {
-	long := strings.Repeat("sub.", 40) + "example.test"
+	long := strings.Repeat("sub.", 70) + "example.test"
 	req := PromptRequest{
 		Kind:        SubjectHost,
 		HostTool:    "web_fetch",
@@ -4345,7 +4355,7 @@ func containmentPromptRequest(entry string) PromptRequest {
 func focusedListLabel(h *promptHarness) string {
 	label := ""
 	h.a.app.QueueUpdate(func() {
-		list, ok := h.a.app.GetFocus().(*tview.List)
+		list, ok := h.a.app.GetFocus().(rowList)
 		if !ok {
 			return
 		}
@@ -4368,7 +4378,7 @@ func settleKeys(h *promptHarness, row int) {
 func waitRow(h *promptHarness, row int) {
 	h.t.Helper()
 	waitOnLoop(h.t, h.a, fmt.Sprintf("scope chooser cursor reaching row %d", row), func() bool {
-		list, ok := h.a.app.GetFocus().(*tview.List)
+		list, ok := h.a.app.GetFocus().(rowList)
 		return ok && list.GetCurrentItem() == row
 	})
 }
@@ -5140,6 +5150,65 @@ func TestPromptConnect_ShowsTheDestinationAndOnlyOnceSessionDeny(t *testing.T) {
 	}
 }
 
+func TestPromptNetwork_TheDestinationStaysOnScreenWithAChoiceAtSmallSizes(t *testing.T) {
+	kinds := []struct {
+		name string
+		ask  func(a *App) (PromptOption, error)
+		want []string
+	}{
+		{"proxy", func(a *App) (PromptOption, error) {
+			return a.PromptNetwork(context.Background(), "one.example", "443", false)
+		}, []string{"Host: one.example", "Port: 443"}},
+		{"connect", func(a *App) (PromptOption, error) {
+			return a.PromptConnect(context.Background(), "/run/app/db.sock")
+		}, []string{"Destination: /run/app/db.sock"}},
+	}
+	sizes := []struct {
+		name  string
+		sizes [][2]int
+	}{
+		{"20x8", [][2]int{{20, 8}}},
+		{"40x10", [][2]int{{40, 10}}},
+		{"resize 80x24 to 20x8", [][2]int{{80, 24}, {20, 8}}},
+	}
+	for _, kind := range kinds {
+		for _, size := range sizes {
+			t.Run(kind.name+" "+size.name, func(t *testing.T) {
+				a := New(nil)
+				h := startPromptLoop(t, a)
+				defer func() {
+					a.app.Stop()
+					<-h.errc
+				}()
+				h.screen.SetSize(size.sizes[0][0], size.sizes[0][1])
+				call := make(chan networkCall, 1)
+				go func() {
+					opt, err := kind.ask(a)
+					call <- networkCall{opt, err}
+				}()
+				waitOnLoop(t, a, "network prompt", func() bool { return a.network != nil && a.pages.HasPage(promptBasePage) })
+				for _, wh := range size.sizes[1:] {
+					h.screen.SetSize(wh[0], wh[1])
+				}
+				got := readScreenSync(t, a, h.screen)
+				unwrapped := strings.NewReplacer("║", "", " ", "").Replace(got)
+				for _, want := range kind.want {
+					if !strings.Contains(unwrapped, strings.ReplaceAll(want, " ", "")) {
+						t.Fatalf("prompt lacks %q:\n%s", want, got)
+					}
+				}
+				if !strings.Contains(got, "[d]eny") && !strings.Contains(got, "allow this [o]nce") {
+					t.Fatalf("prompt shows no choice row:\n%s", got)
+				}
+				h.typeText("d")
+				if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionDeny {
+					t.Fatalf("d = %+v, want deny", got)
+				}
+			})
+		}
+	}
+}
+
 func TestPromptConnect_ALongDestinationIsShownWholeEscapedAndPagedToItsSuffix(t *testing.T) {
 	prefix := "/" + strings.Repeat("d", 150) + "/"
 	endsOnAStepMultiple := false
@@ -5154,7 +5223,7 @@ func TestPromptConnect_ALongDestinationIsShownWholeEscapedAndPagedToItsSuffix(t 
 				a.app.Stop()
 				<-h.errc
 			}()
-			h.screen.SetSize(40, 10)
+			h.screen.SetSize(40, 7)
 			var segments []string
 			middle := ""
 			for i := range tc.middle {
@@ -5170,15 +5239,17 @@ func TestPromptConnect_ALongDestinationIsShownWholeEscapedAndPagedToItsSuffix(t 
 			}()
 			waitOnLoop(t, a, "connect prompt", func() bool { return a.network != nil && a.pages.HasPage(promptBasePage) })
 			var facts *tview.TextView
+			var list *wrapList
 			a.app.QueueUpdate(func() {
 				if bg, ok := a.pages.GetPage(promptBasePage).(*overlayBackground); ok {
 					if flex, ok := bg.inner.(*tview.Flex); ok {
 						facts, _ = flex.GetItem(0).(*tview.TextView)
+						list, _ = flex.GetItem(2).(*wrapList)
 					}
 				}
 			})
-			if facts == nil {
-				t.Fatal("connect prompt does not expose its facts as the first overlay item")
+			if facts == nil || list == nil {
+				t.Fatal("connect prompt does not expose its facts and choices as overlay items")
 			}
 			var text string
 			a.app.QueueUpdate(func() { text = facts.GetText(false) })
@@ -5237,7 +5308,9 @@ func TestPromptConnect_ALongDestinationIsShownWholeEscapedAndPagedToItsSuffix(t 
 				last = row
 			}
 			got := readScreenSync(t, a, h.screen)
-			if !found || strings.Contains(got, strings.Repeat(tc.other, 3)) || !strings.Contains(got, "[d]eny") {
+			var listHeight int
+			a.app.QueueUpdate(func() { _, _, _, listHeight = list.GetInnerRect() })
+			if !found || strings.Contains(got, strings.Repeat(tc.other, 3)) || (listHeight > 0 && !strings.Contains(got, "[d]eny")) {
 				t.Fatalf("paging did not reach the %q suffix with the choices still shown:\n%s", tc.token, got)
 			}
 			if missing := unseen(); len(missing) > 0 {
@@ -5447,4 +5520,575 @@ func TestRenderPrompt_ShellPromptShowsItsBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+func unwrappedText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || (r >= '\u2500' && r <= '\u257f') {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func miseCheckPromptRequest(args ...string) PromptRequest {
+	req := fullPromptRequest()
+	req.CanonicalProgram = "mise"
+	req.CanonicalArgs = append([]string{"run"}, args...)
+	req.Subject = "mise " + strings.Join(req.CanonicalArgs, " ")
+	return req
+}
+
+func openChooserAt(t *testing.T, a *App, req PromptRequest, page string, width, height int) *promptHarness {
+	t.Helper()
+	h := startPrompt(t, a, req)
+	h.screen.SetSize(width, height)
+	h.down(2)
+	h.key(tcell.KeyEnter)
+	h.waitPage(page)
+	return h
+}
+
+// The choosers keep tview's style tags on, so the recommended marker parses as a colour tag and is never drawn.
+func drawnLabel(label string) string { return strings.TrimSuffix(label, " [recommended]") }
+
+func focusedRowLabels(h *promptHarness) []string {
+	var labels []string
+	h.a.app.QueueUpdate(func() {
+		list, ok := h.a.app.GetFocus().(rowList)
+		if !ok {
+			return
+		}
+		for i := range list.GetItemCount() {
+			label, _ := list.GetItemText(i)
+			labels = append(labels, drawnLabel(label))
+		}
+	})
+	return labels
+}
+
+func requireRowsOnScreen(t *testing.T, h *promptHarness, width, height int, rows ...string) string {
+	t.Helper()
+	screen := readScreenSync(t, h.a, h.screen)
+	got := unwrappedText(screen)
+	for _, row := range rows {
+		if !strings.Contains(got, unwrappedText(row)) {
+			h.a.app.Stop()
+			t.Fatalf("row %q is not wholly on screen\n%s", row, screen)
+		}
+	}
+	cells := []rune(screen)
+	if len(cells) != width*height {
+		h.a.app.Stop()
+		t.Fatalf("screen has %d cells, want %d", len(cells), width*height)
+	}
+	if bottom := string(cells[(height-1)*width:]); unwrappedText(bottom) != "" || strings.TrimSpace(bottom) == "" {
+		h.a.app.Stop()
+		t.Fatalf("bottom line %q is not the chooser's border\n%s", bottom, screen)
+	}
+	return screen
+}
+
+func reversedTextSync(t *testing.T, h *promptHarness, height int) (string, int) {
+	t.Helper()
+	var rows map[int]string
+	h.a.app.QueueUpdateDraw(func() {})
+	h.a.app.QueueUpdate(func() { rows = findReverseVideoRows(t, h.screen) })
+	var b strings.Builder
+	for y := range height {
+		b.WriteString(rows[y])
+	}
+	return b.String(), len(rows)
+}
+
+func TestScopeChooser_MiseRunCheckPrefixRowWholeAt80x24(t *testing.T) {
+	const prefix = "prefix: mise run check :* — fixed: mise run check; any later arguments may vary"
+	if utf8.RuneCountInString(prefix) <= 78 {
+		t.Fatalf("test premise broken: %q fits on one 78-column line", prefix)
+	}
+	h := openChooserAt(t, New(nil), miseCheckPromptRequest("check"), promptScopePage, 80, 24)
+	requireRowsOnScreen(t, h, 80, 24, append([]string{prefix}, focusedRowLabels(h)...)...)
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestScopeChooser_LongExactRowWholeAt80x24(t *testing.T) {
+	const exact = "exact: mise run test-pkg ./internal/permissions/broker/sandbox/landlock -run TestLandlockDeniesWritesOutsideTheProjectRoot — only this exact command"
+	h := openChooserAt(t, New(nil), miseCheckPromptRequest("test-pkg", "./internal/permissions/broker/sandbox/landlock", "-run", "TestLandlockDeniesWritesOutsideTheProjectRoot"), promptScopePage, 80, 24)
+	requireRowsOnScreen(t, h, 80, 24, append([]string{exact}, focusedRowLabels(h)...)...)
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestScopeChooser_PathRowWholeBeforeAndAfterLeftArrowAt80x24(t *testing.T) {
+	tree := newContainmentTree(t)
+	a := New(nil)
+	a.SetHome(tree.home)
+	h := openChooserAt(t, a, containmentPromptRequest(tree.entry), promptScopePage, 80, 24)
+	waitRow(h, 2)
+	h.key(tcell.KeyRight)
+	settleKeys(h, 2)
+
+	before := drawnLabel(focusedListLabel(h))
+	if !strings.HasPrefix(before, "path: ") || !strings.Contains(before, " against any path resolving under "+tree.tmp+",") || utf8.RuneCountInString(before) <= 78 {
+		h.a.app.Stop()
+		t.Fatalf("test premise broken: row 2 is %q, want a path row under %q longer than 78 columns", before, tree.tmp)
+	}
+	requireRowsOnScreen(t, h, 80, 24, before)
+
+	h.key(tcell.KeyLeft)
+	settleKeys(h, 2)
+	after := drawnLabel(focusedListLabel(h))
+	if !strings.Contains(after, " against any path resolving under "+tree.run+",") {
+		h.a.app.Stop()
+		t.Fatalf("after ← the path row reads %q, want the boundary %q", after, tree.run)
+	}
+	requireRowsOnScreen(t, h, 80, 24, after)
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestScopeChooser_ShortTerminalClipsHelpNotRows(t *testing.T) {
+	const (
+		firstHelp = "Choose the subject scope this grant stores:"
+		lastHelp  = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
+	)
+	h := openChooserAt(t, New(nil), miseCheckPromptRequest("check"), promptScopePage, 80, 12)
+	screen := requireRowsOnScreen(t, h, 80, 12, focusedRowLabels(h)...)
+	got := unwrappedText(screen)
+	if !strings.Contains(got, unwrappedText(firstHelp)) {
+		h.a.app.Stop()
+		t.Fatalf("help lost its first line instead of giving way at the bottom\n%s", screen)
+	}
+	if strings.Contains(got, unwrappedText(lastHelp)) {
+		h.a.app.Stop()
+		t.Fatalf("test premise broken: the whole help fits at 80x12\n%s", screen)
+	}
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestScopeChooser_HighlightCoversEveryLineOfTheCurrentRow(t *testing.T) {
+	h := openChooserAt(t, New(nil), miseCheckPromptRequest("check"), promptScopePage, 80, 24)
+	labels := focusedRowLabels(h)
+	current, _ := focusedListItem(h)
+	long := slices.IndexFunc(labels, func(l string) bool { return strings.HasPrefix(l, "prefix: mise run check :*") })
+	if long < 1 || long >= current {
+		h.a.app.Stop()
+		t.Fatalf("test premise broken: the check prefix row is %d with the chooser on %d, want it above the current row and below another", long, current)
+	}
+	for range current - long {
+		h.key(tcell.KeyUp)
+	}
+	waitRow(h, long)
+
+	reversed, lines := reversedTextSync(t, h, 24)
+	if lines < 2 || unwrappedText(reversed) != unwrappedText(labels[long]) {
+		h.a.app.Stop()
+		t.Fatalf("highlight covers %q on %d lines, want all of %q on at least two", reversed, lines, labels[long])
+	}
+
+	h.key(tcell.KeyUp)
+	waitRow(h, long-1)
+	if reversed, _ := reversedTextSync(t, h, 24); unwrappedText(reversed) != unwrappedText(labels[long-1]) {
+		h.a.app.Stop()
+		t.Fatalf("after ↑ the highlight covers %q, want %q", reversed, labels[long-1])
+	}
+	h.key(tcell.KeyDown)
+	waitRow(h, long)
+	if reversed, _ := reversedTextSync(t, h, 24); unwrappedText(reversed) != unwrappedText(labels[long]) {
+		h.a.app.Stop()
+		t.Fatalf("after ↓ the highlight covers %q, want %q", reversed, labels[long])
+	}
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func requireInertClick(t *testing.T, h *promptHarness, page, start string, width, height int) {
+	t.Helper()
+	current, _ := focusedListItem(h)
+	focused := focusedPrimitive(h)
+	screen := []rune(readScreenSync(t, h.a, h.screen))
+	x, y := -1, -1
+	for row := range height {
+		if col := strings.Index(string(screen[row*width:(row+1)*width]), start); col >= 0 {
+			x, y = utf8.RuneCountInString(string(screen[row*width:row*width+col])), row
+		}
+	}
+	if y < 0 {
+		h.a.app.Stop()
+		t.Fatalf("no row starting %q on screen\n%s", start, string(screen))
+	}
+	if label := focusedListLabel(h); strings.HasPrefix(label, start) {
+		h.a.app.Stop()
+		t.Fatalf("test premise broken: %q is the current row", start)
+	}
+	h.screen.InjectMouse(x+1, y, tcell.Button1, tcell.ModNone)
+	h.screen.InjectMouse(x+1, y, tcell.ButtonNone, tcell.ModNone)
+	settleKeys(h, current)
+	select {
+	case d := <-h.decc:
+		h.a.app.Stop()
+		t.Fatalf("clicking %q produced a decision: %+v", start, d)
+	default:
+	}
+	if h.hasPage(promptScopeConfirmPage) || !h.hasPage(page) || focusedPrimitive(h) != focused {
+		h.a.app.Stop()
+		t.Fatalf("clicking %q changed the open pages or the focused list", start)
+	}
+}
+
+func TestScopeChooser_ClickOnARowDoesNothing(t *testing.T) {
+	h := openChooserAt(t, New(nil), miseCheckPromptRequest("check"), promptScopePage, 80, 24)
+	requireInertClick(t, h, promptScopePage, "exact: mise run check", 80, 24)
+	requireInertClick(t, h, promptScopePage, "program (advanced): mise", 80, 24)
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestCompoundChooser_LongStageRowWholeAt80x24(t *testing.T) {
+	const exact = "exact: go test ./internal/permissions/broker/sandbox/landlock -run TestLandlockDeniesWritesOutsideTheProjectRoot — only this exact command"
+	sc := permissions.SimpleCompound{
+		Stages:    [][]string{{"go", "test", "./internal/permissions/broker/sandbox/landlock", "-run", "TestLandlockDeniesWritesOutsideTheProjectRoot"}, {"gofmt", "-w", "a.go"}},
+		Operators: []string{"&&"},
+	}
+	h := openChooserAt(t, New(nil), compoundPromptRequest(sc), promptCompoundPage, 80, 24)
+	requireRowsOnScreen(t, h, 80, 24, append([]string{exact}, focusedRowLabels(h)...)...)
+	requireInertClick(t, h, promptCompoundPage, "subcommand: go test", 80, 24)
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func clickScreenText(t *testing.T, h *promptHarness, text string, width, height int) {
+	t.Helper()
+	screen := []rune(readScreenSync(t, h.a, h.screen))
+	for row := range height {
+		line := string(screen[row*width : (row+1)*width])
+		if col := strings.Index(line, text); col >= 0 {
+			x := utf8.RuneCountInString(line[:col])
+			h.screen.InjectMouse(x+1, row, tcell.Button1, tcell.ModNone)
+			h.screen.InjectMouse(x+1, row, tcell.ButtonNone, tcell.ModNone)
+			return
+		}
+	}
+	h.a.app.Stop()
+	t.Fatalf("%q is not on screen\n%s", text, string(screen))
+}
+
+func TestPromptUser_WrappedOptionLabelsWholeAt40x24(t *testing.T) {
+	const width, height = 40, 24
+	labels := []string{"allow this [o]nce", "[d]eny", "[a]lways run outside the sandbox in this project"}
+	if utf8.RuneCountInString(labels[2]) <= width-2 {
+		t.Fatalf("test premise broken: %q fits on one %d-column line", labels[2], width-2)
+	}
+	h := startPrompt(t, New(nil), alwaysOutsideRequest())
+	h.screen.SetSize(width, height)
+	screen := readScreenSync(t, h.a, h.screen)
+	got := unwrappedText(screen)
+	summary := strings.Index(got, "Summary:")
+	if summary < 0 {
+		h.a.app.Stop()
+		t.Fatalf("summary line is not on screen\n%s", screen)
+	}
+	for _, label := range labels {
+		at := strings.Index(got, unwrappedText(label))
+		if at < 0 {
+			h.a.app.Stop()
+			t.Fatalf("option %q is not wholly on screen\n%s", label, screen)
+		}
+		if at < summary {
+			h.a.app.Stop()
+			t.Fatalf("option %q is drawn above the summary line\n%s", label, screen)
+		}
+	}
+
+	h.typeText("a")
+	h.waitPage(promptScopePage)
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestPromptNetwork_ClickOnARowSendsNoAnswer(t *testing.T) {
+	const width, height = 80, 24
+	a := New(nil)
+	h := startPromptLoop(t, a)
+	defer func() {
+		a.app.Stop()
+		<-h.errc
+	}()
+	h.screen.SetSize(width, height)
+	call := promptNetworkAsync(a, context.Background(), "one.example")
+	p := waitNetworkPrompt(t, a, "one.example")
+	current, focused := focusedListItem(h)
+	if !focused || current != 0 {
+		t.Fatalf("network prompt opened on row %d (list focused %v), want row 0", current, focused)
+	}
+
+	clickScreenText(t, h, "allow for this [s]ession", width, height)
+	settleKeys(h, current)
+	select {
+	case got := <-call:
+		t.Fatalf("a click on a row answered the network prompt: %+v", got)
+	default:
+	}
+	shown := false
+	a.app.QueueUpdate(func() { shown = a.network == p && a.pages.HasPage(promptBasePage) })
+	if !shown {
+		t.Fatal("a click on a row closed the network prompt")
+	}
+	if row, _ := focusedListItem(h); row != current {
+		t.Fatalf("a click on a row moved the current row to %d, want %d", row, current)
+	}
+
+	h.typeText("d")
+	if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionDeny {
+		t.Fatalf("prompt = %+v, want deny", got)
+	}
+}
+
+func TestPromptUser_ClickOnAProgramConfirmRowDoesNothing(t *testing.T) {
+	const width, height = 80, 24
+	h := startPrompt(t, New(nil), fullPromptRequest())
+	h.screen.SetSize(width, height)
+	h.down(4)
+	h.key(tcell.KeyEnter)
+	h.waitPage(promptScopePage)
+	h.down(1)
+	h.key(tcell.KeyEnter)
+	h.waitPage(promptScopeConfirmPage)
+	focused := focusedPrimitive(h)
+
+	for _, row := range []string{"Cancel", "Confirm program-wide grant"} {
+		clickScreenText(t, h, row, width, height)
+		settleKeys(h, 0)
+		select {
+		case d := <-h.decc:
+			h.a.app.Stop()
+			t.Fatalf("clicking %q produced a decision: %+v", row, d)
+		default:
+		}
+		if !h.hasPage(promptScopeConfirmPage) || focusedPrimitive(h) != focused {
+			h.a.app.Stop()
+			t.Fatalf("clicking %q closed the confirm or moved focus", row)
+		}
+		if current, _ := focusedListItem(h); current != 0 {
+			h.a.app.Stop()
+			t.Fatalf("clicking %q moved the current row to %d, want 0", row, current)
+		}
+	}
+
+	h.key(tcell.KeyEnter)
+	if d := h.await(); d.Option != OptionAllowGlobal || d.StoredSubject != "git :*" {
+		t.Fatalf("decision = %+v, want allow globally with git :*", d)
+	}
+}
+
+func TestPromptNetwork_AllowKeysDoNothingWhileTheIdentityIsOffScreen(t *testing.T) {
+	forms := []struct {
+		name string
+		ask  func(a *App) (PromptOption, error)
+	}{
+		{"proxy", func(a *App) (PromptOption, error) {
+			return a.PromptNetwork(context.Background(), "a-fairly-long-subdomain.example.internal", "443", true)
+		}},
+		{"connect", func(a *App) (PromptOption, error) {
+			return a.PromptConnect(context.Background(), "/run/app/a-much-longer-socket-directory/db-primary.sock")
+		}},
+	}
+	for _, form := range forms {
+		for _, sizes := range [][][2]int{{{22, 4}}, {{22, 6}}, {{80, 24}, {22, 4}}, {{80, 24}, {2, 24}}} {
+			for _, deny := range []string{"Esc", "d"} {
+				t.Run(fmt.Sprintf("%s %v %s", form.name, sizes, deny), func(t *testing.T) {
+					a := New(nil)
+					h := startPromptLoop(t, a)
+					defer func() {
+						a.app.Stop()
+						<-h.errc
+					}()
+					h.screen.SetSize(sizes[0][0], sizes[0][1])
+					call := make(chan networkCall, 1)
+					go func() {
+						opt, err := form.ask(a)
+						call <- networkCall{opt, err}
+					}()
+					waitOnLoop(t, a, "network prompt", func() bool { return a.network != nil && a.pages.HasPage(promptBasePage) })
+					for _, wh := range sizes {
+						h.screen.SetSize(wh[0], wh[1])
+						readScreenSync(t, a, h.screen)
+					}
+					h.typeText("sopg")
+					h.key(tcell.KeyEnter)
+					h.key(tcell.KeyDown)
+					h.key(tcell.KeyEnter)
+					settleKeys(h, 1)
+					select {
+					case got := <-call:
+						t.Fatalf("an allow key answered with the identity off screen: %+v", got)
+					default:
+					}
+					if deny == "Esc" {
+						h.key(tcell.KeyEscape)
+					} else {
+						h.typeText("d")
+					}
+					if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionDeny {
+						t.Fatalf("%s = %+v, want deny", deny, got)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPromptNetwork_AllowKeysWorkAgainOnceAResizeShowsTheIdentity(t *testing.T) {
+	a := New(nil)
+	h := startPromptLoop(t, a)
+	defer func() {
+		a.app.Stop()
+		<-h.errc
+	}()
+	h.screen.SetSize(22, 4)
+	call := promptNetworkAsync(a, context.Background(), "a-fairly-long-subdomain.example.internal")
+	waitNetworkPrompt(t, a, "a-fairly-long-subdomain.example.internal")
+	readScreenSync(t, a, h.screen)
+	h.typeText("s")
+	settleKeys(h, 0)
+	select {
+	case got := <-call:
+		t.Fatalf("s answered with the identity off screen: %+v", got)
+	default:
+	}
+	h.screen.SetSize(80, 24)
+	readScreenSync(t, a, h.screen)
+	h.typeText("s")
+	if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionAllowSession {
+		t.Fatalf("s after the resize = %+v, want allow for this session", got)
+	}
+}
+
+func TestPromptNetwork_TwoHostsSharingALongPrefixAreEachShownWhole(t *testing.T) {
+	base := strings.Repeat("abcdefghi.", 19)
+	hosts := []string{base + "final-one1", base + "final-two2"}
+	for i, host := range hosts {
+		if len(host) != 200 {
+			t.Fatalf("test premise broken: host is %d characters, want 200", len(host))
+		}
+		other := hosts[1-i]
+		t.Run(host[len(host)-10:], func(t *testing.T) {
+			a := New(nil)
+			h := startPromptLoop(t, a)
+			defer func() {
+				a.app.Stop()
+				<-h.errc
+			}()
+			h.screen.SetSize(80, 24)
+			call := promptNetworkAsync(a, context.Background(), host)
+			waitNetworkPrompt(t, a, host)
+			got := readScreenSync(t, a, h.screen)
+			unwrapped := strings.NewReplacer("║", "", " ", "", "\n", "").Replace(got)
+			if !strings.Contains(unwrapped, "Host:"+host+"Port:443") || strings.Contains(unwrapped, other) {
+				t.Fatalf("network prompt does not show the whole host %q:\n%s", host, got)
+			}
+			h.typeText("s")
+			if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionAllowSession {
+				t.Fatalf("s = %+v, want allow for this session", got)
+			}
+		})
+		t.Run("web host "+host[len(host)-10:], func(t *testing.T) {
+			url := "https://" + host + "/guide"
+			req := PromptRequest{
+				Kind:        SubjectHost,
+				HostTool:    "web_fetch",
+				HostRequest: url,
+				Host:        host,
+				Summary: permissions.PromptSummary(
+					permissions.MatchRequest{Kind: "host", Subject: "web_fetch", Host: host},
+					permissions.PromptSummaryInput{HostRequest: url},
+				),
+			}
+			a := New(nil)
+			h := startPromptLoop(t, a)
+			defer a.app.Stop()
+			h.screen.SetSize(80, 24)
+			h.decc = make(chan PromptDecision, 1)
+			go func() {
+				d, _ := a.PromptUser(req)
+				h.decc <- d
+			}()
+			h.waitPage(promptBasePage)
+			got := readScreenSync(t, a, h.screen)
+			unwrapped := strings.NewReplacer("║", "", "│", "", " ", "", "\n", "").Replace(got)
+			if !strings.Contains(unwrapped, "Host:"+host) || strings.Contains(unwrapped, other) {
+				t.Fatalf("web-host prompt does not show the whole host %q:\n%s", host, got)
+			}
+			h.typeText("s")
+			if d := h.await(); d.Option != OptionAllowSession {
+				t.Fatalf("s = %+v, want allow for this session", d)
+			}
+		})
+	}
+}
+
+func TestPromptUser_AllowKeysDoNothingWhileTheRequestIsOffScreen(t *testing.T) {
+	start := func(t *testing.T, sizes [][2]int) *promptHarness {
+		t.Helper()
+		a := New(nil)
+		h := startPromptLoop(t, a)
+		h.screen.SetSize(sizes[0][0], sizes[0][1])
+		h.decc = make(chan PromptDecision, 1)
+		go func() {
+			d, _ := a.PromptUser(fullPromptRequest())
+			h.decc <- d
+		}()
+		h.waitPage(promptBasePage)
+		for _, wh := range sizes {
+			h.screen.SetSize(wh[0], wh[1])
+			readScreenSync(t, a, h.screen)
+		}
+		return h
+	}
+	pressAllows := func(h *promptHarness) {
+		h.t.Helper()
+		h.typeText("osfg")
+		h.key(tcell.KeyEnter)
+		h.down(2)
+		h.key(tcell.KeyEnter)
+		settleKeys(h, 2)
+		select {
+		case d := <-h.decc:
+			h.a.app.Stop()
+			h.t.Fatalf("an allow key answered with the request off screen: %+v", d)
+		default:
+		}
+		if h.hasPage(promptScopePage) {
+			h.a.app.Stop()
+			h.t.Fatal("an allow key opened the scope chooser with the request off screen")
+		}
+	}
+	for _, sizes := range [][][2]int{{{80, 4}}, {{80, 8}}, {{80, 24}, {80, 8}}, {{80, 24}, {2, 24}}} {
+		for _, deny := range []string{"Esc", "d"} {
+			t.Run(fmt.Sprintf("%v %s", sizes, deny), func(t *testing.T) {
+				h := start(t, sizes)
+				pressAllows(h)
+				if deny == "Esc" {
+					h.key(tcell.KeyEscape)
+				} else {
+					h.typeText("d")
+				}
+				if d := h.await(); d.Option != OptionDeny {
+					t.Fatalf("%s = %+v, want deny", deny, d)
+				}
+			})
+		}
+	}
+	t.Run("resize to 80x24", func(t *testing.T) {
+		h := start(t, [][2]int{{80, 8}})
+		pressAllows(h)
+		h.screen.SetSize(80, 24)
+		readScreenSync(t, h.a, h.screen)
+		h.typeText("o")
+		if d := h.await(); d.Option != OptionAllowOnce {
+			t.Fatalf("o after the resize = %+v, want allow once", d)
+		}
+	})
 }

@@ -6556,3 +6556,135 @@ func TestDispatchShell_CallsThatRunTheSavedCommandOutsideOrNeverNameItAreNotRefu
 		}
 	})
 }
+
+func TestDispatchShell_CommentHidesTheRestOfTheCallInEveryMode(t *testing.T) {
+	prependFixturePrograms(t, "echo", "mise")
+	for _, m := range []string{"plan", "auto_edits", "build"} {
+		t.Run(m, func(t *testing.T) {
+			home, cwd := t.TempDir(), mustEval(t, t.TempDir())
+			auth := &sandboxedModeAuthorizer{mode: m, root: cwd}
+			run := &confinementRunner{confined: m != "build"}
+			if _, err := DispatchShell(context.Background(), "echo start # ; mise run check", home, cwd, auth, run); err != nil {
+				t.Fatalf("DispatchShell: %v", err)
+			}
+			if len(run.calls) != 1 || runsAfterComment(run.calls, "mise") {
+				t.Fatalf("runner argv = %q, want one run that leaves mise run check to the comment", specArgv(run.calls))
+			}
+			wantPrompts := 0
+			if m == "build" {
+				wantPrompts = 1
+			}
+			if auth.prompts != wantPrompts || requestsName(auth.requests, "mise") {
+				t.Fatalf("requests %+v, %d prompts; want %d whole-command prompts and no request for mise", auth.requests, auth.prompts, wantPrompts)
+			}
+		})
+	}
+}
+
+func TestDispatchShell_CommentRerouteRefusesARunningSavedOutsideCommand(t *testing.T) {
+	prependFixturePrograms(t, "echo", "mise")
+	for _, command := range []string{"mise run check; echo ok # note", "echo x | mise run check; echo ok # note", "echo ok # note | mise run check", `echo a\ ; mise run check`, `echo a\ | mise run check`, "echo ${v:-a #b}; mise run check", "echo ${v:-a #b} | mise run check"} {
+		t.Run(command, func(t *testing.T) {
+			home, cwd := t.TempDir(), mustEval(t, t.TempDir())
+			auth := &sandboxedModeAuthorizer{mode: "build", root: cwd}
+			run := &savedEntryRunner{entries: []string{"mise run check"}}
+			_, err := DispatchShell(context.Background(), command, home, cwd, auth, run)
+			var malformed *MalformedCommandError
+			if !errors.As(err, &malformed) || err.Error() != sandboxedEntryText("mise run check", "mise run check", "the call needs the shell") {
+				t.Fatalf("err = %v, want the saved-entry refusal", err)
+			}
+			if len(auth.requests)+auth.prompts+len(run.calls)+len(run.runs) != 0 {
+				t.Fatalf("requests %+v, runs %q; want the refusal before anything is authorized or started", auth.requests, specArgv(run.calls))
+			}
+		})
+	}
+}
+
+func TestDispatchShell_NothingAfterACommentRuns(t *testing.T) {
+	prependFixturePrograms(t, "echo", "rm", "sh")
+	for _, input := range []string{"echo a #; rm -rf x", "echo a # && rm x", "echo a # | sh", "echo a #$(rm x)", "echo a\t# ; rm x"} {
+		for _, confined := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s confined %v", input, confined), func(t *testing.T) {
+				home, cwd := t.TempDir(), mustEval(t, t.TempDir())
+				auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+				run := &confinementRunner{confined: confined}
+				_, _ = DispatchShell(context.Background(), input, home, cwd, auth, run)
+				if runsAfterComment(run.calls, "rm", "sh") || requestsName(auth.requests, "rm", "sh") {
+					t.Fatalf("runs %q, requests %+v; want nothing after the comment run or authorized", specArgv(run.calls), auth.requests)
+				}
+			})
+		}
+	}
+}
+
+func TestDispatchShell_CommentAfterMergedStderrOnASavedCommandRunsNothingAfterIt(t *testing.T) {
+	prependFixturePrograms(t, "mise", "tail", "sh", "rm")
+	for _, input := range []string{"mise run check 2>&1 # | sh", "mise run check 2>&1 | tail # ; rm x"} {
+		t.Run(input, func(t *testing.T) {
+			home, cwd := t.TempDir(), mustEval(t, t.TempDir())
+			auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+			run := &savedEntryRunner{entries: []string{"mise run check"}}
+			_, _ = DispatchShell(context.Background(), input, home, cwd, auth, run)
+			ran := slices.Clone(run.calls)
+			for _, specs := range run.runs {
+				ran = append(ran, specs...)
+			}
+			if runsAfterComment(ran, "rm", "sh") || requestsName(auth.requests, "rm", "sh") {
+				t.Fatalf("runs %q, requests %+v; want nothing after the comment run or authorized", specArgv(ran), auth.requests)
+			}
+		})
+	}
+}
+
+func runsAfterComment(specs []runner.RunSpec, programs ...string) bool {
+	return slices.ContainsFunc(specs, func(spec runner.RunSpec) bool {
+		return len(spec.Argv) > 0 && slices.Contains(programs, spec.Argv[0]) && (spec.Argv[0] != "sh" || len(spec.Argv) != 3 || spec.Argv[1] != "-c")
+	})
+}
+
+func requestsName(reqs []permissions.MatchRequest, programs ...string) bool {
+	return slices.ContainsFunc(reqs, func(req permissions.MatchRequest) bool {
+		return req.Kind == "direct" && len(req.SubjectTokens) > 0 && slices.Contains(programs, req.SubjectTokens[0])
+	})
+}
+
+func TestDispatchShell_HashInsideAWordOrQuotedIsNotAComment(t *testing.T) {
+	prependFixturePrograms(t, "echo", "git", "curl")
+	for _, tc := range []struct {
+		input            string
+		build, sandboxed []string
+	}{
+		{"echo a#b", []string{"echo", "a#b"}, []string{"sh", "-c", "echo a#b"}},
+		{"echo '# x'", []string{"echo", "# x"}, []string{"echo", "# x"}},
+		{`echo "# x"`, []string{"echo", "# x"}, []string{"echo", "# x"}},
+		{`echo \# x`, []string{"echo", "#", "x"}, []string{"echo", "#", "x"}},
+		{"git log --format=%h#%s", []string{"git", "log", "--format=%h#%s"}, []string{"sh", "-c", "git log --format=%h#%s"}},
+		{"curl https://example.com/#frag", []string{"curl", "https://example.com/#frag"}, []string{"sh", "-c", "curl https://example.com/#frag"}},
+	} {
+		for _, confined := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s confined %v", tc.input, confined), func(t *testing.T) {
+				home, cwd := t.TempDir(), mustEval(t, t.TempDir())
+				auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+				run := &confinementRunner{confined: confined}
+				if _, err := DispatchShell(context.Background(), tc.input, home, cwd, auth, run); err != nil {
+					t.Fatalf("DispatchShell: %v", err)
+				}
+				want := tc.build
+				if confined {
+					want = tc.sandboxed
+				}
+				if len(run.calls) != 1 || !slices.Equal(run.calls[0].Argv, want) {
+					t.Fatalf("runner argv = %q, want one run of %q", specArgv(run.calls), want)
+				}
+			})
+		}
+	}
+}
+
+func specArgv(specs []runner.RunSpec) [][]string {
+	argv := make([][]string, len(specs))
+	for i, spec := range specs {
+		argv[i] = spec.Argv
+	}
+	return argv
+}

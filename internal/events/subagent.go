@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"codemeld.dev/codemeld/internal/sessions"
@@ -222,20 +223,21 @@ func pairEndpoints(pairs []ChildMovePair) []string {
 	return out
 }
 
-// EmitChildAgentStart appends child_agent_start. It refuses a declared path outside
-// projectRoot, so a start-append failure — which keeps the child from beginning its first
-// provider round — is also what stops a path from outside the project reaching the record.
-func EmitChildAgentStart(store *sessions.Store, projectRoot string, payload ChildAgentStart) error {
-	if err := withinProjectRoot(KindChildAgentStart, "declared_paths", projectRoot, payload.DeclaredPaths); err != nil {
+// EmitChildAgentStart appends child_agent_start. It refuses a declared path outside projectRoot
+// and below no writableRoots entry, so a start-append failure — which keeps the child from
+// beginning its first provider round — is also what stops a path from outside the project reaching
+// the record.
+func EmitChildAgentStart(store *sessions.Store, projectRoot string, payload ChildAgentStart, writableRoots ...string) error {
+	if err := withinProjectRoot(KindChildAgentStart, "declared_paths", projectRoot, payload.DeclaredPaths, writableRoots); err != nil {
 		return err
 	}
-	if err := withinProjectRoot(KindChildAgentStart, "declared_delete_paths", projectRoot, payload.DeclaredDeletePaths); err != nil {
+	if err := withinProjectRoot(KindChildAgentStart, "declared_delete_paths", projectRoot, payload.DeclaredDeletePaths, nil); err != nil {
 		return err
 	}
-	if err := withinProjectRoot(KindChildAgentStart, "declared_move_pairs", projectRoot, pairEndpoints(payload.DeclaredMovePairs)); err != nil {
+	if err := withinProjectRoot(KindChildAgentStart, "declared_move_pairs", projectRoot, pairEndpoints(payload.DeclaredMovePairs), writableRoots); err != nil {
 		return err
 	}
-	if err := withinProjectRoot(KindChildAgentStart, "declared_dirs", projectRoot, payload.DeclaredDirs); err != nil {
+	if err := withinProjectRoot(KindChildAgentStart, "declared_dirs", projectRoot, payload.DeclaredDirs, writableRoots); err != nil {
 		return err
 	}
 	_, err := Append(store, payload)
@@ -247,14 +249,14 @@ func EmitChildAgentStart(store *sessions.Store, projectRoot string, payload Chil
 // than the record carries — is applied here rather than refused, exactly as EmitToolExecEnd
 // bounds a stream it is handed. A path outside the project root is refused instead: the child
 // ceiling should have made it impossible, so it is a confinement breach, not a size.
-func EmitChildAgentEnd(store *sessions.Store, projectRoot string, payload ChildAgentEnd) error {
-	if err := withinProjectRoot(KindChildAgentEnd, "written_paths", projectRoot, payload.WrittenPaths); err != nil {
+func EmitChildAgentEnd(store *sessions.Store, projectRoot string, payload ChildAgentEnd, writableRoots ...string) error {
+	if err := withinProjectRoot(KindChildAgentEnd, "written_paths", projectRoot, payload.WrittenPaths, writableRoots); err != nil {
 		return err
 	}
-	if err := withinProjectRoot(KindChildAgentEnd, "deleted_paths", projectRoot, payload.DeletedPaths); err != nil {
+	if err := withinProjectRoot(KindChildAgentEnd, "deleted_paths", projectRoot, payload.DeletedPaths, writableRoots); err != nil {
 		return err
 	}
-	if err := withinProjectRoot(KindChildAgentEnd, "moved_pairs", projectRoot, pairEndpoints(payload.MovedPairs)); err != nil {
+	if err := withinProjectRoot(KindChildAgentEnd, "moved_pairs", projectRoot, pairEndpoints(payload.MovedPairs), writableRoots); err != nil {
 		return err
 	}
 	payload.WrittenPaths, payload.WrittenPathsTotal = boundChildPaths(payload.WrittenPaths, maxChildWrittenPaths)
@@ -270,13 +272,16 @@ func boundChildPaths(paths []string, limit int) ([]string, int64) {
 	return paths[:limit], int64(len(paths))
 }
 
-func withinProjectRoot(kind, field, projectRoot string, paths []string) error {
+func withinProjectRoot(kind, field, projectRoot string, paths, writableRoots []string) error {
 	if err := absCleanPath(kind, "project_root", projectRoot); err != nil {
 		return err
 	}
 	prefix := projectRoot + string(filepath.Separator)
 	for i, path := range paths {
-		if path != projectRoot && !strings.HasPrefix(path, prefix) {
+		inWritable := slices.ContainsFunc(writableRoots, func(root string) bool {
+			return strings.HasPrefix(path, root+string(filepath.Separator))
+		})
+		if path != projectRoot && !strings.HasPrefix(path, prefix) && !inWritable {
 			return fmt.Errorf("%s.%s[%d]: %q is outside the project root %q", kind, field, i, path, projectRoot)
 		}
 	}

@@ -97,7 +97,7 @@ type settingsPickerSession struct {
 	hosts     []PermissionRow
 	activeTab int
 	tabBar    *tview.TextView
-	list      *tview.List
+	list      *wrapList
 	help      *tview.TextView
 	addLine   *tview.TextView
 	footer    *tview.TextView
@@ -176,12 +176,10 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 	pp.tabBar = tview.NewTextView()
 	pp.tabBar.SetDynamicColors(true)
 
-	pp.list = tview.NewList()
+	pp.list = newWrapList()
 	// Grant subjects/paths are user-controlled (commands, folder paths) and can contain
 	// literal "[tag]" text; disable style-tag parsing so rows render exactly as granted.
 	pp.list.SetUseStyleTags(false, false)
-	pp.list.ShowSecondaryText(false)
-	applyPickerListColors(pp.list)
 	pp.list.SetInputCapture(a.settingsPickerKeys)
 	// tview calls the changed func before it moves the cursor, so the index argument is the
 	// only reliable source for the row now under it.
@@ -207,6 +205,13 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 		AddItem(pp.footer, 1, 0, false)
 	body.SetBorder(true)
 	body.SetTitle(" settings ")
+	body.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if action == tview.MouseLeftDown && body.InRect(event.Position()) {
+			a.app.SetFocus(pp.list)
+			return tview.MouseConsumed, nil
+		}
+		return action, event
+	})
 	pp.body = body
 
 	pp.activeTab = deps.tab
@@ -996,7 +1001,7 @@ func (pp *settingsPickerSession) activeRows() []PermissionRow {
 	return pp.global
 }
 
-func (a *App) settingsList() (*settingsPickerSession, *tview.List) {
+func (a *App) settingsList() (*settingsPickerSession, *wrapList) {
 	pp := a.settingsPicker
 	if pp == nil || pp.list == nil {
 		return nil, nil
@@ -1261,8 +1266,8 @@ func (a *App) showConfirmPage(page, text, action string, apply, cancel func()) {
 	// ColorDefault, which collapses tview.Modal's focused-button background (PrimaryTextColor)
 	// onto its unfocused-button background (ContrastBackgroundColor) — so in a real terminal the
 	// selected action is indistinguishable and looks unmovable. Draw the focused button in
-	// reverse video, the same terminal-agnostic highlight applyPickerListColors uses for list
-	// cursors, so the active choice reads on both light and dark backgrounds.
+	// reverse video, the same terminal-agnostic highlight the menu lists use, so
+	// the active choice reads on both light and dark backgrounds.
 	modal.SetButtonActivatedStyle(tcell.StyleDefault.Reverse(true))
 	// tview.Modal only moves between buttons on Tab/Backtab; the app-level capture consumes
 	// Backtab for mode cycling and arrows are inert on modal buttons, so ←/→ (and ↑/↓) would

@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gdamore/tcell/v2"
@@ -121,6 +122,25 @@ func TestConnectPicker_RepeatedDismissIsInert(t *testing.T) {
 	}
 	if a.connectPickerOpen || a.pages.HasPage(connectPickerPage) {
 		t.Error("picker re-mounted by a second dismissal")
+	}
+}
+
+func TestConnectPicker_LongLabelWrapsWholeAt80x24(t *testing.T) {
+	const label = "Example Provider with a very long descriptive label that wraps"
+	a := New(nil)
+	a.OpenConnectPicker([]ConnectProviderOption{{ID: "openai", Label: "OpenAI"}, {ID: "long", Label: label}}, func(string) {})
+	if got := overlayText(drawPrimitive(t, a.pages, 80, 24)); !strings.Contains(got, label) {
+		t.Fatalf("screen does not show the whole label %q:\n%s", label, got)
+	}
+}
+
+func TestConnectPicker_ClickOnARowChoosesNothing(t *testing.T) {
+	a := New(nil)
+	selected := ""
+	a.OpenConnectPicker([]ConnectProviderOption{{ID: "openai", Label: "OpenAI"}, {ID: "venice", Label: "Venice"}}, func(id string) { selected = id })
+	clickListRow(t, a, a.connectPicker.list, 1)
+	if selected != "" || !a.connectPickerOpen || !a.pages.HasPage(connectPickerPage) {
+		t.Fatalf("after a click on a row: selected %q, open %v; want nothing chosen and the picker open", selected, a.connectPickerOpen)
 	}
 }
 

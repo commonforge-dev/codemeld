@@ -4699,3 +4699,69 @@ func TestRecover_RetainsACompletionMarkerBelowItsSchemaWithoutTouchingAProjectPa
 		})
 	}
 }
+
+func TestRecover_PutsBackWritableRootPathsWithoutBeingGivenTheRoot(t *testing.T) {
+	f := newFixture(t)
+	j, edited, created, writable := f.openWritableWrites(t)
+	if got := pathIn(t, onDiskRecord(t, j), edited).Root; got != writable {
+		t.Fatalf("recorded root = %q, want %q", got, writable)
+	}
+	orphan(t, j)
+
+	report := Recover(f.home, f.project, f.policy(), nil)
+
+	if len(report.Retained) != 0 {
+		t.Fatalf("retained = %+v, want a clean recovery", report.Retained)
+	}
+	assertFile(t, edited, "ORIGINAL\n", 0o644)
+	assertGone(t, created)
+	assertGone(t, filepath.Join(writable, "made"))
+	assertGone(t, j.Path())
+}
+
+func TestRecover_PutsBackAnInProjectPathFromARecordWithNoRoot(t *testing.T) {
+	f := newFixture(t)
+	edited := f.seed(t, "a.txt", "ORIGINAL\n")
+	j := f.open(t, edited)
+	mustSucceed(t, f.childEdit(t, j, edited, "ORIGINAL", "CHILD"))
+	orphan(t, j)
+	if data := readBytes(t, recordPath(j)); strings.Contains(string(data), `"root"`) {
+		t.Fatalf("record = %s, want no root field for an in-project path", data)
+	}
+
+	report := Recover(f.home, f.project, f.policy(), nil)
+
+	if len(report.Retained) != 0 {
+		t.Fatalf("retained = %+v, want a clean recovery", report.Retained)
+	}
+	assertContent(t, edited, "ORIGINAL\n")
+	assertGone(t, j.Path())
+}
+
+func TestRecover_UndoesMovesFromTheProjectIntoAWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	j, tree, leaf, writable := f.openTreeMovesIntoWritableRoot(t)
+	orphan(t, j)
+
+	report := Recover(f.home, f.project, f.policy(), nil)
+
+	if len(report.Retained) != 0 {
+		t.Fatalf("retained = %+v, want a clean recovery", report.Retained)
+	}
+	assertTreeMovesUndone(t, tree, leaf, writable)
+	assertGone(t, j.Path())
+}
+
+func TestRecover_DoesNotFollowASymlinkedFolderAboveANestedWritableRoot(t *testing.T) {
+	f := newFixture(t)
+	j, escaped := f.openNestedRootsThenSwapTheMiddle(t)
+	orphan(t, j)
+
+	report := Recover(f.home, f.project, f.policy(), nil)
+
+	if len(report.Retained) != 1 || report.Retained[0].Path != j.Path() {
+		t.Fatalf("retained = %+v, want the journal kept", report.Retained)
+	}
+	assertContent(t, escaped, "CHILD\n")
+	assertRecordPresent(t, j)
+}

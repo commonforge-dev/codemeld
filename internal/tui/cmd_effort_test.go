@@ -30,18 +30,17 @@ func (m *effortModelFake) SupportedEfforts(provider, modelID string) []string {
 }
 
 // effortApplierFake records the level Apply was called with and returns a
-// preset result/error so handler behavior can be asserted without persistence.
+// preset error so handler behavior can be asserted without persistence.
 type effortApplierFake struct {
 	calls  int
 	gotLvl string
-	result EffortApplyResult
 	err    error
 }
 
-func (a *effortApplierFake) Apply(level string) (EffortApplyResult, error) {
+func (a *effortApplierFake) Apply(level string) error {
 	a.calls++
 	a.gotLvl = level
-	return a.result, a.err
+	return a.err
 }
 
 func selectedModel() *effortModelFake {
@@ -94,7 +93,7 @@ func TestEffort_ValidLevelApplies(t *testing.T) {
 }
 
 // The /effort tests below intentionally mirror the /model tests in cmd_model_test.go
-// (BareOpensPicker, NoSelectionRefuses, CreatedMarkerGivesNoNotice, ApplyErrorSurfaces). The
+// (BareOpensPicker, NoSelectionRefuses, ApplyErrorSurfaces). The
 // duplication is deliberate: it pins the two slash commands in lockstep so a reviewer
 // sees both sides change together. Do NOT fold these into a shared helper — that would
 // hide the parity the duplication documents (dupl groups 3, 4, 13, 19, 51).
@@ -337,22 +336,6 @@ func TestEffort_UnsupportedNoticeRendersSupportedSetInOrder(t *testing.T) {
 	want := "unsupported effort high; supported efforts: default"
 	if len(host.notices) != 1 || host.notices[0] != want {
 		t.Errorf("notices = %v, want exactly [%q]", host.notices, want)
-	}
-}
-
-func TestEffort_CreatedMarkerGivesNoNotice(t *testing.T) {
-	for _, result := range []EffortApplyResult{
-		{MarkerCreated: true, MarkerPath: "/work/proj/.codemeld/settings.yaml"},
-		{MarkerCreated: false},
-	} {
-		applier := &effortApplierFake{result: result}
-		host, res := dispatchEffort(t, EffortDeps{Model: selectedModel(), Applier: applier}, "/effort high")
-		if res.Err != nil {
-			t.Fatalf("dispatch err = %v, want nil", res.Err)
-		}
-		if len(host.notices) != 0 {
-			t.Errorf("result %+v: notices = %v, want none", result, host.notices)
-		}
 	}
 }
 

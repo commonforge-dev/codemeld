@@ -533,6 +533,9 @@ func sandboxedEntryError(entry string, stage permissions.StageNormalization, rea
 // confinedStagesNeedShell asks for confinement only when a stage needs the shell or names a program
 // that is not found, so a resolution error never blocks a command that would keep its route anyway.
 func confinedStagesNeedShell(ctx context.Context, run Runner, stages []permissions.StageNormalization, scope string, home string) (bool, error) {
+	if slices.ContainsFunc(stages, permissions.StageForcesShell) {
+		return true, nil
+	}
 	if !slices.ContainsFunc(stages, func(stage permissions.StageNormalization) bool { return permissions.StageNeedsShell(stage, scope) }) &&
 		verifyStagePrograms(stages, scope, home) == nil {
 		return false, nil
@@ -552,6 +555,11 @@ func runsConfined(ctx context.Context, run Runner) (bool, error) {
 // the literal form's read-only classification and RunSpec no longer show every stage's paths or
 // assignments.
 func dispatchConfinedShell(ctx context.Context, literalInput string, stages []permissions.StageNormalization, scope string, home string, authorizer Authorizer, run Runner, modeCtx permissions.ModeContext, guard securitystate.Policy) (tools.Result, error) {
+	for i, entry := range savedEntries(ctx, run, stages, scope, home) {
+		if entry != "" {
+			return tools.Result{}, sandboxedEntryError(entry, stages[i], "the call needs the shell")
+		}
+	}
 	asks, err := refuseReadOnlyStages(stages, scope, home, modeCtx, guard)
 	if err != nil {
 		return tools.Result{}, err
