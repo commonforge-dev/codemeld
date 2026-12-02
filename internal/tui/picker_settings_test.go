@@ -2996,139 +2996,419 @@ func TestSettingsPicker_ProjectRowRevokeCancelKeepsFileAndRow(t *testing.T) {
 	assertRows(t, a, permTabIndexFolders, []string{read + " — " + shareLocalPath + " [local]"})
 }
 
-func TestSettingsPicker_FoldersTabShowsWritableFolderStatus(t *testing.T) {
-	active := WritableFoldersView{Sandboxed: true, LayerAdmitted: true}
-	cases := []struct {
-		name string
-		mode string
-		row  WritableFolderRow
-		want string
-	}{
-		{name: "auto edits", mode: "auto_edits", row: WritableFolderRow{Entry: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp — active in Auto edits"},
-		{name: "build", mode: "build", row: WritableFolderRow{Entry: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp — active for sandboxed Build commands, approval still required"},
-		{name: "plan", mode: "plan", row: WritableFolderRow{Entry: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp — inactive in Plan"},
-		{name: "invalid", mode: "auto_edits", row: WritableFolderRow{Entry: "rel", Invalid: `writable_folders: entry "rel": must be an absolute path or start with ~/`}, want: `  rel — invalid: writable_folders: entry "rel": must be an absolute path or start with ~/`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			view := active
-			view.Mode, view.Rows = tc.mode, []WritableFolderRow{tc.row}
-			a := New(nil)
-			deps := SettingsDeps{Writable: WritableFolderDeps{List: func() WritableFoldersView { return view }}}
-			deps.tab = permTabIndexFolders
-			a.openSettingsPicker(nil, deps, SessionSettings{})
-
-			want := []string{settingsEmptyRow, "writable folders: sandboxed commands may write here; the grants above cover file tools only", tc.want}
-			if got := permissionsRowsOnTab(a); !slices.Equal(got, want) {
-				t.Fatalf("folders tab rows = %q, want %q", got, want)
-			}
-			if got := a.settingsPicker.addLine.GetText(false); got != "+ add writable folder (a)" {
-				t.Errorf("pinned add line = %q, want %q", got, "+ add writable folder (a)")
-			}
-		})
-	}
+type writableFake struct {
+	view    WritableFoldersView
+	added   []WritableFolderRow
+	removed []WritableFolderRow
 }
 
-func openWritableFolders(a *App, grants []PermissionRow, view *WritableFoldersView, added *[]string, mod func(*SettingsDeps)) {
+func openWritableFolders(a *App, grants []PermissionRow, f *writableFake, mod func(*SettingsDeps)) {
 	deps := SettingsDeps{Rows: func() []PermissionRow { return grants }, Writable: WritableFolderDeps{
-		List: func() WritableFoldersView { return *view },
-		Add: func(entry string) string {
-			*added = append(*added, entry)
-			view.Rows = append(view.Rows, WritableFolderRow{Entry: entry})
-			return ""
+		List: func() WritableFoldersView { return f.view },
+		Add: func(entry string, local bool) string {
+			row := WritableFolderRow{Entry: entry, Local: local}
+			f.added = append(f.added, row)
+			f.view.Rows = append(slices.Clone(f.view.Rows), row)
+			return "added " + entry
+		},
+		Remove: func(row WritableFolderRow) string {
+			f.removed = append(f.removed, row)
+			f.view.Rows = slices.DeleteFunc(slices.Clone(f.view.Rows), func(r WritableFolderRow) bool { return r == row })
+			return "removed " + row.Entry
 		},
 	}}
-	deps.tab = permTabIndexFolders
+	deps.tab = permTabIndexSettings
 	if mod != nil {
 		mod(&deps)
 	}
 	a.openSettingsPicker(grants, deps, SessionSettings{})
 }
 
-func pressSettingsKey(a *App, r rune) *tcell.EventKey {
-	return a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone))
+func openWritablePage(t *testing.T, a *App, f *writableFake) {
+	t.Helper()
+	openWritableFolders(a, nil, f, nil)
+	pressEnterOnRow(t, a, 1)
+	if !a.pages.HasPage(settingsWritablePage) || a.settingsPicker.writableList == nil {
+		t.Fatal("Enter on the writable folders row opened no page")
+	}
+	if a.app.GetFocus() != a.settingsPicker.writableList {
+		t.Fatal("the writable folders page list is not focused")
+	}
+}
+
+func writablePageRows(a *App) []string {
+	list := a.settingsPicker.writableList
+	return listItems(list, func(i int) string { s, _ := list.GetItemText(i); return s })
+}
+
+func pageRune(a *App, r rune) {
+	sendFocusedKey(a, tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone))
+}
+
+func TestSettingsPicker_WritableRowOnTheSettingsTab(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		view WritableFoldersView
+		want string
+	}{
+		{name: "two entries", view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/a"}, {Entry: "/a", Local: true}}}, want: "writable folders   2 listed ›"},
+		{name: "none", want: "writable folders   0 listed ›"},
+		{name: "unreadable", view: WritableFoldersView{Unreadable: "bad yaml"}, want: "writable folders   unreadable ›"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			openWritableFolders(a, nil, &writableFake{view: tc.view}, nil)
+			assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default", tc.want})
+			a.settingsPicker.list.SetCurrentItem(1)
+			want := "Folders outside the project that sandboxed commands may write; Enter manages them"
+			if got := a.settingsPicker.help.GetText(false); got != want {
+				t.Errorf("help on the writable folders row = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSettingsPicker_WritablePageShowsStatusPerRow(t *testing.T) {
+	active := WritableFoldersView{Sandboxed: true, LayerAdmitted: true, LocalAdmitted: true}
+	cases := []struct {
+		name string
+		mode string
+		row  WritableFolderRow
+		want string
+	}{
+		{name: "auto edits", mode: "auto_edits", row: WritableFolderRow{Entry: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp (settings.yaml) — active in Auto edits"},
+		{name: "build", mode: "build", row: WritableFolderRow{Entry: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp (settings.yaml) — active for sandboxed Build commands, approval still required"},
+		{name: "plan", mode: "plan", row: WritableFolderRow{Entry: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp (settings.yaml) — inactive in Plan"},
+		{name: "variable", mode: "auto_edits", row: WritableFolderRow{Entry: "$GOCACHE", Resolved: "/ssd2tmp/go-build"}, want: "  $GOCACHE (resolves to /ssd2tmp/go-build) (settings.yaml) — active in Auto edits"},
+		{name: "literal with resolved folder", mode: "auto_edits", row: WritableFolderRow{Entry: "/ssdtmp/tmp", Resolved: "/ssdtmp/tmp"}, want: "  /ssdtmp/tmp (settings.yaml) — active in Auto edits"},
+		{name: "local", mode: "auto_edits", row: WritableFolderRow{Entry: "/ssdtmp/tmp", Local: true}, want: "  /ssdtmp/tmp (settings.local.yaml) — active in Auto edits"},
+		{name: "invalid", mode: "auto_edits", row: WritableFolderRow{Entry: "rel", Invalid: `writable_folders: entry "rel": must be an absolute path or start with ~/`}, want: `  rel (settings.yaml) — invalid: writable_folders: entry "rel": must be an absolute path or start with ~/`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &writableFake{view: active}
+			f.view.Mode, f.view.Rows = tc.mode, []WritableFolderRow{tc.row}
+			a := New(nil)
+			openWritablePage(t, a, f)
+			if got := writablePageRows(a); !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("page rows = %q, want [%q]", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSettingsPicker_WritablePageLocalRowFollowsLocalAdmission(t *testing.T) {
+	f := &writableFake{view: WritableFoldersView{Mode: "auto_edits", Sandboxed: true, LayerAdmitted: true, Rows: []WritableFolderRow{
+		{Entry: "/p"}, {Entry: "/l", Local: true},
+	}}}
+	a := New(nil)
+	openWritablePage(t, a, f)
+	want := []string{
+		"  /p (settings.yaml) — active in Auto edits",
+		"  /l (settings.local.yaml) — not active this launch; restart and approve project settings"}
+	if got := writablePageRows(a); !slices.Equal(got, want) {
+		t.Fatalf("page rows = %q, want %q", got, want)
+	}
+}
+
+func TestSettingsPicker_WritablePagePlaceholderRowsBackNoEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		view WritableFoldersView
+		want string
+	}{
+		{name: "empty", want: "(no writable folders)"},
+		{name: "unreadable", view: WritableFoldersView{Unreadable: "settings.yaml: bad\nyaml", Rows: []WritableFolderRow{{Entry: "/p"}}}, want: "  settings unreadable: settings.yaml: bad yaml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &writableFake{view: tc.view}
+			a := New(nil)
+			openWritablePage(t, a, f)
+			if got := writablePageRows(a); !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("page rows = %q, want [%q]", got, tc.want)
+			}
+			pageRune(a, 'r')
+			if a.pages.HasPage(settingsDeletePage) || len(f.removed) != 0 {
+				t.Fatalf("r on the %s row opened a confirm or removed %+v", tc.name, f.removed)
+			}
+		})
+	}
+}
+
+func TestSettingsPicker_WritablePageDrawsItsLinesWithManyEntries(t *testing.T) {
+	f := &writableFake{}
+	for i := range 40 {
+		f.view.Rows = append(f.view.Rows, WritableFolderRow{Entry: fmt.Sprintf("/data/d%02d", i)})
+	}
+	a := New(nil)
+	openWritablePage(t, a, f)
+	_, rows := drawSettings(t, a, ' ')
+	screen := strings.Join(rows, "\n")
+	if strings.Contains(screen, "/data/d39") {
+		t.Fatal("the last entry is on screen; want more rows than fit so the list must scroll")
+	}
+	for _, want := range []string{
+		"writable folders",
+		"sandboxed commands may write here; folder grants cover file tools only",
+		"  /data/d00 (settings.yaml)",
+		"+ add writable folder (a: settings.yaml, l: settings.local.yaml)",
+		"add a   add local l   remove r   esc back",
+	} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("page does not show %q:\n%s", want, screen)
+		}
+	}
+	if strings.Contains(screen, "session retention") {
+		t.Errorf("settings tab rows show through the page:\n%s", screen)
+	}
 }
 
 func TestSettingsPicker_WritableAddSubmitsTheEntryAsTyped(t *testing.T) {
 	for _, typed := range []string{"/data/output ", " /data/output", ""} {
-		for _, start := range []struct {
-			name string
-			row  int
-		}{{"grant row", 0}, {"writable entry row", 2}} {
-			t.Run(strconv.Quote(typed)+" from "+start.name, func(t *testing.T) {
-				var got []string
-				view := WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/existing"}}}
-				a := New(nil)
-				openWritableFolders(a, []PermissionRow{localFolderRow}, &view, &got, nil)
-				a.settingsPicker.list.SetCurrentItem(start.row)
+		t.Run(strconv.Quote(typed), func(t *testing.T) {
+			f := &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/existing"}}}}
+			a := New(nil)
+			openWritablePage(t, a, f)
+			pageRune(a, 'a')
+			field, ok := a.app.GetFocus().(*tview.InputField)
+			if !ok {
+				t.Fatal("a opened no focused path field")
+			}
+			field.SetText(typed)
+			sendFieldKey(a, field, tcell.KeyEnter)
 
-				if ev := pressSettingsKey(a, 'a'); ev != nil {
-					t.Fatal("a reached the list, want the picker to consume it")
-				}
-				field, ok := a.app.GetFocus().(*tview.InputField)
-				if !ok {
-					t.Fatal("a opened no focused path field")
-				}
-				field.SetText(typed)
-				sendFieldKey(a, field, tcell.KeyEnter)
-
-				if !slices.Equal(got, []string{typed}) {
-					t.Fatalf("Add received %q, want exactly [%q]", got, typed)
-				}
-			})
-		}
-	}
-}
-
-func TestSettingsPicker_AddKeyOnlyOnFoldersTabAndEnterNeverAdds(t *testing.T) {
-	var added []string
-	view := WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/existing"}}}
-	a := New(nil)
-	openWritableFolders(a, layeredRowsFixture(), &view, &added, nil)
-	pp := a.settingsPicker
-
-	for i := range pp.list.GetItemCount() {
-		pp.list.SetCurrentItem(i)
-		a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone))
-		if a.pages.HasPage(settingsDeletePage) {
-			t.Fatalf("Enter on folders-tab row %d opened a dialog", i)
-		}
-	}
-	for _, tab := range []int{0, permTabIndexHosts, permTabIndexOpenRouter, permTabIndexSettings} {
-		pp.activeTab = tab
-		a.renderSettingsTab()
-		pressSettingsKey(a, 'a')
-		if a.pages.HasPage(settingsDeletePage) {
-			t.Fatalf("a on tab %d opened a dialog", tab)
-		}
-	}
-	if len(added) != 0 {
-		t.Fatalf("Add called with %q", added)
+			if want := []WritableFolderRow{{Entry: typed}}; !slices.Equal(f.added, want) {
+				t.Fatalf("Add received %+v, want exactly %+v", f.added, want)
+			}
+		})
 	}
 }
 
 func TestSettingsPicker_WritableAddSelectsTheNewEntry(t *testing.T) {
-	var added []string
-	view := WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/a"}}}
-	a := New(nil)
-	openWritableFolders(a, []PermissionRow{localFolderRow}, &view, &added, nil)
-	pressSettingsKey(a, 'a')
-	a.submitWritableAdd("/b")
+	for _, tc := range []struct {
+		key        rune
+		title, row string
+	}{
+		{key: 'a', title: " add writable folder (settings.yaml) ", row: "  /b (settings.yaml) — "},
+		{key: 'l', title: " add writable folder (settings.local.yaml) ", row: "  /b (settings.local.yaml) — "},
+	} {
+		t.Run(string(tc.key), func(t *testing.T) {
+			f := &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/a"}, {Entry: "/b", Local: tc.key == 'a'}}}}
+			a := New(nil)
+			openWritablePage(t, a, f)
+			pageRune(a, tc.key)
+			if got := addDialogTitle(t, a); got != tc.title {
+				t.Fatalf("dialog title = %q, want %q", got, tc.title)
+			}
+			field := a.app.GetFocus().(*tview.InputField)
+			field.SetText("/b")
+			sendFieldKey(a, field, tcell.KeyEnter)
 
-	pp := a.settingsPicker
-	if got, _ := pp.list.GetItemText(pp.list.GetCurrentItem()); !strings.HasPrefix(got, "  /b — ") {
-		t.Fatalf("selected row after add = %q, want the new /b entry", got)
+			list := a.settingsPicker.writableList
+			if got, _ := list.GetItemText(list.GetCurrentItem()); !strings.HasPrefix(got, tc.row) {
+				t.Fatalf("selected row after add = %q, want prefix %q", got, tc.row)
+			}
+			if a.app.GetFocus() != list || a.pages.HasPage(settingsDeletePage) {
+				t.Fatal("after the add the page list is not focused, or the dialog is still open")
+			}
+		})
 	}
 }
 
-func manyFolderGrants(n int) []PermissionRow {
-	rows := make([]PermissionRow, n)
-	for i := range rows {
-		e := shareFolderGrant
-		e.PathScope = fmt.Sprintf("/proj/d%02d", i)
-		rows[i] = PermissionRow{Entry: e, Layer: permissions.LayerLocal, Path: shareLocalPath}
+func TestSettingsPicker_WritableRemoveConfirmsWithTheRowsFile(t *testing.T) {
+	project := "It is removed from the project's .codemeld/settings.yaml for everyone who pulls the repository."
+	local := "It is removed from your .codemeld/settings.local.yaml on this machine; the project's .codemeld/settings.yaml is not changed."
+	for _, tc := range []struct {
+		name        string
+		row         int
+		want, other string
+		removed     WritableFolderRow
+		left        []string
+	}{
+		{name: "project", row: 0, want: project, other: local, removed: WritableFolderRow{Entry: "/p"}, left: []string{"  /l (settings.local.yaml) — "}},
+		{name: "local", row: 1, want: local, other: project, removed: WritableFolderRow{Entry: "/l", Local: true}, left: []string{"  /p (settings.yaml) — "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/p"}, {Entry: "/l", Local: true}}}}
+			a := New(nil)
+			openWritablePage(t, a, f)
+			a.settingsPicker.writableList.SetCurrentItem(tc.row)
+			pageRune(a, 'r')
+			modal, ok := a.pages.GetPage(settingsDeletePage).(*tview.Modal)
+			if !ok {
+				t.Fatal("r on a writable row opened no confirmation")
+			}
+			_, rows := drawSettings(t, a, ' ')
+			if text := withoutSpaces(strings.Join(rows, "")); !strings.Contains(text, withoutSpaces(tc.want)) || strings.Contains(text, withoutSpaces(tc.other)) {
+				t.Fatalf("confirmation = %q, want it to contain %q only", text, tc.want)
+			}
+			keyModal(a, modal, tcell.KeyEnter)
+
+			if want := []WritableFolderRow{tc.removed}; !slices.Equal(f.removed, want) {
+				t.Fatalf("Remove received %+v, want %+v", f.removed, want)
+			}
+			got := writablePageRows(a)
+			if len(got) != 1 || !strings.HasPrefix(got[0], tc.left[0]) {
+				t.Fatalf("page rows after remove = %q, want one row starting %q", got, tc.left[0])
+			}
+			list := a.settingsPicker.writableList
+			if list.GetCurrentItem() != 0 || a.app.GetFocus() != list {
+				t.Fatalf("after remove cursor = %d, focus on page list = %v", list.GetCurrentItem(), a.app.GetFocus() == list)
+			}
+			if got := a.NoticeText(); got != "removed "+tc.removed.Entry {
+				t.Errorf("notice = %q, want the remove result", got)
+			}
+		})
 	}
-	return rows
+}
+
+func TestSettingsPicker_WritablePageEscGoesBackOneLevelAtATime(t *testing.T) {
+	f := &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/p"}}}}
+	a := New(nil)
+	openWritablePage(t, a, f)
+	pp := a.settingsPicker
+	list := pp.writableList
+
+	pageRune(a, 'a')
+	if !a.pages.HasPage(settingsDeletePage) {
+		t.Fatal("a opened no add dialog")
+	}
+	a.HandleEsc()
+	if a.pages.HasPage(settingsDeletePage) || !a.pages.HasPage(settingsWritablePage) || a.app.GetFocus() != list {
+		t.Fatal("Esc from the add dialog did not return to the page list")
+	}
+
+	pageRune(a, 'r')
+	if !a.pages.HasPage(settingsDeletePage) {
+		t.Fatal("r opened no remove confirm")
+	}
+	a.HandleEsc()
+	if a.pages.HasPage(settingsDeletePage) || !a.pages.HasPage(settingsWritablePage) || a.app.GetFocus() != list || len(f.removed) != 0 {
+		t.Fatal("Esc from the remove confirm did not return to the page list unchanged")
+	}
+
+	f.view.Rows = append(f.view.Rows, WritableFolderRow{Entry: "/q", Local: true})
+	a.HandleEsc()
+	if a.pages.HasPage(settingsWritablePage) || pp.writableList != nil {
+		t.Fatal("Esc from the page left it open")
+	}
+	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 1 || a.app.GetFocus() != pp.list {
+		t.Fatalf("after Esc from the page: open=%v tab=%d cursor=%d, want the settings tab with the cursor on the writable row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
+	}
+	if got := permissionsRowsOnTab(a)[1]; got != "writable folders   2 listed ›" {
+		t.Fatalf("writable row after the page closed = %q, want the current count", got)
+	}
+
+	a.HandleEsc()
+	if a.settingsPickerOpen || a.pages.HasPage(settingsPickerPage) {
+		t.Fatal("a second Esc did not close /settings")
+	}
+}
+
+func TestSettingsPicker_WritablePageKeepsTheSettingsTab(t *testing.T) {
+	a := New(nil)
+	openWritablePage(t, a, &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/p"}}}})
+	for _, key := range []tcell.Key{tcell.KeyTab, tcell.KeyLeft, tcell.KeyRight} {
+		sendFocusedKey(a, tcell.NewEventKey(key, 0, tcell.ModNone))
+		if a.settingsPicker.activeTab != permTabIndexSettings || !a.pages.HasPage(settingsWritablePage) {
+			t.Fatalf("%s on the page switched the tab or closed the page", tcell.KeyNames[key])
+		}
+	}
+}
+
+func TestSettingsPicker_DismissRemovesTheWritablePage(t *testing.T) {
+	a := New(nil)
+	openWritablePage(t, a, &writableFake{})
+	a.dismissSettingsPicker()
+	if a.pages.HasPage(settingsWritablePage) {
+		t.Fatal("closing /settings left the writable folders page mounted")
+	}
+}
+
+func TestSettingsPicker_FoldersTabShowsOnlyFolderGrants(t *testing.T) {
+	f := &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/existing"}}}}
+	var revoked []PermissionRow
+	a := New(nil)
+	openWritableFolders(a, layeredRowsFixture(), f, func(d *SettingsDeps) {
+		d.Share = func(PermissionRow) ShareResult { return ShareResult{} }
+		d.Approved = true
+		d.Revoke = func(row PermissionRow) { revoked = append(revoked, row) }
+		d.tab = permTabIndexFolders
+	})
+	pp := a.settingsPicker
+
+	if got := permissionsRowsOnTab(a); len(got) != len(pp.folders) {
+		t.Fatalf("folders tab rows = %q, want only the %d folder grants", got, len(pp.folders))
+	}
+	_, rows := drawSettings(t, a, ' ')
+	if screen := strings.Join(rows, "\n"); strings.Contains(screen, "writable") || strings.Contains(screen, "/existing") {
+		t.Fatalf("folders tab shows the writable section:\n%s", screen)
+	}
+	for _, tc := range []struct {
+		row  PermissionRow
+		want string
+	}{
+		{row: projectFolderRow, want: settingsFooterHint},
+		{row: localFolderRow, want: settingsShareFooterHint},
+	} {
+		selectPermissionRow(t, a, tc.row)
+		if got := pp.footer.GetText(false); got != tc.want {
+			t.Errorf("footer on %s row = %q, want %q", tc.row.Layer, got, tc.want)
+		}
+	}
+	for _, tab := range []int{0, permTabIndexFolders, permTabIndexHosts, permTabIndexOpenRouter, permTabIndexSettings} {
+		pp.activeTab = tab
+		a.renderSettingsTab()
+		for _, r := range []rune{'a', 'l'} {
+			pressSettingsKey(a, r)
+			if a.pages.HasPage(settingsDeletePage) || a.pages.HasPage(settingsWritablePage) {
+				t.Fatalf("%c on tab %d opened a dialog or page", r, tab)
+			}
+		}
+	}
+	if len(f.added) != 0 {
+		t.Fatalf("Add called with %+v", f.added)
+	}
+
+	selectPermissionRow(t, a, localFolderRow)
+	pressSettingsKey(a, 's')
+	if _, ok := a.pages.GetPage(settingsDeletePage).(*tview.Modal); !ok {
+		t.Fatal("s on a local folder grant opened no share confirm")
+	}
+	a.cancelSettingsDelete()
+	pressSettingsKey(a, 'r')
+	modal, ok := a.pages.GetPage(settingsDeletePage).(*tview.Modal)
+	if !ok {
+		t.Fatal("r on a folder grant opened no revoke confirm")
+	}
+	keyModal(a, modal, tcell.KeyEnter)
+	if len(revoked) != 1 || !samePermissionRow(revoked[0], localFolderRow) {
+		t.Fatalf("Revoke received %+v, want the local folder grant", revoked)
+	}
+}
+
+func TestSettingsPicker_AddDialogIsOpaque(t *testing.T) {
+	a := New(nil)
+	openWritablePage(t, a, &writableFake{})
+	pageRune(a, 'a')
+	assertSettingsDialogOpaque(t, a)
+}
+
+func pressSettingsKey(a *App, r rune) *tcell.EventKey {
+	return a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone))
+}
+
+func addDialogTitle(t *testing.T, a *App) string {
+	t.Helper()
+	frame, ok := a.pages.GetPage(settingsDeletePage).(*tview.Flex)
+	if !ok {
+		t.Fatal("no dialog open")
+	}
+	return frame.GetItem(1).(*tview.Flex).GetItem(1).(*tview.Flex).GetTitle()
+}
+
+func withoutSpaces(s string) string {
+	return strings.Join(strings.Fields(strings.NewReplacer("║", "", "│", "").Replace(s)), "")
 }
 
 func drawSettings(t *testing.T, a *App, fill rune) (tcell.SimulationScreen, []string) {
@@ -3147,31 +3427,6 @@ func drawSettings(t *testing.T, a *App, fill rune) (tcell.SimulationScreen, []st
 	a.pages.Draw(screen)
 	screen.Show()
 	return screen, screenRows(screen)
-}
-
-func TestSettingsPicker_PinnedAddLineIsVisibleWithoutScrolling(t *testing.T) {
-	var added []string
-	view := WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/existing"}}}
-	a := New(nil)
-	openWritableFolders(a, manyFolderGrants(40), &view, &added, nil)
-
-	_, rows := drawSettings(t, a, ' ')
-	screen := strings.Join(rows, "\n")
-	if strings.Contains(screen, "/existing") {
-		t.Fatal("the writable entry is on screen; want more rows than fit so the list must scroll")
-	}
-	if !strings.Contains(screen, writableAddLine) {
-		t.Fatalf("pinned add line %q not drawn:\n%s", writableAddLine, screen)
-	}
-
-	a.stepSettingsTab(1)
-	_, rows = drawSettings(t, a, ' ')
-	if screen := strings.Join(rows, "\n"); strings.Contains(screen, writableAddLine) {
-		t.Fatalf("add line drawn on the hosts tab:\n%s", screen)
-	}
-	if _, _, _, h := a.settingsPicker.addLine.GetRect(); h != 0 {
-		t.Fatalf("add line height on the hosts tab = %d, want 0", h)
-	}
 }
 
 func assertSettingsDialogOpaque(t *testing.T, a *App) {
@@ -3204,43 +3459,11 @@ func assertSettingsDialogOpaque(t *testing.T, a *App) {
 	}
 }
 
-func TestSettingsPicker_AddDialogIsOpaque(t *testing.T) {
-	var added []string
-	view := WritableFoldersView{}
-	a := New(nil)
-	openWritableFolders(a, manyFolderGrants(40), &view, &added, nil)
-	pressSettingsKey(a, 'a')
-	assertSettingsDialogOpaque(t, a)
-}
-
 func TestSettingsPicker_RetentionDialogIsOpaque(t *testing.T) {
 	a := New(nil)
 	openRetentionTab(t, a, &fakeRetention{days: 30})
 	pressEnterOnRow(t, a, 0)
 	assertSettingsDialogOpaque(t, a)
-}
-
-func TestSettingsPicker_FoldersFooterNamesTheAddKey(t *testing.T) {
-	var added []string
-	view := WritableFoldersView{}
-	a := New(nil)
-	openWritableFolders(a, layeredRowsFixture(), &view, &added, func(d *SettingsDeps) {
-		d.Share = func(PermissionRow) ShareResult { return ShareResult{} }
-		d.Approved = true
-	})
-	footer := a.settingsPicker.footer
-	for _, tc := range []struct {
-		row  PermissionRow
-		want string
-	}{
-		{row: projectFolderRow, want: "tab switch   revoke/remove r   add folder a   esc close"},
-		{row: localFolderRow, want: "tab switch   revoke r   share s   toggle enter   add folder a   esc close"},
-	} {
-		selectPermissionRow(t, a, tc.row)
-		if got := footer.GetText(false); got != tc.want {
-			t.Errorf("footer on %s row = %q, want %q", tc.row.Layer, got, tc.want)
-		}
-	}
 }
 
 const wantOutsideHeader = "run outside the sandbox (Build): these commands skip the sandbox; each still needs its approval"

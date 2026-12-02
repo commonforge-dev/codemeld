@@ -225,7 +225,6 @@ func TestValidateLocalSettingsBytes_RejectsKeysOutsideTheAllowList(t *testing.T)
 	}{
 		{"declared_commands", "declared_commands: [\"ls\"]\n", "declared_commands"},
 		{"readable_folders", "readable_folders: [\"/data\"]\n", "readable_folders"},
-		{"writable_folders", "writable_folders: [\"/data\"]\n", "writable_folders"},
 		{"discovery.boundary", "discovery:\n  boundary: project-root\n", "discovery.boundary"},
 		{"sessions.retention_days", "sessions:\n  retention_days: 30\n", "sessions.retention_days"},
 		{"sessions.max_tool_output_bytes", "sessions:\n  max_tool_output_bytes: 4096\n", "sessions.max_tool_output_bytes"},
@@ -441,6 +440,17 @@ func TestValidateLocalSettingsBytes_AcceptsOutsideSandboxCommands(t *testing.T) 
 	}
 	if !reflect.DeepEqual(raw["outside_sandbox_commands"], []any{"mise run check"}) {
 		t.Fatalf("raw = %v, want outside_sandbox_commands preserved", raw)
+	}
+}
+
+func TestValidateLocalSettingsBytes_AcceptsWritableFolders(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.local.yaml")
+	raw, cat, err := ValidateLocalSettingsBytes([]byte("writable_folders: [\"/data\"]\n"), path)
+	if cat != LoadOK || err != nil {
+		t.Fatalf("cat = %q, err = %v; want LoadOK and nil", cat, err)
+	}
+	if !reflect.DeepEqual(raw["writable_folders"], []any{"/data"}) {
+		t.Fatalf("raw = %v, want writable_folders preserved", raw)
 	}
 }
 

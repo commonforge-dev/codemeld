@@ -569,24 +569,32 @@ func TestCompose_DeclaredCommandsStayProjectOnly(t *testing.T) {
 	}
 }
 
-func TestCompose_WritableFoldersStayProjectOnly(t *testing.T) {
-	got, err := Compose(
-		map[string]any{writableFoldersKey: []any{"/global"}},
-		map[string]any{writableFoldersKey: []any{"/project"}},
-	)
-	if err != nil {
-		t.Fatalf("Compose: %v", err)
+func TestCompose_WritableFoldersJoinProjectThenLocal(t *testing.T) {
+	global := map[string]any{"writable_folders": []any{"/global"}}
+	project := map[string]any{"writable_folders": []any{"/project", "/shared"}}
+	local := map[string]any{"writable_folders": []any{"/shared", "/local"}}
+	tests := []struct {
+		name                   string
+		global, project, local map[string]any
+		want                   any
+		wantSet                bool
+	}{
+		{"project then local", global, project, local, []any{"/project", "/shared", "/shared", "/local"}, true},
+		{"local only", global, nil, local, []any{"/shared", "/local"}, true},
+		{"project only", global, project, nil, []any{"/project", "/shared"}, true},
+		{"global dropped", global, nil, nil, nil, false},
 	}
-	if !reflect.DeepEqual(got[writableFoldersKey], []any{"/project"}) {
-		t.Fatalf("%s = %#v, want the project list only", writableFoldersKey, got[writableFoldersKey])
-	}
-
-	noProject, err := Compose(map[string]any{writableFoldersKey: []any{"/global"}}, nil)
-	if err != nil {
-		t.Fatalf("Compose: %v", err)
-	}
-	if _, ok := noProject[writableFoldersKey]; ok {
-		t.Fatalf("%s = %#v, want the global list dropped", writableFoldersKey, noProject[writableFoldersKey])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Compose(tt.global, tt.project, tt.local)
+			if err != nil {
+				t.Fatalf("Compose: %v", err)
+			}
+			v, ok := got["writable_folders"]
+			if ok != tt.wantSet || !reflect.DeepEqual(v, tt.want) {
+				t.Fatalf("writable_folders = %#v (set %v), want %#v (set %v)", v, ok, tt.want, tt.wantSet)
+			}
+		})
 	}
 }
 

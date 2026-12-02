@@ -2943,7 +2943,6 @@ func TestDefaultFreshSteps_ComposeConfig_AbortsOnAnUnusableLocalFile(t *testing.
 		"malformed YAML":     {"model:\n  active: [\n", ""},
 		"declared_commands":  {"declared_commands: [\"ls\"]\n", "declared_commands"},
 		"readable_folders":   {"readable_folders: [\"/tmp\"]\n", "readable_folders"},
-		"writable_folders":   {"writable_folders: [\"/tmp\"]\n", "writable_folders"},
 		"global-only key":    {"discovery:\n  boundary: project-root\n", "discovery.boundary"},
 		"model subkey":       {"model:\n  last_used: m\n", "model.last_used"},
 		"machine-wide grant": {"permissions:\n  - kind: direct\n    subject: ls\n    path_scope: \"*\"\n    grant_kind: global\n", "permissions.0"},

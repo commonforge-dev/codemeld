@@ -75,6 +75,11 @@ func RunHelper(args []string) int {
 			return helperFailure(step.name, err)
 		}
 	}
+	if s.policy.Term != nil {
+		if err := os.Setenv("TERM", *s.policy.Term); err != nil {
+			return helperFailure("environment", err)
+		}
+	}
 	if mode == ProbeArg || mode == ControlArg {
 		return runProbe(s, args)
 	}

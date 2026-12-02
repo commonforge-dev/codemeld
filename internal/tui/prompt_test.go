@@ -22,6 +22,7 @@ import (
 	"github.com/rivo/tview"
 
 	"codemeld.dev/codemeld/internal/permissions"
+	"codemeld.dev/codemeld/internal/testsupport"
 )
 
 func fullPromptRequest() PromptRequest {
@@ -4384,25 +4385,25 @@ func waitRow(h *promptHarness, row int) {
 }
 
 func TestPromptUser_PathScopeArrowKeysAdjustTheRowInPlace(t *testing.T) {
-	tree := newContainmentTree(t)
+	tree := testsupport.NewContainmentTree(t)
 	a := New(nil)
-	a.SetHome(tree.home)
-	h := startPrompt(t, a, containmentPromptRequest(tree.entry))
+	a.SetHome(tree.Home)
+	h := startPrompt(t, a, containmentPromptRequest(tree.Entry))
 
 	h.down(2) // allow for this session
 	h.key(tcell.KeyEnter)
 	h.waitPage(promptScopePage)
 	waitRow(h, 2)
 
-	if label := focusedListLabel(h); !strings.Contains(label, ":under="+tree.run) {
-		t.Fatalf("path row opened on %q, want the immediate parent %q", label, tree.run)
+	if label := focusedListLabel(h); !strings.Contains(label, ":under="+tree.Run) {
+		t.Fatalf("path row opened on %q, want the immediate parent %q", label, tree.Run)
 	}
 
 	h.key(tcell.KeyRight)
 	settleKeys(h, 2)
 	widened := focusedListLabel(h)
-	if !strings.Contains(widened, ":under="+tree.tmp) {
-		t.Fatalf("after → the path row reads %q, want the widened boundary %q", widened, tree.tmp)
+	if !strings.Contains(widened, ":under="+tree.Tmp) {
+		t.Fatalf("after → the path row reads %q, want the widened boundary %q", widened, tree.Tmp)
 	}
 
 	// The widest boundary is the last one, so a further → must leave the row where it is.
@@ -4415,8 +4416,8 @@ func TestPromptUser_PathScopeArrowKeysAdjustTheRowInPlace(t *testing.T) {
 	h.key(tcell.KeyLeft)
 	settleKeys(h, 2)
 	narrowed := focusedListLabel(h)
-	if !strings.Contains(narrowed, ":under="+tree.run) {
-		t.Fatalf("after ← the path row reads %q, want the narrower boundary %q", narrowed, tree.run)
+	if !strings.Contains(narrowed, ":under="+tree.Run) {
+		t.Fatalf("after ← the path row reads %q, want the narrower boundary %q", narrowed, tree.Run)
 	}
 
 	h.key(tcell.KeyLeft)
@@ -4437,14 +4438,14 @@ func TestPromptUser_PathScopeArrowKeysAdjustTheRowInPlace(t *testing.T) {
 	if d.Option != OptionAllowSession {
 		t.Fatalf("Option = %d, want OptionAllowSession", d.Option)
 	}
-	stored, err := permissions.EncodeDirectUnderSubject([]string{"chmod", "+x", tree.entry}, 2, tree.tmp, false)
+	stored, err := permissions.EncodeDirectUnderSubject([]string{"chmod", "+x", tree.Entry}, 2, tree.Tmp, false)
 	if err != nil {
 		t.Fatalf("EncodeDirectUnderSubject: %v", err)
 	}
 	if d.StoredSubject != stored {
-		t.Fatalf("StoredSubject = %q, want the displayed boundary %q", d.StoredSubject, tree.tmp)
+		t.Fatalf("StoredSubject = %q, want the displayed boundary %q", d.StoredSubject, tree.Tmp)
 	}
-	sibling := filepath.Join(tree.tmp, "other", "id-ssh")
+	sibling := filepath.Join(tree.Tmp, "other", "id-ssh")
 	if err := os.MkdirAll(filepath.Dir(sibling), 0o755); err != nil {
 		t.Fatalf("mkdir sibling: %v", err)
 	}
@@ -4454,20 +4455,20 @@ func TestPromptUser_PathScopeArrowKeysAdjustTheRowInPlace(t *testing.T) {
 	if !permissions.MatchesDirectSubject([]string{"chmod", "+x", sibling}, nil, false, d.StoredSubject) {
 		t.Error("the stored grant does not authorize another path under the selected boundary")
 	}
-	if permissions.MatchesDirectSubject([]string{"chmod", "+x", filepath.Join(tree.home, "keys")}, nil, false, d.StoredSubject) {
+	if permissions.MatchesDirectSubject([]string{"chmod", "+x", filepath.Join(tree.Home, "keys")}, nil, false, d.StoredSubject) {
 		t.Error("the stored grant authorized a path inside home")
 	}
 }
 
 func TestScopeChooser_UsesAppHomeAcrossSpellingsAndFailsClosed(t *testing.T) {
-	tree := newContainmentTree(t)
-	root := filepath.Dir(filepath.Dir(tree.home))
+	tree := testsupport.NewContainmentTree(t)
+	root := filepath.Dir(filepath.Dir(tree.Home))
 	linked := filepath.Join(root, "home-link")
-	if err := os.Symlink(tree.home, linked); err != nil {
+	if err := os.Symlink(tree.Home, linked); err != nil {
 		t.Fatalf("symlink home: %v", err)
 	}
 	dangling := filepath.Join(root, "dangling")
-	if err := os.Symlink(filepath.Join(tree.home, "absent"), dangling); err != nil {
+	if err := os.Symlink(filepath.Join(tree.Home, "absent"), dangling); err != nil {
 		t.Fatalf("dangling symlink: %v", err)
 	}
 	loopA, loopB := filepath.Join(root, "loop-a"), filepath.Join(root, "loop-b")
@@ -4480,7 +4481,7 @@ func TestScopeChooser_UsesAppHomeAcrossSpellingsAndFailsClosed(t *testing.T) {
 
 	// A path below home: only there can a home spelling that is not canonical make home
 	// itself, or one of its ancestors, look like a selectable boundary.
-	work := filepath.Join(tree.home, "work", "sub")
+	work := filepath.Join(tree.Home, "work", "sub")
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatalf("mkdir work: %v", err)
 	}
@@ -4488,9 +4489,9 @@ func TestScopeChooser_UsesAppHomeAcrossSpellingsAndFailsClosed(t *testing.T) {
 	if err := os.WriteFile(belowHome, nil, 0o644); err != nil {
 		t.Fatalf("write below home: %v", err)
 	}
-	wantBoundaries := []string{work, filepath.Join(tree.home, "work")}
+	wantBoundaries := []string{work, filepath.Join(tree.Home, "work")}
 
-	for _, home := range []string{tree.home, linked, filepath.Join(tree.home, "work", "..")} {
+	for _, home := range []string{tree.Home, linked, filepath.Join(tree.Home, "work", "..")} {
 		a := New(nil)
 		a.SetHome(home)
 		_, list := a.buildScopeChooser(containmentPromptRequest(belowHome), OptionAllowSession, make(chan PromptDecision, 1))
@@ -4515,7 +4516,7 @@ func TestScopeChooser_UsesAppHomeAcrossSpellingsAndFailsClosed(t *testing.T) {
 		}
 		for i := range list.GetItemCount() {
 			label, _ := list.GetItemText(i)
-			for _, floor := range []string{tree.home, linked, filepath.Dir(tree.home), root} {
+			for _, floor := range []string{tree.Home, linked, filepath.Dir(tree.Home), root} {
 				if strings.Contains(label, ":under="+floor+" ") {
 					t.Errorf("home %q offered %q, which is at or above canonical home", home, floor)
 				}
@@ -4523,7 +4524,7 @@ func TestScopeChooser_UsesAppHomeAcrossSpellingsAndFailsClosed(t *testing.T) {
 		}
 	}
 
-	insideHome := filepath.Join(tree.home, "run.sh")
+	insideHome := filepath.Join(tree.Home, "run.sh")
 	if err := os.WriteFile(insideHome, nil, 0o644); err != nil {
 		t.Fatalf("write inside home: %v", err)
 	}
@@ -4534,11 +4535,11 @@ func TestScopeChooser_UsesAppHomeAcrossSpellingsAndFailsClosed(t *testing.T) {
 	}{
 		{"empty home", "", containmentPromptRequest(belowHome)},
 		{"relative home", "home/user", containmentPromptRequest(belowHome)},
-		{"missing home", filepath.Join(tree.home, "absent"), containmentPromptRequest(belowHome)},
-		{"non-directory home", tree.entry, containmentPromptRequest(belowHome)},
+		{"missing home", filepath.Join(tree.Home, "absent"), containmentPromptRequest(belowHome)},
+		{"non-directory home", tree.Entry, containmentPromptRequest(belowHome)},
 		{"dangling symlink home", dangling, containmentPromptRequest(belowHome)},
 		{"symlink loop home", loopA, containmentPromptRequest(belowHome)},
-		{"path directly inside home", tree.home, containmentPromptRequest(insideHome)},
+		{"path directly inside home", tree.Home, containmentPromptRequest(insideHome)},
 	}
 	for _, c := range suppressed {
 		t.Run(c.name, func(t *testing.T) {
@@ -5621,27 +5622,27 @@ func TestScopeChooser_LongExactRowWholeAt80x24(t *testing.T) {
 }
 
 func TestScopeChooser_PathRowWholeBeforeAndAfterLeftArrowAt80x24(t *testing.T) {
-	tree := newContainmentTree(t)
+	tree := testsupport.NewContainmentTree(t)
 	a := New(nil)
-	a.SetHome(tree.home)
-	h := openChooserAt(t, a, containmentPromptRequest(tree.entry), promptScopePage, 80, 24)
+	a.SetHome(tree.Home)
+	h := openChooserAt(t, a, containmentPromptRequest(tree.Entry), promptScopePage, 80, 24)
 	waitRow(h, 2)
 	h.key(tcell.KeyRight)
 	settleKeys(h, 2)
 
 	before := drawnLabel(focusedListLabel(h))
-	if !strings.HasPrefix(before, "path: ") || !strings.Contains(before, " against any path resolving under "+tree.tmp+",") || utf8.RuneCountInString(before) <= 78 {
+	if !strings.HasPrefix(before, "path: ") || !strings.Contains(before, " against any path resolving under "+tree.Tmp+",") || utf8.RuneCountInString(before) <= 78 {
 		h.a.app.Stop()
-		t.Fatalf("test premise broken: row 2 is %q, want a path row under %q longer than 78 columns", before, tree.tmp)
+		t.Fatalf("test premise broken: row 2 is %q, want a path row under %q longer than 78 columns", before, tree.Tmp)
 	}
 	requireRowsOnScreen(t, h, 80, 24, before)
 
 	h.key(tcell.KeyLeft)
 	settleKeys(h, 2)
 	after := drawnLabel(focusedListLabel(h))
-	if !strings.Contains(after, " against any path resolving under "+tree.run+",") {
+	if !strings.Contains(after, " against any path resolving under "+tree.Run+",") {
 		h.a.app.Stop()
-		t.Fatalf("after ← the path row reads %q, want the boundary %q", after, tree.run)
+		t.Fatalf("after ← the path row reads %q, want the boundary %q", after, tree.Run)
 	}
 	requireRowsOnScreen(t, h, 80, 24, after)
 	h.key(tcell.KeyEscape)
@@ -5963,6 +5964,73 @@ func TestPromptNetwork_AllowKeysWorkAgainOnceAResizeShowsTheIdentity(t *testing.
 	h.typeText("s")
 	if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionAllowSession {
 		t.Fatalf("s after the resize = %+v, want allow for this session", got)
+	}
+}
+
+func TestPromptConnect_AllowKeysWorkOnlyWhileTheDestinationIsScrolledIntoView(t *testing.T) {
+	open := func(t *testing.T) (*promptHarness, chan networkCall) {
+		a := New(nil)
+		h := startPromptLoop(t, a)
+		t.Cleanup(func() {
+			a.app.Stop()
+			<-h.errc
+		})
+		h.screen.SetSize(40, 9)
+		call := make(chan networkCall, 1)
+		go func() {
+			opt, err := a.PromptConnect(context.Background(), "/run/app/db.sock")
+			call <- networkCall{opt, err}
+		}()
+		waitOnLoop(t, a, "connect prompt", func() bool { return a.network != nil && a.pages.HasPage(promptBasePage) })
+		if got := readScreenSync(t, a, h.screen); !strings.Contains(got, "Destination:") {
+			t.Fatalf("test premise broken: the destination must be on screen at open:\n%s", got)
+		}
+		h.key(tcell.KeyPgDn)
+		settleKeys(h, 0)
+		if got := readScreenSync(t, a, h.screen); strings.Contains(got, "Destination:") {
+			t.Fatalf("test premise broken: one PgDn must scroll the destination off screen:\n%s", got)
+		}
+		return h, call
+	}
+	for _, deny := range []string{"Esc", "d"} {
+		t.Run("scrolled down then "+deny, func(t *testing.T) {
+			h, call := open(t)
+			h.typeText("so")
+			h.key(tcell.KeyEnter)
+			h.key(tcell.KeyDown)
+			h.key(tcell.KeyEnter)
+			settleKeys(h, 1)
+			select {
+			case got := <-call:
+				t.Fatalf("an allow key answered with the destination scrolled off screen: %+v", got)
+			default:
+			}
+			if deny == "Esc" {
+				h.key(tcell.KeyEscape)
+			} else {
+				h.typeText("d")
+			}
+			if got := awaitNetworkCall(t, h.a, call); got.err != nil || got.opt != OptionDeny {
+				t.Fatalf("%s = %+v, want deny", deny, got)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		key  string
+		want PromptOption
+	}{{"s", OptionAllowSession}, {"o", OptionAllowOnce}} {
+		t.Run("scrolled back up then "+tc.key, func(t *testing.T) {
+			h, call := open(t)
+			h.key(tcell.KeyPgUp)
+			settleKeys(h, 0)
+			if got := readScreenSync(t, h.a, h.screen); !strings.Contains(got, "Destination:") {
+				t.Fatalf("PgUp did not bring the destination back:\n%s", got)
+			}
+			h.typeText(tc.key)
+			if got := awaitNetworkCall(t, h.a, call); got.err != nil || got.opt != tc.want {
+				t.Fatalf("%s = %+v, want option %d", tc.key, got, tc.want)
+			}
+		})
 	}
 }
 

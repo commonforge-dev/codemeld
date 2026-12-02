@@ -457,10 +457,11 @@ func TestConfinedRunner_ConfinedModesApplyTheFixedEnvironment(t *testing.T) {
 			wantDir := conf.tmpDir
 			spec := confinedSpec(cwd, "ls", "-la")
 			spec.Assignments = []string{"FOO=bar"}
-			wantEnv, err := cmdrunner.FixedEnvironment(home, cwd, wantDir, lookup, spec.Assignments)
-			if err != nil {
-				t.Fatal(err)
+			wantEnv := []string{"PATH=" + lookup, "PWD=" + cwd, "TMPDIR=" + wantDir, "TERM=dumb"}
+			if m == mode.Plan {
+				wantEnv = append(wantEnv, "GOCACHE="+filepath.Join(wantDir, "go-build"))
 			}
+			wantEnv = append(wantEnv, "FOO=bar")
 
 			for name, run := range map[string]func(*confineInner) error{
 				"bash": func(in *confineInner) error {
@@ -495,7 +496,6 @@ func TestConfinedRunner_ConfinedModesApplyTheFixedEnvironment(t *testing.T) {
 				if m == mode.AutoEdits && (policy.TmpDir != tmp || len(policy.NoWritePaths) != 1) {
 					t.Fatalf("%s: auto_edits policy = %+v, want tmp %s and the .codemeld carve-out", name, policy, tmp)
 				}
-				requireSessionTempEnv(t, got.Env, conf.tmpDir)
 			}
 			if spec.Env != nil || spec.Argv[0] != "ls" || spec.Stdin != nil {
 				t.Fatalf("caller's spec mutated to %+v", spec)
@@ -543,8 +543,8 @@ func TestConfinedRunner_AutoEditsTempFolderPersistsAcrossCalls(t *testing.T) {
 		}
 	}
 	for _, spec := range inner.bounded {
-		if !slices.Contains(spec.Env, "TMPDIR="+tmp) || !slices.Contains(spec.Env, "GOCACHE="+filepath.Join(tmp, "go-build")) {
-			t.Fatalf("env = %v, want TMPDIR and GOCACHE in %s", spec.Env, tmp)
+		if !slices.Contains(spec.Env, "TMPDIR="+tmp) {
+			t.Fatalf("env = %v, want TMPDIR %s", spec.Env, tmp)
 		}
 	}
 
@@ -637,19 +637,20 @@ func TestConfinedRunner_SandboxInheritsTheLaunchEnvironment(t *testing.T) {
 	conf := &confinement{constrained: true, mode: fixedMode(string(mode.AutoEdits)), home: home, lookupPath: lookup, tmpDir: tmp,
 		projectRoot: cwd, blocked: permissions.NewBlockedPaths(home, blockedEntries(t, home, "~/.gitconfig")),
 		inherited: launchSnapshot("MISE_DATA_DIR=/data/coding/mise", "GOPATH=/launch/go", "PATH=/launch/bin",
-			"HOME=/launch/home", "TMPDIR=/launch/tmp", "GOCACHE=/launch/cache", "GITHUB_TOKEN=x")}
+			"HOME=/launch/home", "TMPDIR=/launch/tmp", "GOCACHE=/launch/cache", "GITHUB_TOKEN=x", "GH_TOKEN=t", "LANG=de_DE.UTF-8",
+			"SHELL=/bin/zsh", "TERM=xterm-256color")}
 
 	env := confinedExecEnv(t, conf, confinedSpec(cwd, "mise", "run"))
 	for name, want := range map[string]string{
-		"MISE_DATA_DIR": "/data/coding/mise", "GOPATH": "/launch/go", "PATH": lookup, "HOME": home,
-		"TMPDIR": tmp, "GOCACHE": filepath.Join(tmp, "go-build"),
+		"MISE_DATA_DIR": "/data/coding/mise", "GOPATH": "/launch/go", "PATH": lookup, "HOME": "/launch/home",
+		"TMPDIR": tmp, "GOCACHE": "/launch/cache", "LANG": "de_DE.UTF-8", "SHELL": "/bin/zsh", "TERM": "",
 	} {
 		if got := envNamed(env, name); !slices.Equal(got, []string{name + "=" + want}) {
 			t.Errorf("%s entries = %q, want exactly %s=%s", name, got, name, want)
 		}
 	}
-	if envNamed(env, "GITHUB_TOKEN") != nil || env[len(env)-1] != wantGitNeutralizer {
-		t.Fatalf("env = %q, want no GITHUB_TOKEN and the git override last", env)
+	if envNamed(env, "GITHUB_TOKEN") != nil || envNamed(env, "GH_TOKEN") != nil || env[len(env)-1] != wantGitNeutralizer {
+		t.Fatalf("env = %q, want no GITHUB_TOKEN or GH_TOKEN, and the git override last", env)
 	}
 	requireOneEntryPerName(t, env)
 
@@ -667,12 +668,12 @@ func TestConfinedRunner_SandboxInheritsTheLaunchEnvironment(t *testing.T) {
 	}
 	requireOneEntryPerName(t, env)
 
-	spec.Assignments = []string{"LD_PRELOAD=x"}
-	inner := &confineInner{}
-	_, err := (&confinedRunner{inner: inner, conf: conf}).Exec(context.Background(), spec)
-	var assignErr *cmdrunner.EnvAssignmentError
-	if !errors.As(err, &assignErr) || assignErr.Name != "LD_PRELOAD" || inner.calls() != 0 {
-		t.Fatalf("err = %v, calls = %d; want an LD_PRELOAD assignment refusal before any run", err, inner.calls())
+	for _, want := range []string{"LD_PRELOAD=x", "GIT_DIR=/p/.hg", "RIPGREP_CONFIG_PATH=/c", "TMPDIR=/y", "HTTPS_PROXY=http://h", "HOME=/a", "GOCACHE=/a/go-build"} {
+		spec.Assignments = []string{want}
+		name, _, _ := strings.Cut(want, "=")
+		if got := envNamed(confinedExecEnv(t, conf, spec), name); !slices.Equal(got, []string{want}) {
+			t.Errorf("%s entries = %q, want exactly the assignment %s", name, got, want)
+		}
 	}
 }
 
@@ -701,7 +702,7 @@ func TestConfinedRunner_ParallelPreparationsKeepTheLaunchSnapshot(t *testing.T) 
 		wg.Go(func() {
 			spec := confinedSpec(home, "go", "env")
 			spec.Assignments = []string{"JOB=" + strconv.Itoa(i)}
-			prepared, err := conf.prepare(spec, "", conf.blocked.Current(), "")
+			prepared, err := conf.prepare(spec, "", conf.blocked.Current(), "", false)
 			if err != nil {
 				t.Error(err)
 				return
@@ -904,7 +905,7 @@ func TestConfinedRunner_InheritedLaunchTempFolderBecomesTheSessionTemp(t *testin
 				blocked: testBlocked(t), inherited: launchSnapshot("GOTMPDIR=" + s.value)}
 			spec := confinedSpec(cwd, "go", "build")
 			spec.Assignments = s.assignments
-			prepared, err := conf.prepare(spec, session, conf.blocked.Current(), "")
+			prepared, err := conf.prepare(spec, session, conf.blocked.Current(), "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -988,10 +989,11 @@ func TestConfinedRunner_BlockedGitConfigNeutralizesTheGlobalConfig(t *testing.T)
 			t.Run(tc.name+"/"+string(m), func(t *testing.T) {
 				conf := withSessionTemp(t, &confinement{constrained: true, mode: fixedMode(string(m)), home: home, lookupPath: lookup,
 					projectRoot: cwd, blocked: permissions.NewBlockedPaths(home, blockedEntries(t, home, tc.blocked...))})
-				base, err := cmdrunner.FixedEnvironment(home, cwd, conf.tmpDir, lookup, []string{"FOO=bar"})
-				if err != nil {
-					t.Fatal(err)
+				base := []string{"PATH=" + lookup, "PWD=" + cwd, "TMPDIR=" + conf.tmpDir, "TERM=dumb"}
+				if m == mode.Plan {
+					base = append(base, "GOCACHE="+filepath.Join(conf.tmpDir, "go-build"))
 				}
+				base = append(base, "FOO=bar")
 				want := base
 				if tc.want {
 					want = append(slices.Clone(base), wantGitNeutralizer)
@@ -1036,9 +1038,6 @@ func TestConfinedRunner_GitConfigCheckFollowsSymlinksAndTheEffectiveHome(t *test
 		if got := gitGlobalEntries(env); !slices.Equal(got, []string{wantGitNeutralizer}) {
 			t.Fatalf("GIT_CONFIG_GLOBAL entries = %q, want only %q", got, wantGitNeutralizer)
 		}
-		if !slices.Contains(env, "HOME="+snapshotHome) {
-			t.Fatalf("env = %q, want HOME=%s", env, snapshotHome)
-		}
 	})
 
 	t.Run("no home never checks cwd-relative config paths", func(t *testing.T) {
@@ -1048,16 +1047,13 @@ func TestConfinedRunner_GitConfigCheckFollowsSymlinksAndTheEffectiveHome(t *test
 		}
 		t.Chdir(cwd)
 		conf := &confinement{constrained: true, mode: fixedMode(string(mode.Plan)), lookupPath: lookup}
-		prepared, err := conf.prepare(confinedSpec(cwd, "git"), "", permissions.NewBlockedPaths("", outsideEntry), "")
+		prepared, err := conf.prepare(confinedSpec(cwd, "git"), "", permissions.NewBlockedPaths("", outsideEntry), "", false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		env := prepared.Env
 		if got := gitGlobalEntries(env); len(got) != 0 {
 			t.Fatalf("GIT_CONFIG_GLOBAL entries = %q, want none without a home", got)
-		}
-		if !slices.Contains(env, "HOME=") {
-			t.Fatalf("env = %q, want an empty HOME", env)
 		}
 	})
 }
@@ -1095,17 +1091,17 @@ func TestConfinedRunner_OneBlockedSnapshotFeedsEnvironmentAndPolicy(t *testing.T
 	}
 }
 
-func TestConfinedRunner_GitAssignmentStaysRefused(t *testing.T) {
+func TestConfinedRunner_GitAssignmentReplacesTheOverride(t *testing.T) {
 	home := t.TempDir()
 	conf := withSessionTemp(t, &confinement{constrained: true, mode: fixedMode(string(mode.Plan)), home: home, lookupPath: programDir(t, "git"),
 		blocked: permissions.NewBlockedPaths(home, blockedEntries(t, home, "~/.gitconfig"))})
 	spec := confinedSpec(home, "git", "status")
 	spec.Assignments = []string{"GIT_CONFIG_GLOBAL=x"}
-	inner := &confineInner{}
-	_, err := (&confinedRunner{inner: inner, conf: conf}).Exec(context.Background(), spec)
-	var assignErr *cmdrunner.EnvAssignmentError
-	if !errors.As(err, &assignErr) || assignErr.Name != "GIT_CONFIG_GLOBAL" || inner.calls() != 0 {
-		t.Fatalf("err = %v, calls = %d; want a GIT_CONFIG_GLOBAL assignment refusal before any run", err, inner.calls())
+	if got := gitGlobalEntries(confinedExecEnv(t, conf, spec)); !slices.Equal(got, []string{"GIT_CONFIG_GLOBAL=x"}) {
+		t.Fatalf("GIT_CONFIG_GLOBAL entries = %q, want exactly the assignment", got)
+	}
+	if got := gitGlobalEntries(confinedExecEnv(t, conf, confinedSpec(home, "git", "status"))); !slices.Equal(got, []string{"GIT_CONFIG_GLOBAL=/dev/null"}) {
+		t.Fatalf("GIT_CONFIG_GLOBAL entries = %q, want exactly the override", got)
 	}
 }
 
@@ -2720,7 +2716,7 @@ func TestConfinedRunner_BrokenGitPointerStopsOnlyAutoEdits(t *testing.T) {
 	}
 }
 
-func TestConfinedShell_RefusedAssignmentStopsTheReroutedCommand(t *testing.T) {
+func TestConfinedShell_ReroutedCommandRunsWithItsAssignment(t *testing.T) {
 	for _, m := range []mode.Mode{mode.Plan, mode.AutoEdits} {
 		t.Run(string(m), func(t *testing.T) {
 			inner := &confineInner{}
@@ -2728,15 +2724,14 @@ func TestConfinedShell_RefusedAssignmentStopsTheReroutedCommand(t *testing.T) {
 			d := dispatcherFor(t, tools.NewRegistry(), inner, auth)
 			d.confinement = withSessionTemp(t, &confinement{constrained: true, mode: fixedMode(string(m)), lookupPath: programDir(t, "sh"), blocked: testBlocked(t), projectRoot: d.processCWD})
 
-			got, err := d.Dispatch(context.Background(), bashCall("c1", "XDG_CACHE_HOME=x grep x dir/*.md"))
-			if err != nil {
+			if _, err := d.Dispatch(context.Background(), bashCall("c1", "XDG_CACHE_HOME=x grep x dir/*.md")); err != nil {
 				t.Fatalf("Dispatch: %v", err)
 			}
-			if !strings.Contains(got.Content, `environment assignment to "XDG_CACHE_HOME" is not allowed`) {
-				t.Fatalf("content = %q, want the XDG_CACHE_HOME assignment refused", got.Content)
+			if len(inner.bounded) != 1 {
+				t.Fatalf("confined runs = %d, want one", len(inner.bounded))
 			}
-			if auth.callCount() != 0 || inner.calls() != 0 {
-				t.Fatalf("authorize calls = %d, runner calls = %d; want 0/0", auth.callCount(), inner.calls())
+			if argv := inner.bounded[0].Argv; !slices.Equal(argv[len(argv)-2:], []string{"-c", "XDG_CACHE_HOME=x grep x dir/*.md"}) {
+				t.Fatalf("argv = %q, want the shell running the command with its assignment", argv)
 			}
 		})
 	}
@@ -3432,21 +3427,51 @@ func TestWidenedFolder(t *testing.T) {
 func TestWriteRefusalNoticesOncePerFolderAndReason(t *testing.T) {
 	var notices []string
 	w := &writeRefusalReports{seen: map[string]bool{}, notice: func(s string) { notices = append(notices, s) }}
-	w.fresh([]refusal{
+	w.fresh("x exited 1", []refusal{
 		{File: true, Path: "/dev/shm/a", Reason: "/dev/shm itself"},
 		{File: true, Path: "/dev/shm/b", Reason: "/dev/shm itself"},
 		{File: true, Path: "/p/.hg/t1", Reason: "no-write path"},
 		{File: true, Path: "/p/.hg/t2", Reason: "no-write path"},
 		{File: true, Path: "/p/.hg/t3", Reason: "blocked path"},
 	})
-	w.fresh([]refusal{{File: true, Path: "/dev/shm/c", Reason: "/dev/shm itself"}})
+	w.fresh("y exited 2", []refusal{{File: true, Path: "/dev/shm/c", Reason: "/dev/shm itself"}})
 	want := []string{
-		"sandbox likely blocked writes to /dev/shm/a: /dev/shm itself",
-		"sandbox likely blocked writes to /p/.hg/t1: no-write path",
-		"sandbox likely blocked writes to /p/.hg/t3: blocked path",
+		"x exited 1 — sandbox likely blocked writes to /dev/shm/a: /dev/shm itself",
+		"x exited 1 — sandbox likely blocked writes to /p/.hg/t1: no-write path",
+		"x exited 1 — sandbox likely blocked writes to /p/.hg/t3: blocked path",
 	}
 	if !slices.Equal(notices, want) {
 		t.Errorf("notices = %q, want %q", notices, want)
+	}
+}
+
+func TestWriteRefusalNoticeNamesTheFailedCommandOnOneLine(t *testing.T) {
+	grantable := refusal{File: true, Path: "/p/x", Candidate: "/p"}
+	fix := " — sandbox likely blocked writes to /p; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	for _, tc := range []struct {
+		name   string
+		argv   []string
+		res    cmdrunner.RunResult
+		r      refusal
+		notice string
+	}{
+		{"colored stderr", []string{"sh", "-c", "T dir"}, cmdrunner.RunResult{ExitCode: 1, Stderr: []byte("\n \t\n\x1b[0;31mError:\x1b[0m Tasks directory not found: ./tasks\nnext line\n")}, grantable,
+			"T dir exited 1: Error: Tasks directory not found: ./tasks" + fix},
+		{"direct argv, not grantable", []string{"mkdir", "/etc/x"}, cmdrunner.RunResult{ExitCode: 1, Stderr: []byte("denied\r\n")}, refusal{File: true, Path: "/etc/x", Reason: "blocked path"},
+			"mkdir /etc/x exited 1: denied — sandbox likely blocked writes to /etc/x: blocked path"},
+		{"newline in command", []string{"sh", "-c", "echo a\nexit 3"}, cmdrunner.RunResult{ExitCode: 3, Stderr: []byte("boom")}, grantable,
+			`echo a\x0Aexit 3 exited 3: boom` + fix},
+		{"controls in stderr", []string{"go", "build"}, cmdrunner.RunResult{ExitCode: 2, Stderr: []byte("\nbad\x1bc\x07\x1b]0;t\x07 end\nsecond")}, grantable,
+			`go build exited 2: bad\x1Bc\x07\x1B]0;t\x07 end` + fix},
+		{"blank stderr", []string{"false"}, cmdrunner.RunResult{ExitCode: -1, Stderr: []byte(" \n\x1b[0m\n")}, grantable,
+			"false exited -1" + fix},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed := failedCommand(context.Background(), cmdrunner.RunSpec{Argv: tc.argv}, tc.res)
+			if got := writeRefusalNotice(failed, tc.r); got != tc.notice {
+				t.Errorf("notice = %q, want %q", got, tc.notice)
+			}
+		})
 	}
 }
 

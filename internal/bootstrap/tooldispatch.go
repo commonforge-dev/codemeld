@@ -1314,9 +1314,8 @@ func (d *productionToolDispatcher) adapt(res tools.Result, err error, preserveSt
 	if errors.As(err, &badTarget) {
 		return inbandToolError(badTarget), nil
 	}
-	var badAssignment *runner.EnvAssignmentError
 	var notFound *runner.ExecutableNotFoundError
-	if errors.As(err, &badAssignment) || errors.As(err, &notFound) {
+	if errors.As(err, &notFound) {
 		return inbandToolError(fmt.Errorf("the confined run refused this before starting any process: %w", err)), nil
 	}
 	return turn.ToolResult{}, err

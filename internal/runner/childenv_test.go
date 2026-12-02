@@ -16,10 +16,7 @@ func TestFixedEnvironment_Table(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FixedEnvironment: %v", err)
 	}
-	want := []string{
-		"PATH=" + FixedPATH, "HOME=/h", "PWD=/p", "TMPDIR=/t", "GOCACHE=/t/go-build",
-		"SHELL=/bin/sh", "TERM=dumb", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
-	}
+	want := []string{"PATH=" + FixedPATH, "PWD=/p", "TMPDIR=/t", "TERM=dumb"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("FixedEnvironment = %v, want %v", got, want)
 	}
@@ -38,17 +35,9 @@ func TestFixedEnvironment_NoTmpDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FixedEnvironment: %v", err)
 	}
-	want := []string{
-		"PATH=" + FixedPATH, "HOME=/h", "PWD=/p",
-		"SHELL=/bin/sh", "TERM=dumb", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
-	}
+	want := []string{"PATH=" + FixedPATH, "PWD=/p", "TERM=dumb"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("FixedEnvironment = %v, want %v", got, want)
-	}
-	for _, a := range []string{"TMPDIR=/x", "GOCACHE=/x"} {
-		if _, err := FixedEnvironment("/h", "/p", "", FixedPATH, []string{a}); !isAssignmentError(err) {
-			t.Errorf("assignment %q: err = %v, want *EnvAssignmentError", a, err)
-		}
 	}
 }
 
@@ -80,36 +69,33 @@ func TestFixedEnvironment_Assignments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FixedEnvironment: %v", err)
 	}
-	if want := []string{"FOO=bar", "V=$HOME/x"}; !reflect.DeepEqual(got[9:], want) {
-		t.Fatalf("assignments = %v, want %v after the table", got[9:], want)
+	if want := []string{"FOO=bar", "V=$HOME/x"}; !reflect.DeepEqual(got[4:], want) {
+		t.Fatalf("assignments = %v, want %v after the table", got[4:], want)
 	}
 
 	got, err = FixedEnvironment("/h", "/p", "/t", FixedPATH, []string{"FOO=a", "BAR=1", "FOO=b"})
 	if err != nil {
 		t.Fatalf("FixedEnvironment: %v", err)
 	}
-	if want := []string{"FOO=b", "BAR=1"}; !reflect.DeepEqual(got[9:], want) {
-		t.Fatalf("assignments = %v, want %v", got[9:], want)
+	if want := []string{"FOO=b", "BAR=1"}; !reflect.DeepEqual(got[4:], want) {
+		t.Fatalf("assignments = %v, want %v", got[4:], want)
 	}
 }
 
-func TestFixedEnvironment_RejectsAssignments(t *testing.T) {
-	for _, a := range []string{
-		"PATH=/x", "HOME=/x", "TMPDIR=/x", "LC_ALL=C", "GOCACHE=/x", "LD_PRELOAD=x",
-		"DYLD_INSERT_LIBRARIES=x", "PYTHONSTARTUP=x", "PERL5LIB=x", "NODE_OPTIONS=x", "BASH_ENV=x",
-		"ENV=x", "IFS=x", "SHELLOPTS=x", "GIT_CONFIG_GLOBAL=x", "HGRCPATH=x", "RIPGREP_CONFIG_PATH=x",
-		"SSH_AUTH_SOCK=x", "DBUS_SESSION_BUS_ADDRESS=x", "XDG_RUNTIME_DIR=x", "DOCKER_HOST=x",
-		"HTTPS_PROXY=x", "https_proxy=x", "Http_Proxy=x", "NO_PROXY=x", "=x", "FOO",
-	} {
-		env, err := FixedEnvironment("/h", "/p", "/t", FixedPATH, []string{"OK=1", a})
-		var ae *EnvAssignmentError
-		if !errors.As(err, &ae) {
-			t.Errorf("assignment %q: err = %v, want *EnvAssignmentError", a, err)
-			continue
-		}
-		wantName, _, _ := strings.Cut(a, "=")
-		if ae.Name != wantName || env != nil {
-			t.Errorf("assignment %q: Name = %q, env = %v; want Name %q and no environment", a, ae.Name, env, wantName)
+func TestFixedEnvironment_AssignmentsReplaceTheTable(t *testing.T) {
+	got, err := FixedEnvironment("/h", "/p", "/t", FixedPATH, []string{"PATH=/x", "PWD=/w", "TMPDIR=/y", "TERM=xterm"})
+	if err != nil {
+		t.Fatalf("FixedEnvironment: %v", err)
+	}
+	if want := []string{"PATH=/x", "PWD=/w", "TMPDIR=/y", "TERM=xterm"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FixedEnvironment = %v, want %v", got, want)
+	}
+}
+
+func TestFixedEnvironment_RejectsMalformedAssignments(t *testing.T) {
+	for _, a := range []string{"=x", "FOO"} {
+		if env, err := FixedEnvironment("/h", "/p", "/t", FixedPATH, []string{"OK=1", a}); err == nil || env != nil {
+			t.Errorf("assignment %q: env = %v, err = %v; want an error and no environment", a, env, err)
 		}
 	}
 }
@@ -117,6 +103,10 @@ func TestFixedEnvironment_RejectsAssignments(t *testing.T) {
 func TestFixedEnvironment_AcceptsAssignments(t *testing.T) {
 	for _, a := range []string{
 		"GOFLAGS=-mod=mod", "PATHX=1", "MY_PATH=1", "GOPATH=/x", "LANGUAGE=en", "MYAPP_TOKEN=x", "DATABASE_URL=postgres://u:p@h/db",
+		"HOME=/x", "LC_ALL=C", "GOCACHE=/x", "LD_PRELOAD=x", "DYLD_INSERT_LIBRARIES=x", "PYTHONSTARTUP=x", "PERL5LIB=x",
+		"NODE_OPTIONS=x", "BASH_ENV=x", "ENV=x", "IFS=x", "SHELLOPTS=x", "GIT_CONFIG_GLOBAL=x", "GIT_DIR=/p/.hg", "HGRCPATH=x",
+		"RIPGREP_CONFIG_PATH=x", "SSH_AUTH_SOCK=x", "DBUS_SESSION_BUS_ADDRESS=x", "XDG_RUNTIME_DIR=x", "DOCKER_HOST=x",
+		"HTTPS_PROXY=x", "https_proxy=x", "Http_Proxy=x", "NO_PROXY=x",
 	} {
 		got, err := FixedEnvironment("/h", "/p", "/t", FixedPATH, []string{a})
 		if err != nil {
@@ -136,7 +126,7 @@ func TestInheritedEnvironment_WithholdsNamesAndCredentialURLs(t *testing.T) {
 		"PASSWD_FILE=x", "MY_CREDENTIALS=x", "STRIPE_APIKEY=x", "S3_ACCESS_KEY_ID=x", "SSL_PRIVATE_KEY_PATH=x",
 		"SIGNING_KEY=x", "SMTP_PASS=x", "PROXY_AUTH=x", "AUTH_HEADER=x", "AZURE_TENANT=x", "GOOGLE_PROJECT=x",
 		"GH_HOST=x", "GITLAB_HOST=x", "NPM_TOKEN_FILE=x", "CODEMELD_RUN_ID=x",
-		"PATH=/x", "HOME=/x", "PWD=/x", "TMPDIR=/x", "GOCACHE=/x", "SHELL=/x", "TERM=x", "LANG=x", "LC_ALL=x",
+		"PATH=/x", "PWD=/x", "TMPDIR=/x", "TERM=x",
 		"DATABASE_URL=postgres://u:p@h/db", "PGURL=postgresql://u:p@/db", "MIRROR=see git+ssh://me:pw@host:22/x for it",
 		"HTTPS_PROXY=http://u:p@host",
 	} {
@@ -152,6 +142,7 @@ func TestInheritedEnvironment_KeepsOrdinaryEntries(t *testing.T) {
 	environ := []string{
 		"MISE_DATA_DIR=/data/coding/mise", "GOPATH=/go", "REPO_URL=https://example.com/x", "NOTE=user:password@",
 		"PORTED=http://host:8080/a@b", "EMPTY=", "KEYBOARD=us", "OAUTHOR=x", "AUTHOR=x",
+		"HOME=/h", "GOCACHE=/x/go-build", "SHELL=/bin/zsh", "LANG=de_DE.UTF-8", "LC_ALL=de_DE.UTF-8",
 	}
 	inherited, withheld := InheritedEnvironment(environ)
 	if !slices.Equal(inherited, environ) || withheld != nil {
@@ -169,9 +160,6 @@ func TestInheritedEnvironment_KeepsFormerlyWithheldAuthorityNames(t *testing.T) 
 	inherited, withheld := InheritedEnvironment(environ)
 	if !slices.Equal(inherited, environ) || withheld != nil {
 		t.Fatalf("inherited = %q, withheld = %q; want every entry inherited and none withheld", inherited, withheld)
-	}
-	if _, err := FixedEnvironment("/h", "/p", "/t", FixedPATH, []string{"XDG_CACHE_HOME=x"}); !isAssignmentError(err) {
-		t.Fatalf("assignment XDG_CACHE_HOME=x: err = %v, want *EnvAssignmentError", err)
 	}
 }
 
@@ -244,9 +232,4 @@ func TestResolveOnPath(t *testing.T) {
 			t.Fatalf("ResolveOnPath(%q) = %q, %v; want it unchanged", name, got, err)
 		}
 	}
-}
-
-func isAssignmentError(err error) bool {
-	var ae *EnvAssignmentError
-	return errors.As(err, &ae)
 }

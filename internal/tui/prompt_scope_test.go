@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"codemeld.dev/codemeld/internal/permissions"
+	"codemeld.dev/codemeld/internal/testsupport"
 )
 
 func TestScopeOptionRows_SubcommandSubjectPinsDisplayedPrefix(t *testing.T) {
@@ -550,39 +551,9 @@ func TestBuildCompoundStageScopeOptions_LabelSubjectSeparation(t *testing.T) {
 	}
 }
 
-// containmentTree lays home and a scratch directory out as siblings, so the walk up from a
-// path under the scratch directory stops at home's parent.
-type containmentTree struct {
-	home  string
-	tmp   string
-	run   string
-	entry string
-}
-
-func newContainmentTree(t *testing.T) containmentTree {
-	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatalf("resolve temp root: %v", err)
-	}
-	tree := containmentTree{home: filepath.Join(root, "home", "user"), tmp: filepath.Join(root, "tmp")}
-	tree.run = filepath.Join(tree.tmp, "codemeld-g2430-audit.RtAY58")
-	tree.entry = filepath.Join(tree.run, "id-ssh")
-	if err := os.MkdirAll(tree.home, 0o755); err != nil {
-		t.Fatalf("mkdir home: %v", err)
-	}
-	if err := os.MkdirAll(tree.run, 0o755); err != nil {
-		t.Fatalf("mkdir run: %v", err)
-	}
-	if err := os.WriteFile(tree.entry, nil, 0o644); err != nil {
-		t.Fatalf("write entry: %v", err)
-	}
-	return tree
-}
-
 func TestBuildScopeOptions_PathRowLabelPlacementAndRecommendation(t *testing.T) {
-	tree := newContainmentTree(t)
-	opts, defaultIdx := scopeOptionsFor(t, "chmod", []string{"+x", tree.entry}, tree.home)
+	tree := testsupport.NewContainmentTree(t)
+	opts, defaultIdx := scopeOptionsFor(t, "chmod", []string{"+x", tree.Entry}, tree.Home)
 
 	wantKinds := []ScopeKind{ScopeExact, ScopePrefix, ScopePath, ScopePrefix, ScopeProgram}
 	if len(opts) != len(wantKinds) {
@@ -596,14 +567,14 @@ func TestBuildScopeOptions_PathRowLabelPlacementAndRecommendation(t *testing.T) 
 	if defaultIdx != 2 {
 		t.Fatalf("defaultIdx = %d, want the path row", defaultIdx)
 	}
-	if opts[1].Subject != "chmod +x "+tree.entry+" :*" {
+	if opts[1].Subject != "chmod +x "+tree.Entry+" :*" {
 		t.Errorf("row above the path row = %q, want the Prefix that still pins the path", opts[1].Subject)
 	}
 	if opts[3].Subject != "chmod +x :*" {
 		t.Errorf("row below the path row = %q, want the Prefix that wildcards the path", opts[3].Subject)
 	}
 
-	want := "path: chmod +x :under=" + tree.run + " — chmod +x against any path resolving under " + tree.run +
+	want := "path: chmod +x :under=" + tree.Run + " — chmod +x against any path resolving under " + tree.Run +
 		", checked when permission is decided (← → adjust)" + scopeRecommendedSuffix
 	if opts[2].Label != want {
 		t.Errorf("path label = %q, want %q", opts[2].Label, want)
@@ -634,20 +605,20 @@ func TestBuildScopeOptions_PathRowLabelPlacementAndRecommendation(t *testing.T) 
 }
 
 func TestBuildScopeOptions_PathRowWildcardsATailAndKeepsOtherRows(t *testing.T) {
-	tree := newContainmentTree(t)
-	repo := filepath.Join(tree.run, "subprobe", "sub")
+	tree := testsupport.NewContainmentTree(t)
+	repo := filepath.Join(tree.Run, "subprobe", "sub")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
 	args := []string{"-C", repo, "add", "a"}
-	opts, defaultIdx := scopeOptionsFor(t, "git", args, tree.home)
+	opts, defaultIdx := scopeOptionsFor(t, "git", args, tree.Home)
 	if defaultIdx != 4 || opts[4].Kind != ScopePath {
 		t.Fatalf("defaultIdx = %d (kind %d), want the path row at 4", defaultIdx, opts[defaultIdx].Kind)
 	}
 	if !strings.Contains(opts[4].Label, "any later arguments may vary") {
 		t.Errorf("path label = %q, want the tail-wildcard phrase", opts[4].Label)
 	}
-	if !strings.Contains(opts[4].Label, ":under="+filepath.Join(tree.run, "subprobe")+" :*") {
+	if !strings.Contains(opts[4].Label, ":under="+filepath.Join(tree.Run, "subprobe")+" :*") {
 		t.Errorf("path label = %q, want the readable sentinel with its terminal wildcard", opts[4].Label)
 	}
 
@@ -670,8 +641,8 @@ func TestBuildScopeOptions_PathRowWildcardsATailAndKeepsOtherRows(t *testing.T) 
 }
 
 func TestScopeChooserHelp_DescribesTheBoundaryAsAnAuthorizationCheck(t *testing.T) {
-	tree := newContainmentTree(t)
-	withPath, _ := scopeOptionsFor(t, "chmod", []string{"+x", tree.entry}, tree.home)
+	tree := testsupport.NewContainmentTree(t)
+	withPath, _ := scopeOptionsFor(t, "chmod", []string{"+x", tree.Entry}, tree.Home)
 	help := scopeChooserHelp(withPath, false)
 	for _, want := range []string{scopePathNotice, scopePrefixNotice, scopeProgramWarning} {
 		if !strings.Contains(help, want) {
@@ -690,15 +661,15 @@ func TestScopeChooserHelp_DescribesTheBoundaryAsAnAuthorizationCheck(t *testing.
 		}
 	}
 
-	withoutPath, _ := scopeOptionsFor(t, "chmod", []string{"+x", tree.entry}, "")
+	withoutPath, _ := scopeOptionsFor(t, "chmod", []string{"+x", tree.Entry}, "")
 	if got := scopeChooserHelp(withoutPath, false); strings.Contains(got, scopePathNotice) {
 		t.Errorf("help states the path notice with no path row:\n%s", got)
 	}
 }
 
 func TestScopeChooser_AdjustWalksTheBoundaryAndKeepsTheMarker(t *testing.T) {
-	tree := newContainmentTree(t)
-	sc, ok := buildScopeChooserRows("chmod", []string{"+x", tree.entry}, tree.home)
+	tree := testsupport.NewContainmentTree(t)
+	sc, ok := buildScopeChooserRows("chmod", []string{"+x", tree.Entry}, tree.Home)
 	if !ok {
 		t.Fatal("buildScopeChooserRows = !ok")
 	}
@@ -712,8 +683,8 @@ func TestScopeChooser_AdjustWalksTheBoundaryAndKeepsTheMarker(t *testing.T) {
 	if !ok {
 		t.Fatal("adjust(1) = !ok")
 	}
-	if !strings.Contains(label, ":under="+tree.tmp+" ") {
-		t.Errorf("adjusted label = %q, want the widened boundary %q", label, tree.tmp)
+	if !strings.Contains(label, ":under="+tree.Tmp+" ") {
+		t.Errorf("adjusted label = %q, want the widened boundary %q", label, tree.Tmp)
 	}
 	if !strings.HasSuffix(label, scopeRecommendedSuffix) {
 		t.Errorf("adjusted label = %q, want the recommended marker kept", label)
@@ -721,7 +692,7 @@ func TestScopeChooser_AdjustWalksTheBoundaryAndKeepsTheMarker(t *testing.T) {
 	if sc.options[sc.pathRow].Label != label {
 		t.Errorf("row not re-rendered in place: %q", sc.options[sc.pathRow].Label)
 	}
-	sibling := filepath.Join(tree.tmp, "other", "id")
+	sibling := filepath.Join(tree.Tmp, "other", "id")
 	if err := os.MkdirAll(filepath.Dir(sibling), 0o755); err != nil {
 		t.Fatalf("mkdir sibling: %v", err)
 	}
@@ -735,7 +706,7 @@ func TestScopeChooser_AdjustWalksTheBoundaryAndKeepsTheMarker(t *testing.T) {
 		t.Error("adjust walked past the widest selectable boundary")
 	}
 
-	none, ok := buildScopeChooserRows("git", []string{"log"}, tree.home)
+	none, ok := buildScopeChooserRows("git", []string{"log"}, tree.Home)
 	if !ok {
 		t.Fatal("buildScopeChooserRows = !ok")
 	}

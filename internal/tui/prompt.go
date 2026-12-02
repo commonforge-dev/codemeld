@@ -1228,7 +1228,7 @@ func (a *App) buildNetworkPrompt(p *networkPrompt) (tview.Primitive, *wrapList) 
 	facts.SetText(strings.Join(lines, "\n"))
 	identityShown := false
 	answer := func(opt PromptOption) {
-		if identityShown || opt == OptionDeny {
+		if row, _ := facts.GetScrollOffset(); (identityShown && row == 0) || opt == OptionDeny {
 			a.answerNetworkPrompt(p, opt)
 		}
 	}

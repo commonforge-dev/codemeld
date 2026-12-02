@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -63,7 +64,7 @@ type writeRefusalReports struct {
 	notice func(string)
 }
 
-func (w *writeRefusalReports) fresh(refused []refusal) []refusal {
+func (w *writeRefusalReports) fresh(failed string, refused []refusal) []refusal {
 	if w == nil {
 		return nil
 	}
@@ -75,16 +76,28 @@ func (w *writeRefusalReports) fresh(refused []refusal) []refusal {
 	var out []refusal
 	for _, r := range refused {
 		key := cmp.Or(r.Candidate, filepath.Dir(r.Path)+"\x00"+r.Reason)
-		if w.seen[key] {
+		if w.reported(r, key) {
 			continue
 		}
 		w.seen[key] = true
 		out = append(out, r)
 		if w.notice != nil {
-			w.notice(writeRefusalNotice(r))
+			w.notice(writeRefusalNotice(failed, r))
 		}
 	}
 	return out
+}
+
+func (w *writeRefusalReports) reported(r refusal, key string) bool {
+	if r.Candidate == "" {
+		return w.seen[key]
+	}
+	for k := range w.seen {
+		if !strings.Contains(k, "\x00") && pathWithin(r.Candidate, k) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *writeRefusalReports) setNotice(notice func(string)) {
@@ -102,11 +115,24 @@ func (w *writeRefusalReports) reset() {
 	w.seen = nil
 }
 
-func writeRefusalNotice(r refusal) string {
+func writeRefusalNotice(failed string, r refusal) string {
 	if r.Candidate == "" {
-		return permissions.SingleLineControlEscape(fmt.Sprintf("sandbox likely blocked writes to %s: %s", r.Path, cmp.Or(r.Reason, "not grantable")))
+		return permissions.SingleLineControlEscape(fmt.Sprintf("%s — sandbox likely blocked writes to %s: %s", failed, r.Path, cmp.Or(r.Reason, "not grantable")))
 	}
-	return permissions.SingleLineControlEscape(fmt.Sprintf("sandbox likely blocked writes to %s; commands that write there fail. To allow it: /settings, folders tab, press a", suggestedFolder(r)))
+	return permissions.SingleLineControlEscape(fmt.Sprintf("%s — sandbox likely blocked writes to %s; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a", failed, suggestedFolder(r)))
+}
+
+var csiSequence = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+
+func failedCommand(ctx context.Context, spec runner.RunSpec, res runner.RunResult) string {
+	_, argv := shellExecSubject(spec.Argv)
+	failed := fmt.Sprintf("%s exited %d", cmp.Or(dispatch.ShellSubject(ctx), argv), res.ExitCode)
+	for line := range strings.Lines(csiSequence.ReplaceAllString(string(res.Stderr), "")) {
+		if line = strings.TrimSpace(line); line != "" {
+			return failed + ": " + line
+		}
+	}
+	return failed
 }
 
 func suggestedFolder(r refusal) string {
@@ -116,18 +142,62 @@ func suggestedFolder(r refusal) string {
 	return r.Candidate + " (" + r.Var + ")"
 }
 
-func (c *confinement) widen(env []string, cwd string) func(refusal) refusal {
-	return func(r refusal) refusal {
-		if r.Candidate != "" {
-			blocked := c.blocked.Current()
-			home := cmp.Or(c.home, blocked.Home())
+func (c *confinement) widen(env []string, cwd string) func([]refusal) []refusal {
+	return func(refused []refusal) []refusal {
+		blocked := c.blocked.Current()
+		home := resolvedOrClean(cmp.Or(c.home, blocked.Home()))
+		projects := []string{resolvedOrClean(c.projectRoot), resolvedOrClean(cwd)}
+		for i, r := range refused {
+			if r.Candidate == "" {
+				continue
+			}
 			var reason string
-			if r.Candidate, r.Var, reason = widenedFolder(r.Candidate, env, home, []string{c.projectRoot, cwd}, blocked); reason != "" {
+			if r.Candidate, r.Var, reason = widenedFolder(r.Candidate, env, home, projects, blocked); reason != "" {
 				r.Reason = reason
 			}
+			refused[i] = r
 		}
-		return r
+		return mergedRefusals(refused, home, projects, blocked)
 	}
+}
+
+func mergedRefusals(refused []refusal, home string, projects []string, blocked *permissions.BlockedPaths) []refusal {
+	var out []refusal
+next:
+	for _, r := range refused {
+		if r.Candidate != "" {
+			for i, o := range out {
+				if o.Candidate == "" || o.Process != r.Process {
+					continue
+				}
+				shared := sharedFolder(o.Candidate, r.Candidate)
+				if unsuitableFolder(shared, home, projects, blocked) != "" {
+					continue
+				}
+				switch shared {
+				case o.Candidate:
+				case r.Candidate:
+					o.Var = r.Var
+				default:
+					o.Var = ""
+				}
+				o.Candidate = shared
+				o.count++
+				out[i] = o
+				continue next
+			}
+			r.count = 1
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func sharedFolder(a, b string) string {
+	for !pathWithin(b, a) && filepath.Dir(a) != a {
+		a = filepath.Dir(a)
+	}
+	return a
 }
 
 func widenedFolder(candidate string, env []string, home string, projects []string, blocked *permissions.BlockedPaths) (folder, variable, reason string) {
@@ -681,7 +751,7 @@ func (c *confinement) savedHead(ctx context.Context, spec runner.RunSpec) (entry
 	return entry, permissions.ResolveRelativeProgram(program, spec.Cwd, keepAbsolute) == req.SubjectTokens[0]
 }
 
-func (c *confinement) prepare(spec runner.RunSpec, tmpDir string, blocked *permissions.BlockedPaths, proxyURL string) (runner.RunSpec, error) {
+func (c *confinement) prepare(spec runner.RunSpec, tmpDir string, blocked *permissions.BlockedPaths, proxyURL string, plan bool) (runner.RunSpec, error) {
 	home := c.home
 	if home == "" {
 		home = blocked.Home()
@@ -690,7 +760,11 @@ func (c *confinement) prepare(spec runner.RunSpec, tmpDir string, blocked *permi
 	if lookup == "" && !c.lookupSet {
 		lookup = runner.FixedPATH
 	}
-	assignments := slices.Clone(spec.Assignments)
+	var assignments []string
+	if plan {
+		assignments = append(assignments, "GOCACHE="+filepath.Join(tmpDir, "go-build"))
+	}
+	assignments = append(assignments, spec.Assignments...)
 	for _, pin := range confinementProbePins {
 		if slices.Contains(spec.Env, pin) {
 			assignments = append(assignments, pin)
@@ -700,17 +774,25 @@ func (c *confinement) prepare(spec runner.RunSpec, tmpDir string, blocked *permi
 	if err != nil {
 		return runner.RunSpec{}, err
 	}
-	if proxyURL != "" {
-		env = append(env, "HTTPS_PROXY="+proxyURL, "HTTP_PROXY="+proxyURL, "https_proxy="+proxyURL, "http_proxy="+proxyURL,
-			"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1")
-	}
 	set := make(map[string]bool, len(env))
 	for _, e := range env {
 		name, _, _ := strings.Cut(e, "=")
 		set[name] = true
 	}
+	var defaults []string
 	if proxyURL != "" {
+		defaults = append(defaults, "HTTPS_PROXY="+proxyURL, "HTTP_PROXY="+proxyURL, "https_proxy="+proxyURL, "http_proxy="+proxyURL,
+			"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1")
 		set["ALL_PROXY"], set["all_proxy"] = true, true
+	}
+	if gitGlobalConfigBlocked(home, blocked) {
+		defaults = append(defaults, "GIT_CONFIG_GLOBAL=/dev/null")
+	}
+	for _, d := range defaults {
+		if name, _, _ := strings.Cut(d, "="); !set[name] {
+			env = append(env, d)
+			set[name] = true
+		}
 	}
 	var launchTemp string
 	if tmpDir != "" {
@@ -718,9 +800,7 @@ func (c *confinement) prepare(spec runner.RunSpec, tmpDir string, blocked *permi
 			launchTemp, _ = reachableDir(abs)
 		}
 	}
-	gitBlocked := gitGlobalConfigBlocked(home, blocked)
-	set["GIT_CONFIG_GLOBAL"] = set["GIT_CONFIG_GLOBAL"] || gitBlocked
-	merged := make([]string, 0, len(c.inherited)+len(env)+1)
+	merged := make([]string, 0, len(c.inherited)+len(env))
 	for _, e := range c.inherited {
 		if name, value, _ := strings.Cut(e, "="); !set[name] {
 			if launchTemp != "" && namesFolder(value, spec.Cwd, launchTemp) {
@@ -730,9 +810,6 @@ func (c *confinement) prepare(spec runner.RunSpec, tmpDir string, blocked *permi
 		}
 	}
 	env = append(merged, env...)
-	if gitBlocked {
-		env = append(env, "GIT_CONFIG_GLOBAL=/dev/null")
-	}
 	prepared := cloneSpec(spec)
 	prepared.Env = env
 	if len(prepared.Argv) > 0 {
@@ -881,16 +958,19 @@ func (c *confinement) confine(ctx context.Context, spec runner.RunSpec, current,
 		}
 		proxyURL = "http://" + endpoint.String()
 	}
-	prepare := c.prepare
+	var prepared runner.RunSpec
 	if mode.Mode(current) == mode.Build {
-		prepare = c.prepareBuild
+		prepared, err = c.prepareBuild(spec, tmpDir, blocked, proxyURL)
+	} else {
+		prepared, err = c.prepare(spec, tmpDir, blocked, proxyURL, mode.Mode(current) == mode.Plan)
 	}
-	prepared, err := prepare(spec, tmpDir, blocked, proxyURL)
 	if err != nil {
 		return runner.RunSpec{}, false, err
 	}
-	// The helper is this binary, whose package init resolves TERM through infocmp on the unconfined launch PATH; RunHelper restores TERM=dumb.
-	if i := slices.Index(prepared.Env, "TERM=dumb"); i >= 0 {
+	// The helper is this binary, whose package init resolves TERM through infocmp on the unconfined launch PATH; RunHelper restores TERM from the policy frame.
+	if i := slices.IndexFunc(prepared.Env, func(e string) bool { return strings.HasPrefix(e, "TERM=") }); i >= 0 {
+		term := strings.TrimPrefix(prepared.Env[i], "TERM=")
+		policy.Term = &term
 		prepared.Env[i] = "TERM="
 	}
 	var frame bytes.Buffer
@@ -1129,7 +1209,7 @@ func (r *confinedRunner) Exec(ctx context.Context, spec runner.RunSpec) (runner.
 	if err == nil {
 		failure := confinedFailureOf(res, proxyRoute, prepared.Helper, r.conf.widen(prepared.Env, spec.Cwd))
 		if failure != nil && !failure.plan {
-			err = recordWriteRefusals(r.active, r.conf.writes.fresh(failure.refused))
+			err = recordWriteRefusals(r.active, r.conf.writes.fresh(failedCommand(ctx, spec, res), failure.refused))
 		}
 		res = noteConfinedFailure(res, r.cap, failure)
 	}
@@ -1170,6 +1250,7 @@ type refusal struct {
 	Host, Port, Path, Reason string
 	File                     bool
 	Process, Candidate, Var  string
+	count                    int
 }
 
 var invocationRefusals = func(helper runner.HelperLaunch) []refusal {
@@ -1181,7 +1262,7 @@ var invocationRefusals = func(helper runner.HelperLaunch) []refusal {
 	return h.refusals()
 }
 
-func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.HelperLaunch, widen func(refusal) refusal) *confinedFailure {
+func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.HelperLaunch, widen func([]refusal) []refusal) *confinedFailure {
 	if !confinedRunFailed(res) {
 		return nil
 	}
@@ -1191,10 +1272,6 @@ func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.Help
 	}
 	for _, r := range invocationRefusals(helper) {
 		if r.File {
-			if widen != nil {
-				r = widen(r)
-			}
-			f.files = appendNew(f.files, fileRefusalLine(r))
 			f.refused = append(f.refused, r)
 			continue
 		}
@@ -1206,6 +1283,12 @@ func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.Help
 			f.lines = appendNew(f.lines, strings.ToValidUTF8(fmt.Sprintf("codemeld: network refused: %s (%s)", dest, r.Reason), "\uFFFD"))
 		}
 	}
+	if widen != nil {
+		f.refused = widen(f.refused)
+	}
+	for _, r := range f.refused {
+		f.files = appendNew(f.files, fileRefusalLine(r))
+	}
 	if h, ok := helper.(interface{ fileReport() (int, bool) }); ok {
 		f.unjudged, f.plan = h.fileReport()
 	}
@@ -1214,8 +1297,12 @@ func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.Help
 
 func fileRefusalLine(r refusal) string {
 	detail := cmp.Or(r.Process, "unknown process")
+	if r.count > 1 {
+		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)",
+			r.count, r.Candidate, detail, r.Path, suggestedFolder(r)))
+	}
 	if r.Candidate != "" {
-		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused write: %s (%s; to allow, add the writable folder %s in /settings, folders tab, key a)",
+		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused write: %s (%s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)",
 			r.Path, detail, suggestedFolder(r)))
 	}
 	if r.Reason != "" {
@@ -1474,7 +1561,7 @@ func (r *confinedShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (ru
 		}
 		r.failure.merge(failure)
 		if !failure.plan {
-			err = recordWriteRefusals(r.events.active, r.conf.writes.fresh(failure.refused))
+			err = recordWriteRefusals(r.events.active, r.conf.writes.fresh(failedCommand(ctx, spec, res), failure.refused))
 		}
 	}
 	if recErr := recordConnectDecisions(r.events.active, prepared.Helper); recErr != nil {

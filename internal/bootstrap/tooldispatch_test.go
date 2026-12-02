@@ -8622,9 +8622,7 @@ func TestChildCeiling_NestedGeneralAgentMovePairsMatchOnlyAsWholePairs(t *testin
 func TestProductionDispatcher_ConfinedBashRefusalIsInBand(t *testing.T) {
 	onlyHere := programDir(t, "zzconfinedprobe")
 	t.Setenv("PATH", onlyHere+string(os.PathListSeparator)+os.Getenv("PATH"))
-	lsDir := programDir(t, "ls")
 	for _, tc := range []struct{ command, want string }{
-		{"PATH=" + lsDir + " ls", "PATH"},
 		{"zzconfinedprobe", "zzconfinedprobe"},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
@@ -8694,10 +8692,7 @@ func TestProductionDispatcher_ConfinedVCSSharesTheRealizedConfinement(t *testing
 		t.Fatalf("bounded/exec = %d/%d at cap %d, want one bounded run at the output cap", len(inner.bounded), len(inner.execs), inner.boundedCap)
 	}
 	got := inner.bounded[0]
-	want, err := cmdrunner.FixedEnvironment(conf.blocked.Home(), got.Cwd, conf.tmpDir, conf.lookupPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := []string{"PATH=" + conf.lookupPath, "PWD=" + got.Cwd, "TMPDIR=" + conf.tmpDir, "TERM=dumb", "GOCACHE=" + filepath.Join(conf.tmpDir, "go-build")}
 	if !slices.Equal(got.Env, helperLaunchEnv(t, want)) {
 		t.Fatalf("vcs env = %v, want the fixed environment %v", got.Env, want)
 	}
@@ -9322,7 +9317,7 @@ func ranAs(m mode.Mode) string { return string(m) }
 func confinedRunLabel(t *testing.T, spec cmdrunner.RunSpec) string {
 	t.Helper()
 	policy, _ := decodeFrame(t, spec.Stdin)
-	if policy.Mode == string(mode.AutoEdits) && !slices.Contains(spec.Env, "GOCACHE="+filepath.Join(policy.TmpDir, "go-build")) {
+	if policy.Mode == string(mode.AutoEdits) && !slices.Contains(spec.Env, "PWD="+spec.Cwd) {
 		return string(mode.Build)
 	}
 	return policy.Mode

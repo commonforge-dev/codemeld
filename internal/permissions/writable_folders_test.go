@@ -106,6 +106,144 @@ func TestParseWritableFolders_Entries(t *testing.T) {
 	}
 }
 
+func TestParseWritableFolders_VariableEntries(t *testing.T) {
+	f := newWritableFixture(t)
+	varDir := filepath.Join(f.root, "var")
+	literalDollar := filepath.Join(f.root, "$CODEMELD_WF_OTHER")
+	mkdirs(t, filepath.Join(varDir, "sub"), literalDollar)
+	t.Setenv("CODEMELD_WF_DIR", varDir)
+	t.Setenv("CODEMELD_WF_EMPTY", "")
+	t.Setenv("CODEMELD_WF_UNSET", "x")
+	if err := os.Unsetenv("CODEMELD_WF_UNSET"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEMELD_WF_OTHER", "var")
+	t.Setenv("CODEMELD_WF_NESTED", literalDollar)
+	malformed := "malformed variable reference; write $NAME or ${NAME}"
+
+	tests := []struct {
+		entry   string
+		folders []string
+		notices []string
+	}{
+		{"$CODEMELD_WF_DIR", []string{varDir}, nil},
+		{"${CODEMELD_WF_DIR}/sub", []string{filepath.Join(varDir, "sub")}, nil},
+		{"$CODEMELD_WF_UNSET", nil, []string{`"$CODEMELD_WF_UNSET": variable CODEMELD_WF_UNSET is unset or empty`}},
+		{"$CODEMELD_WF_EMPTY", nil, []string{`"$CODEMELD_WF_EMPTY": variable CODEMELD_WF_EMPTY is unset or empty`}},
+		{"$CODEMELD_WF_UNSET" + f.root, nil, []string{fmt.Sprintf("%q: variable CODEMELD_WF_UNSET is unset or empty", "$CODEMELD_WF_UNSET"+f.root)}},
+		{"$", nil, []string{`"$": ` + malformed}},
+		{"$1/x", nil, []string{`"$1/x": ` + malformed}},
+		{"${}", nil, []string{`"${}": ` + malformed}},
+		{"${X", nil, []string{`"${X": ` + malformed}},
+		{"$(echo /tmp)", nil, []string{`"$(echo /tmp)": ` + malformed}},
+		{"$CODEMELD_WF_NESTED", []string{literalDollar}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.entry, func(t *testing.T) {
+			folders, notices, err := ParseWritableFolders([]any{tt.entry}, f.home, f.project)
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if !slices.Equal(folders, tt.folders) {
+				t.Fatalf("folders = %q, want %q", folders, tt.folders)
+			}
+			assertWritableNotices(t, notices, tt.notices)
+		})
+	}
+}
+
+func TestParseWritableFolders_VariableValueGetsTheLiteralRefusal(t *testing.T) {
+	f := newWritableFixture(t)
+	fsRoot := filepath.VolumeName(f.root) + string(filepath.Separator)
+	for _, value := range []string{
+		fsRoot,
+		filepath.Join(f.home, ".codemeld", "x"),
+		filepath.Join(f.project, ".codemeld", "sub"),
+		filepath.Join(f.root, "missing"),
+		"rel/path",
+	} {
+		t.Run(value, func(t *testing.T) {
+			_, literal, _ := ParseWritableFolders([]any{value}, f.home, f.project)
+			t.Setenv("CODEMELD_WF_VALUE", value)
+			folders, notices, _ := ParseWritableFolders([]any{"$CODEMELD_WF_VALUE"}, f.home, f.project)
+			if folders != nil || len(literal) != 1 || len(notices) != 1 {
+				t.Fatalf("folders = %q, literal notices = %q, variable notices = %q; want one refusal each", folders, literal, notices)
+			}
+			wantReason := strings.TrimPrefix(literal[0], fmt.Sprintf("writable_folders: entry %q: ", value))
+			if notices[0] != `writable_folders: entry "$CODEMELD_WF_VALUE": `+wantReason {
+				t.Fatalf("notice = %q, want the literal reason %q", notices[0], wantReason)
+			}
+		})
+	}
+	t.Setenv("CODEMELD_WF_VALUE", "~/w")
+	folders, notices, _ := ParseWritableFolders([]any{"$CODEMELD_WF_VALUE"}, f.home, f.project)
+	if folders != nil {
+		t.Fatalf("a value starting with ~ resolved to %q, want it refused as relative", folders)
+	}
+	assertWritableNotices(t, notices, []string{`"$CODEMELD_WF_VALUE": must be an absolute path or start with ~/`})
+}
+
+func TestParseWritableFolders_TildeEntryVariables(t *testing.T) {
+	root := blockedTempDir(t)
+	home := filepath.Join(root, "h$CODEMELD_WF_CACHE")
+	project := filepath.Join(root, "project")
+	mkdirs(t, filepath.Join(home, "work"), filepath.Join(home, "a"), filepath.Join(root, "hother", "work"), project)
+	t.Setenv("CODEMELD_WF_AB", "a/b")
+	t.Setenv("CODEMELD_WF_X", "x")
+	if err := os.Unsetenv("CODEMELD_WF_X"); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		entry   string
+		folders []string
+		notices []string
+	}{
+		{"~/$CODEMELD_WF_X/..", nil, []string{`"~/$CODEMELD_WF_X/..": variable CODEMELD_WF_X is unset or empty`}},
+		{"~/$/..", nil, []string{`"~/$/..": malformed variable reference; write $NAME or ${NAME}`}},
+		{"~/$CODEMELD_WF_AB/..", []string{filepath.Join(home, "a")}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.entry, func(t *testing.T) {
+			folders, notices, err := ParseWritableFolders([]any{tt.entry}, home, project)
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if !slices.Equal(folders, tt.folders) {
+				t.Fatalf("folders = %q, want %q", folders, tt.folders)
+			}
+			assertWritableNotices(t, notices, tt.notices)
+		})
+	}
+
+	for _, cache := range []string{"unset", "other"} {
+		t.Run("home holds a literal $CODEMELD_WF_CACHE, variable "+cache, func(t *testing.T) {
+			t.Setenv("CODEMELD_WF_CACHE", cache)
+			if cache == "unset" {
+				if err := os.Unsetenv("CODEMELD_WF_CACHE"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, c := range []struct {
+				entry, folder string
+				notices       []string
+			}{
+				{"~/work", filepath.Join(home, "work"), nil},
+				{"~", home, []string{writableHomeImpact}},
+			} {
+				folders, notices, err := ParseWritableFolders([]any{c.entry}, home, project)
+				if err != nil {
+					t.Fatalf("%s: err = %v", c.entry, err)
+				}
+				if !slices.Equal(folders, []string{c.folder}) {
+					t.Fatalf("%s: folders = %q, want %q", c.entry, folders, c.folder)
+				}
+				assertWritableNotices(t, notices, c.notices)
+			}
+		})
+	}
+}
+
 func TestParseWritableFolders_RootRejectedWhenHomeIsBelowIt(t *testing.T) {
 	root := filepath.VolumeName(os.TempDir()) + string(filepath.Separator)
 	for _, entry := range []string{root, "~/.."} {

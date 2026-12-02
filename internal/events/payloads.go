@@ -424,7 +424,13 @@ type SessionForked struct {
 
 func (SessionForked) Kind() string { return KindSessionForked }
 func (p SessionForked) validate() error {
-	return validV7(KindSessionForked, "to_session_id", p.ToSessionID)
+	if p.ToSessionID == "" {
+		return fmt.Errorf("%s.to_session_id: required field is empty", KindSessionForked)
+	}
+	if !ids.IsValidSessionID(p.ToSessionID) {
+		return fmt.Errorf("%s.to_session_id: %q is not a valid session id", KindSessionForked, p.ToSessionID)
+	}
+	return nil
 }
 
 // PermissionPromptShown records that a permission prompt was displayed.

@@ -58,6 +58,7 @@ var validPayloads = []struct {
 }{
 	{"launch_began", LaunchBegan{Source: "fresh"}},
 	{"session_forked", SessionForked{ToSessionID: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a99"}},
+	{"session_forked/short-id", SessionForked{ToSessionID: "01jd4w9k7m2x"}},
 	{"permission_prompt_shown", PermissionPromptShown{SubjectKind: "direct", Subject: "git status", PathScope: "/home/u/proj"}},
 	{"permission_prompt_shown/host-fetch", PermissionPromptShown{SubjectKind: "host", Subject: "web_fetch", HostScope: "docs.example.com"}},
 	{"permission_prompt_shown/host-search", PermissionPromptShown{SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai"}},
@@ -618,6 +619,7 @@ var invalidPayloads = []struct {
 	{"launch_began/bad-source", LaunchBegan{Source: "boot"}},
 	{"session_forked/empty", SessionForked{}},
 	{"session_forked/bad-uuid", SessionForked{ToSessionID: "not-a-v7"}},
+	{"session_forked/uppercase-short-id", SessionForked{ToSessionID: "01JD4W9K7M2X"}},
 	{"tool_exec_start/bad-uuid", ToolExecStart{SubjectKind: "tool", Subject: "Read", PathScope: "/p", InvocationID: "not-a-v7"}},
 	{"tool_exec_start/bad-child-uuid", ToolExecStart{SubjectKind: "tool", Subject: "Read", PathScope: "/p", InvocationID: goodV7, ChildInvocationID: "not-a-v7"}},
 	{"tool_exec_end/bad-child-uuid", ToolExecEnd{SubjectKind: "tool", Subject: "Read", DurationMs: 5, InvocationID: goodV7, ChildInvocationID: "not-a-v7"}},
@@ -834,6 +836,18 @@ var invalidPayloads = []struct {
 	{"structured_read_refused/empty-reason", StructuredReadRefused{ToolName: "read", BatchSize: 1}},
 	{"structured_read_refused/zero-batch_size", StructuredReadRefused{ToolName: "read", Reason: "out_of_project", BatchSize: 0}},
 	{"structured_read_refused/negative-batch_size", StructuredReadRefused{ToolName: "read", Reason: "out_of_project", BatchSize: -1}},
+}
+
+func TestSessionForked_RejectionMessages(t *testing.T) {
+	for id, want := range map[string]string{
+		"":             "session_forked.to_session_id: required field is empty",
+		"01jd4w9k7m2i": `session_forked.to_session_id: "01jd4w9k7m2i" is not a valid session id`,
+	} {
+		err := SessionForked{ToSessionID: id}.validate()
+		if err == nil || err.Error() != want {
+			t.Errorf("validate(%q) = %v, want %q", id, err, want)
+		}
+	}
 }
 
 func TestAppend_RejectsInvalidPayloads(t *testing.T) {

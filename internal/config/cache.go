@@ -100,7 +100,6 @@ type Cache struct {
 	modeDefault            string
 	modeConfigured         bool
 	attribution            bool
-	programLookup          string
 
 	retry RetrySettings
 
@@ -197,7 +196,6 @@ func NewCache(composed map[string]any, projectRoot string, layerPaths []string, 
 		favorites:              favorites,
 		webResearch:            resolveWebResearch(composed),
 		webResearchAPIKey:      nestedStringOr(composed, "web_research", "api_key", ""),
-		programLookup:          nestedStringOr(composed, "confinement", "program_lookup", "friendly"),
 		declaredCommands:       declaredCommands,
 		writableFolders:        parseWritableFolders(composed, projectRoot, home),
 		domainGrants:           domainGrants,
@@ -401,8 +399,6 @@ func (c *Cache) SetSystemOne(name string) (PersistReason, fserrors.Category, err
 	c.systemOne = name
 	return ReasonNone, "", nil
 }
-
-func (c *Cache) ProgramLookup() string { return c.programLookup }
 
 func (c *Cache) OpenRouterDataCollection() string {
 	c.mu.RLock()

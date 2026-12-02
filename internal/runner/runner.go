@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "codemeld.dev/codemeld/internal/fdguard"
 	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/ids"
 )

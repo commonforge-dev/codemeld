@@ -50,7 +50,9 @@ func Compose(globalLayer, projectLayer map[string]any, localLayer ...map[string]
 		return nil, err
 	}
 	composeDeclaredCommands(projectLayer, composed)
-	composeWritableFolders(projectLayer, composed)
+	if err := composeWritableFolders(projectLayer, local, composed); err != nil {
+		return nil, err
+	}
 	if err := composeBlockedPaths(layers, composed); err != nil {
 		return nil, err
 	}
@@ -128,10 +130,21 @@ func composeDeclaredCommands(projectLayer, composed map[string]any) {
 	}
 }
 
-func composeWritableFolders(projectLayer, composed map[string]any) {
-	if v, ok := projectLayer[writableFoldersKey]; ok {
-		composed[writableFoldersKey] = deepCopyValue(v)
+func composeWritableFolders(projectLayer, localLayer, composed map[string]any) error {
+	var concat []any
+	present := false
+	for _, layer := range []map[string]any{projectLayer, localLayer} {
+		list, has, err := layerList(layer, writableFoldersKey)
+		if err != nil {
+			return err
+		}
+		present = present || has
+		concat = slices.Concat(concat, list)
 	}
+	if present {
+		composed[writableFoldersKey] = deepCopyValue(concat)
+	}
+	return nil
 }
 
 // A nearer list adds to the farther ones rather than replacing them, so no settings file can

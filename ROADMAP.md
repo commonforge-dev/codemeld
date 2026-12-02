@@ -12,6 +12,11 @@
 ## Ongoing
 
 ## Completed
+- **0.4.17 Beta:**
+  - Writable folders can use environment variables such as $GOCACHE, and can be kept in the uncommitted settings.local.yaml
+  - Shorter 12-character session IDs
+  - Sandbox refusal notices name the command that failed
+  - Sandboxed commands keep your environment (such as GOCACHE, HOME and LANG) and can set any variable themselves
 - **0.4.16 Beta November 2026:**
   - Fix for the v0.4.15 known issue with external diff programs in read-only Git commands
   - Fix for the v0.4.15 known issue with the scope chooser: long choices wrap instead of being cut off

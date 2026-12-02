@@ -51,10 +51,11 @@ full task list lives in [`docs/tech-stack.md`](../docs/tech-stack.md) → "Build
 | `mise run lint` | Linting, using the checked-in [`.golangci.yml`](../.golangci.yml). |
 | `mise run fmt` | Format the tree. |
 | `mise run deadcode-check` | Fail if `deadcode` reports an unreachable func not listed in [`.deadcode-allow`](../.deadcode-allow). |
+| `mise run file-size-check` | Fail if a production Go file not in [`.file-size-allow`](../.file-size-allow) is over 600 lines, or an entry there no longer is. |
 | `mise run oss-reference-check` | Fail if a file that ships to the public repository names an internal requirement tag, points at a directory that does not ship, or cites a task or ADR id (in Go files, only in comments). |
-| `mise run check-dev` | lint → `test-fast` → wiring-stub check. The iterative loop while you work. |
-| `mise run check` | lint → `test-fast` → deadcode → wiring-stub check → shipping-set reference check. The gate before you propose a change. |
-| `mise run check-race` | lint → race test → deadcode → wiring-stub check → shipping-set reference check. The authoritative gate. |
+| `mise run check-dev` | lint → file-size check → `test-fast` → wiring-stub check. The iterative loop while you work. |
+| `mise run check` | lint → file-size check → `test-fast` → deadcode → wiring-stub check → shipping-set reference check. The gate before you propose a change. |
+| `mise run check-race` | lint → file-size check → race test → deadcode → wiring-stub check → shipping-set reference check. The authoritative gate. |
 | `mise run release-check` | **Release** gate, fail-fast in order: shipping-set reference check → secret scan → `go vet ./...` → `govulncheck ./...` through `scripts/govulncheck-gate.sh`. Only the secret scan and the vulnerability gate are exclusive to it, and `govulncheck` needs network access to `https://vuln.go.dev`. The gate fails on any reachable vulnerability unless `CODEMELD_VULN_EXCEPTIONS` names a file with an unexpired exception for it; an exception stays active through the seventh day after the date on its line. Needs `jq` (see above). |
 
 Run **`mise run fmt`** and then **`mise run check`** before proposing a change, and
@@ -69,7 +70,7 @@ directly — `go test ./internal/permissions` — but run the gate before you pr
 
 ## Checks that fail on purpose
 
-Three checks refuse to pass until you take one deliberate step. Never silence them by deleting a
+Four checks refuse to pass until you take one deliberate step. Never silence them by deleting a
 test or blindly accepting new output.
 
 - **System-prompt snapshots** (`internal/agentinstr/snapshot_test.go`, seven saved copies in
@@ -119,6 +120,12 @@ test or blindly accepting new output.
   stale entry means that function became reachable (or was moved, renamed, or already deleted);
   it is not authority to delete the function. Drop the allowlist line; any deletion still needs
   tracked cleanup work.
+
+- **`scripts/file-size-check.sh`** fails on a production Go file over 600 lines that is not listed
+  in [`.file-size-allow`](../.file-size-allow), and on a listed file that is now 600 lines or fewer
+  or no longer exists. Split a big file by moving part of it into a new file in the same package;
+  never add a file to the list; remove a line when the check names it. See
+  [`docs/gated-changes.md`](../docs/gated-changes.md), section 4.
 
 ## Run it
 

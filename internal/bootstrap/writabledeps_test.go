@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,35 +13,53 @@ import (
 	"github.com/goccy/go-yaml"
 
 	"codemeld.dev/codemeld/internal/config"
+	"codemeld.dev/codemeld/internal/tui"
 )
 
-func readSettingsMap(t *testing.T, project string) map[string]any {
+func readSettingsMap(t *testing.T, path string) map[string]any {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(project, ".codemeld", "settings.yaml"))
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read project settings: %v", err)
+		t.Fatalf("read settings: %v", err)
 	}
 	var raw map[string]any
 	if err := yaml.Unmarshal(data, &raw); err != nil {
-		t.Fatalf("parse project settings: %v", err)
+		t.Fatalf("parse settings: %v", err)
 	}
 	return raw
 }
 
-func writableList(t *testing.T, project string) []string {
+func writableListAt(t *testing.T, path string) []string {
 	t.Helper()
 	var out []string
-	for _, item := range readSettingsMap(t, project)["writable_folders"].([]any) {
+	for _, item := range readSettingsMap(t, path)["writable_folders"].([]any) {
 		out = append(out, item.(string))
 	}
 	return out
+}
+
+func writableList(t *testing.T, project string) []string {
+	t.Helper()
+	return writableListAt(t, filepath.Join(project, ".codemeld", "settings.yaml"))
+}
+
+func localWritableList(t *testing.T, project string) []string {
+	t.Helper()
+	return writableListAt(t, filepath.Join(project, ".codemeld", "settings.local.yaml"))
+}
+
+func requireNoFile(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("stat %s: %v, want no file", path, err)
+	}
 }
 
 func TestWritableFolders_AddCreatesTheProjectFile(t *testing.T) {
 	project, folder := declaredScopeDir(t), declaredScopeDir(t)
 	w := newWritableFolders(declaredScopeDir(t), project, true)
 
-	msg := w.add(folder)
+	msg := w.add(folder, false)
 
 	if !strings.Contains(msg, "added") {
 		t.Fatalf("add message = %q, want a success message", msg)
@@ -48,18 +67,97 @@ func TestWritableFolders_AddCreatesTheProjectFile(t *testing.T) {
 	if got := writableList(t, project); !slices.Equal(got, []string{folder}) {
 		t.Fatalf("writable_folders = %v, want [%s]", got, folder)
 	}
+	requireNoFile(t, filepath.Join(project, ".codemeld", "settings.local.yaml"))
+}
+
+func TestWritableFolders_LocalAddCreatesOnlyTheLocalFile(t *testing.T) {
+	project, folder := declaredScopeDir(t), declaredScopeDir(t)
+	w := newWritableFolders(declaredScopeDir(t), project, true)
+
+	msg := w.add(folder, true)
+
+	if want := folder + " added to writable_folders in " + filepath.Join(project, ".codemeld", "settings.local.yaml"); msg != want {
+		t.Fatalf("add message = %q, want %q", msg, want)
+	}
+	if got := localWritableList(t, project); !slices.Equal(got, []string{folder}) {
+		t.Fatalf("local writable_folders = %v, want [%s]", got, folder)
+	}
+	requireNoFile(t, filepath.Join(project, ".codemeld", "settings.yaml"))
+}
+
+func TestWritableFolders_AddOfAnEntryInEitherFileWritesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		inLocal, add bool
+	}{
+		{name: "project entry added locally", inLocal: false, add: true},
+		{name: "local entry added to project", inLocal: true, add: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project, folder := declaredScopeDir(t), declaredScopeDir(t)
+			projectFile := filepath.Join(project, ".codemeld", "settings.yaml")
+			localFile := filepath.Join(project, ".codemeld", "settings.local.yaml")
+			holder, other := projectFile, localFile
+			if tc.inLocal {
+				holder, other = localFile, projectFile
+				writeLocalSettings(t, project, writableFoldersYAML(folder))
+			} else {
+				writeProjectSettings(t, project, writableFoldersYAML(folder))
+			}
+
+			msg := newWritableFolders(declaredScopeDir(t), project, true).add(folder, tc.add)
+
+			if want := folder + " is already in writable_folders in " + holder + "; nothing written"; msg != want {
+				t.Fatalf("add = %q, want %q", msg, want)
+			}
+			requireFileBytes(t, holder, writableFoldersYAML(folder))
+			requireNoFile(t, other)
+		})
+	}
 }
 
 func TestWritableFolders_AddReachesTheAdmittedLiveReader(t *testing.T) {
-	f := newRereadFixture(t)
-	f.writeGlobal(t)
-	writeProjectSettings(t, f.project, writableFoldersYAML())
-	r := liveFoldersReader(t, f, []string{f.global, f.projectFile}, f.home)
-	folder := declaredScopeDir(t)
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
+			f := newRereadFixture(t)
+			f.writeGlobal(t)
+			writeProjectSettings(t, f.project, writableFoldersYAML())
+			r := outsideReader(t, f, []string{f.global, f.projectFile}, local)
+			folder := declaredScopeDir(t)
 
-	newWritableFolders(f.home, f.project, true).add(folder)
+			newWritableFolders(f.home, f.project, true).add(folder, local)
 
-	requireLiveFolders(t, r, folder)
+			requireLiveFolders(t, r, folder)
+		})
+	}
+}
+
+func TestWritableFolders_VariableEntryIsSavedAsTypedAndResolvesLive(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
+			f := newRereadFixture(t)
+			f.writeGlobal(t)
+			writeProjectSettings(t, f.project, writableFoldersYAML())
+			r := outsideReader(t, f, []string{f.global, f.projectFile}, local)
+			folder := declaredScopeDir(t)
+			t.Setenv("CODEMELD_WF_ADD", folder)
+			w := newWritableFolders(f.home, f.project, true)
+
+			w.add("$CODEMELD_WF_ADD", local)
+
+			saved := writableList(t, f.project)
+			if local {
+				saved = localWritableList(t, f.project)
+			}
+			if !slices.Equal(saved, []string{"$CODEMELD_WF_ADD"}) {
+				t.Fatalf("writable_folders = %v, want [$CODEMELD_WF_ADD]", saved)
+			}
+			requireLiveFolders(t, r, folder)
+			if rows, _ := w.list(); len(rows) != 1 || rows[0].Resolved != folder || rows[0].Local != local {
+				t.Fatalf("rows = %+v, want the entry resolved to %s", rows, folder)
+			}
+		})
+	}
 }
 
 func TestWritableFolders_NewNonAdmittedLayerGrantsNothingAndNeedsRestart(t *testing.T) {
@@ -73,7 +171,7 @@ func TestWritableFolders_NewNonAdmittedLayerGrantsNothingAndNeedsRestart(t *test
 	w := newWritableFolders(f.home, f.project, true)
 	folder := declaredScopeDir(t)
 
-	w.add(folder)
+	w.add(folder, false)
 
 	requireLiveFolders(t, r)
 	view := w.deps(cache, &productionAuthorizer{}).List()
@@ -87,7 +185,7 @@ func TestWritableFolders_RemoveDeletesOnlyThatEntry(t *testing.T) {
 	a, b, c := declaredScopeDir(t), declaredScopeDir(t), declaredScopeDir(t)
 	writeProjectSettings(t, project, "agent:\n  max_concurrency: 7\n"+writableFoldersYAML(a, b, c))
 
-	msg := newWritableFolders(declaredScopeDir(t), project, true).remove(b)
+	msg := newWritableFolders(declaredScopeDir(t), project, true).remove(tui.WritableFolderRow{Entry: b})
 
 	if !strings.Contains(msg, "removed") {
 		t.Fatalf("remove message = %q, want a success message", msg)
@@ -95,9 +193,33 @@ func TestWritableFolders_RemoveDeletesOnlyThatEntry(t *testing.T) {
 	if got := writableList(t, project); !slices.Equal(got, []string{a, c}) {
 		t.Fatalf("writable_folders = %v, want [%s %s]", got, a, c)
 	}
-	agent, _ := readSettingsMap(t, project)["agent"].(map[string]any)
+	agent, _ := readSettingsMap(t, projectSettingsPath(project))["agent"].(map[string]any)
 	if agent["max_concurrency"] != uint64(7) {
 		t.Fatalf("agent = %#v, want max_concurrency 7 kept", agent)
+	}
+}
+
+func TestWritableFolders_RemoveRewritesOnlyTheRowsFile(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%v", local), func(t *testing.T) {
+			project, a, b := declaredScopeDir(t), declaredScopeDir(t), declaredScopeDir(t)
+			writeProjectSettings(t, project, writableFoldersYAML(a, b))
+			writeLocalSettings(t, project, writableFoldersYAML(a, b))
+
+			msg := newWritableFolders(declaredScopeDir(t), project, true).remove(tui.WritableFolderRow{Entry: a, Local: local})
+
+			changed, kept := projectSettingsPath(project), config.LocalSettingsPath(project)
+			if local {
+				changed, kept = kept, changed
+			}
+			if want := a + " removed from writable_folders in " + changed; msg != want {
+				t.Fatalf("remove = %q, want %q", msg, want)
+			}
+			if got := writableListAt(t, changed); !slices.Equal(got, []string{b}) {
+				t.Fatalf("%s writable_folders = %v, want [%s]", changed, got, b)
+			}
+			requireFileBytes(t, kept, writableFoldersYAML(a, b))
+		})
 	}
 }
 
@@ -132,7 +254,7 @@ func TestWritableFolders_AddValidatesTheEntry(t *testing.T) {
 				want = []string{existing}
 			}
 
-			msg := newWritableFolders(home, project, true).add(tc.entry)
+			msg := newWritableFolders(home, project, true).add(tc.entry, false)
 
 			if !strings.Contains(msg, tc.want) {
 				t.Fatalf("add(%q) = %q, want it to contain %q", tc.entry, msg, tc.want)
@@ -155,11 +277,13 @@ func TestWritableFolders_NoApprovedRootRefusesEveryWrite(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			project := declaredScopeDir(t)
 			w := build(project)
-			if got := w.add(folder); got != refusal {
-				t.Fatalf("add = %q, want %q", got, refusal)
-			}
-			if got := w.remove(folder); got != refusal {
-				t.Fatalf("remove = %q, want %q", got, refusal)
+			for _, local := range []bool{false, true} {
+				if got := w.add(folder, local); got != refusal {
+					t.Fatalf("add(local=%v) = %q, want %q", local, got, refusal)
+				}
+				if got := w.remove(tui.WritableFolderRow{Entry: folder, Local: local}); got != refusal {
+					t.Fatalf("remove(local=%v) = %q, want %q", local, got, refusal)
+				}
 			}
 			if _, err := os.Stat(filepath.Join(project, ".codemeld")); !os.IsNotExist(err) {
 				t.Fatalf("stat .codemeld: %v, want nothing written", err)
@@ -178,7 +302,7 @@ func TestWritableFolders_AddPersistsTheEntryAsTyped(t *testing.T) {
 	}
 	add := newWritableFolders(declaredScopeDir(t), project, true).deps(nil, &productionAuthorizer{}).Add
 
-	if msg := add(spaced); !strings.Contains(msg, "added") {
+	if msg := add(spaced, false); !strings.Contains(msg, "added") {
 		t.Fatalf("add(%q) = %q, want a success message", spaced, msg)
 	}
 	if got := writableList(t, project); !slices.Equal(got, []string{spaced}) {
@@ -238,6 +362,50 @@ func requireFileBytes(t *testing.T, path, want string) {
 	}
 	if string(got) != want {
 		t.Fatalf("%s =\n%q\nwant\n%q", path, got, want)
+	}
+}
+
+func TestWritableFolders_ListReturnsProjectRowsThenLocalRows(t *testing.T) {
+	f := newRereadFixture(t)
+	a, b, c := declaredScopeDir(t), declaredScopeDir(t), declaredScopeDir(t)
+	writeProjectSettings(t, f.project, writableFoldersYAML(a, b))
+	writeLocalSettings(t, f.project, writableFoldersYAML(b, c))
+	cache, err := config.NewCache(map[string]any{}, f.project, nil, f.home)
+	if err != nil {
+		t.Fatalf("config.NewCache: %v", err)
+	}
+	cache.SetLocalAdmitted(true)
+
+	view := newWritableFolders(f.home, f.project, true).deps(cache, &productionAuthorizer{}).List()
+
+	want := []tui.WritableFolderRow{
+		{Entry: a, Resolved: a}, {Entry: b, Resolved: b},
+		{Entry: b, Resolved: b, Local: true}, {Entry: c, Resolved: c, Local: true},
+	}
+	if view.Unreadable != "" || !slices.Equal(view.Rows, want) {
+		t.Fatalf("rows = %+v, %q; want %+v", view.Rows, view.Unreadable, want)
+	}
+	if !view.LocalAdmitted {
+		t.Fatal("view.LocalAdmitted = false, want the cache's admission")
+	}
+}
+
+func TestWritableFolders_ListReportsABrokenLocalFileUnreadable(t *testing.T) {
+	for name, content := range map[string]string{
+		"invalid YAML": "writable_folders: [\n",
+		"not a list":   "writable_folders: 5\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			project := declaredScopeDir(t)
+			writeProjectSettings(t, project, writableFoldersYAML(declaredScopeDir(t)))
+			writeLocalSettings(t, project, content)
+
+			rows, unreadable := newWritableFolders(declaredScopeDir(t), project, true).list()
+
+			if len(rows) != 0 || unreadable == "" {
+				t.Fatalf("list = %+v, %q; want no rows and the local file reported unreadable", rows, unreadable)
+			}
+		})
 	}
 }
 

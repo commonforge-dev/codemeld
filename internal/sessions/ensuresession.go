@@ -1,11 +1,22 @@
 package sessions
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"codemeld.dev/codemeld/internal/ids"
+)
+
+var newSessionID = ids.NewSessionID
+
+var (
+	issuedSessionIDsMu sync.Mutex
+	issuedSessionIDs   = map[string]bool{}
 )
 
 func EnsureSession(home, canonicalFolder string, startedAt time.Time, initialRecords []Record) (*Store, error) {
@@ -48,7 +59,7 @@ func newSession(canonicalFolder string, startedAt time.Time, initialRecords []Re
 	}
 	return &Session{
 		Metadata: Metadata{
-			ID:            ids.NewV7(),
+			ID:            newSessionID(),
 			Folder:        canonicalFolder,
 			StartedAt:     startedAt,
 			UpdatedAt:     updatedAt,
@@ -74,8 +85,22 @@ func storeForSession(home string, session *Session) (*Store, error) {
 		return nil, err
 	}
 
-	// UUIDv7's monotonic time prefix gives chronological lexicographic order on the
-	// filename for free, useful for --resume listing later.
-	path := filepath.Join(subdirPath, session.Metadata.ID+".json")
-	return New(path, session), nil
+	// Store.New does not create the file, so the in-process set catches an ID
+	// handed out earlier in the same millisecond that the exists check cannot see.
+	issuedSessionIDsMu.Lock()
+	defer issuedSessionIDsMu.Unlock()
+	for {
+		path := filepath.Join(subdirPath, session.Metadata.ID+".json")
+		if !issuedSessionIDs[session.Metadata.ID] {
+			_, err := os.Lstat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				issuedSessionIDs[session.Metadata.ID] = true
+				return New(path, session), nil
+			}
+			if err != nil {
+				return nil, fmt.Errorf("sessions: check session file %s: %w", path, err)
+			}
+		}
+		session.Metadata.ID = newSessionID()
+	}
 }

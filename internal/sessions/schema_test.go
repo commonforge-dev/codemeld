@@ -352,6 +352,23 @@ func TestForkProvenance_RoundTrip(t *testing.T) {
 	}
 }
 
+func TestUnmarshal_AcceptsShortSessionIDs(t *testing.T) {
+	doc := strings.Replace(childMeta(`{"session_id":"01jd4w9k7m2y","record_id":"`+parentRecordID+`"}`),
+		`"id":"0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"`, `"id":"01jd4w9k7m2x"`, 1) +
+		childRecord(childRec0ID, parentRecordID)
+
+	s, err := Unmarshal([]byte(doc))
+	if err != nil {
+		t.Fatalf("Unmarshal(short ids) error = %v", err)
+	}
+	if s.Metadata.ID != "01jd4w9k7m2x" {
+		t.Errorf("Metadata.ID = %q, want 01jd4w9k7m2x", s.Metadata.ID)
+	}
+	if s.Metadata.ForkedFrom == nil || s.Metadata.ForkedFrom.SessionID != "01jd4w9k7m2y" {
+		t.Errorf("ForkedFrom = %+v, want session_id 01jd4w9k7m2y", s.Metadata.ForkedFrom)
+	}
+}
+
 func TestForkProvenance_RejectedShapes(t *testing.T) {
 	validOrigin := `{"session_id":"` + parentSessionID + `","record_id":"` + parentRecordID + `"}`
 	tests := []struct {
@@ -377,12 +394,22 @@ func TestForkProvenance_RejectedShapes(t *testing.T) {
 		{
 			"non-UUIDv7 source session",
 			childMeta(`{"session_id":"nope","record_id":"`+parentRecordID+`"}`) + childRecord(childRec0ID, parentRecordID),
-			`metadata.forked_from.session_id: "nope" is not a valid UUIDv7`,
+			`metadata.forked_from.session_id: "nope" is not a valid session id`,
 		},
 		{
 			"non-UUIDv7 source record",
 			childMeta(`{"session_id":"`+parentSessionID+`","record_id":"nope"}`) + childRecord(childRec0ID, "nope"),
 			`metadata.forked_from.record_id: "nope" is not a valid UUIDv7`,
+		},
+		{
+			"short id as source record",
+			childMeta(`{"session_id":"`+parentSessionID+`","record_id":"01jd4w9k7m2x"}`) + childRecord(childRec0ID, "01jd4w9k7m2x"),
+			`metadata.forked_from.record_id: "01jd4w9k7m2x" is not a valid UUIDv7`,
+		},
+		{
+			"short id as parent_id",
+			childMeta(validOrigin) + childRecord(childRec0ID, "01jd4w9k7m2x"),
+			`records[0].parent_id: "01jd4w9k7m2x" is not a valid UUIDv7`,
 		},
 		{
 			"missing child first record",
@@ -506,7 +533,7 @@ func TestMarshal_RejectsUnlinkableProvenance(t *testing.T) {
 				s.Metadata.ForkedFrom = &ForkOrigin{SessionID: "nope", RecordID: parentRecordID}
 				s.Records[0] = withParentID(s.Records[0], parentRecordID)
 			},
-			`metadata.forked_from.session_id: "nope" is not a valid UUIDv7`,
+			`metadata.forked_from.session_id: "nope" is not a valid session id`,
 		},
 	}
 	for _, tt := range tests {
@@ -621,7 +648,7 @@ func TestUnmarshal_Rejects(t *testing.T) {
 		{
 			"malformed metadata uuid",
 			`{"type":"metadata","metadata":{"id":"not-a-uuid","folder":"/p","started_at":"2026-05-25T12:00:00.000Z","updated_at":"2026-05-25T12:00:00.000Z","schema_version":1}}` + "\n",
-			"is not a valid UUIDv7",
+			`metadata.id: "not-a-uuid" is not a valid session id`,
 		},
 		{
 			"missing metadata object",
@@ -642,6 +669,11 @@ func TestUnmarshal_Rejects(t *testing.T) {
 			"message malformed id",
 			withRecords(`{"type":"message","id":"XYZ","role":"user","content":"x","timestamp":"2026-05-25T12:00:00.000Z"}`),
 			"is not a valid UUIDv7",
+		},
+		{
+			"short id as message id",
+			withRecords(`{"type":"message","id":"01jd4w9k7m2x","role":"user","content":"x","timestamp":"2026-05-25T12:00:00.000Z"}`),
+			`records[0].id: "01jd4w9k7m2x" is not a valid UUIDv7`,
 		},
 		{
 			"missing record type",

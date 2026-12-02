@@ -132,11 +132,14 @@ type writableFoldersReader struct {
 	path, localPath, home, projectRoot string
 	localAdmitted                      bool
 
-	mu        sync.Mutex
-	info      fs.FileInfo
-	folders   []string
-	localInfo fs.FileInfo
-	outside   []permissions.PermissionEntry
+	mu           sync.Mutex
+	info         fs.FileInfo
+	projectRaw   []any
+	folders      []string
+	foldersStale bool
+	localInfo    fs.FileInfo
+	localRaw     []any
+	outside      []permissions.PermissionEntry
 }
 
 func newWritableFoldersReader(cache *config.Cache) *writableFoldersReader {
@@ -151,7 +154,7 @@ func newWritableFoldersReader(cache *config.Cache) *writableFoldersReader {
 }
 
 func (r *writableFoldersReader) current() []string {
-	if r == nil || r.path == "" || r.home == "" {
+	if r == nil || (r.path == "" && r.localPath == "") || r.home == "" {
 		return nil
 	}
 	r.mu.Lock()
@@ -166,9 +169,14 @@ func (r *writableFoldersReader) outsideSandboxEntries() []permissions.Permission
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.refreshLocal()
+	return slices.Clone(r.outside)
+}
+
+func (r *writableFoldersReader) refreshLocal() {
 	raw, info, reread := rereadSettings(r.localPath, r.localInfo, config.ValidateLocalSettingsBytes)
 	if !reread {
-		return slices.Clone(r.outside)
+		return
 	}
 	items, _ := raw["outside_sandbox_commands"].([]any)
 	var outside []permissions.PermissionEntry
@@ -177,24 +185,28 @@ func (r *writableFoldersReader) outsideSandboxEntries() []permissions.Permission
 			outside = append(outside, permissions.PermissionEntry{Kind: "direct", Subject: subject, PathScope: "*", GrantKind: "global"})
 		}
 	}
-	r.localInfo, r.outside = info, outside
-	return slices.Clone(r.outside)
+	folders, _ := raw["writable_folders"].([]any)
+	r.localInfo, r.outside, r.localRaw, r.foldersStale = info, outside, folders, true
 }
 
 func (r *writableFoldersReader) refresh() {
-	raw, info, reread := rereadSettings(r.path, r.info, config.ValidateProjectSettingsBytes)
-	if !reread {
+	if r.path != "" {
+		if raw, info, reread := rereadSettings(r.path, r.info, config.ValidateProjectSettingsBytes); reread {
+			folders, _ := raw["writable_folders"].([]any)
+			r.info, r.projectRaw, r.foldersStale = info, folders, true
+		}
+	}
+	if r.localPath != "" {
+		r.refreshLocal()
+	}
+	if !r.foldersStale {
 		return
 	}
-	r.info, r.folders = nil, nil
-	if info == nil {
-		return
-	}
-	folders, _, err := permissions.ParseWritableFolders(raw["writable_folders"], r.home, r.projectRoot)
+	folders, _, err := permissions.ParseWritableFolders(slices.Concat(r.projectRaw, r.localRaw), r.home, r.projectRoot)
 	if err != nil {
 		folders = nil
 	}
-	r.info, r.folders = info, folders
+	r.folders, r.foldersStale = folders, false
 }
 
 func rereadSettings(path string, cached fs.FileInfo, validate func([]byte, string) (map[string]any, config.LoadFailure, error)) (raw map[string]any, info fs.FileInfo, reread bool) {

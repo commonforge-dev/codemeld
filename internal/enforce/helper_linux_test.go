@@ -112,34 +112,57 @@ func TestRunHelperRunsStepsInOrder(t *testing.T) {
 }
 
 func TestRunHelperRestoresTERMBeforeStepsProbesAndExec(t *testing.T) {
-	for _, args := range [][]string{
-		{"/bin/true"},
-		{ProbeArg, "write-tmp", filepath.Join(t.TempDir(), "probe")},
-		{ControlArg, "write-tmp", filepath.Join(t.TempDir(), "control")},
-	} {
-		t.Setenv("TERM", "")
-		seen := map[string][]string{}
-		override := map[string]func(*helperState) error{}
-		for _, name := range []string{"lock thread", "policy frame", "rlimits", "no_new_privs", "landlock", "seccomp", "exec"} {
-			override[name] = func(*helperState) error {
-				for _, e := range os.Environ() {
-					if strings.HasPrefix(e, "TERM=") {
-						seen[name] = append(seen[name], e)
-					}
-				}
-				return nil
+	str := func(s string) *string { return &s }
+	termEntries := func() []string {
+		var got []string
+		for _, e := range os.Environ() {
+			if strings.HasPrefix(e, "TERM=") || strings.HasPrefix(e, "CODEMELD_CONFINED_TERM=") {
+				got = append(got, e)
 			}
 		}
-		calls := recordSteps(t, "", override)
-		if code := RunHelper(args); code != 0 {
-			t.Fatalf("%v: exit %d", args, code)
-		}
-		if len(*calls) == 0 {
-			t.Fatalf("%v: no step ran", args)
-		}
-		for _, name := range *calls {
-			if !slices.Equal(seen[name], []string{"TERM=dumb"}) {
-				t.Errorf("%v: TERM entries at %s = %q, want exactly TERM=dumb", args, name, seen[name])
+		slices.Sort(got)
+		return got
+	}
+	for _, tc := range []struct {
+		carried *string
+		want    string
+	}{{nil, "TERM=dumb"}, {str(""), "TERM="}, {str("dumb"), "TERM=dumb"}, {str("xterm-256color"), "TERM=xterm-256color"}} {
+		for _, args := range [][]string{
+			{"/bin/true"},
+			{ProbeArg, "write-tmp", filepath.Join(t.TempDir(), "probe")},
+			{ControlArg, "write-tmp", filepath.Join(t.TempDir(), "control")},
+		} {
+			t.Setenv("TERM", "")
+			t.Setenv("CODEMELD_CONFINED_TERM", "vt100")
+			seen := map[string][]string{}
+			override := map[string]func(*helperState) error{}
+			for _, name := range []string{"lock thread", "policy frame", "rlimits", "no_new_privs", "landlock", "seccomp", "exec"} {
+				override[name] = func(s *helperState) error {
+					if name == "policy frame" {
+						s.policy.Term = tc.carried
+					}
+					seen[name] = termEntries()
+					return nil
+				}
+			}
+			calls := recordSteps(t, "", override)
+			if code := RunHelper(args); code != 0 {
+				t.Fatalf("%v: exit %d", args, code)
+			}
+			if len(*calls) == 0 {
+				t.Fatalf("%v: no step ran", args)
+			}
+			for _, name := range *calls {
+				want := "TERM=dumb"
+				if name == "exec" {
+					want = tc.want
+				}
+				if !slices.Equal(seen[name], []string{"CODEMELD_CONFINED_TERM=vt100", want}) {
+					t.Errorf("%v carrying %v: entries at %s = %q, want exactly CODEMELD_CONFINED_TERM=vt100 and %s", args, tc.carried, name, seen[name], want)
+				}
+			}
+			if got := termEntries(); args[0] != "/bin/true" && !slices.Equal(got, []string{"CODEMELD_CONFINED_TERM=vt100", tc.want}) {
+				t.Errorf("%v carrying %v: entries after the probe = %q, want exactly CODEMELD_CONFINED_TERM=vt100 and %s", args, tc.carried, got, tc.want)
 			}
 		}
 	}

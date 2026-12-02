@@ -197,8 +197,8 @@ func TestTRTUI5_ClearAndNew_SwitchSessionDurablyOnDisk(t *testing.T) {
 			if priorID == freshID {
 				t.Fatalf("fresh session reused the prior id %q", freshID)
 			}
-			if !ids.IsValidV7(freshID) {
-				t.Fatalf("fresh session id %q is not a valid UUIDv7", freshID)
+			if len(freshID) != 12 || !ids.IsValidSessionID(freshID) {
+				t.Fatalf("fresh session id %q is not a 12-character session id", freshID)
 			}
 
 			// Prior session, read back from disk: the pre-switch prompt and the

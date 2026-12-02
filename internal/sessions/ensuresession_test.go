@@ -35,12 +35,26 @@ func TestEnsureSession_FreshShape(t *testing.T) {
 
 	subdir := filepath.Join(SessionRoot(home), FolderDirName(folder))
 	meta := store.session.Metadata
-	if !ids.IsValidV7(meta.ID) {
-		t.Errorf("ID %q is not a valid UUIDv7", meta.ID)
+	if len(meta.ID) != 12 || !ids.IsValidSessionID(meta.ID) {
+		t.Errorf("ID %q is not a 12-character session id", meta.ID)
 	}
 	wantPath := filepath.Join(subdir, meta.ID+".json")
 	if store.Path() != wantPath {
 		t.Errorf("Path() = %q, want %q", store.Path(), wantPath)
+	}
+	if cat, reason, ferr := store.Flush(context.Background()); ferr != nil {
+		t.Fatalf("Flush error: cat=%q reason=%q err=%v", cat, reason, ferr)
+	}
+	data, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatalf("session file not written at %s: %v", wantPath, err)
+	}
+	onDisk, err := Unmarshal(data)
+	if err != nil {
+		t.Fatalf("parse session file: %v", err)
+	}
+	if onDisk.Metadata.ID != meta.ID {
+		t.Errorf("on-disk id = %q, want %q", onDisk.Metadata.ID, meta.ID)
 	}
 	if meta.Folder != folder {
 		t.Errorf("Folder = %q, want %q", meta.Folder, folder)
@@ -122,8 +136,11 @@ func TestEnsureChildSession_ReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse child session file: %v", err)
 	}
-	if child.Metadata.ID == parent.ID || !ids.IsValidV7(child.Metadata.ID) {
-		t.Errorf("child id = %q, want a fresh UUIDv7 distinct from the parent", child.Metadata.ID)
+	if child.Metadata.ID == parent.ID || len(child.Metadata.ID) != 12 || !ids.IsValidSessionID(child.Metadata.ID) {
+		t.Errorf("child id = %q, want a fresh 12-character session id distinct from the parent", child.Metadata.ID)
+	}
+	if got := filepath.Base(store.Path()); got != child.Metadata.ID+".json" {
+		t.Errorf("child file name = %q, want %q", got, child.Metadata.ID+".json")
 	}
 	if child.Metadata.Folder != parent.Folder {
 		t.Errorf("folder = %q, want copied %q", child.Metadata.Folder, parent.Folder)
@@ -313,5 +330,68 @@ func TestEnsureSession_AppendFlushSmoke(t *testing.T) {
 	}
 	if _, statErr := os.Stat(store.Path()); statErr != nil {
 		t.Fatalf("session file not written: %v", statErr)
+	}
+}
+
+func forceSessionIDs(t *testing.T, forced ...string) {
+	t.Helper()
+	orig := newSessionID
+	t.Cleanup(func() { newSessionID = orig })
+	newSessionID = func() string {
+		if len(forced) == 0 {
+			return orig()
+		}
+		id := forced[0]
+		forced = forced[1:]
+		return id
+	}
+}
+
+func TestEnsureSession_ExistingFileGetsNewID(t *testing.T) {
+	home := t.TempDir()
+	const folder = "/home/u/proj"
+	const taken = "065wzsb80aaa"
+	subdir, err := EnsureFolderDir(home, folder)
+	if err != nil {
+		t.Fatalf("EnsureFolderDir: %v", err)
+	}
+	takenPath := filepath.Join(subdir, taken+".json")
+	if err := os.WriteFile(takenPath, []byte("existing session"), 0o600); err != nil {
+		t.Fatalf("seed existing session file: %v", err)
+	}
+	forceSessionIDs(t, taken)
+
+	store, err := EnsureSession(home, folder, time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatalf("EnsureSession error: %v", err)
+	}
+	if store.SessionID() == taken || store.Path() == takenPath {
+		t.Fatalf("new session reused the existing id %q (path %s)", taken, store.Path())
+	}
+	if cat, reason, ferr := store.Flush(context.Background()); ferr != nil {
+		t.Fatalf("Flush error: cat=%q reason=%q err=%v", cat, reason, ferr)
+	}
+	got, err := os.ReadFile(takenPath)
+	if err != nil || string(got) != "existing session" {
+		t.Errorf("existing session file = %q, %v; want unchanged %q", got, err, "existing session")
+	}
+}
+
+func TestEnsureSession_SameIDTwiceInProcessGetsDistinctIDs(t *testing.T) {
+	home := t.TempDir()
+	const folder = "/home/u/proj"
+	const dup = "065wzsb80bbb"
+	forceSessionIDs(t, dup, dup)
+
+	first, err := EnsureSession(home, folder, time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatalf("first EnsureSession error: %v", err)
+	}
+	second, err := EnsureSession(home, folder, time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatalf("second EnsureSession error: %v", err)
+	}
+	if first.SessionID() == second.SessionID() || first.Path() == second.Path() {
+		t.Errorf("two sessions share id %q / path %s", first.SessionID(), first.Path())
 	}
 }

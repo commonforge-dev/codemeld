@@ -41,8 +41,10 @@ type ShareResult struct {
 }
 
 type WritableFolderRow struct {
-	Entry   string
-	Invalid string
+	Entry    string
+	Invalid  string
+	Resolved string
+	Local    bool
 }
 
 type WritableFoldersView struct {
@@ -52,12 +54,13 @@ type WritableFoldersView struct {
 	Sandboxed     bool
 	Degraded      bool
 	LayerAdmitted bool
+	LocalAdmitted bool
 }
 
 type WritableFolderDeps struct {
 	List   func() WritableFoldersView
-	Add    func(entry string) string
-	Remove func(entry string) string
+	Add    func(entry string, local bool) string
+	Remove func(row WritableFolderRow) string
 }
 
 type OutsideCommandDeps struct {

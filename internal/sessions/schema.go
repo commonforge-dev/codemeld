@@ -386,8 +386,8 @@ func Unmarshal(data []byte) (*Session, error) {
 
 func validateProvenance(meta Metadata, records []Record) error {
 	if ff := meta.ForkedFrom; ff != nil {
-		if !ids.IsValidV7(ff.SessionID) {
-			return fmt.Errorf("metadata.forked_from.session_id: %q is not a valid UUIDv7", ff.SessionID)
+		if !ids.IsValidSessionID(ff.SessionID) {
+			return fmt.Errorf("metadata.forked_from.session_id: %q is not a valid session id", ff.SessionID)
 		}
 		if !ids.IsValidV7(ff.RecordID) {
 			return fmt.Errorf("metadata.forked_from.record_id: %q is not a valid UUIDv7", ff.RecordID)
@@ -560,8 +560,8 @@ func parseMetadata(raw json.RawMessage) (Metadata, error) {
 	if rm.ID == nil {
 		return Metadata{}, fmt.Errorf("metadata.id: required field is missing")
 	}
-	if !ids.IsValidV7(*rm.ID) {
-		return Metadata{}, fmt.Errorf("metadata.id: %q is not a valid UUIDv7", *rm.ID)
+	if !ids.IsValidSessionID(*rm.ID) {
+		return Metadata{}, fmt.Errorf("metadata.id: %q is not a valid session id", *rm.ID)
 	}
 	if rm.Folder == nil {
 		return Metadata{}, fmt.Errorf("metadata.folder: required field is missing")

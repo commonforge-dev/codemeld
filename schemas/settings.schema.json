@@ -126,7 +126,7 @@
     "writable_folders": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
-      "description": "Project-settings-only list of declared folder strings. Entries are parsed and validated as absolute folders (including expanded ~-relative paths), and invalid paths are skipped with notices. Each effective folder widens the write area of commands Auto runs inside the confinement boundary, still subject to blocked paths and the protected codemeld folders; the folders do not yet authorize codemeld's own in-process file writes. Rejected in the global settings file."
+      "description": "List of declared folder strings, read from the project settings file and, once the project is approved at launch, its settings.local.yaml. Entries are parsed and validated as absolute folders (including expanded ~-relative paths), and invalid paths are skipped with notices. Each effective folder widens the write area of commands Auto runs inside the confinement boundary, still subject to blocked paths and the protected codemeld folders; the folders do not yet authorize codemeld's own in-process file writes. Rejected in the global settings file."
     },
     "outside_sandbox_commands": {
       "type": "array",
@@ -147,7 +147,7 @@
     "confinement": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Global-only confinement settings: any occurrence in a per-project settings file is rejected at load. program_lookup chooses where confined programs are found (friendly, the default, uses the PATH codemeld launched with; strict uses only the fixed system PATH). shared_temp_folders is kept for compatibility: allow and deny remain valid but the key has no effect. vcs_user_config records the answer to the launch question about the user's own hg and git config files (allow or block); while it is set the question is not asked, and any other string also counts as answered and changes nothing.",
+      "description": "Global-only confinement settings: any occurrence in a per-project settings file is rejected at load. program_lookup and shared_temp_folders are kept for compatibility: their values remain valid but the keys have no effect. vcs_user_config records the answer to the launch question about the user's own hg and git config files (allow or block); while it is set the question is not asked, and any other string also counts as answered and changes nothing.",
       "properties": {
         "program_lookup": { "enum": ["friendly", "strict"] },
         "shared_temp_folders": { "enum": ["allow", "deny"] },

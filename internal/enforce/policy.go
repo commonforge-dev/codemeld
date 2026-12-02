@@ -37,6 +37,7 @@ type Policy struct {
 	TmpDirDev            uint64   `json:"tmp_dir_dev"`
 	TmpDirIno            uint64   `json:"tmp_dir_ino"`
 	Broker               string   `json:"broker"`
+	Term                 *string  `json:"term,omitempty"`
 }
 
 var errPolicyFrameTooLarge = fmt.Errorf("policy frame exceeds %d bytes", MaxPolicyFrameBytes)
@@ -114,6 +115,9 @@ func (p Policy) validate() error {
 	}
 	if err := p.checkBroker(); err != nil {
 		return err
+	}
+	if p.Term != nil && !utf8.ValidString(*p.Term) {
+		return fmt.Errorf("policy: term %q is not valid UTF-8", *p.Term)
 	}
 	if len(p.BlockedPaths) == 0 {
 		return errors.New("policy: blocked_paths is empty")

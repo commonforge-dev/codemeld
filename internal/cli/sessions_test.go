@@ -1742,30 +1742,35 @@ func TestSessions_MalformedCompactionProvenanceRejected(t *testing.T) {
 }
 
 func TestSessionsDoctor_ResolvesByID(t *testing.T) {
-	home := t.TempDir()
-	rawCWD := t.TempDir()
-	canonical, err := sessions.CanonicalizeFolder(rawCWD)
-	if err != nil {
-		t.Fatalf("canonicalize: %v", err)
-	}
-	dir := filepath.Join(sessions.SessionRoot(home), sessions.FolderDirName(canonical))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	id := ids.NewV7()
-	writeFixture(t, filepath.Join(dir, id+".json"), canonical)
-	if err := os.WriteFile(filepath.Join(dir, "folder"), []byte(canonical+"\n"), 0o644); err != nil {
-		t.Fatalf("write folder file: %v", err)
-	}
-	stubHomeAndCwd(t, home, rawCWD)
+	for _, id := range []string{ids.NewV7(), "01jd4w9k7m2x"} {
+		t.Run(id, func(t *testing.T) {
+			home := t.TempDir()
+			rawCWD := t.TempDir()
+			canonical, err := sessions.CanonicalizeFolder(rawCWD)
+			if err != nil {
+				t.Fatalf("canonicalize: %v", err)
+			}
+			dir := filepath.Join(sessions.SessionRoot(home), sessions.FolderDirName(canonical))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			sess := buildFixtureSession(canonical)
+			sess.Metadata.ID = id
+			writeFixtureSession(t, filepath.Join(dir, id+".json"), sess)
+			if err := os.WriteFile(filepath.Join(dir, "folder"), []byte(canonical+"\n"), 0o644); err != nil {
+				t.Fatalf("write folder file: %v", err)
+			}
+			stubHomeAndCwd(t, home, rawCWD)
 
-	var stdout, stderr bytes.Buffer
-	code := Run(context.Background(), []string{"codemeld", "sessions", "doctor", id}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "findings: 11") {
-		t.Fatalf("id-resolved doctor output missing findings:\n%s", stdout.String())
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), []string{"codemeld", "sessions", "doctor", id}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "findings: 11") {
+				t.Fatalf("id-resolved doctor output missing findings:\n%s", stdout.String())
+			}
+		})
 	}
 }
 
@@ -4218,7 +4223,8 @@ func TestSessionsHelp(t *testing.T) {
 				"A security_state_halted finding names the protected settings file and the point",
 				"halt has no turn or round to close, so it is reported on its own",
 				"A sandbox_write_refused finding (a warning) names a write the sandbox likely",
-				"that names it, and the fix (/settings, folders tab, press a)",
+				"that names it, and the fix (/settings, settings tab, writable folders,",
+				"press a). A refusal no folder can fix gives its reason instead.",
 			},
 		},
 		{
@@ -5200,7 +5206,7 @@ func TestSessionsDoctor_SandboxWriteRefusedFindings(t *testing.T) {
 	for _, want := range []string{
 		"findings: 2 (error: 0, warning: 2, info: 0)",
 		"[warning] sandbox_write_refused",
-		`prediction=likely path=/ssdtmp/go-build/e3/x-a folder=/ssdtmp/go-build variable=GOCACHE fix="/settings, folders tab, press a"`,
+		`prediction=likely path=/ssdtmp/go-build/e3/x-a folder=/ssdtmp/go-build variable=GOCACHE fix="/settings, settings tab, writable folders, press a"`,
 		"prediction=likely reason=blocked path path=/etc/x",
 	} {
 		if !strings.Contains(out, want) {
@@ -5218,7 +5224,7 @@ func TestSessionsDoctor_SandboxWriteRefusedFindings(t *testing.T) {
 
 	show := runShow(t, path, "--kind", "sandbox_write_refused")
 	for _, want := range []string{
-		"    sandbox likely refused write: /ssdtmp/go-build/e3/x-a (go)\n    to allow it, add the writable folder /ssdtmp/go-build (GOCACHE): /settings, folders tab, press a\n",
+		"    sandbox likely refused write: /ssdtmp/go-build/e3/x-a (go)\n    to allow it, add the writable folder /ssdtmp/go-build (GOCACHE): /settings, settings tab, writable folders, press a\n",
 		"    sandbox likely refused write: /etc/x (sh)\n    not grantable: blocked path\n",
 	} {
 		if !strings.Contains(show, want) {

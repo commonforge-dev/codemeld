@@ -263,7 +263,7 @@ resumable session; nothing scans for or activates it.
 ## Tracing a stuck child process back to its session
 
 A shell command codemeld launched can hang. From another terminal you see the stuck process in
-`ps` but not which session started it, and sorting the flat UUIDv7 filenames in
+`ps` but not which session started it, and sorting the flat session-id filenames in
 `~/.codemeld/sessions/<folder-dir>/` by mtime is ambiguous as soon as two sessions are open. The
 procedure below runs from a cold start — a bare pid and nothing else — and ends at the session
 file.
@@ -853,7 +853,7 @@ how to grant: it is always denied; no grant opens it
   `not approved (denied)`. For a Unix socket the hint adds that a saved grant works only for a
   socket outside the command's write roots.
 - **The destination** is an `IP:port`, a Unix socket's resolved path (the path as given when
-  codemeld could not resolve it, `connectUnix` in `internal/enforce/broker_linux.go`), `@name` for
+  codemeld could not resolve it, `connectUnix` in `internal/enforce/broker_connect_linux.go`), `@name` for
   an abstract socket, or `(unknown)` when no destination was recorded (`UnknownDestination` in
   `internal/events/payloads.go`). A UDP socket is normally refused when it is created
   (`brokerSocketBlock` in `internal/enforce/seccomp_linux.go`), so it leaves no record.

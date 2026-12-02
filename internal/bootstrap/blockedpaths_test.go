@@ -2094,6 +2094,53 @@ func TestWritableFoldersReader_OutsideSandboxEntries(t *testing.T) {
 	}
 }
 
+func TestWritableFoldersReader_AdmittedLocalLayerContributes(t *testing.T) {
+	f := newRereadFixture(t)
+	f.writeGlobal(t)
+	projectFolder, shared, localFolder, edited := declaredScopeDir(t), declaredScopeDir(t), declaredScopeDir(t), declaredScopeDir(t)
+	writeLocalProjectSettings(t, f.project, writableFoldersYAML(shared, localFolder))
+
+	if got := outsideReader(t, f, []string{f.global}, false).current(); got != nil {
+		t.Fatalf("local file not admitted: live writable folders = %v, want none", got)
+	}
+	requireLiveFolders(t, outsideReader(t, f, []string{f.global}, true), shared, localFolder)
+
+	writeProjectSettings(t, f.project, writableFoldersYAML(projectFolder, shared))
+	r := outsideReader(t, f, []string{f.global, f.projectFile}, true)
+	requireLiveFolders(t, r, projectFolder, shared, localFolder)
+
+	rewriteSettings(t, f.localFile, writableFoldersYAML(edited))
+	requireLiveFolders(t, r, projectFolder, shared, edited)
+
+	rewriteSettings(t, f.localFile, "writable_folders: [\n")
+	requireLiveFolders(t, r, projectFolder, shared)
+}
+
+func TestWritableFoldersReader_LocalRereadIsSharedByBothReaders(t *testing.T) {
+	f := newRereadFixture(t)
+	f.writeGlobal(t)
+	first, second := declaredScopeDir(t), declaredScopeDir(t)
+	writeLocalProjectSettings(t, f.project, writableFoldersYAML(first)+"outside_sandbox_commands: [\"make :*\"]\n")
+	r := outsideReader(t, f, []string{f.global}, true)
+
+	if got := outsideEntrySubjects(r); !slices.Equal(got, []string{"make :*"}) {
+		t.Fatalf("entries = %v, want [make :*]", got)
+	}
+	requireLiveFolders(t, r, first)
+
+	rewriteSettings(t, f.localFile, writableFoldersYAML(second)+"outside_sandbox_commands: [\"go test :*\"]\n")
+	requireLiveFolders(t, r, second)
+	if got := outsideEntrySubjects(r); !slices.Equal(got, []string{"go test :*"}) {
+		t.Fatalf("entries after change = %v, want [go test :*]", got)
+	}
+
+	rewriteSettings(t, f.localFile, writableFoldersYAML(first)+"outside_sandbox_commands: [\"make :*\"]\n")
+	if got := outsideEntrySubjects(r); !slices.Equal(got, []string{"make :*"}) {
+		t.Fatalf("entries after second change = %v, want [make :*]", got)
+	}
+	requireLiveFolders(t, r, first)
+}
+
 func TestWritableFoldersReader_CommittedOutsideSandboxCommandsAreIgnored(t *testing.T) {
 	f := newRereadFixture(t)
 	f.writeGlobal(t)

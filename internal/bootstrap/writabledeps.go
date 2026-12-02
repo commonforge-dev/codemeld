@@ -34,6 +34,7 @@ func (w writableFolders) deps(cache *config.Cache, authorizer *productionAuthori
 				Sandboxed:     authorizer.executionConstrained,
 				Degraded:      authorizer.settingsBroken(),
 				LayerAdmitted: w.projectRoot != "" && slices.Contains(cache.LayerPaths(), projectSettingsPath(w.projectRoot)),
+				LocalAdmitted: cache.LocalAdmitted(),
 			}
 		},
 		Add:    w.add,
@@ -41,11 +42,18 @@ func (w writableFolders) deps(cache *config.Cache, authorizer *productionAuthori
 	}
 }
 
-func (w writableFolders) entries() ([]string, error) {
+func (w writableFolders) settingsPath(local bool) string {
+	if local {
+		return config.LocalSettingsPath(w.projectRoot)
+	}
+	return projectSettingsPath(w.projectRoot)
+}
+
+func (w writableFolders) entries(local bool) ([]string, error) {
 	if w.projectRoot == "" {
 		return nil, nil
 	}
-	path := projectSettingsPath(w.projectRoot)
+	path := w.settingsPath(local)
 	data, found, ok := fsutil.ReadSettingsBytes(path)
 	if !ok {
 		return nil, fmt.Errorf("%s: %w", path, errSettingsUnreadable)
@@ -53,7 +61,11 @@ func (w writableFolders) entries() ([]string, error) {
 	if !found {
 		return nil, nil
 	}
-	raw, _, err := config.ValidateProjectSettingsBytes(data, path)
+	validate := config.ValidateProjectSettingsBytes
+	if local {
+		validate = config.ValidateLocalSettingsBytes
+	}
+	raw, _, err := validate(data, path)
 	if err != nil {
 		return nil, err
 	}
@@ -75,21 +87,27 @@ func (w writableFolders) entries() ([]string, error) {
 }
 
 func (w writableFolders) list() ([]tui.WritableFolderRow, string) {
-	entries, err := w.entries()
-	if err != nil {
-		return nil, fserrors.CollapseControls(err.Error())
-	}
-	rows := make([]tui.WritableFolderRow, len(entries))
-	for i, entry := range entries {
-		rows[i].Entry = entry
-		if folders, notices, _ := permissions.ParseWritableFolders([]any{entry}, w.home, w.projectRoot); len(folders) == 0 {
-			rows[i].Invalid = strings.Join(notices, "; ")
+	var rows []tui.WritableFolderRow
+	for _, local := range []bool{false, true} {
+		entries, err := w.entries(local)
+		if err != nil {
+			return nil, fserrors.CollapseControls(err.Error())
+		}
+		for _, entry := range entries {
+			row := tui.WritableFolderRow{Entry: entry, Local: local}
+			folders, notices, _ := permissions.ParseWritableFolders([]any{entry}, w.home, w.projectRoot)
+			if len(folders) == 0 {
+				row.Invalid = strings.Join(notices, "; ")
+			} else {
+				row.Resolved = folders[0]
+			}
+			rows = append(rows, row)
 		}
 	}
 	return rows, ""
 }
 
-func (w writableFolders) add(entry string) string {
+func (w writableFolders) add(entry string, local bool) string {
 	if !w.allowed || w.projectRoot == "" {
 		return blockedProjectUnavailable
 	}
@@ -100,34 +118,41 @@ func (w writableFolders) add(entry string) string {
 	case len(folders) == 0:
 		return fserrors.CollapseControls(strings.Join(notices, "; ")) + "; nothing written"
 	}
-	path := projectSettingsPath(w.projectRoot)
-	if current, err := w.entries(); err == nil && slices.Contains(current, entry) {
-		return fmt.Sprintf("%s is already in writable_folders in %s; nothing written", fserrors.CollapseControls(entry), fserrors.CollapseControls(path))
+	for _, l := range []bool{false, true} {
+		if current, err := w.entries(l); err == nil && slices.Contains(current, entry) {
+			return fmt.Sprintf("%s is already in writable_folders in %s; nothing written", fserrors.CollapseControls(entry), fserrors.CollapseControls(w.settingsPath(l)))
+		}
 	}
-	if problem := persistWritableFolder(path, config.WritableFolderAdd(entry)); problem != "" {
+	if problem := w.persist(local, config.WritableFolderAdd(entry)); problem != "" {
 		return problem
 	}
-	msg := fmt.Sprintf("%s added to writable_folders in %s", fserrors.CollapseControls(entry), fserrors.CollapseControls(path))
+	msg := fmt.Sprintf("%s added to writable_folders in %s", fserrors.CollapseControls(entry), fserrors.CollapseControls(w.settingsPath(local)))
 	for _, notice := range notices {
 		msg += "; " + fserrors.CollapseControls(notice)
 	}
 	return msg
 }
 
-func (w writableFolders) remove(entry string) string {
+func (w writableFolders) remove(row tui.WritableFolderRow) string {
 	if !w.allowed || w.projectRoot == "" {
 		return blockedProjectUnavailable
 	}
-	path := projectSettingsPath(w.projectRoot)
-	if problem := persistWritableFolder(path, config.WritableFolderRemove(entry)); problem != "" {
+	if problem := w.persist(row.Local, config.WritableFolderRemove(row.Entry)); problem != "" {
 		return problem
 	}
-	return fmt.Sprintf("%s removed from writable_folders in %s", fserrors.CollapseControls(entry), fserrors.CollapseControls(path))
+	return fmt.Sprintf("%s removed from writable_folders in %s", fserrors.CollapseControls(row.Entry), fserrors.CollapseControls(w.settingsPath(row.Local)))
 }
 
-func persistWritableFolder(path string, payload any) string {
-	if reason, _, err := config.Persist(path, config.KeyWritableFolders, payload); err != nil {
-		return fmt.Sprintf("couldn't update %s: %s", fserrors.CollapseControls(path), reason)
+func (w writableFolders) persist(local bool, payload any) string {
+	var reason config.PersistReason
+	var err error
+	if local {
+		_, reason, _, err = config.PersistLocal(w.projectRoot, config.KeyWritableFolders, payload)
+	} else {
+		reason, _, err = config.Persist(w.settingsPath(false), config.KeyWritableFolders, payload)
+	}
+	if err != nil {
+		return fmt.Sprintf("couldn't update %s: %s", fserrors.CollapseControls(w.settingsPath(local)), reason)
 	}
 	return ""
 }

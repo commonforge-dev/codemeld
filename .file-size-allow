@@ -1,0 +1,43 @@
+# Production Go files allowed to stay over 600 lines (checked by scripts/file-size-check.sh).
+# One repository-relative path per line; blank lines and lines starting with '#' are ignored.
+# Entries are only removed, when a split brings the file to 600 lines or fewer; a new file is
+# never added.
+internal/bootstrap/authdeps.go
+internal/bootstrap/confinedrunner.go
+internal/bootstrap/headless.go
+internal/bootstrap/headlessprompt.go
+internal/bootstrap/orchestrate.go
+internal/bootstrap/promptgate.go
+internal/bootstrap/resume.go
+internal/bootstrap/starttui.go
+internal/bootstrap/tooldispatch.go
+internal/bootstrap/turndeps.go
+internal/cli/sessions.go
+internal/cli/sessions_summary.go
+internal/config/cache.go
+internal/config/rewrite.go
+internal/dispatch/shell.go
+internal/dispatch/tool.go
+internal/events/payloads.go
+internal/filetools/create.go
+internal/fsutil/atomic.go
+internal/permissions/compound.go
+internal/permissions/orchestrate.go
+internal/permissions/promptsummary.go
+internal/provider/openai_chatgpt_client.go
+internal/provider/tooldefs.go
+internal/runner/runner.go
+internal/sessions/schema.go
+internal/subagent/journal.go
+internal/subagent/journal_finish.go
+internal/subagent/journal_mutations.go
+internal/subagent/recover.go
+internal/subagenttool/tool.go
+internal/tui/app_selection.go
+internal/tui/markdown.go
+internal/tui/picker_settings.go
+internal/tui/prompt.go
+internal/tui/transcript.go
+internal/turn/tools.go
+internal/turn/turn.go
+internal/vcs/tool.go

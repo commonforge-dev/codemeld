@@ -27,6 +27,7 @@ var localAllowedKeys = map[string]bool{
 	domainGrantsKey:            true,
 	connectGrantsKey:           true,
 	"outside_sandbox_commands": true,
+	writableFoldersKey:         true,
 }
 
 var localAllowedModelSubkeys = map[string]bool{"active": true}

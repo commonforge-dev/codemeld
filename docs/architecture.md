@@ -65,14 +65,16 @@ A sandboxed command starts as codemeld's own binary running a hidden helper. The
 policy from its stdin (never the command line, which other processes can read), sets resource
 limits and `no_new_privs`, applies a Landlock ruleset (Landlock ABI 3 or newer) and a seccomp
 filter, then becomes the command. Everything the command starts inherits the restrictions, and
-none can be removed. In Plan and Auto edits, the command sees codemeld's launch environment minus the fixed-table names,
-secret-looking names and values carrying a URL credential (`runner.InheritedEnvironment`); names
-such as `LD_PRELOAD` or `XDG_CONFIG_HOME` are inherited, and an assignment to them is refused only
-when codemeld parses it from the command (`runner.FixedEnvironment`), not inside shell text run as
-written. Then come the fixed table's `PATH`, `HOME`, `PWD`, `TMPDIR`,
-`GOCACHE`, `SHELL`, `TERM`, `LANG` and `LC_ALL`, then the command's own assignments, then
-`GIT_CONFIG_GLOBAL=/dev/null` in place of any inherited one when a global git config is blocked
-(`confinement.prepare`). An inherited value that
+none can be removed. In Plan and Auto edits, the command sees codemeld's launch environment minus
+secret-looking names and values carrying a URL credential (`runner.InheritedEnvironment`), so
+`HOME`, `GOCACHE`, `SHELL`, `LANG` and the rest pass through unchanged. codemeld sets only `PATH`,
+`PWD`, `TMPDIR` (the session temp folder) and `TERM=dumb` (`runner.FixedEnvironment`), plus
+`GOCACHE` in the temp folder in Plan, the proxy variables on the proxy route and
+`GIT_CONFIG_GLOBAL=/dev/null` when a global git config is blocked (`confinement.prepare`). A
+command may set any variable; its own assignment replaces the value codemeld or the launch
+environment would give. A command's `TERM` reaches it through the sandbox helper's policy frame (`enforce.Policy.Term`),
+because the helper's startup looks `TERM` up with `infocmp` before the sandbox applies
+(`confinement.confine`, `enforce.RunHelper`). An inherited value that
 resolves to the same folder as codemeld's own temp folder (`os.TempDir()`) is replaced with the
 session temp folder (`namesFolder`). A Build command instead keeps codemeld's full environment,
 secret-looking names, `PATH` and `GOCACHE` included: only `TERM=dumb`, the proxy variables, the
@@ -122,7 +124,7 @@ environment), and gives automatically allowed `hg`, `jj` and `ps` their own envi
   other; datagram pairs are denied, with the same pair rule in every seccomp filter
   (`seccompFilterFor` in `internal/enforce/seccomp_linux.go`). When the launch self-test's network
   check passes, Plan, Auto edits and Build commands may also create TCP sockets, and every `connect()`
-  pauses for codemeld, which makes the connection itself (`internal/enforce/broker_linux.go`). What
+  pauses for codemeld, which makes the connection itself (`internal/enforce/broker_connect_linux.go`). What
   it admits depends on the broker mode: `slice` admits only the session proxy; `connect` also admits
   a TCP endpoint or Unix socket a connect grant or the connect prompt allows (`ConnectRules`);
   `full` also lets the command bind and listen on a loopback TCP port or a Unix socket inside its

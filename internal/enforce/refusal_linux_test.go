@@ -301,3 +301,14 @@ func TestRefusalCollectorPlanListsPathsWithoutAGrantCandidate(t *testing.T) {
 		t.Errorf("replaced temp folder: refusals %+v with %d not judged, want %+v with 0", got, n, want)
 	}
 }
+
+func TestRefusalCollectorIgnoresOpeningTheControllingTerminal(t *testing.T) {
+	if _, err := os.Stat("/dev/tty"); err != nil {
+		t.Skipf("no /dev/tty: %v", err)
+	}
+	fx := newRefusalFx(t)
+	got, n := collect(t, fx.policy, flagged(watched("openat", "/dev/tty"), unix.O_RDWR|unix.O_NONBLOCK))
+	if len(got) != 0 || n != 0 {
+		t.Errorf("opening /dev/tty: refusals %+v with %d not judged, want none", got, n)
+	}
+}

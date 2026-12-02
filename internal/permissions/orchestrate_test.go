@@ -6273,6 +6273,40 @@ func TestModePostureConstrainedAutoMoveWithWritableFolders(t *testing.T) {
 	})
 }
 
+func TestModePostureConstrainedAutoMoveWithInProjectWritableFolder(t *testing.T) {
+	shared := scopeProj + "/shared"
+	constrainedMove := func(source, destination string) ModeContext {
+		mc := moveAutoMode(source, destination)
+		mc.ExecutionConstrained = true
+		mc.WritableFolders = []string{shared}
+		return mc
+	}
+	for _, tc := range []struct{ name, source, destination string }{
+		{"source is the folder root", shared, scopeProj + "/renamed"},
+		{"destination is the folder root", scopeProj + "/x", shared},
+	} {
+		t.Run("leaves unhandled "+tc.name, func(t *testing.T) {
+			wantUnhandled(t, moveReq(), constrainedMove(tc.source, tc.destination))
+		})
+	}
+	for _, tc := range []struct{ name, source, destination string }{
+		{"a file out of the folder", shared + "/a.txt", scopeProj + "/b.txt"},
+		{"a subfolder within the folder", shared + "/sub", shared + "/sub2"},
+	} {
+		t.Run("allows "+tc.name, func(t *testing.T) {
+			wantModeAutoAllow(t, moveReq(), constrainedMove(tc.source, tc.destination))
+		})
+	}
+	for _, constrained := range []bool{true, false} {
+		t.Run(fmt.Sprintf("allows moving the folder when none is declared, constrained=%v", constrained), func(t *testing.T) {
+			mc := constrainedMove(shared, scopeProj+"/renamed")
+			mc.WritableFolders = nil
+			mc.ExecutionConstrained = constrained
+			wantModeAutoAllow(t, moveReq(), mc)
+		})
+	}
+}
+
 func TestAuthorizeConstrainedAutoOrdinaryShellRecordsConfined(t *testing.T) {
 	flags := []func(*ModeContext){
 		func(*ModeContext) {},

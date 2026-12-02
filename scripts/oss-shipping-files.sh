@@ -29,7 +29,7 @@ shipping_dirs=(internal cmd scripts contributing docs schemas .github)
 shipping_root_files=(
   go.mod go.sum mise.toml
   README.md ROADMAP.md LICENSE SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md
-  .deadcode-allow .golangci.yml
+  .deadcode-allow .file-size-allow .golangci.yml
 )
 gate_filter=(! -path 'scripts/oss-*.sh')
 if [ "$ship" -eq 1 ]; then

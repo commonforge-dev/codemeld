@@ -66,6 +66,9 @@ func (a *App) overlays() []overlay {
 					a.cancelSettingsDelete()
 					return
 				}
+				if a.dismissWritableFoldersPage() {
+					return
+				}
 				a.dismissSettingsPicker()
 			},
 		},

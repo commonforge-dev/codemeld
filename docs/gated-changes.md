@@ -9,7 +9,7 @@ work around it by deleting the test or blindly accepting the new output — find
 gate below and do the step it asks for.
 
 Each gate lists the files involved, what makes it fail, the step to fix it, and why it's there.
-§5 covers one more set: the open-source shipping-set scans plus the Go vulnerability scan, all
+§6 covers one more set: the open-source shipping-set scans plus the Go vulnerability scan, all
 run by `mise run release-check`. Of those, the reference check also runs in `check` /
 `check-race`; the secret scan and `govulncheck` run **only at release time**.
 
@@ -125,7 +125,26 @@ tracked cleanup work.
 **Why it's gated**: it keeps dead code from piling up, while still letting through the rare
 function only tests need — as long as it's on a list you can review.
 
-## 4. Leftover-placeholder markers (wiring-stub)
+## 4. Production Go file size (file-size)
+
+**Files**: `.file-size-allow` and `scripts/file-size-check.sh` (run by `mise run file-size-check`,
+part of `mise run check`, `check-race` and `check-dev`). The check covers every `.go` file under
+`internal/` and `cmd/` except `*_test.go`.
+
+**What makes it fail**: either of two messages:
+- `file-size-check: files over 600 lines:` followed by each file over 600 lines that isn't listed
+  in `.file-size-allow`, with its line count.
+- `file-size-check: remove these from .file-size-allow:` followed by each listed file that is now
+  600 lines or fewer, or no longer exists.
+
+**What to do**: for a file over 600 lines, split it by moving part of it into a new file in the
+same package. For a listed file the check names, remove its line from `.file-size-allow`. Never add
+a file to the list.
+
+**Why it's gated**: every task that reads a big file pays for its size, and the list of files
+allowed to stay big should only shrink.
+
+## 5. Leftover-placeholder markers (wiring-stub)
 
 **Files**: `// WIRING-STUB(owner: <owner-id>)` comments in `.go` files, checked by
 `mise run wiring-stub-check` as part of `mise run check` and `check-race`. The checker
@@ -148,7 +167,7 @@ follow-up owner while it still has an unresolved marker.)
 **Why it's gated**: a placeholder that does nothing yet shouldn't outlive the follow-up that
 promised to finish it and quietly get forgotten.
 
-## 5. Shipping-set scans, vet, and the Go vulnerability scan
+## 6. Shipping-set scans, vet, and the Go vulnerability scan
 
 `mise run release-check` runs four checks in order and stops at the first failure:
 

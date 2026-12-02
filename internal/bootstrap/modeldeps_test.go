@@ -418,7 +418,7 @@ func TestPickerOffline_NoDiscoveryOrNetwork(t *testing.T) {
 
 	// No picker-owned file may dial the network directly.
 	forbiddenImp := map[string]bool{`"net"`: true, `"net/http"`: true}
-	for _, name := range []string{"modeldeps.go", filepath.Join("..", "tui", "picker_model.go")} {
+	for _, name := range []string{"modeldeps.go", filepath.Join("..", "tui", "picker_model.go"), filepath.Join("..", "tui", "picker_model_refresh.go"), filepath.Join("..", "tui", "picker_model_input.go")} {
 		for _, imp := range parse(name).Imports {
 			if forbiddenImp[imp.Path.Value] {
 				t.Fatalf("%s imports %s; the model picker must stay offline", name, imp.Path.Value)

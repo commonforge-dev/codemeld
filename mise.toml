@@ -17,16 +17,16 @@ description = "Builds the codemeld binary (static, CGO disabled)"
 run = "CGO_ENABLED=0 go build -o codemeld ./cmd/codemeld"
 
 [tasks.check-dev]
-description = "Iterative review-fix gate: lint, non-race tests, and stale-stub checks"
-run = "mise run lint && mise run test-fast && mise run wiring-stub-check"
+description = "Iterative review-fix gate: lint, the file-size check, non-race tests, and stale-stub checks"
+run = "mise run lint && mise run file-size-check && mise run test-fast && mise run wiring-stub-check"
 
 [tasks.check]
-description = "Final local gate: lint, non-race tests, the static reachability/stub checks, and the shipping-set reference check"
-run = "mise run lint && mise run test-fast && mise run deadcode-check && mise run wiring-stub-check && mise run oss-reference-check"
+description = "Final local gate: lint, the file-size check, non-race tests, the static reachability/stub checks, and the shipping-set reference check"
+run = "mise run lint && mise run file-size-check && mise run test-fast && mise run deadcode-check && mise run wiring-stub-check && mise run oss-reference-check"
 
 [tasks.check-race]
-description = "Full integration gate: lint, race tests, the static reachability/stub checks, and the shipping-set reference check"
-run = "mise run lint && mise run test && mise run deadcode-check && mise run wiring-stub-check && mise run oss-reference-check"
+description = "Full integration gate: lint, the file-size check, race tests, the static reachability/stub checks, and the shipping-set reference check"
+run = "mise run lint && mise run file-size-check && mise run test && mise run deadcode-check && mise run wiring-stub-check && mise run oss-reference-check"
 
 # Larget -t values means larger amount of code with similar pattern
 [tasks.dups]
@@ -44,6 +44,10 @@ run = "scripts/deadcode-check.sh"
 [tasks.deadcode-test]
 description = "Report unreachable functions including test entrypoints"
 run = "deadcode -test -filter=codemeld.dev/codemeld codemeld.dev/codemeld/cmd/codemeld"
+
+[tasks.file-size-check]
+description = "Fail if a production Go file not in .file-size-allow is over 600 lines, or an entry there no longer is"
+run = "scripts/file-size-check.sh"
 
 [tasks.fmt]
 description = "Formats all Go source in place with gofmt"

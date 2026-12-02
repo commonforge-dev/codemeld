@@ -6206,11 +6206,11 @@ func TestRunHeadless_PrintsTheInjectedLabelAndRecordsTheCapability(t *testing.T)
 	const sentinel = "headless-sentinel-value-9c1d"
 	const urlSentinel = "https://user:headless-url-sentinel-4e7a@mirror.example/x"
 	const inheritedEntry = "XDG_SENTINEL_DIR=/headless-inherited-sentinel-2b8f"
-	fixedSentinel := filepath.Join(t.TempDir(), "headless-fixed-sentinel-71c3")
+	cacheSentinel := filepath.Join(t.TempDir(), "headless-cache-sentinel-71c3")
 	t.Setenv("SENTINEL_API_TOKEN", sentinel)
 	t.Setenv("SENTINEL_MIRROR", urlSentinel)
 	t.Setenv("XDG_SENTINEL_DIR", "/headless-inherited-sentinel-2b8f")
-	t.Setenv("GOCACHE", fixedSentinel)
+	t.Setenv("GOCACHE", cacheSentinel)
 	t.Setenv("PATH", os.Getenv("PATH"))
 	resolution := injectedResolution
 	resolution.SelfTestPassed = true
@@ -6232,22 +6232,24 @@ func TestRunHeadless_PrintsTheInjectedLabelAndRecordsTheCapability(t *testing.T)
 		t.Fatalf("execution_capability on disk = %+v, want exactly %+v", caps, want)
 	}
 	names := caps[0].WithheldEnvironment
-	for _, want := range []string{"SENTINEL_API_TOKEN", "SENTINEL_MIRROR", "GOCACHE", "PATH"} {
+	for _, want := range []string{"SENTINEL_API_TOKEN", "SENTINEL_MIRROR", "PATH"} {
 		if !slices.Contains(names, want) {
 			t.Fatalf("withheld_environment = %v, want %s", names, want)
 		}
 	}
-	if slices.Contains(names, "XDG_SENTINEL_DIR") {
-		t.Fatalf("withheld_environment = %v, want XDG_SENTINEL_DIR inherited", names)
+	if slices.Contains(names, "XDG_SENTINEL_DIR") || slices.Contains(names, "GOCACHE") {
+		t.Fatalf("withheld_environment = %v, want XDG_SENTINEL_DIR and GOCACHE inherited", names)
 	}
-	if !slices.Contains(d.confinement.inherited, inheritedEntry) {
-		t.Fatalf("launch snapshot = %q, want %s", d.confinement.inherited, inheritedEntry)
+	for _, entry := range []string{inheritedEntry, "GOCACHE=" + cacheSentinel} {
+		if !slices.Contains(d.confinement.inherited, entry) {
+			t.Fatalf("launch snapshot = %q, want %s", d.confinement.inherited, entry)
+		}
 	}
 	raw, err := os.ReadFile(result.Session.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range []string{sentinel, "headless-url-sentinel-4e7a", fixedSentinel} {
+	for _, value := range []string{sentinel, "headless-url-sentinel-4e7a"} {
 		if strings.Contains(string(raw), value) {
 			t.Fatalf("the session file holds the withheld value %q", value)
 		}
@@ -6340,14 +6342,14 @@ func TestRunHeadless_EmptyLaunchPATHRefusesFixedPATHPrograms(t *testing.T) {
 	}
 }
 
-func TestRunHeadless_LookupPathFollowsProgramLookup(t *testing.T) {
+func TestRunHeadless_LookupPathIsLaunchPathForAnyProgramLookup(t *testing.T) {
 	launchPath := t.TempDir()
 	for _, tc := range []struct {
-		name, setting, want string
+		name, setting string
 	}{
-		{"absent", "", launchPath},
-		{"friendly", "friendly", launchPath},
-		{"strict", "strict", runner.FixedPATH},
+		{"absent", ""},
+		{"friendly", "friendly"},
+		{"strict", "strict"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := headlessResult(t, t.TempDir(), mode.NewActiveState(mode.Build, mode.SourceDefault))
@@ -6356,8 +6358,8 @@ func TestRunHeadless_LookupPathFollowsProgramLookup(t *testing.T) {
 			}
 			t.Setenv("PATH", launchPath)
 			d, _ := runHeadlessCapturingDispatcher(t, result)
-			if d.confinement == nil || d.confinement.lookupPath != tc.want || d.confinement.constrained {
-				t.Fatalf("confinement = %+v, want lookupPath %q and not constrained", d.confinement, tc.want)
+			if d.confinement == nil || d.confinement.lookupPath != launchPath || d.confinement.constrained {
+				t.Fatalf("confinement = %+v, want lookupPath %q and not constrained", d.confinement, launchPath)
 			}
 		})
 	}

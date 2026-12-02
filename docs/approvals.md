@@ -82,8 +82,8 @@ global approval, an approval applies in its folder and below.
 
 codemeld writes the shared `.codemeld/settings.yaml` only when you share an approval into it or
 remove one through `/settings`, add a shared entry with `/blocked add`, remove a shared entry
-in `/blocked` after you confirm it, or add or remove a `writable_folders` entry in the `/settings`
-folders tab.
+in `/blocked` after you confirm it, or add or remove a `writable_folders` entry on the `/settings`
+writable folders page.
 
 ## Reviewing and revoking approvals
 
@@ -134,33 +134,49 @@ command you approve is not checked against blocked paths.
 
 A create or edit outside the project is never silent: it asks, unless a saved approval already
 covers that folder, and the approval covers the real folder after symlinks are resolved. The one
-exception is a folder you declare in the project's `writable_folders`: in Auto edits, while shell
+exception is a folder you declare in the project's `writable_folders`, in `.codemeld/settings.yaml`
+or in your own uncommitted `.codemeld/settings.local.yaml`: in Auto edits, while shell
 commands are sandboxed, no settings file is broken and the project's settings were admitted by
 [project approval](#project-approval-for-cloned-repositories) at launch, create, edit and make-folder inside a
 declared folder run without asking, and so does a delete inside it, though not of the declared
 folder itself (`sandboxedDelete`, `internal/permissions/orchestrate.go`). Under the same
 conditions, a move with each end inside the project or a declared folder runs without asking, in
 either direction, but not a move of the declared folder itself or of the project folder
-(`inWritableFolder`).
+(`inWritableFolder`). Entries in `settings.local.yaml` apply under the same conditions, admitted by
+the same project approval at launch, and a folder named in both files counts once
+(`writableFoldersReader`, `internal/bootstrap/blockedpaths.go`). The global settings file still
+refuses the key (`rejectGlobalWritableFolders`, `internal/config/load.go`).
 
 Under the same conditions, a parent in Auto edits may also hand a child agent exact files, folders
 and moves inside a declared folder through `general_agent`'s `files`, `files_mkdir` and
 `files_move`, read from `writable_folders` at each call (`internal/subagenttool/tool.go`). A child's
 `files_delete` stays inside the project.
 
-The `/settings` folders tab lists, adds and removes `writable_folders` entries in the project's
-`.codemeld/settings.yaml` (`writableFolders` in `internal/bootstrap/writabledeps.go`) and marks each
-one active in Auto edits, active for sandboxed Build commands (command approval still required), or
-why it does not apply. The folder grants on that tab cover the file tools only and do not widen what
-sandboxed commands may write. An entry takes effect only when the project settings file was admitted
-at launch (`newWritableFoldersReader` in `internal/bootstrap/blockedpaths.go`): a project settings
-file created or first approved after launch needs a restart and project approval.
+On the `/settings` settings tab, the `writable folders` row shows how many entries are listed;
+Enter opens the writable folders page, which lists the `writable_folders` entries from both
+`.codemeld/settings.yaml` and `.codemeld/settings.local.yaml`, showing which file each comes from
+(`writableFolders` in `internal/bootstrap/writabledeps.go`). `a` adds to `settings.yaml`, shared
+with everyone who pulls the repository; `l` adds to `settings.local.yaml`, on this machine only. `r`
+removes an entry from the file it came from. The page marks each entry active in Auto edits, active
+for sandboxed Build commands (command approval still required), or why it does not apply. An entry
+may use `$NAME` or `${NAME}` for a variable from the environment codemeld was started in (for
+example `$GOCACHE`); the page shows the folder it resolves to, and an unset or empty variable drops
+the entry with a notice. The folder grants on the folders tab of `/settings` cover the file tools
+only and do not widen what sandboxed commands may write. An entry takes effect only when its
+file was admitted at launch (`newWritableFoldersReader` in `internal/bootstrap/blockedpaths.go`): a
+project settings file created or first approved after launch needs a restart and project approval,
+and a `settings.local.yaml` entry needs the local file admitted, which follows the launch's project
+approval (`Cache.LocalAdmitted` in `internal/config/cache.go`), so without that approval it too needs
+a restart and project approval.
 
 In Auto edits and Build, when a sandboxed command fails and codemeld saw it try to write outside the
 folders the sandbox allows, it shows a notice naming the folder, once per folder per session: "sandbox likely blocked
-writes to `<folder>`", with how to allow it (`/settings`, folders tab, press `a`). If an
+writes to `<folder>`", with how to allow it (`/settings`, settings tab, `writable folders`, press `a`). If an
 environment variable such as `GOCACHE` names a folder that holds the refused write, the notice
-suggests that whole folder rather than one subfolder. codemeld never suggests the filesystem root,
+suggests that whole folder rather than one subfolder. Refused writes from one program in one
+failed command are merged into the deepest folder they share, so a cache split into many hashed
+subfolders gets one notice naming the cache folder; a later refusal inside a folder already named
+gets no new notice. codemeld never suggests the filesystem root,
 your home folder, or a folder that holds the project or a blocked path; a refusal in such a folder,
 or one no folder grant can allow, gets one notice per folder and reason, naming why it cannot be
 allowed. The watcher predicts the refusal and may
@@ -329,8 +345,8 @@ removed mid-session applies from the next command without a restart; a command a
 keeps the folders it started with. That holds only when the project settings file was admitted at
 launch (`newWritableFoldersReader` in `internal/bootstrap/blockedpaths.go`); a newly created or
 not yet approved project settings file needs a restart and project approval. The list can be
-managed from the `/settings` folders tab, whose folder grants do not widen what sandboxed commands
-may write. While the project settings file cannot be read or is invalid,
+managed from the `/settings` writable folders page (settings tab, `writable folders` row); the
+folder grants on the folders tab do not widen what sandboxed commands may write. While the project settings file cannot be read or is invalid,
 or any settings file is broken, commands get none of the declared folders, and the next command
 after the settings are fixed gets them back. git stops on a global config file it cannot read, so
 while `blocked_paths` covers `~/.gitconfig` or `~/.config/git/config`, sandboxed commands get
@@ -363,23 +379,31 @@ own commands keep write access to the stores (`storesWritable` on the runner
 `internal/bootstrap/tooldispatch.go` builds for them).
 
 Sandboxed Plan and Auto edits commands get the environment codemeld was started with, so a tool that finds its files
-through a variable, such as mise with `MISE_DATA_DIR`, keeps working. codemeld reads it once, at
+through a variable, such as mise with `MISE_DATA_DIR` or Go with `GOCACHE`, keeps working. codemeld reads it once, at
 startup (`StartTUI`, `HeadlessDriver.Run`), and withholds three kinds of entries (`runner.InheritedEnvironment` in
-`internal/runner/childenv.go`): the fixed-table names `PATH`, `HOME`, `PWD`, `TMPDIR`, `GOCACHE`,
-`SHELL`, `TERM`, `LANG` and `LC_ALL`, secret-looking names (containing `TOKEN`, `SECRET`,
+`internal/runner/childenv.go`): the names codemeld sets itself, `PATH`, `PWD`, `TMPDIR` and `TERM`,
+secret-looking names (containing `TOKEN`, `SECRET`,
 `PASSWORD`, `API_KEY`, `COOKIE` and similar, ending in `_KEY`, `_PASS` or `_PW`, or starting with
 `AWS_`, `GITHUB_`, `CODEMELD_` and similar), and values holding a URL with a username and password
-(`scheme://user:password@`). Every other name is inherited, including ones that change how programs
+(`scheme://user:password@`). Every other name is inherited, including `HOME`, `GOCACHE`, `SHELL`,
+`LANG` and ones that change how programs
 load or what they connect to, such as `LD_PRELOAD`, `PYTHONPATH`, `XDG_CONFIG_HOME` and
-`SSH_AUTH_SOCK`. The proxy variables are the exception: on the proxy route codemeld sets
+`SSH_AUTH_SOCK`. codemeld then sets `PATH` to its lookup path, `PWD` to the command's folder,
+`TMPDIR` to the session temp folder and `TERM=dumb` (`runner.FixedEnvironment`); in Plan, which can
+write nowhere else, it also sets `GOCACHE` to a `go-build` folder in the session temp folder. On the
+proxy route codemeld sets
 `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy` and `http_proxy` to its session proxy and `NO_PROXY` and
 `no_proxy` to `localhost,127.0.0.1,::1`, replacing inherited values, and drops inherited
-`ALL_PROXY` and `all_proxy` (`confinement.prepare`). A `VAR=value` assignment to such a name is
-refused when codemeld parses it from the command (`runner.FixedEnvironment`); an assignment inside
-text the shell runs as written, such as a sandboxed command with `$(...)`, an `sh -c` body or a
-script, is not inspected. The fixed-table names always come from codemeld's fixed table, an
-allowed assignment replaces an inherited value, and the `GIT_CONFIG_GLOBAL=/dev/null` override
-described above replaces an inherited `GIT_CONFIG_GLOBAL` (`confinement.prepare`). When each command is prepared in Plan or Auto edits, an inherited value that
+`ALL_PROXY` and `all_proxy`; the `GIT_CONFIG_GLOBAL=/dev/null` override described above replaces
+an inherited `GIT_CONFIG_GLOBAL` (`confinement.prepare`). A command may set any variable with a
+`VAR=value` assignment, these included, and its value replaces the one codemeld or the launch
+environment would give (`confinement.prepare`; a command's `TERM` is carried past the sandbox
+helper's startup in its policy frame by `confinement.confine`). The sandbox, not the
+environment, is the boundary: a saved grant matches only a command with exactly the same
+assignments (`matchesDirectSubject` in `internal/permissions/normalize_direct_match.go`), and the
+read-only automatic allow skips any stage that sets a variable (`SimpleCompoundStages` in
+`internal/permissions/compound.go`, `classifyStrippedSingleStage` in
+`internal/permissions/planshell_literal.go`). When each command is prepared in Plan or Auto edits, an inherited value that
 names the same folder as codemeld's own temp folder (`os.TempDir()`, after resolving symlinks and a
 relative value against the command's working folder) becomes the session temp folder. The sandbox
 gives codemeld's temp folder no automatic write grant. In Plan, project entries and
@@ -390,8 +414,8 @@ granted top-level project entry covers it, subject to the blocked and no-write p
 folders grant nothing while settings are degraded (`confinement.policy`). The rewrite applies in both
 modes either way. A subfolder, a path list or a value that
 does not resolve keeps its inherited value (`namesFolder` in `internal/bootstrap/confinedrunner.go`).
-Name matching cannot catch every secret: one stored under an unusual name, such as `MYAPP_PW2`,
-reaches sandboxed Plan and Auto edits commands. A sandboxed command cannot open a network
+The secret filter is best effort: it looks only at names and URL credentials, so a secret stored
+under a name it does not recognise, such as `MYAPP_PW2`, reaches sandboxed Plan and Auto edits commands. A sandboxed command cannot open a network
 connection itself, except one a [connect grant or the connect prompt](#connect-grants) allows or one
 to a loopback TCP endpoint it bound itself, but
 such a secret can still leave through the command's output (which reaches
@@ -407,10 +431,8 @@ their values, and codemeld only sets `TERM=dumb`, the proxy variables and the
 folder, and sets an unset or empty `TMPDIR` to it (`confinement.prepareBuild`).
 When the launch self-test passed, the `execution_capability` record written when codemeld starts
 lists the names withheld from this inherited environment, never their values; Build commands
-still receive them. A fixed-table name
-such as `PATH`, `HOME`, `PWD`, `TMPDIR`, `GOCACHE`, `SHELL`, `TERM`, `LANG` or `LC_ALL` can appear
-there although the value a Plan or Auto edits command sees for it comes from the fixed table, which sets `TMPDIR`
-and `GOCACHE` only when codemeld created a temp folder for the session. The list does not show
+still receive them. `PATH`, `PWD`, `TMPDIR` or `TERM` can appear there although a Plan or Auto
+edits command still gets the value codemeld sets for it. The list does not show
 that any command ran sandboxed. The records written by an in-process `/clear`, `/resume`, fork or
 compact do not repeat it, because those do not take a new snapshot of the process environment;
 for those, read the record written when that codemeld process started.
@@ -568,7 +590,7 @@ never get this. A TCP connection is allowed when it goes to the session proxy or
 connect grant names; a Unix socket connection is allowed when a connect grant names that socket.
 When the listening check passed too (`fullSelfTest` in `internal/enforce/capability.go`), a command
 can bind and listen on a loopback TCP port or a Unix socket inside its write roots (`bindOrListen` in
-`internal/enforce/broker_linux.go`), and a connection to a TCP endpoint the same command bound is
+`internal/enforce/broker_connect_linux.go`), and a connection to a TCP endpoint the same command bound is
 allowed without a prompt (`own listener`); otherwise bind and listen are refused (`seccompFilterFor`
 in `internal/enforce/seccomp_linux.go`). A Unix socket the command bound gets no such allowance: connecting to it follows the Unix socket
 rules here. The

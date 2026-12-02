@@ -527,8 +527,8 @@ func TestResolveHomeValidation(t *testing.T) {
 			t.Errorf("home %q: Resolve() = %+v", written, got)
 		}
 		for _, c := range *calls {
-			if c.policy.BlockedPaths[0] != filepath.Join(home, ".codemeld") || !slices.Contains(c.env, "HOME="+home) {
-				t.Errorf("home %q: blocked %v, env %v", written, c.policy.BlockedPaths, c.env)
+			if c.policy.BlockedPaths[0] != filepath.Join(home, ".codemeld") {
+				t.Errorf("home %q: blocked %v", written, c.policy.BlockedPaths)
 			}
 		}
 	}

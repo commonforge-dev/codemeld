@@ -1132,6 +1132,12 @@ func isInScopeFileTool(req MatchRequest, mc ModeContext) bool {
 		return false
 	}
 	if mc.ToolName == toolNameMove {
+		isFolderRoot := func(path string) bool {
+			return slices.ContainsFunc(mc.WritableFolders, func(root string) bool { return filepath.Clean(path) == filepath.Clean(root) })
+		}
+		if isFolderRoot(mc.MoveSource) || isFolderRoot(mc.MoveDestination) {
+			return false
+		}
 		return isInProject(mc.MoveSource, mc.ProjectRoot) && isInProject(mc.MoveDestination, mc.ProjectRoot)
 	}
 	return isInProject(mc.TargetPath, mc.ProjectRoot)

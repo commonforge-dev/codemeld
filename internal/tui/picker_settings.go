@@ -21,8 +21,9 @@ import (
 // settingsDeletePage is the revoke-confirmation modal layered above it, removed when
 // the confirm is answered or cancelled while the overlay itself stays mounted.
 const (
-	settingsPickerPage = "settings-picker"
-	settingsDeletePage = "settings-delete"
+	settingsPickerPage   = "settings-picker"
+	settingsDeletePage   = "settings-delete"
+	settingsWritablePage = "settings-writable"
 )
 
 // permGlobalScope is the path_scope value a global (non-folder) grant carries; the
@@ -50,16 +51,16 @@ const (
 
 // settingsFooterHint is the one-row key legend below the list.
 const (
-	settingsFooterHint        = "tab switch   revoke r   toggle enter   esc close"
-	settingsShareFooterHint   = "tab switch   revoke r   share s   toggle enter   esc close"
-	settingsFoldersFooterHint = "tab switch   revoke/remove r   add folder a   esc close"
-	settingsFoldersShareHint  = "tab switch   revoke r   share s   toggle enter   add folder a   esc close"
+	settingsFooterHint      = "tab switch   revoke r   toggle enter   esc close"
+	settingsShareFooterHint = "tab switch   revoke r   share s   toggle enter   esc close"
 )
 
 const (
-	writableHeaderRow = "writable folders: sandboxed commands may write here; the grants above cover file tools only"
-	writableAddLine   = "+ add writable folder (a)"
-	outsideHeaderRow  = "run outside the sandbox (Build): these commands skip the sandbox; each still needs its approval"
+	writableInfoLine = "sandboxed commands may write here; folder grants cover file tools only"
+	writableAddLine  = "+ add writable folder (a: settings.yaml, l: settings.local.yaml)"
+	writableFooter   = "add a   add local l   remove r   esc back"
+	writableEmptyRow = "(no writable folders)"
+	outsideHeaderRow = "run outside the sandbox (Build): these commands skip the sandbox; each still needs its approval"
 )
 
 const discoveryLaunchDirOnly = "launch-dir-only"
@@ -72,6 +73,7 @@ const (
 	maxPriceRowLabel       = "max price"
 	modelsRowLabel         = "models"
 	retentionRowLabel      = "session retention (days)"
+	writableRowLabel       = "writable folders"
 )
 
 const (
@@ -80,6 +82,7 @@ const (
 	settingsRowSort
 	settingsRowModels
 	settingsRowRetention
+	settingsRowWritable
 )
 
 const (
@@ -92,23 +95,22 @@ const (
 const settingsEmptyRow = "(no grants)"
 
 type settingsPickerSession struct {
-	global    []PermissionRow
-	folders   []PermissionRow
-	hosts     []PermissionRow
-	activeTab int
-	tabBar    *tview.TextView
-	list      *wrapList
-	help      *tview.TextView
-	addLine   *tview.TextView
-	footer    *tview.TextView
-	body      *tview.Flex
-	deps      SettingsDeps
-	maxPrice  *maxPriceEditor
-	models    *openRouterModelsTable
-	session   SessionSettings
-	retention *tview.InputField
-	writable  WritableFoldersView
-	outside   WritableFoldersView
+	global       []PermissionRow
+	folders      []PermissionRow
+	hosts        []PermissionRow
+	activeTab    int
+	tabBar       *tview.TextView
+	list         *wrapList
+	help         *tview.TextView
+	footer       *tview.TextView
+	deps         SettingsDeps
+	maxPrice     *maxPriceEditor
+	models       *openRouterModelsTable
+	session      SessionSettings
+	retention    *tview.InputField
+	writable     WritableFoldersView
+	writableList *wrapList
+	outside      WritableFoldersView
 }
 
 type maxPriceEditor struct {
@@ -189,7 +191,6 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 	})
 
 	pp.help = tview.NewTextView()
-	pp.addLine = tview.NewTextView().SetText(writableAddLine)
 
 	pp.footer = tview.NewTextView()
 	pp.footer.SetDynamicColors(false)
@@ -200,7 +201,6 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 		AddItem(pp.tabBar, 1, 0, false).
 		AddItem(tview.NewBox(), 1, 0, false).
 		AddItem(pp.list, 0, 1, true).
-		AddItem(pp.addLine, 0, 0, false).
 		AddItem(pp.help, 1, 0, false).
 		AddItem(pp.footer, 1, 0, false)
 	body.SetBorder(true)
@@ -212,7 +212,6 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 		}
 		return action, event
 	})
-	pp.body = body
 
 	pp.activeTab = deps.tab
 	a.renderSettingsTab()
@@ -244,11 +243,6 @@ func (a *App) settingsPickerKeys(ev *tcell.EventKey) *tcell.EventKey {
 		case 's':
 			a.showSettingsShare()
 			return nil
-		case 'a':
-			if pp := a.settingsPicker; pp != nil && pp.writableSection() {
-				a.showWritableAdd()
-				return nil
-			}
 		}
 	}
 	return ev
@@ -285,14 +279,28 @@ func (a *App) settingsTabRows(tab int) []string {
 			a.modelsRow(),
 		}
 	case permTabIndexSettings:
-		return []string{renderSettingsRow(retentionRowLabel, a.retentionRowValue())}
+		rows := []string{renderSettingsRow(retentionRowLabel, a.retentionRowValue())}
+		if pp := a.settingsPicker; pp != nil && pp.deps.Writable.List != nil {
+			rows = append(rows, renderSettingsRow(writableRowLabel, writableRowValue(pp.deps.Writable.List())))
+		}
+		return rows
 	}
 	return nil
 }
 
+func writableRowValue(v WritableFoldersView) string {
+	if v.Unreadable != "" {
+		return "unreadable ›"
+	}
+	return strconv.Itoa(len(v.Rows)) + " listed ›"
+}
+
 func settingsRowPlace(id int) (tab, index int) {
-	if id == settingsRowRetention {
+	switch id {
+	case settingsRowRetention:
 		return permTabIndexSettings, 0
+	case settingsRowWritable:
+		return permTabIndexSettings, 1
 	}
 	return permTabIndexOpenRouter, id
 }
@@ -303,6 +311,8 @@ func settingsRowID(tab, index int) (int, bool) {
 		return index, true
 	case tab == permTabIndexSettings && index == 0:
 		return settingsRowRetention, true
+	case tab == permTabIndexSettings && index == 1:
+		return settingsRowWritable, true
 	}
 	return 0, false
 }
@@ -379,6 +389,9 @@ func (a *App) actOnSettingsRow(row int) {
 		return
 	case settingsRowRetention:
 		a.showRetentionEditor()
+		return
+	case settingsRowWritable:
+		a.openWritableFolders()
 		return
 	default:
 		return
@@ -867,6 +880,8 @@ func (a *App) settingsRowHelp(id int) string {
 		return "Price caps and quantizations, per OpenRouter model; Enter edits them"
 	case settingsRowRetention:
 		return "Idle days before auto-deletion; pruning runs at a fresh launch, not on resume"
+	case settingsRowWritable:
+		return "Folders outside the project that sandboxed commands may write; Enter manages them"
 	}
 	return ""
 }
@@ -905,15 +920,9 @@ func (a *App) renderSettingsTab() {
 			pp.list.AddItem(renderPermissionRow(row), "", 0, nil)
 		}
 	}
-	addHeight := 0
-	if pp.writableSection() {
-		pp.addWritableRows()
-		addHeight = 1
-	}
 	if pp.outsideSection() {
 		pp.addOutsideRows()
 	}
-	pp.body.ResizeItem(pp.addLine, addHeight, 0)
 	a.updateRowHelp(pp.list.GetCurrentItem())
 }
 
@@ -922,13 +931,8 @@ func (pp *settingsPickerSession) updateFooter(i int) {
 		return
 	}
 	hint := settingsFooterHint
-	switch row, ok := pp.rowAt(i); {
-	case ok && pp.shareable(row) && pp.writableSection():
-		hint = settingsFoldersShareHint
-	case ok && pp.shareable(row):
+	if row, ok := pp.rowAt(i); ok && pp.shareable(row) {
 		hint = settingsShareFooterHint
-	case pp.writableSection():
-		hint = settingsFoldersFooterHint
 	}
 	pp.footer.SetText(hint)
 }
@@ -946,6 +950,7 @@ func (a *App) dismissSettingsPicker() {
 	}
 	a.settingsPickerOpen = false
 	a.pages.RemovePage(settingsDeletePage)
+	a.pages.RemovePage(settingsWritablePage)
 	for _, page := range openRouterModelsPages {
 		a.pages.RemovePage(page)
 	}
@@ -1037,10 +1042,6 @@ func (a *App) showSettingsDelete() {
 	if pp == nil {
 		return
 	}
-	if entry, ok := pp.writableEntryAt(pp.list.GetCurrentItem()); ok {
-		a.showWritableRemove(entry)
-		return
-	}
 	if entry, ok := pp.outsideEntryAt(pp.list.GetCurrentItem()); ok {
 		a.showOutsideRemove(entry)
 		return
@@ -1056,36 +1057,97 @@ func (a *App) showSettingsDelete() {
 	a.showSettingsConfirm(text, action, func() { a.applySettingsRevoke(row) })
 }
 
-func (pp *settingsPickerSession) writableSection() bool {
-	return pp.activeTab == permTabIndexFolders && pp.deps.Writable.List != nil
+func (a *App) openWritableFolders() {
+	pp := a.settingsPicker
+	if pp == nil || pp.deps.Writable.List == nil {
+		return
+	}
+	pp.writableList = newWrapList()
+	pp.writableList.SetUseStyleTags(false, false)
+	pp.writableList.SetInputCapture(a.writableFoldersKeys)
+	body := tview.NewFlex().
+		SetDirection(tview.FlexRow).
+		AddItem(tview.NewTextView().SetText(writableInfoLine), 1, 0, false).
+		AddItem(pp.writableList, 0, 1, true).
+		AddItem(tview.NewTextView().SetText(writableAddLine), 1, 0, false).
+		AddItem(tview.NewTextView().SetText(writableFooter), 1, 0, false)
+	body.SetBorder(true)
+	body.SetTitle(" writable folders ")
+	pp.addWritableRows()
+	a.pages.AddPage(settingsWritablePage, wrapOverlayPage(body), true, true)
+	a.app.SetFocus(pp.writableList)
 }
 
-func (pp *settingsPickerSession) writableEntryAt(i int) (string, bool) {
-	if !pp.writableSection() || pp.writable.Unreadable != "" {
-		return "", false
+func (a *App) writableFoldersKeys(ev *tcell.EventKey) *tcell.EventKey {
+	pp := a.settingsPicker
+	if pp == nil || ev.Key() != tcell.KeyRune {
+		return ev
 	}
-	j := i - (max(len(pp.folders), 1) + 1)
-	if j < 0 || j >= len(pp.writable.Rows) {
-		return "", false
+	switch ev.Rune() {
+	case 'a':
+		a.showWritableAdd(false)
+	case 'l':
+		a.showWritableAdd(true)
+	case 'r':
+		if row, ok := pp.writableRowAt(pp.writableList.GetCurrentItem()); ok {
+			a.showWritableRemove(row)
+		}
+	default:
+		return ev
 	}
-	return pp.writable.Rows[j].Entry, true
+	return nil
+}
+
+func (a *App) dismissWritableFoldersPage() bool {
+	pp := a.settingsPicker
+	if pp == nil || pp.writableList == nil {
+		return false
+	}
+	a.pages.RemovePage(settingsWritablePage)
+	pp.writableList = nil
+	a.renderSettingsTab()
+	if tab, i := settingsRowPlace(settingsRowWritable); tab == pp.activeTab {
+		pp.list.SetCurrentItem(i)
+		a.updateRowHelp(i)
+	}
+	a.app.SetFocus(pp.list)
+	return true
+}
+
+func (pp *settingsPickerSession) writableRowAt(i int) (WritableFolderRow, bool) {
+	if pp.writableList == nil || pp.writable.Unreadable != "" || i < 0 || i >= len(pp.writable.Rows) {
+		return WritableFolderRow{}, false
+	}
+	return pp.writable.Rows[i], true
 }
 
 func (pp *settingsPickerSession) addWritableRows() {
 	pp.writable = pp.deps.Writable.List()
-	pp.list.AddItem(writableHeaderRow, "", 0, nil)
-	if pp.writable.Unreadable != "" {
-		pp.list.AddItem("  settings unreadable: "+fserrors.CollapseControls(pp.writable.Unreadable), "", 0, nil)
-	} else {
+	pp.writableList.Clear()
+	switch {
+	case pp.writable.Unreadable != "":
+		pp.writableList.AddItem("  settings unreadable: "+fserrors.CollapseControls(pp.writable.Unreadable), "", 0, nil)
+	case len(pp.writable.Rows) == 0:
+		pp.writableList.AddItem(writableEmptyRow, "", 0, nil)
+	default:
 		for _, row := range pp.writable.Rows {
-			pp.list.AddItem("  "+fserrors.CollapseControls(row.Entry)+" — "+writableFolderStatus(pp.writable, row), "", 0, nil)
+			text := "  " + fserrors.CollapseControls(row.Entry)
+			if strings.Contains(row.Entry, "$") && row.Resolved != "" {
+				text += " (resolves to " + fserrors.CollapseControls(row.Resolved) + ")"
+			}
+			if row.Local {
+				text += " (settings.local.yaml)"
+			} else {
+				text += " (settings.yaml)"
+			}
+			pp.writableList.AddItem(text+" — "+writableFolderStatus(pp.writable, row), "", 0, nil)
 		}
 	}
 }
 
 func writableFolderStatus(v WritableFoldersView, row WritableFolderRow) string {
 	switch {
-	case !v.LayerAdmitted:
+	case row.Local && !v.LocalAdmitted, !row.Local && !v.LayerAdmitted:
 		return "not active this launch; restart and approve project settings"
 	case row.Invalid != "":
 		return "invalid: " + fserrors.CollapseControls(row.Invalid)
@@ -1101,7 +1163,7 @@ func writableFolderStatus(v WritableFoldersView, row WritableFolderRow) string {
 	return "active for sandboxed Build commands, approval still required"
 }
 
-func (a *App) showWritableAdd() {
+func (a *App) showWritableAdd(local bool) {
 	pp := a.settingsPicker
 	if pp == nil || pp.deps.Writable.Add == nil {
 		return
@@ -1109,38 +1171,45 @@ func (a *App) showWritableAdd() {
 	field := newMaxPriceField("path ", "")
 	field.SetDoneFunc(func(key tcell.Key) {
 		if key == tcell.KeyEnter {
-			a.submitWritableAdd(field.GetText())
+			a.submitWritableAdd(field.GetText(), local)
 		}
 	})
-	a.showSettingsFieldDialog(" add writable folder ", field)
+	title := " add writable folder (settings.yaml) "
+	if local {
+		title = " add writable folder (settings.local.yaml) "
+	}
+	a.showSettingsFieldDialog(title, field)
 }
 
-func (a *App) submitWritableAdd(text string) {
+func (a *App) submitWritableAdd(text string, local bool) {
 	a.cancelSettingsDelete()
 	pp := a.settingsPicker
-	if pp == nil {
+	if pp == nil || pp.writableList == nil {
 		return
 	}
-	prev := pp.list.GetCurrentItem()
-	a.Notice(pp.deps.Writable.Add(text))
-	a.renderSettingsTab()
+	prev := pp.writableList.GetCurrentItem()
+	a.Notice(pp.deps.Writable.Add(text, local))
+	pp.addWritableRows()
 	for j, row := range pp.writable.Rows {
-		if row.Entry == text && pp.writable.Unreadable == "" {
-			pp.list.SetCurrentItem(max(len(pp.folders), 1) + 1 + j)
+		if row.Entry == text && row.Local == local && pp.writable.Unreadable == "" {
+			pp.writableList.SetCurrentItem(j)
 			return
 		}
 	}
-	pp.list.SetCurrentItem(min(prev, pp.list.GetItemCount()-1))
+	pp.writableList.SetCurrentItem(min(prev, pp.writableList.GetItemCount()-1))
 }
 
-func (a *App) showWritableRemove(entry string) {
+func (a *App) showWritableRemove(row WritableFolderRow) {
 	pp := a.settingsPicker
 	if pp.deps.Writable.Remove == nil {
 		return
 	}
-	text := "Remove this writable folder?\n\n" + shareConfirmFact(entry) +
-		"\n\nIt is removed from the project's .codemeld/settings.yaml for everyone who pulls the repository."
-	a.confirmSettingsRemove(text, func() string { return pp.deps.Writable.Remove(entry) })
+	where := "It is removed from the project's .codemeld/settings.yaml for everyone who pulls the repository."
+	if row.Local {
+		where = "It is removed from your .codemeld/settings.local.yaml on this machine; the project's .codemeld/settings.yaml is not changed."
+	}
+	text := "Remove this writable folder?\n\n" + shareConfirmFact(row.Entry) + "\n\n" + where
+	a.confirmSettingsRemove(text, func() string { return pp.deps.Writable.Remove(row) })
 }
 
 func (pp *settingsPickerSession) outsideSection() bool {
@@ -1187,10 +1256,14 @@ func (a *App) showOutsideRemove(entry string) {
 func (a *App) confirmSettingsRemove(text string, remove func() string) {
 	pp := a.settingsPicker
 	a.showSettingsConfirm(text, "Remove", func() {
-		prev := pp.list.GetCurrentItem()
+		list, repaint := pp.list, a.renderSettingsTab
+		if pp.writableList != nil {
+			list, repaint = pp.writableList, pp.addWritableRows
+		}
+		prev := list.GetCurrentItem()
 		a.Notice(remove())
-		a.renderSettingsTab()
-		pp.list.SetCurrentItem(min(prev, pp.list.GetItemCount()-1))
+		repaint()
+		list.SetCurrentItem(min(prev, list.GetItemCount()-1))
 		a.refocusSettingsList()
 	})
 }
@@ -1386,9 +1459,12 @@ func (a *App) refreshSettingsRows() {
 	a.renderSettingsTab()
 }
 
-// refocusSettingsList returns focus to the grants list if the overlay is still open.
 func (a *App) refocusSettingsList() {
-	if _, list := a.settingsList(); list != nil {
+	pp, list := a.settingsList()
+	if pp != nil && pp.writableList != nil {
+		list = pp.writableList
+	}
+	if list != nil {
 		a.app.SetFocus(list)
 	}
 }

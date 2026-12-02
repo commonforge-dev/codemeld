@@ -78,7 +78,7 @@ func (c *RefusalCollector) Watch(call WatchedCall) {
 	ops, err := fileOperands(call)
 	var missing []fileOp
 	for _, op := range ops {
-		if ruleAccess(c.rules, op.at)&op.need != op.need {
+		if op.path != "/dev/tty" && ruleAccess(c.rules, op.at)&op.need != op.need {
 			missing = append(missing, op)
 		}
 	}

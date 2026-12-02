@@ -150,8 +150,8 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 					"is reported with the security_halted turn_terminal that closed its round.\n\n" +
 					"A sandbox_write_refused finding (a warning) names a write the sandbox likely\n" +
 					"refused while a command failed: the folder to allow, the environment variable\n" +
-					"that names it, and the fix (/settings, folders tab, press a). A refusal no\n" +
-					"folder can fix gives its reason instead.\n\n" +
+					"that names it, and the fix (/settings, settings tab, writable folders,\n" +
+					"press a). A refusal no folder can fix gives its reason instead.\n\n" +
 					"Two findings describe an incomplete agent turn. A turn_terminal recording any\n" +
 					"outcome other than completed or cancelled is an error, named by its turn and\n" +
 					"round. A provider round that carries a turn/round pair but that no turn_terminal\n" +
@@ -612,7 +612,7 @@ func resolveSession(target string, stderr io.Writer) (string, *sessions.Session,
 }
 
 func locateSession(target string) (string, *sessions.Session, error) {
-	if ids.IsValidV7(target) {
+	if ids.IsValidSessionID(target) {
 		home, err := resolveHome()
 		if err != nil {
 			return "", nil, ucli.Exit("codemeld: cannot resolve home directory: "+paths.FormatHomeError(err), 1)
@@ -2754,7 +2754,7 @@ func renderEvent(w io.Writer, n int, e sessions.Event) {
 	}
 }
 
-const sandboxWriteFix = "/settings, folders tab, press a"
+const sandboxWriteFix = "/settings, settings tab, writable folders, press a"
 
 func sandboxWriteRefusedText(p events.SandboxWriteRefused) string {
 	esc := permissions.SingleLineControlEscape

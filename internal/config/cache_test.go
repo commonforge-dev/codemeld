@@ -1624,36 +1624,14 @@ func TestCacheSetSystemOne_InvalidValueLeavesDiskAndSessionUnchanged(t *testing.
 	}
 }
 
-func TestCacheConfinementAccessors(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		composed   map[string]any
-		wantLookup string
-	}{
-		{"absent", map[string]any{}, "friendly"},
-		{"strict", map[string]any{"confinement": map[string]any{"program_lookup": "strict"}}, "strict"},
-		{"friendly", map[string]any{"confinement": map[string]any{"program_lookup": "friendly"}}, "friendly"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newCacheOrFatal(t, tc.composed, "/r", nil)
-			if got := c.ProgramLookup(); got != tc.wantLookup {
-				t.Errorf("ProgramLookup() = %q, want %q", got, tc.wantLookup)
-			}
-		})
-	}
-}
-
-func TestCacheConfinement_FromGlobalFile(t *testing.T) {
+func TestCacheConfinement_StrictGlobalFileLoads(t *testing.T) {
 	global := filepath.Join(t.TempDir(), "settings.yaml")
 	writeAt(t, global, "confinement:\n  program_lookup: strict\n")
 	_, raw, cat, err := LoadYAML(global)
 	if cat != LoadOK || err != nil {
 		t.Fatalf("LoadYAML = (%q, %v)", cat, err)
 	}
-	c := newCacheOrFatal(t, raw, "/r", []string{global})
-	if got := c.ProgramLookup(); got != "strict" {
-		t.Errorf("ProgramLookup() = %q, want strict", got)
-	}
+	newCacheOrFatal(t, raw, "/r", []string{global})
 }
 
 func TestCacheSetRetentionDays_WritesGlobalLayerAndPublishesToSession(t *testing.T) {

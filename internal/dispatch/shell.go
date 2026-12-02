@@ -552,8 +552,7 @@ func runsConfined(ctx context.Context, run Runner) (bool, error) {
 }
 
 // dispatchConfinedShell checks the source stages before the literal route sees the command, because
-// the literal form's read-only classification and RunSpec no longer show every stage's paths or
-// assignments.
+// the literal form's read-only classification and RunSpec no longer show every stage's paths.
 func dispatchConfinedShell(ctx context.Context, literalInput string, stages []permissions.StageNormalization, scope string, home string, authorizer Authorizer, run Runner, modeCtx permissions.ModeContext, guard securitystate.Policy) (tools.Result, error) {
 	for i, entry := range savedEntries(ctx, run, stages, scope, home) {
 		if entry != "" {
@@ -563,11 +562,6 @@ func dispatchConfinedShell(ctx context.Context, literalInput string, stages []pe
 	asks, err := refuseReadOnlyStages(stages, scope, home, modeCtx, guard)
 	if err != nil {
 		return tools.Result{}, err
-	}
-	for _, stage := range stages {
-		if _, err := runner.FixedEnvironment("", "", "", "", stage.Assignments); err != nil {
-			return tools.Result{}, err
-		}
 	}
 	modeCtx.LiteralRoute = true
 	modeCtx.Stages = stages

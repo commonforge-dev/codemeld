@@ -28,6 +28,7 @@ import (
 	"codemeld.dev/codemeld/internal/netproxy"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/testsupport"
 	"codemeld.dev/codemeld/internal/tui"
 )
 
@@ -1953,36 +1954,6 @@ func TestHeadlessAuthorizer_AutoDeclaredCommandRunsWithoutPrompt(t *testing.T) {
 	}
 }
 
-// headlessContainmentTree lays home and a scratch directory out as siblings, so the walk up
-// from a path under the scratch directory stops at home's parent.
-type headlessContainmentTree struct {
-	home  string
-	tmp   string
-	run   string
-	entry string
-}
-
-func newHeadlessContainmentTree(t *testing.T) headlessContainmentTree {
-	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatalf("resolve temp root: %v", err)
-	}
-	tree := headlessContainmentTree{home: filepath.Join(root, "home", "user"), tmp: filepath.Join(root, "tmp")}
-	tree.run = filepath.Join(tree.tmp, "codemeld-g2430-audit.RtAY58")
-	tree.entry = filepath.Join(tree.run, "id-ssh")
-	if err := os.MkdirAll(tree.home, 0o755); err != nil {
-		t.Fatalf("mkdir home: %v", err)
-	}
-	if err := os.MkdirAll(tree.run, 0o755); err != nil {
-		t.Fatalf("mkdir run: %v", err)
-	}
-	if err := os.WriteFile(tree.entry, nil, 0o644); err != nil {
-		t.Fatalf("write entry: %v", err)
-	}
-	return tree
-}
-
 func promptDirectWithHome(t *testing.T, input, home string, req permissions.MatchRequest) (string, permissions.PromptOutcome) {
 	t.Helper()
 	var out bytes.Buffer
@@ -1997,26 +1968,26 @@ func promptDirectWithHome(t *testing.T, input, home string, req permissions.Matc
 }
 
 func TestTerminalPrompter_PathScopeIsFixedAtTheWidestBoundary(t *testing.T) {
-	tree := newHeadlessContainmentTree(t)
-	req := directRequest("/proj", "chmod", "+x", tree.entry)
-	got, outcome := promptDirectWithHome(t, "3\n3\n", tree.home, req)
+	tree := testsupport.NewContainmentTree(t)
+	req := directRequest("/proj", "chmod", "+x", tree.Entry)
+	got, outcome := promptDirectWithHome(t, "3\n3\n", tree.Home, req)
 
 	if outcome.Choice != permissions.PromptAllowSession {
 		t.Fatalf("choice = %d, want PromptAllowSession", outcome.Choice)
 	}
-	want, err := permissions.EncodeDirectUnderSubject([]string{"chmod", "+x", tree.entry}, 2, tree.tmp, false)
+	want, err := permissions.EncodeDirectUnderSubject([]string{"chmod", "+x", tree.Entry}, 2, tree.Tmp, false)
 	if err != nil {
 		t.Fatalf("EncodeDirectUnderSubject: %v", err)
 	}
 	if outcome.StoredSubject != want {
-		t.Fatalf("stored subject = %q, want the widest boundary %q", outcome.StoredSubject, tree.tmp)
+		t.Fatalf("stored subject = %q, want the widest boundary %q", outcome.StoredSubject, tree.Tmp)
 	}
 	for _, phrase := range []string{
-		"[3] path: chmod +x :under=" + tree.tmp + " — chmod +x against any path resolving under " + tree.tmp + ", checked when permission is decided [recommended]",
-		"[2] prefix: chmod +x " + tree.entry + " :*",
+		"[3] path: chmod +x :under=" + tree.Tmp + " — chmod +x against any path resolving under " + tree.Tmp + ", checked when permission is decided [recommended]",
+		"[2] prefix: chmod +x " + tree.Entry + " :*",
 		"[4] prefix: chmod +x :*",
 		"[5] program (advanced): chmod :*",
-		"The path choice is fixed at " + tree.tmp,
+		"The path choice is fixed at " + tree.Tmp,
 		"the interactive prompt can walk that boundary with ← and →, this one reads a single number and cannot",
 		"resolved and checked against that boundary at the moment permission is decided",
 		"not an execution-time sandbox",
@@ -2029,7 +2000,7 @@ func TestTerminalPrompter_PathScopeIsFixedAtTheWidestBoundary(t *testing.T) {
 	if strings.Contains(got, "'direct-under/v1 ") {
 		t.Fatalf("scope render leaked the stored envelope:\n%s", got)
 	}
-	if strings.Contains(got, ":under="+tree.run) {
+	if strings.Contains(got, ":under="+tree.Run) {
 		t.Fatalf("headless render offered the immediate parent instead of the widest boundary:\n%s", got)
 	}
 	for _, banned := range []string{"confines what", "cannot escape", "prevents the program", "restricted to"} {
@@ -2040,14 +2011,14 @@ func TestTerminalPrompter_PathScopeIsFixedAtTheWidestBoundary(t *testing.T) {
 }
 
 func TestTerminalPrompter_PathScopeCanonicalizesHomeAndFailsClosed(t *testing.T) {
-	tree := newHeadlessContainmentTree(t)
-	root := filepath.Dir(filepath.Dir(tree.home))
+	tree := testsupport.NewContainmentTree(t)
+	root := filepath.Dir(filepath.Dir(tree.Home))
 	linked := filepath.Join(root, "home-link")
-	if err := os.Symlink(tree.home, linked); err != nil {
+	if err := os.Symlink(tree.Home, linked); err != nil {
 		t.Fatalf("symlink home: %v", err)
 	}
 	dangling := filepath.Join(root, "dangling")
-	if err := os.Symlink(filepath.Join(tree.home, "absent"), dangling); err != nil {
+	if err := os.Symlink(filepath.Join(tree.Home, "absent"), dangling); err != nil {
 		t.Fatalf("dangling symlink: %v", err)
 	}
 	loopA, loopB := filepath.Join(root, "loop-a"), filepath.Join(root, "loop-b")
@@ -2057,14 +2028,14 @@ func TestTerminalPrompter_PathScopeCanonicalizesHomeAndFailsClosed(t *testing.T)
 	if err := os.Symlink(loopA, loopB); err != nil {
 		t.Fatalf("loop b: %v", err)
 	}
-	insideHome := filepath.Join(tree.home, "run.sh")
+	insideHome := filepath.Join(tree.Home, "run.sh")
 	if err := os.WriteFile(insideHome, nil, 0o644); err != nil {
 		t.Fatalf("write inside home: %v", err)
 	}
 
 	// A path below home: only there can a home spelling that is not canonical make home
 	// itself, or one of its ancestors, look like a selectable boundary.
-	work := filepath.Join(tree.home, "work", "sub")
+	work := filepath.Join(tree.Home, "work", "sub")
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatalf("mkdir work: %v", err)
 	}
@@ -2072,18 +2043,18 @@ func TestTerminalPrompter_PathScopeCanonicalizesHomeAndFailsClosed(t *testing.T)
 	if err := os.WriteFile(belowHome, nil, 0o644); err != nil {
 		t.Fatalf("write below home: %v", err)
 	}
-	widest := filepath.Join(tree.home, "work")
+	widest := filepath.Join(tree.Home, "work")
 	req := directRequest("/proj", "chmod", "+x", belowHome)
 	want, err := permissions.EncodeDirectUnderSubject([]string{"chmod", "+x", belowHome}, 2, widest, false)
 	if err != nil {
 		t.Fatalf("EncodeDirectUnderSubject: %v", err)
 	}
-	for _, home := range []string{tree.home, linked, filepath.Join(tree.home, "work", "..")} {
+	for _, home := range []string{tree.Home, linked, filepath.Join(tree.Home, "work", "..")} {
 		got, outcome := promptDirectWithHome(t, "3\n3\n", home, req)
 		if outcome.StoredSubject != want {
 			t.Errorf("home %q stored %q, want the canonical widest boundary %q", home, outcome.StoredSubject, widest)
 		}
-		for _, floor := range []string{tree.home, linked, filepath.Dir(tree.home), root} {
+		for _, floor := range []string{tree.Home, linked, filepath.Dir(tree.Home), root} {
 			if strings.Contains(got, ":under="+floor+" ") {
 				t.Errorf("home %q offered %q, which is at or above canonical home:\n%s", home, floor, got)
 			}
@@ -2092,7 +2063,7 @@ func TestTerminalPrompter_PathScopeCanonicalizesHomeAndFailsClosed(t *testing.T)
 
 	// The chooser is given home; a HOME assignment on the request must not become one.
 	assigned := req
-	assigned.Assignments = []string{"HOME=" + tree.home}
+	assigned.Assignments = []string{"HOME=" + tree.Home}
 	if got, outcome := promptDirectWithHome(t, "3\n3\n", "", assigned); strings.Contains(got, ":under=") || outcome.StoredSubject == want {
 		t.Errorf("containment was inferred from the command environment:\n%s", got)
 	}
@@ -2104,11 +2075,11 @@ func TestTerminalPrompter_PathScopeCanonicalizesHomeAndFailsClosed(t *testing.T)
 	}{
 		{"empty home", "", req},
 		{"relative home", "home/user", req},
-		{"missing home", filepath.Join(tree.home, "absent"), req},
-		{"non-directory home", tree.entry, req},
+		{"missing home", filepath.Join(tree.Home, "absent"), req},
+		{"non-directory home", tree.Entry, req},
 		{"dangling symlink home", dangling, req},
 		{"symlink loop home", loopA, req},
-		{"path directly inside home", tree.home, directRequest("/proj", "chmod", "+x", insideHome)},
+		{"path directly inside home", tree.Home, directRequest("/proj", "chmod", "+x", insideHome)},
 	}
 	for _, c := range suppressed {
 		t.Run(c.name, func(t *testing.T) {
@@ -2127,22 +2098,22 @@ func TestTerminalPrompter_PathScopeCanonicalizesHomeAndFailsClosed(t *testing.T)
 }
 
 func TestTerminalPrompter_PathScopeWildcardsATailAndNeedsNoConfirmation(t *testing.T) {
-	tree := newHeadlessContainmentTree(t)
-	repo := filepath.Join(tree.run, "subprobe", "sub")
+	tree := testsupport.NewContainmentTree(t)
+	repo := filepath.Join(tree.Run, "subprobe", "sub")
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
 	}
 	req := directRequest("/proj", "git", "-C", repo, "add", "a")
-	got, outcome := promptDirectWithHome(t, "3\n5\n", tree.home, req)
+	got, outcome := promptDirectWithHome(t, "3\n5\n", tree.Home, req)
 
-	want, err := permissions.EncodeDirectUnderSubject([]string{"git", "-C", repo, "add", "a"}, 2, tree.tmp, true)
+	want, err := permissions.EncodeDirectUnderSubject([]string{"git", "-C", repo, "add", "a"}, 2, tree.Tmp, true)
 	if err != nil {
 		t.Fatalf("EncodeDirectUnderSubject: %v", err)
 	}
 	if outcome.StoredSubject != want {
-		t.Fatalf("stored subject = %q, want the tail-wildcard grant at %q", outcome.StoredSubject, tree.tmp)
+		t.Fatalf("stored subject = %q, want the tail-wildcard grant at %q", outcome.StoredSubject, tree.Tmp)
 	}
-	if !strings.Contains(got, "[5] path: git -C :under="+tree.tmp+" :*") {
+	if !strings.Contains(got, "[5] path: git -C :under="+tree.Tmp+" :*") {
 		t.Fatalf("scope render missing the tail-wildcard path row:\n%s", got)
 	}
 	if !strings.Contains(got, "any later arguments may vary") {

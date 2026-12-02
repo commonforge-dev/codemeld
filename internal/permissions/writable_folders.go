@@ -7,8 +7,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-
-	"codemeld.dev/codemeld/internal/paths"
 )
 
 const writableHomeImpact = "confined Auto commands and in-process edits may write under the home directory, except protected and blocked paths"
@@ -58,8 +56,21 @@ func resolveWritableFolder(entry, home string, floors *BlockedPaths) (string, st
 	if runtime.GOOS == "windows" && strings.HasPrefix(entry, `~\`) {
 		spelled = "~/" + entry[2:]
 	}
-	expanded, err := paths.Expand(home, spelled)
-	if err != nil || !filepath.IsAbs(expanded) {
+	tilde := spelled == "~" || strings.HasPrefix(spelled, "~/")
+	if strings.HasPrefix(spelled, "~") && !tilde {
+		return "", "must be an absolute path or start with ~/"
+	}
+	if tilde {
+		spelled = strings.TrimPrefix(spelled[1:], "/")
+	}
+	expanded, reason := expandWritableVars(spelled)
+	if reason != "" {
+		return "", reason
+	}
+	if tilde {
+		expanded = filepath.Join(home, expanded)
+	}
+	if !filepath.IsAbs(expanded) {
 		return "", "must be an absolute path or start with ~/"
 	}
 	cleaned := filepath.Clean(expanded)
@@ -84,6 +95,58 @@ func resolveWritableFolder(entry, home string, floors *BlockedPaths) (string, st
 		return "", "not a directory"
 	}
 	return resolved, ""
+}
+
+func expandWritableVars(s string) (string, string) {
+	const malformed = "malformed variable reference; write $NAME or ${NAME}"
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(s, '$')
+		if i < 0 {
+			b.WriteString(s)
+			return b.String(), ""
+		}
+		b.WriteString(s[:i])
+		s = s[i+1:]
+		var name string
+		if rest, braced := strings.CutPrefix(s, "{"); braced {
+			end := strings.IndexByte(rest, '}')
+			if end < 0 {
+				return "", malformed
+			}
+			name, s = rest[:end], rest[end+1:]
+		} else {
+			n := 0
+			for n < len(s) && isVarNameByte(s[n]) {
+				n++
+			}
+			name, s = s[:n], s[n:]
+		}
+		if !validVarName(name) {
+			return "", malformed
+		}
+		value, ok := os.LookupEnv(name)
+		if !ok || value == "" {
+			return "", fmt.Sprintf("variable %s is unset or empty", name)
+		}
+		b.WriteString(value)
+	}
+}
+
+func validVarName(name string) bool {
+	if name == "" || (name[0] >= '0' && name[0] <= '9') {
+		return false
+	}
+	for i := range len(name) {
+		if !isVarNameByte(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isVarNameByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func isFilesystemRoot(path string) bool {

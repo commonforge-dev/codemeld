@@ -59,7 +59,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.4.16"
+var codemeldVersion = "Beta 0.4.17"
 
 const discoveryLaunchDirOnly = "launch-dir-only"
 
@@ -1546,10 +1546,6 @@ var recordExecutionCapability = func(ctx context.Context, store *sessions.Store,
 }
 
 func launchConfinement(resolution enforce.Resolution, tmpDir string, modeActive *mode.ActiveState, cache *config.Cache, home string, guard securitystate.Policy, inherited []string) *confinement {
-	lookupPath := os.Getenv("PATH")
-	if cache.ProgramLookup() == "strict" {
-		lookupPath = runner.FixedPATH
-	}
 	broker := enforce.BrokerNone
 	switch {
 	case resolution.SliceSelfTestPassed && resolution.ConnectSelfTestPassed && resolution.FullSelfTestPassed:
@@ -1569,7 +1565,7 @@ func launchConfinement(resolution enforce.Resolution, tmpDir string, modeActive 
 		projectRoot:   cache.ProjectRoot(),
 		writable:      newWritableFoldersReader(cache),
 		blocked:       guard.Blocked,
-		lookupPath:    lookupPath,
+		lookupPath:    os.Getenv("PATH"),
 		lookupSet:     true,
 		tmpDir:        tmpDir,
 		inherited:     inherited,

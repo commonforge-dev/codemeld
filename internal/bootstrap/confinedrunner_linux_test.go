@@ -619,7 +619,7 @@ func TestConfinedRunner_GitRunsWithABlockedGlobalConfigThroughTheRealHelper(t *t
 		t.Fatal(err)
 	}
 	conf := withSessionProxy(t, launchConfinement(resolveExecutionCapability(enforce.ResolveInput{Home: home}), tmpDir,
-		mode.NewActiveState(mode.AutoEdits, mode.SourceDefault), cache, home, securitystate.Policy{Blocked: permissions.NewBlockedPaths(home, entries)}, nil))
+		mode.NewActiveState(mode.AutoEdits, mode.SourceDefault), cache, home, securitystate.Policy{Blocked: permissions.NewBlockedPaths(home, entries)}, []string{"HOME=" + home}))
 	confined := &confinedRunner{inner: &helperForwardingRunner{bin: bin}, conf: conf, cap: 4096}
 	run := func(script string) runner.RunResult {
 		t.Helper()
@@ -690,15 +690,19 @@ func TestConfinedRunner_HelperNeverRunsAnInfocmpPlantedOnTheFriendlyLookupPath(t
 				t.Fatalf("lookup path = %q, want %s first", conf.lookupPath, tools)
 			}
 			confined := &confinedRunner{inner: &helperForwardingRunner{bin: bin}, conf: conf, cap: 4096}
-			run := func(argv ...string) runner.RunResult {
+			runWith := func(assignments []string, argv ...string) runner.RunResult {
 				t.Helper()
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				res, err := confined.Exec(ctx, runner.RunSpec{InvocationID: ids.NewV7(), Argv: argv, Cwd: project})
+				res, err := confined.Exec(ctx, runner.RunSpec{InvocationID: ids.NewV7(), Argv: argv, Cwd: project, Assignments: assignments})
 				if err != nil || ctx.Err() != nil {
 					t.Fatalf("confined %q: %v, %v; result %+v", argv, err, ctx.Err(), res)
 				}
 				return res
+			}
+			run := func(argv ...string) runner.RunResult {
+				t.Helper()
+				return runWith(nil, argv...)
 			}
 
 			if res := run("sh", "-c", `printf %s "$TERM"`); res.ExitCode != 0 || string(res.Stdout) != "dumb" {
@@ -713,6 +717,40 @@ func TestConfinedRunner_HelperNeverRunsAnInfocmpPlantedOnTheFriendlyLookupPath(t
 			}
 			if res.ExitCode != 0 || !slices.Equal(terms, []string{"TERM=dumb\n"}) {
 				t.Fatalf("confined env: exit %d TERM entries %q stderr %q; want exactly TERM=dumb", res.ExitCode, terms, res.Stderr)
+			}
+			for _, assignment := range []string{"TERM=codemeld-unknown-term", "LD_PRELOAD=x", "GIT_DIR=/p/.hg", "RIPGREP_CONFIG_PATH=/c", "TMPDIR=/y", "HTTPS_PROXY=http://h"} {
+				name, _, _ := strings.Cut(assignment, "=")
+				res := runWith([]string{assignment}, "env")
+				var got []string
+				for line := range strings.Lines(string(res.Stdout)) {
+					if strings.HasPrefix(line, name+"=") {
+						got = append(got, strings.TrimSuffix(line, "\n"))
+					}
+				}
+				if res.ExitCode != 0 || !slices.Equal(got, []string{assignment}) || strings.Contains(string(res.Stdout), "CODEMELD_CONFINED_TERM") {
+					t.Fatalf("confined env with %s: exit %d %s entries %q stdout %q stderr %q; want exactly the assignment", assignment, res.ExitCode, name, got, res.Stdout, res.Stderr)
+				}
+			}
+			for _, assignments := range [][]string{
+				{"TERM="}, {"TERM=dumb"}, {"CODEMELD_CONFINED_TERM=xterm"}, {"TERM=", "CODEMELD_CONFINED_TERM=xterm"},
+				{"TERM=dumb", "CODEMELD_CONFINED_TERM=xterm"}, {"TERM=codemeld-unknown-term", "CODEMELD_CONFINED_TERM=xterm"},
+			} {
+				res := runWith(assignments, "env")
+				var got []string
+				for line := range strings.Lines(string(res.Stdout)) {
+					if strings.HasPrefix(line, "TERM=") || strings.HasPrefix(line, "CODEMELD_CONFINED_TERM=") {
+						got = append(got, strings.TrimSuffix(line, "\n"))
+					}
+				}
+				want := slices.Clone(assignments)
+				if !slices.ContainsFunc(want, func(a string) bool { return strings.HasPrefix(a, "TERM=") }) {
+					want = append(want, "TERM=dumb")
+				}
+				slices.Sort(got)
+				slices.Sort(want)
+				if res.ExitCode != 0 || !slices.Equal(got, want) {
+					t.Fatalf("confined env with %q: exit %d entries %q stderr %q; want exactly %q", assignments, res.ExitCode, got, res.Stderr, want)
+				}
 			}
 			if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("stat %s = %v; want the planted infocmp never run", marker, err)
@@ -961,6 +999,58 @@ func TestConfinedRunner_PlanWritesOnlyThePrivateTempFolderAndBuildsGoThroughTheR
 	}
 	if _, err := os.Lstat(filepath.Join(home, "go")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("stat %s/go = %v, want no module cache", home, err)
+	}
+}
+
+func TestConfinedRunner_AutoEditsBuildsGoWithTheLaunchCacheThroughTheRealHelper(t *testing.T) {
+	hostGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Skipf("no Go toolchain on the launch PATH: %v", err)
+	}
+	out, err := exec.Command(hostGo, "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("%s env GOROOT: %v", hostGo, err)
+	}
+	goBin := filepath.Join(strings.TrimSpace(string(out)), "bin")
+	home, project, bin := realConfinementHost(t)
+	base := filepath.Dir(project)
+	goCache, tmpDir := filepath.Join(base, "go-build"), filepath.Join(base, "tmp")
+	for _, dir := range []string{goCache, tmpDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"go.mod":      "module example.com/lib\n\ngo 1.21\n",
+		"lib.go":      "package lib\n\nfunc Add(a, b int) int { return a + b }\n",
+		"lib_test.go": "package lib\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"Add(2, 3) != 5\")\n\t}\n}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(project, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", goBin+string(os.PathListSeparator)+runner.FixedPATH)
+	writeProjectSettings(t, project, writableFoldersYAML(goCache))
+	cache, err := config.NewCache(map[string]any{}, project, []string{SettingsPath(home), projectSettingsPath(project)}, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := withSessionProxy(t, launchConfinement(resolveExecutionCapability(enforce.ResolveInput{Home: home}), tmpDir,
+		mode.NewActiveState(mode.AutoEdits, mode.SourceDefault), cache, home, securitystate.Policy{Blocked: permissions.NewBlockedPaths(home, nil)},
+		[]string{"GOCACHE=" + goCache}))
+	confined := &confinedRunner{inner: &helperForwardingRunner{bin: bin}, conf: conf, cap: 64 * 1024}
+
+	res := runConfined(t, context.Background(), confined, runner.RunSpec{
+		Argv:        []string{"sh", "-c", `printf '%s\n' "$GOCACHE" && go build ./... && go test ./...`},
+		Cwd:         project,
+		Assignments: []string{"GOTOOLCHAIN=local", "GOPROXY=off", "GOFLAGS=-mod=readonly"},
+	})
+	first, rest, _ := strings.Cut(string(res.Stdout), "\n")
+	if res.ExitCode != 0 || first != goCache || !strings.HasPrefix(rest, "ok") {
+		t.Fatalf("confined go build and go test: exit %d stdout %q stderr %q; want 0 with GOCACHE=%s", res.ExitCode, res.Stdout, res.Stderr, goCache)
+	}
+	if entries, err := os.ReadDir(goCache); err != nil || len(entries) == 0 {
+		t.Fatalf("%s holds %v, %v; want the build cache written there", goCache, entries, err)
 	}
 }
 
@@ -1544,6 +1634,103 @@ func helperChildren(t *testing.T) []string {
 
 const listOwnDescriptors = `for f in /proc/$$/fd/*; do readlink "$f" || :; done`
 
+const listOwnDescriptorNumbers = `for f in /proc/$$/fd/*; do printf '%s %s\n' "${f##*/}" "$(readlink "$f")"; done`
+
+func TestConfinedRunner_InheritedDescriptorReachesNoChildThroughTheRealHelper(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leak, err := os.OpenFile(filepath.Join(dir, "inherited"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = leak.Close() }()
+	child := exec.Command(os.Args[0], "-test.v", "-test.run=^TestInheritedDescriptorChild$")
+	child.Env = append(os.Environ(), "CODEMELD_TEST_INHERITED_FD_CHILD=1")
+	child.ExtraFiles = make([]*os.File, 8)
+	child.ExtraFiles[7] = leak
+	raw, err := child.CombinedOutput()
+	out := string(raw)
+	if strings.Contains(out, "--- SKIP: TestInheritedDescriptorChild") {
+		t.Skipf("child skipped:\n%s", out)
+	}
+	if err != nil {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	listings := map[string]map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(line, "fdlist ")
+		if f := strings.SplitN(rest, " ", 3); ok && len(f) == 3 {
+			if listings[f[0]] == nil {
+				listings[f[0]] = map[string]string{}
+			}
+			listings[f[0]][f[1]] = f[2]
+		}
+	}
+	if got := listings["self"]["10"]; got != leak.Name() {
+		t.Fatalf("fixture: child fd 10 = %q, want %s\n%s", got, leak.Name(), out)
+	}
+	for _, label := range []string{"sandboxed", "unsandboxed"} {
+		if len(listings[label]) == 0 {
+			t.Errorf("no %s listing\n%s", label, out)
+		}
+		for fd, target := range listings[label] {
+			if fd == "10" || target == leak.Name() {
+				t.Errorf("%s command inherited fd %s = %q", label, fd, target)
+			}
+		}
+	}
+}
+
+func TestInheritedDescriptorChild(t *testing.T) {
+	if os.Getenv("CODEMELD_TEST_INHERITED_FD_CHILD") == "" {
+		t.Skip("runs only as the child of TestConfinedRunner_InheritedDescriptorReachesNoChildThroughTheRealHelper")
+	}
+	target, err := os.Readlink("/proc/self/fd/10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("fdlist self 10 %s\n", target)
+	home, project, bin := realConfinementHost(t)
+	tmpDir := filepath.Join(filepath.Dir(project), "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	conf := liveRealHelperConfinement(t, home, project, tmpDir, writableFoldersYAML())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for _, run := range []struct {
+		label, sh string
+		r         runner.Runner
+	}{
+		{"sandboxed", "sh", &confinedRunner{inner: &helperForwardingRunner{bin: bin}, conf: conf, cap: 4096}},
+		{"unsandboxed", "/bin/sh", runner.DirectExecRunner{}},
+	} {
+		res, err := run.r.Exec(ctx, runner.RunSpec{InvocationID: ids.NewV7(), Argv: []string{run.sh, "-c", listOwnDescriptorNumbers}, Cwd: project})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("%s listing: %v, exit %d stderr %q", run.label, err, res.ExitCode, res.Stderr)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(res.Stdout)), "\n") {
+			fmt.Printf("fdlist %s %s\n", run.label, line)
+		}
+	}
+}
+
+func TestFdguardInitialisesBeforeTview(t *testing.T) {
+	cmd := exec.Command(builtHelper(t), "--help")
+	cmd.Env = append(os.Environ(), "GODEBUG=inittrace=1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	_ = cmd.Run()
+	out := stderr.String()
+	guard := strings.Index(out, "init codemeld.dev/codemeld/internal/fdguard ")
+	tview := strings.Index(out, "init github.com/rivo/tview ")
+	if guard < 0 || tview < 0 || guard > tview {
+		t.Fatalf("fdguard init at %d, tview init at %d; want fdguard first\n%s", guard, tview, out)
+	}
+}
+
 func TestConfinedRunner_BrokerLaunchHoldsTheTargetUntilReleaseThroughTheRealHelper(t *testing.T) {
 	conf, project, writable, bin := brokerConfinement(t)
 	reached, gate := make(chan struct{}, 2), make(chan struct{})
@@ -2103,16 +2290,22 @@ func TestLaunchConfinement_ConnectSessionKeepsPlanOnTheSlice(t *testing.T) {
 	}
 }
 
-func TestConfinedRunner_ProxyRouteRefusesCommandProxyAssignments(t *testing.T) {
+func TestConfinedRunner_ProxyRouteCommandProxyAssignmentsReplaceTheDefaults(t *testing.T) {
 	swapProxyStart(t, nil)
-	for _, assignment := range []string{"HTTPS_PROXY=http://evil:1", "NO_PROXY=*", "ALL_PROXY=socks5://evil:1"} {
+	for _, assignment := range []string{"HTTPS_PROXY=http://h", "NO_PROXY=*", "ALL_PROXY=socks5://h:1"} {
 		conf, project := proxyRouteConfinement(t, slicePassed, mode.AutoEdits, "mytool")
 		inner := &confineInner{}
 		spec := confinedSpec(project, "mytool")
 		spec.Assignments = []string{assignment}
-		_, err := (&confinedRunner{inner: inner, conf: conf, cap: 4096}).Exec(context.Background(), spec)
-		if envErr := (*runner.EnvAssignmentError)(nil); !errors.As(err, &envErr) || inner.calls() != 0 {
-			t.Errorf("%s: err = %v, inner saw %d calls; want the assignment refused before launch", assignment, err, inner.calls())
+		if _, err := (&confinedRunner{inner: inner, conf: conf, cap: 4096}).Exec(context.Background(), spec); err != nil || len(inner.bounded) != 1 {
+			t.Fatalf("%s: err = %v, confined runs = %d; want one run", assignment, err, len(inner.bounded))
+		}
+		name, _, _ := strings.Cut(assignment, "=")
+		if got := envNamed(inner.bounded[0].Env, name); !slices.Equal(got, []string{assignment}) {
+			t.Errorf("%s: entries = %q, want exactly the assignment", assignment, got)
+		}
+		if got := envNamed(inner.bounded[0].Env, "HTTP_PROXY"); len(got) != 1 || got[0] == "HTTP_PROXY=" {
+			t.Errorf("%s: HTTP_PROXY entries = %q, want the session proxy default kept", assignment, got)
 		}
 	}
 }
@@ -3478,7 +3671,7 @@ func TestConfinedShell_FileRefusalsThroughTheRealHelper(t *testing.T) {
 				return dispatchedStderr(t, res.Content)
 			}
 			refused := filepath.Join(outside, "new")
-			line := "codemeld: sandbox likely refused write: " + refused + " (mkdir; to allow, add the writable folder " + outside + " in /settings, folders tab, key a)"
+			line := "codemeld: sandbox likely refused write: " + refused + " (mkdir; to allow, add the writable folder " + outside + " in /settings, settings tab, writable folders, key a)"
 			closing := wantFileRefusalsClosing
 			if name == "plan" {
 				line = "codemeld: sandbox probably refused write: " + refused + " (mkdir)"
@@ -3532,7 +3725,7 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 		}
 	}
 	var seen uint64
-	requireNotice := func(want string) {
+	requireNotice := func(command, want string) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for app.NoticeSeq() == seen && time.Now().Before(deadline) {
@@ -3542,12 +3735,12 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 		if got := app.NoticeSeq(); got != seen {
 			t.Fatalf("notice count = %d, want %d (expecting %q)", got, seen, want)
 		}
-		if got := app.NoticeText(); got != want {
-			t.Fatalf("notice = %q, want %q", got, want)
+		if got := app.NoticeText(); !strings.HasPrefix(got, command+" exited 1: ") || !strings.HasSuffix(got, " — "+want) {
+			t.Fatalf("notice = %q, want %q exited 1, its stderr, then %q", got, command, want)
 		}
 	}
-	cacheNotice := "sandbox likely blocked writes to " + cache + " (TOOL_CACHE); commands that write there fail. To allow it: /settings, folders tab, press a"
-	otherNotice := "sandbox likely blocked writes to " + other + "; commands that write there fail. To allow it: /settings, folders tab, press a"
+	cacheNotice := "sandbox likely blocked writes to " + cache + " (TOOL_CACHE); commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	otherNotice := "sandbox likely blocked writes to " + other + "; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
 	swapper := &clearSessionSwapper{app: app, ctx: context.Background(), home: t.TempDir(), recorder: fixedRecorder(injectedResolution), conf: conf}
 	factory := &toolRegistryFactory{active: &ActiveVCS{Template: productVettedGitTemplate(t), RepoRoot: project}}
 	reg, err := realizeToolRegistry(factory, emptyCache(t, project), app.ActiveStore, t.TempDir(), project, securitystate.Policy{}, generalAgentBinding{notices: &recordingNotices{}, confinement: conf})
@@ -3567,17 +3760,17 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 			t.Fatalf("vcs_status writing %s: %v", dir, err)
 		}
 	}
-	vcsNotice := "sandbox likely blocked writes to " + vcsDir + "; commands that write there fail. To allow it: /settings, folders tab, press a"
+	vcsNotice := "sandbox likely blocked writes to " + vcsDir + "; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
 
 	run("mkdir", filepath.Join(cache, "a", "x"))
-	requireNotice(cacheNotice)
+	requireNotice("mkdir "+filepath.Join(cache, "a", "x"), cacheNotice)
 	run("mkdir", filepath.Join(cache, "b", "y"))
 	run("sh", "-c", "mkdir "+filepath.Join(base, "quiet", "q")+"; true")
 	run("mkdir", filepath.Join(other, "z"))
-	requireNotice(otherNotice)
+	requireNotice("mkdir "+filepath.Join(other, "z"), otherNotice)
 	runVCS(filepath.Join(cache, "a", "g"))
 	runVCS(filepath.Join(vcsDir, "g"))
-	requireNotice(vcsNotice)
+	requireNotice("git -c core.fsmonitor=false -c core.pager=cat --no-pager status --short", vcsNotice)
 
 	tmp := os.Getenv("TMPDIR")
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
@@ -3592,10 +3785,10 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 		t.Fatalf("Fresh = (%p, %v), want the switch to stand", second, err)
 	}
 	run("mkdir", filepath.Join(cache, "a", "x3"))
-	requireNotice(cacheNotice)
+	requireNotice("mkdir "+filepath.Join(cache, "a", "x3"), cacheNotice)
 	run("mkdir", filepath.Join(cache, "b", "w"))
 	run("mkdir", filepath.Join(other, "v"))
-	requireNotice(otherNotice)
+	requireNotice("mkdir "+filepath.Join(other, "v"), otherNotice)
 
 	for _, tc := range []struct {
 		store *sessions.Store
@@ -3617,6 +3810,99 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 	}
 }
 
+func TestConfinedShell_OneProgramsRefusedWritesMergeIntoTheirSharedFolderThroughTheRealHelper(t *testing.T) {
+	conf, project, _, bin := brokerConfinement(t)
+	cache := filepath.Join(filepath.Dir(project), "outside", "cache")
+	for _, sub := range []string{"e6", "ed", "99"} {
+		if err := os.MkdirAll(filepath.Join(cache, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache, err := filepath.EvalSymlinks(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices []string
+	conf.writes.setNotice(func(s string) { notices = append(notices, s) })
+	store := mkStore(t)
+	d := newProductionToolDispatcher(tools.NewRegistry(), &helperForwardingRunner{bin: bin}, &recordingAuthorizer{decision: allow()},
+		filepath.Join(filepath.Dir(project), "home"), project, func() *sessions.Store { return store }, 1<<16, securitystate.Policy{})
+	d.confinement = conf
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	first := filepath.Join(cache, "e6", "x")
+	res, err := d.Dispatch(ctx, bashCall("c1", "mkdir "+first+" "+filepath.Join(cache, "ed", "y")+" "+filepath.Join(cache, "99", "z")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := dispatchedStderr(t, res.Content)
+	want := "codemeld: sandbox likely refused 3 writes under " + cache + " (mkdir; e.g. " + first + "; to allow, add the writable folder " + cache + " in /settings, settings tab, writable folders, key a)"
+	if got := strings.Count(stderr, "refused"); !strings.Contains(stderr, want+"\n") || got != 1 {
+		t.Errorf("stderr = %q, want exactly one refusal line %q", stderr, want)
+	}
+	suffix := " — sandbox likely blocked writes to " + cache + "; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	if len(notices) != 1 || !strings.HasSuffix(notices[0], suffix) {
+		t.Errorf("notices = %q, want one ending %q", notices, suffix)
+	}
+
+	if _, err := d.Dispatch(ctx, bashCall("c2", "mkdir "+filepath.Join(cache, "e6", "w"))); err != nil {
+		t.Fatal(err)
+	}
+	if len(notices) != 1 {
+		t.Errorf("notices after a refusal inside the reported folder = %q, want no new one", notices)
+	}
+	wantEvents := []events.SandboxWriteRefused{{Path: first, Process: "mkdir", Folder: cache}}
+	if got := decodeStoreEvents[events.SandboxWriteRefused](t, reloadStore(t, store), "sandbox_write_refused"); !slices.Equal(got, wantEvents) {
+		t.Errorf("sandbox_write_refused events:\n got %+v\nwant %+v", got, wantEvents)
+	}
+}
+
+func TestConfinedShell_OpeningTheControllingTerminalIsNotAWriteRefusal(t *testing.T) {
+	if _, err := os.Stat("/dev/tty"); err != nil {
+		t.Skipf("no /dev/tty: %v", err)
+	}
+	conf, project, _, bin := brokerConfinement(t)
+	outside := filepath.Join(filepath.Dir(project), "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices []string
+	conf.writes.setNotice(func(s string) { notices = append(notices, s) })
+	store := mkStore(t)
+	d := newProductionToolDispatcher(tools.NewRegistry(), &helperForwardingRunner{bin: bin}, &recordingAuthorizer{decision: allow()},
+		filepath.Join(filepath.Dir(project), "home"), project, func() *sessions.Store { return store }, 1<<16, securitystate.Policy{})
+	d.confinement = conf
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res, err := d.Dispatch(ctx, bashCall("c1", "bash -c 'exit 3'"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dispatchedStderr(t, res.Content); strings.Contains(got, "refused write") || !strings.HasSuffix(got, confinedFailureNote) {
+		t.Errorf("bash stderr = %q, want the confined failure note and no refused-write line", got)
+	}
+	if len(notices) != 0 {
+		t.Errorf("notices after bash = %q, want none", notices)
+	}
+	if got := decodeStoreEvents[events.SandboxWriteRefused](t, reloadStore(t, store), "sandbox_write_refused"); len(got) != 0 {
+		t.Errorf("sandbox_write_refused events after bash = %+v, want none", got)
+	}
+
+	refused := filepath.Join(outside, "new")
+	if _, err := d.Dispatch(ctx, bashCall("c2", "mkdir "+refused)); err != nil {
+		t.Fatal(err)
+	}
+	prefix, suffix := "mkdir "+refused+" exited 1: ", " — sandbox likely blocked writes to "+outside+"; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	if len(notices) != 1 || !strings.HasPrefix(notices[0], prefix) || !strings.HasSuffix(notices[0], suffix) {
+		t.Errorf("notices after mkdir = %q, want one starting %q and ending %q", notices, prefix, suffix)
+	}
+}
+
 func TestConfinedFailure_FileRefusalLinesAreEscapedAndFitTheRoom(t *testing.T) {
 	f := &confinedFailure{unjudged: 2}
 	for _, r := range []refusal{
@@ -3627,7 +3913,7 @@ func TestConfinedFailure_FileRefusalLinesAreEscapedAndFitTheRoom(t *testing.T) {
 		f.files = appendNew(f.files, fileRefusalLine(r))
 	}
 	lines := []string{
-		"codemeld: sandbox likely refused write: /a\\x0Ab\\x1B[2J� (go; to allow, add the writable folder /a in /settings, folders tab, key a)",
+		"codemeld: sandbox likely refused write: /a\\x0Ab\\x1B[2J� (go; to allow, add the writable folder /a in /settings, settings tab, writable folders, key a)",
 		"codemeld: sandbox probably refused write: /blocked/x (sh; not grantable: blocked path)",
 		"codemeld: 1 more file refusals omitted.",
 		"codemeld: 2 file calls could not be judged",
@@ -3639,6 +3925,68 @@ func TestConfinedFailure_FileRefusalLinesAreEscapedAndFitTheRoom(t *testing.T) {
 	}
 	if got := f.additions(len(lines[3]) + len(lines[4]) + 1); got != "" {
 		t.Errorf("additions without room for the closing lines = %q, want none", got)
+	}
+}
+
+func TestConfinedFailure_RefusedWritesMergePerProgramIntoTheirDeepestSuitableSharedFolder(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(rel string) string { return filepath.Join(root, rel) }
+	for _, d := range []string{"gc", "v/tc/deep"} {
+		if err := os.MkdirAll(at(d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conf := &confinement{home: at("h"), projectRoot: at("w/proj"),
+		blocked: permissions.NewBlockedPaths(at("h"), []permissions.BlockedEntry{{Path: at("s/keys"), Source: "/settings.yaml"}})}
+	file := func(process, path string) refusal {
+		return refusal{File: true, Path: path, Process: process, Candidate: filepath.Dir(path)}
+	}
+	single := func(path, process, folder string) string {
+		return "codemeld: sandbox likely refused write: " + path + " (" + process + "; to allow, add the writable folder " + folder + " in /settings, settings tab, writable folders, key a)"
+	}
+	merged := func(n int, under, process, example, folder string) string {
+		return fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)", n, under, process, example, folder)
+	}
+	for _, tc := range []struct {
+		name     string
+		refusals []refusal
+		want     []string
+	}{
+		{"one program in three hashed folders", []refusal{file("lint", at("c/e6/x")), file("lint", at("c/ed/y")), file("lint", at("c/99/z"))},
+			[]string{merged(3, at("c"), "lint", at("c/e6/x"), at("c"))}},
+		{"same folder", []refusal{file("lint", at("c/e6/x")), file("lint", at("c/e6/y"))},
+			[]string{merged(2, at("c/e6"), "lint", at("c/e6/x"), at("c/e6"))}},
+		{"shared folder is the filesystem root", []refusal{file("lint", "/tmp/a/f"), file("lint", "/var/tmp/b/g")},
+			[]string{single("/tmp/a/f", "lint", "/tmp/a"), single("/var/tmp/b/g", "lint", "/var/tmp/b")}},
+		{"shared folder is home", []refusal{file("lint", at("h/x/f")), file("lint", at("h/y/g"))},
+			[]string{single(at("h/x/f"), "lint", at("h/x")), single(at("h/y/g"), "lint", at("h/y"))}},
+		{"shared folder holds the project", []refusal{file("lint", at("w/a/f")), file("lint", at("w/b/g"))},
+			[]string{single(at("w/a/f"), "lint", at("w/a")), single(at("w/b/g"), "lint", at("w/b"))}},
+		{"shared folder holds a blocked path", []refusal{file("lint", at("s/a/f")), file("lint", at("s/b/g"))},
+			[]string{single(at("s/a/f"), "lint", at("s/a")), single(at("s/b/g"), "lint", at("s/b"))}},
+		{"different programs", []refusal{file("lint", at("c/a/f")), file("vet", at("c/b/g"))},
+			[]string{single(at("c/a/f"), "lint", at("c/a")), single(at("c/b/g"), "vet", at("c/b"))}},
+		{"variable folder kept", []refusal{file("go", at("gc/e3/f"))},
+			[]string{single(at("gc/e3/f"), "go", at("gc")+" (GOCACHE)")}},
+		{"variable folder kept when merged into it", []refusal{file("go", at("gc/e3/f")), file("go", at("gc/e4/g"))},
+			[]string{merged(2, at("gc"), "go", at("gc/e3/f"), at("gc")+" (GOCACHE)")}},
+		{"variable dropped when merged past its folder", []refusal{file("go", at("v/tc/e3/f")), file("go", at("v/other/g"))},
+			[]string{merged(2, at("v"), "go", at("v/tc/e3/f"), at("v"))}},
+		{"variable of the outer folder taken when merged into it", []refusal{file("go", at("v/tc/deep/f")), file("go", at("v/tc/x/g"))},
+			[]string{merged(2, at("v/tc"), "go", at("v/tc/deep/f"), at("v/tc")+" (TOOLCACHE)")}},
+		{"not grantable", []refusal{{File: true, Path: at("s/keys/k"), Process: "lint", Reason: "blocked path"}, {File: true, Path: at("s/keys/l"), Process: "lint", Reason: "blocked path"}},
+			[]string{"codemeld: sandbox probably refused write: " + at("s/keys/k") + " (lint; not grantable: blocked path)",
+				"codemeld: sandbox probably refused write: " + at("s/keys/l") + " (lint; not grantable: blocked path)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := confinedFailureOf(runner.RunResult{ExitCode: 1}, true, &refusalHelper{records: tc.refusals}, conf.widen([]string{"GOCACHE=" + at("gc"), "TOOLCACHE=" + at("v/tc"), "DEEP=" + at("v/tc/deep")}, at("w/proj")))
+			if !slices.Equal(f.files, tc.want) || len(f.refused) != len(tc.want) {
+				t.Errorf("lines:\n got %q\nwant %q\nrefused %+v", f.files, tc.want, f.refused)
+			}
+		})
 	}
 }
 

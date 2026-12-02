@@ -6962,7 +6962,7 @@ func TestProductionAuthorizer_BuildOutsidePromptCarriesTheLastRunsRefusals(t *te
 		t.Fatalf("ordinary prompt outside reasons = %q, want none", got)
 	}
 	want := []string{
-		"sandbox likely refused write: /home/u/sbtest/a.txt (touch; to allow, add the writable folder /home/u/sbtest in /settings, folders tab, key a)",
+		"sandbox likely refused write: /home/u/sbtest/a.txt (touch; to allow, add the writable folder /home/u/sbtest in /settings, settings tab, writable folders, key a)",
 		"network refused: a.test:80 (not approved (no one to ask))",
 	}
 	if got := prompts.shown[1].OutsideReasons; !slices.Equal(got, want) {
