@@ -24,6 +24,8 @@ import (
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/openaiauth"
@@ -59,7 +61,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.4.17"
+var codemeldVersion = "Beta 0.5.0"
 
 const discoveryLaunchDirOnly = "launch-dir-only"
 
@@ -195,6 +197,13 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	if err != nil {
 		return fmt.Errorf("bootstrap: StartTUI build tool registry: %w", err)
 	}
+	mcpApprovals := newMCPSessionApprovals()
+	mcpManager := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: cache.ProjectRoot(), Cache: cache,
+		ApprovalStore: mcpapproval.StorePath(result.Home), SessionApprovals: mcpApprovals.lookup, Registry: registry,
+		SessionStore: app.ActiveStore})
+	recorder.recordStates = mcpManager.RecordStates
+	mcpManager.Start(ctx)
+	defer mcpManager.Close()
 
 	// Assemble the production permission authorizer: one shared prompt gate and one
 	// run-scoped turn cache behind permissions.Authorize, so real tool/shell dispatch and
@@ -224,7 +233,6 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	for _, row := range launchRows {
 		authorizer.grants.addRow(row)
 	}
-	assembleTools := newCapabilityGatedToolAdvertiser(newInteractiveToolAdvertiser(newToolAdvertiser(registry, modeActive)), cache, active)
 	turnCtl := newTurnController(ctx, app, cache, active, assemblePrompt, authorizer)
 	turnCtl.setToolEventStore(toolEvents)
 	turnCtl.setGeneralAgentParent(generalAgentParent)
@@ -233,15 +241,15 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	// the stored session; other providers ignore it.
 	chatgptAuth := openaiauth.NewFlow()
 	turnCtl.setChatGPTAuth(chatgptAuth, SettingsPath(result.Home))
-	// Bind the advertised-tool assembler now that the registry is realized so each
-	// dispatch advertises the mode-filtered registry tools plus `bash` to the provider.
-	turnCtl.setToolAdvertiser(assembleTools)
+	turnCtl.setModeToolAdvertiser(newModeToolAdvertiser(registry, mcpManager))
+	turnCtl.setMCPManager(mcpManager)
 	// Bind the production dispatcher onto the controller so the tool-call loop routes `bash`
 	// to DispatchShell and other structured names to DispatchTool through the shared authorizer, the
 	// real runner, the registry, the turn-bound execution-event store, and the run's home/process cwd
 	// (the launch cwd codemeld never leaves).
 	dispatcher := newProductionToolDispatcher(registry, runner.DirectExecRunner{}, authorizer, result.Home, result.LaunchDir, toolEvents.Active, cache.MaxToolOutputBytes(), guard)
 	dispatcher.confinement = conf
+	dispatcher.mcp = mcpManager
 	dispatcher.setWebFetch(cache.WebResearch())
 	dispatcher.setAskUser(app.AskQuestions)
 	turnCtl.setToolDispatcher(dispatcher)
@@ -290,7 +298,10 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	effortDeps := newEffortDeps(ctx, app, cache, active, result.Home)
 	modelDeps := newModelDeps(ctx, app, cache, active, result.Home)
 	modeDeps := newModeDeps(ctx, app, modeActive)
-	exit := newExitController(ctx, app, stdout, resumeLock, turnCtl, stopBlockedDelivery)
+	exit := newExitController(ctx, app, stdout, resumeLock, turnCtl, mcpApprovals.unsaved.retry, func() {
+		stopBlockedDelivery()
+		mcpManager.Close()
+	})
 	status := newStatusState(app, cache, active, result, execution)
 	status.live = recorder.current
 	contextSt := newContextState(app, cache, active)
@@ -388,6 +399,11 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		return entry(input, imageParts...)
 	})
 	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations))
+	mcpSettingsPage := newMCPPage(result.Home, cache, result.TrustDecision.Trusted, mcpManager)
+	mcpSettingsPage.unsaved = mcpApprovals.unsaved
+	settingsDeps.MCP = mcpSettingsPage.deps()
+	app.SetMCPServerNames(connectedMCPServerNames(settingsDeps.MCP.View))
+	app.SetMCPRegisteredServerNames(registeredMCPServerNames(mcpManager))
 	reg := tui.MustNewRegistry(append(tui.BuildRegistry(map[string]tui.HandlerFunc{
 		"status":     tui.NewStatusHandler(status),
 		"context":    tui.NewContextHandler(contextSt),
@@ -398,12 +414,12 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		"clear":      tui.NewClearHandler(clearDeps),
 		"resume":     tui.NewResumeHandler(resumeDeps),
 		"rename":     renameHandler,
-		"color":      tui.NewColorHandler(tui.ColorDeps{Apply: app.ApplyInputAccent}),
 		"fork":       tui.NewForkHandler(newForkDeps(ctx, app, result.Home, resumeLock, turnCtl, status, recorder, conf)),
 		"compact":    tui.NewCompactHandler(newCompactDeps(ctx, app, cache, active, result.Home, resumeLock, turnCtl, status, compact, recorder, conf)),
 		"connect":    tui.NewConnectHandler(newConnectDeps(app, result.Home, cache)),
 		"settings":   tui.NewSettingsHandler(settingsDeps),
 		"openrouter": tui.NewOpenRouterHandler(settingsDeps),
+		"mcp":        tui.NewMCPHandler(settingsDeps),
 		"blocked": tui.NewBlockedHandler(tui.BlockedDeps{
 			Rows:   func() []tui.BlockedRow { return blockedRows(guard.Blocked, result.Home, SettingsPath(result.Home)) },
 			Picker: tui.NewBlockedPicker(app),
@@ -434,10 +450,36 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		return submit(input, imageParts...)
 	})
 
+	stopMCPApprovals := startMCPApprovals(ctx, app.AskMCPApproval, app.MCPApprovalNotice, mcpApprovals, mcpManager.Connect, cache.MCPServers(), cache.ProjectRoot(), result.Home, launchRows)
+	defer stopMCPApprovals()
+	defer exit.handleSignals()()
 	if err := runApp(app); err != nil {
+		exit.retryMCP(exitStderr)
 		return fmt.Errorf("bootstrap: TUI run failed: %w", err)
 	}
 	return nil
+}
+
+func connectedMCPServerNames(view func() tui.MCPPageView) func() []string {
+	return func() []string {
+		var names []string
+		for _, row := range view().Rows {
+			if row.State == string(mcphost.StateConnected) {
+				names = append(names, row.Name)
+			}
+		}
+		return names
+	}
+}
+
+func registeredMCPServerNames(mgr *mcphost.Manager) func() []string {
+	return func() []string {
+		var names []string
+		for _, s := range mgr.Snapshot() {
+			names = append(names, s.Name)
+		}
+		return names
+	}
 }
 
 var deliverBlockedNotice = func(app *tui.App, line string) { app.NoticeFromBackground(line) }
@@ -458,9 +500,10 @@ func liveExecutionCapability(launch enforce.Resolution, degraded bool) enforce.R
 
 // Holding mu must never acquire the blocked-list lock or wait on the event loop: a refresh holds that lock while it enqueues, and the delivery worker records under mu.
 type capabilityRecorder struct {
-	mu      sync.Mutex
-	launch  enforce.Resolution
-	blocked *permissions.BlockedPaths
+	mu           sync.Mutex
+	launch       enforce.Resolution
+	blocked      *permissions.BlockedPaths
+	recordStates func(*sessions.Store)
 }
 
 func (r *capabilityRecorder) refresh() {
@@ -497,6 +540,9 @@ func (r *capabilityRecorder) activate(ctx context.Context, app *tui.App, target 
 		app.SetActiveStore(target)
 	}
 	r.mu.Unlock()
+	if err == nil && r.recordStates != nil {
+		r.recordStates(target)
+	}
 	held.replay(notices)
 	return err
 }
@@ -855,10 +901,10 @@ func (s contextState) ContextWindow() int64 {
 // and assembles the mode-filtered set from the realized registry plus the
 // product-authored `bash` definition. Reading the mode per call is what lets a /mode
 // switch take effect on the next turn rather than being frozen at startup.
-func newToolAdvertiser(registry *tools.Registry, modeActive *mode.ActiveState) func() []provider.ToolDefinition {
+func newToolAdvertiser(registry *tools.Registry, modeActive *mode.ActiveState, mgr *mcphost.Manager) func() []provider.ToolDefinition {
 	return func() []provider.ToolDefinition {
 		m, _ := modeActive.Current()
-		return advertisedTools(registry, m)
+		return advertisedTools(registry, m, mgr)
 	}
 }
 
@@ -876,14 +922,16 @@ func newCapabilityGatedToolAdvertiser(base func() []provider.ToolDefinition, cac
 	}
 }
 
-func newInteractiveToolAdvertiser(base func() []provider.ToolDefinition) func() []provider.ToolDefinition {
-	return func() []provider.ToolDefinition {
-		defs := append(base(), provider.AskUserToolDefinition())
-		slices.SortFunc(defs, func(a, b provider.ToolDefinition) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		return defs
-	}
+func newModeToolAdvertiser(registry *tools.Registry, mgr *mcphost.Manager) func(mode.Mode) []provider.ToolDefinition {
+	return func(m mode.Mode) []provider.ToolDefinition { return withAskUser(advertisedTools(registry, m, mgr)) }
+}
+
+func withAskUser(defs []provider.ToolDefinition) []provider.ToolDefinition {
+	defs = append(defs, provider.AskUserToolDefinition())
+	slices.SortFunc(defs, func(a, b provider.ToolDefinition) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return defs
 }
 
 // advertisedTools builds the mode-filtered advertised tool set for one turn.
@@ -894,11 +942,16 @@ func newInteractiveToolAdvertiser(base func() []provider.ToolDefinition) func() 
 // every mode — its read/write intent is per-invocation, so Plan's shell
 // restriction is enforced by posture, not at advertise time — and it carries
 // no registry entry, since dispatch routes the pinned name to the shell path.
-func advertisedTools(registry *tools.Registry, m mode.Mode) []provider.ToolDefinition {
+func advertisedTools(registry *tools.Registry, m mode.Mode, mgr *mcphost.Manager) []provider.ToolDefinition {
 	var defs []provider.ToolDefinition
+	offered := mgr.Offered(string(m))
 	for _, t := range registry.List() {
 		meta := t.Advertise()
-		if m == mode.Plan && !meta.ReadOnly && t.Name() != subagenttool.ToolName {
+		if _, isMCP := t.(*mcphost.Tool); isMCP {
+			if !slices.Contains(offered, t.Name()) {
+				continue
+			}
+		} else if m == mode.Plan && !meta.ReadOnly && t.Name() != subagenttool.ToolName {
 			continue
 		}
 		defs = append(defs, provider.ToolDefinition{
@@ -1330,8 +1383,10 @@ func newModelPickerDeps(ctx context.Context, app *tui.App, cache *config.Cache, 
 // before the process boundary. turn is the run's turn controller, so a clean /exit
 // cancels and drains an in-flight turn — and with it any child agent running under
 // that turn's context — the way /clear and /resume already do before they switch.
-func newExitController(ctx context.Context, app *tui.App, stdout io.Writer, lock *resumeLockHolder, turn turnStopper, stopDelivery func()) exitController {
-	return exitController{activeStore: app.ActiveStore, beginShutdown: app.BeginShutdown, stop: app.Stop, ctx: ctx, stdout: stdout, holder: lock, turn: turn, stopDelivery: stopDelivery}
+func newExitController(ctx context.Context, app *tui.App, stdout io.Writer, lock *resumeLockHolder, turn turnStopper, retryMCP func(io.Writer),
+	stopDelivery func()) exitController {
+	return exitController{activeStore: app.ActiveStore, beginShutdown: app.BeginShutdown, stop: app.Stop, ctx: ctx, stdout: stdout, holder: lock, turn: turn,
+		retryMCP: retryMCP, stopDelivery: stopDelivery, exiting: new(atomic.Bool)}
 }
 
 // statusState is the production tui.StatusState. Session id, start

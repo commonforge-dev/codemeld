@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"runtime"
@@ -54,6 +55,9 @@ func LoadYAMLBytes(b []byte, path string) (doc *ast.File, raw map[string]any, ca
 
 	// A blank/comment-only file decodes to a nil root; validate it as an empty
 	// object so the schema's object root accepts it rather than rejecting a null body.
+	if err = rejectMCPEnvNUL(path, root); err != nil {
+		return nil, nil, SchemaValidationError, err
+	}
 	validateBytes := b
 	if root == nil {
 		validateBytes = []byte("{}")
@@ -84,6 +88,9 @@ func ValidateGlobalSettingsBytes(b []byte, path string) (raw map[string]any, cat
 	if permErr := ValidatePermissionEntries(path, raw); permErr != nil {
 		return nil, SchemaValidationError, permErr
 	}
+	if mcpErr := rejectGlobalMCPGrants(path, raw); mcpErr != nil {
+		return nil, SchemaValidationError, mcpErr
+	}
 	if hostErr := rejectGlobalHostGrants(path, raw); hostErr != nil {
 		return nil, SchemaValidationError, hostErr
 	}
@@ -96,7 +103,31 @@ func ValidateGlobalSettingsBytes(b []byte, path string) (raw map[string]any, cat
 	if outsideErr := rejectGlobalOutsideSandboxCommands(path, raw); outsideErr != nil {
 		return nil, SchemaValidationError, outsideErr
 	}
+	if mcpErr := rejectGlobalMCPServers(path, raw); mcpErr != nil {
+		return nil, SchemaValidationError, mcpErr
+	}
+	if credErr := validateMCPCredentials(path, raw); credErr != nil {
+		return nil, SchemaValidationError, credErr
+	}
 	return raw, LoadOK, nil
+}
+
+func validateMCPCredentials(path string, raw map[string]any) error {
+	list, _ := raw[KeyMCPCredentials].([]any)
+	seen := map[string]int{}
+	for i, item := range list {
+		m, _ := item.(map[string]any)
+		c := mcpCredentialFrom(m)
+		if err := ValidateMCPCredential(c); err != nil {
+			return fmt.Errorf("%s: schema validation failed at %s.%d.%w", path, KeyMCPCredentials, i, err)
+		}
+		origin, _ := MCPOrigin(c.Origin)
+		if j, dup := seen[origin]; dup {
+			return fmt.Errorf("%s: schema validation failed at %s.%d.origin: duplicate origin %s (same as entry %d)", path, KeyMCPCredentials, i, origin, j)
+		}
+		seen[origin] = i
+	}
+	return nil
 }
 
 func ValidateProjectSettingsBytes(b []byte, path string) (raw map[string]any, cat LoadFailure, err error) {
@@ -109,6 +140,9 @@ func ValidateProjectSettingsBytes(b []byte, path string) (raw map[string]any, ca
 	}
 	if globalOnlyErr := EnforceGlobalOnly(path, raw); globalOnlyErr != nil {
 		return nil, SchemaValidationError, globalOnlyErr
+	}
+	if mcpErr := validateMCPServers(path, raw); mcpErr != nil {
+		return nil, SchemaValidationError, mcpErr
 	}
 	return raw, LoadOK, nil
 }
@@ -126,6 +160,9 @@ func ValidateLocalSettingsBytes(b []byte, path string) (raw map[string]any, cat 
 	}
 	if grantErr := enforceLocalGrantKinds(path, raw); grantErr != nil {
 		return nil, SchemaValidationError, grantErr
+	}
+	if mcpErr := validateMCPServers(path, raw); mcpErr != nil {
+		return nil, SchemaValidationError, mcpErr
 	}
 	return raw, LoadOK, nil
 }
@@ -186,6 +223,17 @@ func rejectGlobalHostGrants(path string, raw map[string]any) error {
 	return nil
 }
 
+func rejectGlobalMCPGrants(path string, raw map[string]any) error {
+	list, _ := raw["permissions"].([]any)
+	for i, item := range list {
+		m, _ := item.(map[string]any)
+		if subject, _ := m["subject"].(string); permissions.IsMCPSubject(subject) {
+			return fmt.Errorf("%s: schema validation failed at permissions.%d: MCP grant %s is honored only in a project's .codemeld/settings.local.yaml", path, i, subject)
+		}
+	}
+	return nil
+}
+
 const globalDeclaredCommandsDetail = "declared_commands is project-only and must be moved to the project's .codemeld/settings.yaml"
 
 // A global declaration would be a machine-wide prompt-free execution list, so the key's presence
@@ -213,6 +261,67 @@ func rejectGlobalOutsideSandboxCommands(path string, raw map[string]any) error {
 		return nil
 	}
 	return fmt.Errorf("%s: schema validation failed at outside_sandbox_commands: %s", path, globalOutsideSandboxCommandsDetail)
+}
+
+const globalMCPServersDetail = "mcp_servers is project-only and must be moved to the project's .codemeld/settings.yaml"
+
+func rejectGlobalMCPServers(path string, raw map[string]any) error {
+	if _, ok := raw[mcpServersKey]; !ok {
+		return nil
+	}
+	return fmt.Errorf("%s: schema validation failed at %s: %s", path, mcpServersKey, globalMCPServersDetail)
+}
+
+const mcpURLDetail = "url must start with https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1])"
+
+// Errors name keys and indexes only: a url or env value can carry a credential.
+func validateMCPServers(path string, raw map[string]any) error {
+	list, _ := raw[mcpServersKey].([]any)
+	seen := map[string]int{}
+	for i, item := range list {
+		m, _ := item.(map[string]any)
+		name, _ := m["name"].(string)
+		if j, dup := seen[name]; dup {
+			return fmt.Errorf("%s: schema validation failed at %s.%d.name: server name %q is already declared at %s.%d", path, mcpServersKey, i, name, mcpServersKey, j)
+		}
+		seen[name] = i
+		if u, ok := m["url"].(string); ok && !allowedMCPURL(u) {
+			return fmt.Errorf("%s: schema validation failed at %s.%d.url: %s", path, mcpServersKey, i, mcpURLDetail)
+		}
+	}
+	return nil
+}
+
+// YAMLToJSON in Validate cannot carry a NUL, so the schema's NUL rules never see one.
+func rejectMCPEnvNUL(path string, root any) error {
+	m, _ := root.(map[string]any)
+	list, _ := m[mcpServersKey].([]any)
+	for i, item := range list {
+		s, _ := item.(map[string]any)
+		env, _ := s["env"].(map[string]any)
+		for name, value := range env {
+			v, _ := value.(string)
+			if strings.ContainsRune(name, 0) || strings.ContainsRune(v, 0) {
+				return fmt.Errorf("%s: schema validation failed at %s.%d.env: environment names and values must not contain a NUL character", path, mcpServersKey, i)
+			}
+		}
+	}
+	return nil
+}
+
+func allowedMCPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Hostname() != ""
+	case "http":
+		host := u.Hostname()
+		return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || (host == "::1" && strings.HasPrefix(u.Host, "["))
+	}
+	return false
 }
 
 // LoadConsequence states what the failure did to the run in progress. The formatter cannot

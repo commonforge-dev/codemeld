@@ -1,5 +1,5 @@
 // Package trust records which project roots the user approved to contribute their own settings
-// layer to a run.
+// layer to a run, and which unapproved roots the user chose not to be asked about again.
 package trust
 
 import (
@@ -76,12 +76,15 @@ func Lookup(home, projectRoot string) Decision {
 }
 
 func Record(home, root string) error {
+	return updateStore(StorePath(home), root, true)
+}
+
+func updateStore(path, root string, add bool) error {
 	canonical, err := sessions.CanonicalizeFolder(root)
 	if root == "" || err != nil {
 		return fmt.Errorf("trust: unresolved root %q", root)
 	}
 
-	path := StorePath(home)
 	if _, _, err := fsutil.EnsureDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("trust: ensure store directory: %w", err)
 	}
@@ -95,10 +98,14 @@ func Record(home, root string) error {
 	if !ok {
 		return errors.New("trust: store is unreadable or malformed")
 	}
-	if slices.Contains(store.Projects, canonical) {
+	if slices.Contains(store.Projects, canonical) == add {
 		return nil
 	}
-	store.Projects = append(store.Projects, canonical)
+	if add {
+		store.Projects = append(store.Projects, canonical)
+	} else {
+		store.Projects = slices.DeleteFunc(store.Projects, func(p string) bool { return p == canonical })
+	}
 	if step, err := writeStore(path, store); err != nil {
 		return fmt.Errorf("trust: write store (%s): %w", step, err)
 	}

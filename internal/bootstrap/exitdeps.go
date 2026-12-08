@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
 
 	"codemeld.dev/codemeld/internal/sessionfailures"
 	"codemeld.dev/codemeld/internal/sessions"
@@ -18,6 +21,10 @@ import (
 // exercised in a test without terminating the test binary; production exits the
 // process unchanged.
 var exitProcess = os.Exit
+
+var exitStderr io.Writer = os.Stderr
+
+var notifyExitSignals = func(c chan<- os.Signal) { signal.Notify(c, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT) }
 
 // exitController is the production tui.ExitController. It reads the active session
 // through activeStore so a /clear or /resume swap is reflected in the
@@ -39,7 +46,9 @@ type exitController struct {
 	stdout        io.Writer
 	holder        *resumeLockHolder
 	turn          turnStopper
+	retryMCP      func(io.Writer)
 	stopDelivery  func()
+	exiting       *atomic.Bool
 }
 
 type turnStopper interface {
@@ -91,15 +100,46 @@ func (c exitController) FlushOnExit() error {
 // hint is suppressed. The resume-lock release runs before the process-exit seam on
 // both the clean (exit 0) and second-failure (exit 1) paths so a same-run test can
 // observe the lock freed; in production the kernel would also drop it on process
-// death. exitProcess never returns in production; the ordering (release, stop,
+// death. exitProcess never returns in production; the ordering (release, stop, MCP save retry,
 // hint, exit) keeps the hint off the alternate screen.
 func (c exitController) Finish(exitCode int, resumeHint string) {
+	if c.exiting != nil && !c.exiting.CompareAndSwap(false, true) {
+		return
+	}
 	c.holder.releaseHeld()
 	c.stop()
+	if c.retryMCP != nil {
+		c.retryMCP(c.stdout)
+	}
 	if resumeHint != "" {
 		// The hint is best-effort terminal output on the way out; a write error has
 		// no recovery path at process exit.
 		_, _ = fmt.Fprintln(c.stdout, resumeHint)
 	}
 	exitProcess(exitCode)
+}
+
+func (c exitController) handleSignals() (stop func()) {
+	sigs := make(chan os.Signal, 1)
+	notifyExitSignals(sigs)
+	done, finished := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		select {
+		case sig := <-sigs:
+			if !c.exiting.CompareAndSwap(false, true) {
+				return
+			}
+			c.stop()
+			c.retryMCP(exitStderr)
+			exitProcess(128 + int(sig.(syscall.Signal)))
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(sigs)
+		close(done)
+		// Waiting keeps StartTUI from returning, and the process from exiting 0, while a signal's retry runs.
+		<-finished
+	}
 }

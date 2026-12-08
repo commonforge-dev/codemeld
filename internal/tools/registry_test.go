@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -180,5 +181,37 @@ func TestCredentialClassificationComesFromAdvertisedMetadata(t *testing.T) {
 	}
 	if tool.Advertise().Noncredential {
 		t.Fatalf("a replacing tool inherited the built-in's credential classification")
+	}
+}
+
+func TestMCPSourceToken(t *testing.T) {
+	if MCPSource != "mcp" {
+		t.Fatalf("MCPSource = %q, want %q", MCPSource, "mcp")
+	}
+}
+
+func TestConcurrentRegisterWithListAndLookup(t *testing.T) {
+	r, _ := newTestRegistry()
+	const n = 200
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range n {
+			if err := r.Register(MCPSource, fakeTool{name: fmt.Sprintf("mcp__s__t%03d", i)}); err != nil {
+				t.Errorf("Register: %v", err)
+			}
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		r.List()
+		r.Lookup("mcp__s__t000")
+	}
+	if got := len(r.List()); got != n {
+		t.Fatalf("registered %d tools, want %d", got, n)
 	}
 }

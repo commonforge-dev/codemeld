@@ -56,7 +56,7 @@ const (
 // PromptOption identifies one grant option. The iota order is the fixed
 // top-to-bottom order of promptOptionsInOrder, so the cursor's initial position and
 // the rendered list order both derive from it; OptionAllowProject is listed only in
-// the host and network option tables.
+// the host, network and MCP option tables.
 type PromptOption int
 
 const (
@@ -75,6 +75,7 @@ const (
 	OptionAllowGlobal
 	OptionAllowProject
 	OptionAlwaysOutside
+	OptionAllowServer
 )
 
 var promptOptionsInOrder = []promptOptionRow{
@@ -105,6 +106,7 @@ var promptMnemonics = map[PromptOption]rune{
 	OptionAllowGlobal:   'g',
 	OptionAllowProject:  'p',
 	OptionAlwaysOutside: 'a',
+	OptionAllowServer:   'e',
 }
 
 type PromptRequest struct {
@@ -246,6 +248,8 @@ type PromptRequest struct {
 	ExceptionalAuthority string
 	OutsideReasons       []string
 	OfferAlwaysOutside   bool
+
+	MCPServer string
 }
 
 func (r PromptRequest) isHost() bool { return r.Kind == SubjectHost }
@@ -349,7 +353,7 @@ type PromptDecision struct {
 // subject-scope sub-choice does not apply to them.
 func (o PromptOption) createsGrant() bool {
 	switch o {
-	case OptionAllowSession, OptionAllowFolder, OptionAllowGlobal, OptionAllowProject:
+	case OptionAllowSession, OptionAllowFolder, OptionAllowGlobal, OptionAllowProject, OptionAllowServer:
 		return true
 	default:
 		return false
@@ -360,7 +364,36 @@ const hostFreshConfirmationNotice = "⚠ Non-default scheme or port: this needs 
 
 const hostDirectHTTPDisclosure = "This is a plain http:// request. https:// is tried first and plain http:// is used only if that attempt fails."
 
+func mcpPromptOptions(req PromptRequest) []promptOptionRow {
+	rows := []promptOptionRow{
+		{OptionAllowOnce, "allow this once"},
+		{OptionDeny, "deny"},
+		{OptionAllowSession, "allow for this session"},
+	}
+	if req.ProjectUntrusted {
+		return rows
+	}
+	return append(rows,
+		promptOptionRow{OptionAllowProject, "allow this tool in this project"},
+		promptOptionRow{OptionAllowServer, "allow every tool from " + req.MCPServer + " in this project"},
+	)
+}
+
+func mcpFactLines(req PromptRequest) []string {
+	lines := []string{"", "allow for this session — applies to this tool until codemeld exits."}
+	if req.ProjectUntrusted {
+		return append(lines, "Saving this approval in the project is unavailable: this project is not trusted.")
+	}
+	return append(lines,
+		"allow this tool in this project — saved in .codemeld/settings.local.yaml so it survives restart.",
+		"allow every tool from "+req.MCPServer+" in this project — saved there too; covers every tool "+req.MCPServer+" offers now or later.",
+	)
+}
+
 func promptOptionsFor(req PromptRequest) []promptOptionRow {
+	if req.MCPServer != "" {
+		return mcpPromptOptions(req)
+	}
 	if !req.isHost() {
 		if req.ExceptionalAuthority != "" {
 			if req.OfferAlwaysOutside {
@@ -585,6 +618,9 @@ const alwaysOutsideExplanation = alwaysOutsideLabel + " — saves the command to
 func promptFactLines(req PromptRequest) []string {
 	if req.isHost() {
 		return hostFactLines(req)
+	}
+	if req.MCPServer != "" {
+		return mcpFactLines(req)
 	}
 	// Run folder, and project root with an explicit mismatch marker so the user
 	// is not surprised by the grant anchor.
@@ -825,7 +861,9 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 			return
 		}
 		decision := PromptDecision{Option: opt}
-		if opt.createsGrant() {
+		if opt == OptionAllowServer {
+			decision.StoredSubject = "mcp__" + req.MCPServer + "__*"
+		} else if opt.createsGrant() {
 			// A structured-tool grant stores the capability subject dispatch
 			// precomputed, so the grant folds the sibling member tools. Empty for a
 			// non-capability tool and for a literal command, leaving the stored subject the
@@ -902,7 +940,7 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 	currentDividerRows := 1
 	var note *tview.TextView
 	noteText := ""
-	if omission := req.folderOmission(); !req.isHost() && req.ExceptionalAuthority == "" && omission.Hidden() {
+	if omission := req.folderOmission(); !req.isHost() && req.MCPServer == "" && req.ExceptionalAuthority == "" && omission.Hidden() {
 		noteText = folderUnavailableText(omission)
 		note = tview.NewTextView()
 		note.SetDynamicColors(false)

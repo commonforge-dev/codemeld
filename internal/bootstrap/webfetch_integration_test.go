@@ -656,7 +656,7 @@ func TestWebFetchIntegration_EnabledRegistrationStaysInertUntilAuthorized(t *tes
 	if _, ok := disabled.registry.Lookup(webFetchToolName); ok {
 		t.Fatal("web_fetch registered while web research is disabled")
 	}
-	if advertised := toolNames(advertisedTools(disabled.registry, mode.Build)); slices.Contains(advertised, webFetchToolName) {
+	if advertised := toolNames(advertisedTools(disabled.registry, mode.Build, nil)); slices.Contains(advertised, webFetchToolName) {
 		t.Fatalf("disabled configuration advertised web_fetch: %v", advertised)
 	}
 	if disabled.dispatcher.fetchClient != nil {
@@ -677,7 +677,7 @@ func TestWebFetchIntegration_EnabledRegistrationStaysInertUntilAuthorized(t *tes
 	if _, ok := enabled.registry.Lookup(webFetchToolName); !ok {
 		t.Fatal("web_fetch not registered while web research is enabled")
 	}
-	if advertised := toolNames(advertisedTools(enabled.registry, mode.Build)); !slices.Contains(advertised, webFetchToolName) {
+	if advertised := toolNames(advertisedTools(enabled.registry, mode.Build, nil)); !slices.Contains(advertised, webFetchToolName) {
 		t.Fatalf("enabled configuration did not advertise web_fetch: %v", advertised)
 	}
 	if got := origins.total(); got != 0 {

@@ -92,6 +92,12 @@ func offendingKeys(verr *jsonschema.ValidationError) (keys []string, allUnknown 
 	allUnknown = true
 	var collect func(*jsonschema.ValidationError)
 	collect = func(v *jsonschema.ValidationError) {
+		// A propertyNames cause locates itself within the name, not the document.
+		if _, ok := v.ErrorKind.(*kind.PropertyNames); ok {
+			allUnknown = false
+			seen[dottedKey(v.InstanceLocation)] = struct{}{}
+			return
+		}
 		if len(v.Causes) == 0 {
 			extra, ok := v.ErrorKind.(*kind.AdditionalProperties)
 			if !ok {

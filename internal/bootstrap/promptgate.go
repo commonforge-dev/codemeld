@@ -558,6 +558,9 @@ func buildPromptRequest(req permissions.MatchRequest, display PromptDisplay, esc
 		OutsideReasons:          display.OutsideReasons,
 		OfferAlwaysOutside:      display.OfferAlwaysOutside && display.ExceptionalAuthority == outsideSandboxAuthority && req.Kind == matchKindDirect,
 	}
+	if kind == tui.SubjectStructuredTool {
+		pr.MCPServer = permissions.MCPServerOf(req.Subject)
+	}
 	// CanonicalProgram/CanonicalArgs drive the direct-command scope
 	// sub-choice; only a direct command carries SubjectTokens, and the prompt leaves
 	// them empty for every other kind.
@@ -628,7 +631,7 @@ func mapOutcome(d tui.PromptDecision) (permissions.PromptOutcome, error) {
 	switch d.Option {
 	case tui.OptionDeny:
 		out.DenyEnvelope = d.DenyEnvelope
-	case tui.OptionAllowSession, tui.OptionAllowFolder, tui.OptionAllowGlobal, tui.OptionAlwaysOutside:
+	case tui.OptionAllowSession, tui.OptionAllowFolder, tui.OptionAllowGlobal, tui.OptionAlwaysOutside, tui.OptionAllowServer:
 		out.StoredSubject = d.StoredSubject
 	}
 	return out, nil
@@ -663,7 +666,7 @@ func optionToChoice(o tui.PromptOption) (permissions.PromptChoice, bool) {
 		return permissions.PromptAllowFolder, true
 	case tui.OptionAllowGlobal:
 		return permissions.PromptAllowGlobal, true
-	case tui.OptionAllowProject:
+	case tui.OptionAllowProject, tui.OptionAllowServer:
 		return permissions.PromptAllowProject, true
 	default:
 		return 0, false

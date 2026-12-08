@@ -677,36 +677,42 @@ const resumeRowTimeLayout = "2006-01-02 15:04"
 // cold-start selector, not the in-TUI continuation-based ResumePicker, because this
 // CLI-flag entrypoint must return the selection before the resume sub-sequence runs.
 func runResumeColdStartSelect(entries []sessions.ListEntry) (string, bool, error) {
+	tui.ApplyTheme()
 	app := tview.NewApplication()
+	var chosenID string
+	var picked bool
+	list := newResumeColdStartList(entries, func(id string) {
+		chosenID, picked = id, true
+	}, app.Stop)
+	if err := app.SetRoot(list, true).Run(); err != nil {
+		return "", false, fmt.Errorf("codemeld: session list: %w", err)
+	}
+	return chosenID, picked, nil
+}
+
+func newResumeColdStartList(entries []sessions.ListEntry, pick func(id string), stop func()) *tview.List {
 	list := tview.NewList()
 	list.ShowSecondaryText(true)
+	list.SetSelectedStyle(tcell.StyleDefault.Reverse(true))
 	for _, e := range entries {
 		list.AddItem(resumeRowPrimary(e), resumeRowSecondary(e), 0, nil)
 	}
-
-	var chosenID string
-	var picked bool
 	list.SetSelectedFunc(func(idx int, _, _ string, _ rune) {
 		if idx >= 0 && idx < len(entries) {
-			chosenID = entries[idx].ID
-			picked = true
+			pick(entries[idx].ID)
 		}
-		app.Stop()
+		stop()
 	})
 	list.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
 		if ev.Key() == tcell.KeyEscape {
-			app.Stop()
+			stop()
 			return nil
 		}
 		return ev
 	})
 	list.SetBorder(true)
 	list.SetTitle(" resume session ")
-
-	if err := app.SetRoot(list, true).Run(); err != nil {
-		return "", false, fmt.Errorf("codemeld: session list: %w", err)
-	}
-	return chosenID, picked, nil
+	return list
 }
 
 // resumeRowIDShort returns the last resumeRowIDChars characters of the entry's

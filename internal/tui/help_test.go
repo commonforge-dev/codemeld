@@ -158,9 +158,16 @@ func TestRenderHelp_ListsSystemOne(t *testing.T) {
 	}
 }
 
+func TestRenderHelp_ListsMCP(t *testing.T) {
+	out := RenderHelp(BuildRegistry(nil))
+	if !strings.Contains(out, "/mcp — Open the MCP servers page (also the MCP servers row on the /settings settings tab); Esc closes it") {
+		t.Errorf("help output missing the /mcp row:\n%s", out)
+	}
+}
+
 func TestRenderHelp_ListsSettingsNotPermissions(t *testing.T) {
 	out := RenderHelp(BuildRegistry(nil))
-	if !strings.Contains(out, "/settings") || !strings.Contains(out, "Show and change settings and stored permission grants") {
+	if !strings.Contains(out, "/settings — Show and change settings and stored permission grants; the settings tab's MCP servers row opens the MCP page") {
 		t.Errorf("help output = %q, want /settings with its description", out)
 	}
 	if strings.Contains(out, "/permissions") {
@@ -172,10 +179,10 @@ func TestRenderHelp_ListsSettingsNotPermissions(t *testing.T) {
 // order (step 2).
 func TestRenderHelp_AlphabeticalByName(t *testing.T) {
 	out := RenderHelp(BuildRegistry(nil))
-	order := []string{"clear", "connect", "context", "effort", "exit", "help", "mode", "model", "rename", "resume", "settings", "skills", "status", "systemone"}
+	order := []string{"clear", "connect", "context", "effort", "exit", "help", "mcp", "mode", "model", "rename", "resume", "settings", "skills", "status", "systemone"}
 	last := -1
 	for _, name := range order {
-		idx := strings.Index(out, "/"+name)
+		idx := strings.Index(out, "  /"+name+" ")
 		if idx < 0 {
 			t.Fatalf("command /%s not found in help output", name)
 		}

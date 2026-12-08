@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -32,6 +33,10 @@ import (
 	"codemeld.dev/codemeld/internal/authstate"
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/events"
+	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/ids"
+	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/openaiauth"
@@ -1976,7 +1981,7 @@ func TestTurnController_DispatchAdvertisesModeFilteredTools(t *testing.T) {
 	store := mkStore(t)
 	ctl := newTurnController(context.Background(), &recordingSurface{}, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
 	// Plan: only the read-only registry tool is advertised, but bash always is.
-	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Plan, mode.SourceDefault)))
+	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Plan, mode.SourceDefault), nil))
 
 	if err := ctl.dispatch(store, time.Time{}); err != nil {
 		t.Fatalf("dispatch error = %v", err)
@@ -2012,7 +2017,7 @@ func TestTurnController_SuggestFollowupInterceptedAndNotPersisted(t *testing.T) 
 	surface := &recordingSurface{}
 	store := mkStore(t)
 	ctl := newTurnController(context.Background(), surface, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
-	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault)))
+	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil))
 
 	if err := ctl.dispatch(store, time.Time{}); err != nil {
 		t.Fatalf("dispatch error = %v", err)
@@ -2076,7 +2081,7 @@ func TestTurnController_DevDebugWiresTraceAndArmsSurface(t *testing.T) {
 	surface := &recordingSurface{}
 	store := mkStore(t)
 	ctl := newTurnController(context.Background(), surface, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
-	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault)))
+	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil))
 
 	var armed [][3]string
 	ctl.setDevDebug(true, func() string { return "build" }, func(provider, model, mode string) {
@@ -2168,7 +2173,7 @@ func TestTurnController_DevDebugProductionAppRecordsFullSequence(t *testing.T) {
 			app := tui.New(nil)
 			app.SetActiveStore(store)
 			ctl := newTurnController(context.Background(), app, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
-			ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault)))
+			ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil))
 			ctl.setDevDebug(tc.enabled, func() string { return "build" }, app.SetFollowupDebugContext)
 
 			if err := ctl.dispatch(store, time.Time{}); err != nil {
@@ -2246,7 +2251,7 @@ func TestTurnController_ToolCallContinuationPreservesAdvertisedTools(t *testing.
 	run := &fakeDispatchRunner{result: cmdrunner.RunResult{Stdout: []byte("hi\n")}}
 	auth := &recordingAuthorizer{decision: allow()}
 	ctl := newTurnController(context.Background(), &recordingSurface{}, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
-	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault)))
+	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil))
 	ctl.setToolDispatcher(newProductionToolDispatcher(tools.NewRegistry(), run, auth, t.TempDir(), t.TempDir(), func() *sessions.Store { return store }, 65536, securitystate.Policy{}))
 
 	if err := ctl.dispatch(store, time.Time{}); err != nil {
@@ -4717,5 +4722,349 @@ func TestContextWindowNotice_OwnershipCheckedAtDelivery(t *testing.T) {
 	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice
 	if got := noticeOnEventLoop(t, app); got != want {
 		t.Fatalf("notice on returning to the unwarned session = %q, want %q", got, want)
+	}
+}
+
+type steppedToolDispatcher struct{ entered, release chan struct{} }
+
+func newSteppedToolDispatcher() *steppedToolDispatcher {
+	return &steppedToolDispatcher{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (d *steppedToolDispatcher) Plan(calls []turn.AssembledToolCall, _ int) turn.ToolPlan {
+	plan := turn.ToolPlan{Units: make([]turn.PlannedToolCall, len(calls))}
+	for i, call := range calls {
+		plan.Units[i] = turn.PlannedToolCall{
+			Call: call,
+			Run:  func(ctx context.Context) (turn.ToolResult, error) { return d.Dispatch(ctx, call) },
+		}
+	}
+	return plan
+}
+
+func (d *steppedToolDispatcher) Dispatch(context.Context, turn.AssembledToolCall) (turn.ToolResult, error) {
+	d.entered <- struct{}{}
+	<-d.release
+	return turn.ToolResult{Content: "ok"}, nil
+}
+
+func (d *steppedToolDispatcher) awaitCall(t *testing.T) {
+	t.Helper()
+	select {
+	case <-d.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn never dispatched the expected tool call")
+	}
+}
+
+type roundsClient struct {
+	mu         sync.Mutex
+	toolRounds int
+	requests   [][]string
+}
+
+func (c *roundsClient) ChatCompletion(_ context.Context, req provider.Request) (provider.Response, error) {
+	c.mu.Lock()
+	c.requests = append(c.requests, toolNames(req.Tools))
+	n := len(c.requests)
+	c.mu.Unlock()
+	if n <= c.toolRounds {
+		return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, fmt.Sprintf("call_%d", n), "do", fmt.Sprintf(`{"n":%d}`, n))))}, nil
+	}
+	return provider.Response{Stream: newStream(contentChunk("done"), finishChunk("stop"))}, nil
+}
+
+func (c *roundsClient) request(t *testing.T, i int) []string {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if i >= len(c.requests) {
+		t.Fatalf("captured %d provider requests, want request %d", len(c.requests), i+1)
+	}
+	return c.requests[i]
+}
+
+func refreshMCPManager(t *testing.T, modes map[string][]string) (*tools.Registry, *mcphost.Manager) {
+	t.Helper()
+	home, root := t.TempDir(), t.TempDir()
+	var servers []config.MCPServer
+	for _, name := range slices.Sorted(maps.Keys(modes)) {
+		srv := newMCPTestServer(t, mcpTestOptions{})
+		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: modes[name], URL: srv.url()})
+		servers = append(servers, config.MCPServer{Name: name, URL: srv.url()})
+	}
+	cache := mcpTestCache(t, root, servers...)
+	session := mkStore(t)
+	registry, err := (&toolRegistryFactory{}).realize(cache, func() *sessions.Store { return session }, home, root, securitystate.Policy{})
+	if err != nil {
+		t.Fatalf("realize: %v", err)
+	}
+	mgr := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: cache, ApprovalStore: mcpapproval.StorePath(home), Registry: registry})
+	mgr.SetMentioned(slices.Sorted(maps.Keys(modes)))
+	mgr.Start(context.Background())
+	mgr.Wait()
+	t.Cleanup(mgr.Close)
+	return registry, mgr
+}
+
+func refreshTurnController(t *testing.T, cache *config.Cache, active *model.ActiveState, modeActive *mode.ActiveState, registry *tools.Registry, mgr *mcphost.Manager, disp turn.ToolDispatcher) *turnController {
+	t.Helper()
+	ctl := newTurnController(context.Background(), &recordingSurface{}, cache, active, nil, nil)
+	ctl.setDevDebug(false, func() string {
+		m, _ := modeActive.Current()
+		return string(m)
+	}, nil)
+	ctl.setModeToolAdvertiser(newModeToolAdvertiser(registry, mgr))
+	ctl.setToolDispatcher(disp)
+	return ctl
+}
+
+func TestTurnController_MCPChangesDuringATurnReachTheNextProviderRequest(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &roundsClient{toolRounds: 3}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	registry, mgr := refreshMCPManager(t, map[string][]string{
+		"alpha": {"build"},
+		"beta":  {"plan"},
+		"gamma": {"build"},
+	})
+	disp := newSteppedToolDispatcher()
+	ctl := refreshTurnController(t, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault),
+		mode.NewActiveState(mode.Build, mode.SourceDefault), registry, mgr, disp)
+
+	assertMCP := func(req int, present, absent []string) {
+		t.Helper()
+		names := client.request(t, req)
+		for _, n := range present {
+			if !slices.Contains(names, n) {
+				t.Fatalf("request %d advertised %v, want %s", req+1, names, n)
+			}
+		}
+		for _, n := range absent {
+			if slices.Contains(names, n) {
+				t.Fatalf("request %d advertised %v, want no %s", req+1, names, n)
+			}
+		}
+	}
+
+	if err := ctl.dispatch(mkStore(t), time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	disp.awaitCall(t)
+	assertMCP(0, []string{"mcp__alpha__echo", "mcp__gamma__echo"}, []string{"mcp__beta__echo"})
+
+	if err := mgr.SetModes("alpha", []string{"plan"}); err != nil {
+		t.Fatalf("SetModes alpha: %v", err)
+	}
+	if err := mgr.SetModes("beta", []string{"build"}); err != nil {
+		t.Fatalf("SetModes beta: %v", err)
+	}
+	disp.release <- struct{}{}
+	disp.awaitCall(t)
+	assertMCP(1, []string{"mcp__beta__echo", "mcp__gamma__echo"}, []string{"mcp__alpha__echo"})
+
+	if err := mgr.Pause("gamma"); err != nil {
+		t.Fatalf("Pause gamma: %v", err)
+	}
+	disp.release <- struct{}{}
+	disp.awaitCall(t)
+	assertMCP(2, []string{"mcp__beta__echo"}, []string{"mcp__alpha__echo", "mcp__gamma__echo"})
+
+	if err := mgr.Resume("gamma"); err != nil {
+		t.Fatalf("Resume gamma: %v", err)
+	}
+	mgr.Wait()
+	disp.release <- struct{}{}
+	turns.Wait()
+	assertMCP(3, []string{"mcp__beta__echo", "mcp__gamma__echo"}, []string{"mcp__alpha__echo"})
+}
+
+func TestTurnController_UnchangedTurnKeepsTheToolListAndTheModeCapturedAtDispatch(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &roundsClient{toolRounds: 1}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	registry, mgr := refreshMCPManager(t, map[string][]string{"alpha": {"build"}})
+	modeActive := mode.NewActiveState(mode.Build, mode.SourceDefault)
+	cache := providerCache(t, t.TempDir())
+	active := turnSelection("openai", "gpt-5.5", model.EffortDefault)
+	before := toolNames(newCapabilityGatedToolAdvertiser(func() []provider.ToolDefinition {
+		return withAskUser(newToolAdvertiser(registry, modeActive, mgr)())
+	}, cache, active)())
+	disp := newSteppedToolDispatcher()
+	ctl := refreshTurnController(t, cache, active, modeActive, registry, mgr, disp)
+
+	if err := ctl.dispatch(mkStore(t), time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	disp.awaitCall(t)
+	modeActive.ApplyUserCommand(mode.Plan)
+	disp.release <- struct{}{}
+	turns.Wait()
+
+	first, second := client.request(t, 0), client.request(t, 1)
+	if !slices.Equal(first, before) || !slices.Equal(second, before) {
+		t.Fatalf("requests advertised %v then %v, want both %v", first, second, before)
+	}
+	for _, n := range []string{"ask_user", "bash", "suggest_followup", filetools.EditToolName, "mcp__alpha__echo"} {
+		if !slices.Contains(second, n) {
+			t.Fatalf("second request advertised %v, want %s from the Build mode captured at dispatch", second, n)
+		}
+	}
+}
+
+func TestTurnController_ToolLessModelGetsNoRefreshedTools(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &roundsClient{}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	registry, mgr := refreshMCPManager(t, map[string][]string{"alpha": {"build"}})
+	cache, _ := openRouterToolCache(t, toolGateModels())
+	for i, tc := range []struct {
+		modelID string
+		tools   bool
+	}{{toolLessModelID, false}, {toolfulModelID, true}} {
+		ctl := refreshTurnController(t, cache, turnSelection("openrouter", tc.modelID, model.EffortDefault),
+			mode.NewActiveState(mode.Build, mode.SourceDefault), registry, mgr, newSteppedToolDispatcher())
+		if err := ctl.dispatch(mkStore(t), time.Time{}); err != nil {
+			t.Fatalf("dispatch error = %v", err)
+		}
+		turns.Wait()
+		if got := client.request(t, i); (len(got) > 0) != tc.tools {
+			t.Fatalf("%s advertised %v, want tools: %v", tc.modelID, got, tc.tools)
+		}
+	}
+}
+
+func mentionGateController(t *testing.T, disp turn.ToolDispatcher) (*turnController, *mcphost.Manager) {
+	t.Helper()
+	registry, mgr := refreshMCPManager(t, map[string][]string{"docs": {"build"}})
+	mgr.SetMentioned(nil)
+	ctl := refreshTurnController(t, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault),
+		mode.NewActiveState(mode.Build, mode.SourceDefault), registry, mgr, disp)
+	ctl.setMCPManager(mgr)
+	return ctl, mgr
+}
+
+func runMentionTurn(t *testing.T, ctl *turnController, store *sessions.Store) []string {
+	t.Helper()
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &roundsClient{}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	turns.Wait()
+	return client.request(t, 0)
+}
+
+func appendMessage(store *sessions.Store, role string, content sessions.Content) {
+	store.Append(sessions.Message{ID: ids.NewV7(), Role: role, Content: content, Timestamp: testStart})
+}
+
+func TestTurnController_MCPToolsReachTheModelOnlyAfterAnAtMentionInAUserMessage(t *testing.T) {
+	textPart := func(s string) sessions.ContentPart {
+		raw, _ := json.Marshal(map[string]string{"type": "text", "text": s})
+		return sessions.ContentPart{Type: "text", Raw: raw}
+	}
+	image := sessions.ContentPart{Type: "image_url", Raw: json.RawMessage(`{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}`)}
+	for _, tc := range []struct {
+		name    string
+		records func(*sessions.Store)
+		want    bool
+	}{
+		{"bare name", func(s *sessions.Store) { appendMessage(s, "user", sessions.TextContent("use docs")) }, false},
+		{"mention in the turn's own message", func(s *sessions.Store) { appendMessage(s, "user", sessions.TextContent("use @docs")) }, true},
+		{"mention in an earlier user message", func(s *sessions.Store) {
+			appendMessage(s, "user", sessions.TextContent("@docs is the server"))
+			appendMessage(s, "assistant", sessions.TextContent("ok"))
+			appendMessage(s, "user", sessions.TextContent("now look it up"))
+		}, true},
+		{"mention in a text part next to an image", func(s *sessions.Store) {
+			appendMessage(s, "user", sessions.PartsContent([]sessions.ContentPart{textPart("what is this?\n@docs"), image}))
+		}, true},
+		{"mention only in assistant text", func(s *sessions.Store) {
+			appendMessage(s, "user", sessions.TextContent("hello"))
+			appendMessage(s, "assistant", sessions.TextContent("try @docs"))
+			appendMessage(s, "user", sessions.TextContent("go on"))
+		}, false},
+		{"mention only in a tool result", func(s *sessions.Store) {
+			appendMessage(s, "user", sessions.TextContent("hello"))
+			s.Append(sessions.Message{ID: ids.NewV7(), Role: "tool", ToolCallID: "call_1", Content: sessions.TextContent("say @docs"), Timestamp: testStart})
+			appendMessage(s, "user", sessions.TextContent("go on"))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl, mgr := mentionGateController(t, nil)
+			store := mkStore(t)
+			tc.records(store)
+			names := runMentionTurn(t, ctl, store)
+			if got := slices.Contains(names, "mcp__docs__echo"); got != tc.want {
+				t.Fatalf("request advertised %v, want mcp__docs__echo offered: %v", names, tc.want)
+			}
+			if ok, refusal := mgr.Availability("mcp__docs__echo", "build"); ok != tc.want {
+				t.Fatalf("Availability = %v, %q; want %v", ok, refusal, tc.want)
+			}
+		})
+	}
+}
+
+func TestTurnController_MCPMentionLastsForTheSessionAndResumeButNotANewSession(t *testing.T) {
+	ctl, _ := mentionGateController(t, nil)
+	store := mkStore(t)
+	appendMessage(store, "user", sessions.TextContent("use @docs"))
+	if names := runMentionTurn(t, ctl, store); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("mentioning turn advertised %v, want mcp__docs__echo", names)
+	}
+	appendMessage(store, "user", sessions.TextContent("and once more"))
+	if names := runMentionTurn(t, ctl, store); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("later turn advertised %v, want mcp__docs__echo", names)
+	}
+	fresh := mkStore(t)
+	appendMessage(fresh, "user", sessions.TextContent("and once more"))
+	if names := runMentionTurn(t, ctl, fresh); slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("new session advertised %v, want no mcp__docs__echo", names)
+	}
+
+	if _, _, err := store.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	resumed := sessions.New(store.Path(), readSessionFile(t, store.Path()))
+	appendMessage(resumed, "user", sessions.TextContent("continue"))
+	later, _ := mentionGateController(t, nil)
+	if names := runMentionTurn(t, later, resumed); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("resumed session advertised %v, want mcp__docs__echo", names)
+	}
+}
+
+func TestTurnController_QueuedMCPMentionCountsFromTheNextRound(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &roundsClient{toolRounds: 1}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	disp := newSteppedToolDispatcher()
+	ctl, _ := mentionGateController(t, disp)
+	store := mkStore(t)
+	appendMessage(store, "user", sessions.TextContent("start"))
+
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	disp.awaitCall(t)
+	if names := client.request(t, 0); slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("request 1 advertised %v before any mention", names)
+	}
+	if !ctl.addUserMessage("also use @docs", nil) {
+		t.Fatal("addUserMessage refused the queued message")
+	}
+	disp.release <- struct{}{}
+	turns.Wait()
+	if names := client.request(t, 1); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("request 2 advertised %v, want mcp__docs__echo after the queued mention", names)
 	}
 }

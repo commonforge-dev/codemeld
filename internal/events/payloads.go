@@ -62,6 +62,8 @@ const (
 	// them load unchanged with no schema_version bump.
 	KindTurnLatency       = "turn_latency"
 	KindProviderRoundTrip = "provider_round_trip"
+	KindMCPToolCall       = "mcp_tool_call"
+	KindMCPServerState    = "mcp_server_state"
 	// provider_request_retry records one scheduled auto-retry of a transient
 	// provider-round failure, appended and flushed before each
 	// backoff wait. Like the timing events it is a non-breaking addition that older
@@ -166,6 +168,8 @@ var capabilitySubjects = set("write", "write_tree", "read*")
 var hostGrantKinds = set("session", grantKindProject)
 
 var pathGrantKinds = set("session", "folder", "global")
+
+var mcpGrantKinds = set("session", grantKindProject)
 
 // outcome_source vocabulary. "prompt" is reserved: the prompt path emits permission_decision
 // instead. declared_scope is a run's caller-declared file scope deciding a call,
@@ -597,6 +601,12 @@ func (p PermissionDecision) validate() error {
 	if p.GrantKind == "" && p.GrantPathScope == "" {
 		return nil
 	}
+	if isMCPToolSubject(p.SubjectKind, p.Subject) {
+		if err := enum(k, "grant_kind", p.GrantKind, mcpGrantKinds); err != nil {
+			return err
+		}
+		return mcpScopeAbsent(k, "grant_path_scope", p.GrantPathScope)
+	}
 	if err := enum(k, "grant_kind", p.GrantKind, pathGrantKinds); err != nil {
 		return err
 	}
@@ -715,7 +725,11 @@ func (p PermissionMatched) checkPath(allowUnknownSource bool) error {
 	if err := requestPathScope(k, p.PathScope); err != nil {
 		return err
 	}
-	if err := enum(k, "outcome", p.Outcome, set("once", "session_grant", "folder_grant", "global_grant", "deny")); err != nil {
+	outcomes := set("once", "session_grant", "folder_grant", "global_grant", "deny")
+	if isMCPToolSubject(p.SubjectKind, p.Subject) {
+		outcomes = set("once", "session_grant", "project_grant", "deny")
+	}
+	if err := enum(k, "outcome", p.Outcome, outcomes); err != nil {
 		return err
 	}
 	known, err := classifyOutcomeSource(p.OutcomeSource, knownOutcomeSources, allowUnknownSource)
@@ -798,12 +812,20 @@ func (p PermissionMatched) checkPathGrantFields() error {
 		}
 		return nil
 	}
-	if err := enum(k, "grant_kind", p.GrantKind, pathGrantKinds); err != nil {
+	mcp := isMCPToolSubject(p.SubjectKind, p.Subject)
+	kinds := pathGrantKinds
+	if mcp {
+		kinds = mcpGrantKinds
+	}
+	if err := enum(k, "grant_kind", p.GrantKind, kinds); err != nil {
 		return err
 	}
 	// For any grant match the outcome mirrors grant_kind with the _grant suffix.
 	if want := p.GrantKind + "_grant"; p.Outcome != want {
 		return fmt.Errorf("%s: outcome %q does not mirror grant_kind %q (expected %q)", k, p.Outcome, p.GrantKind, want)
+	}
+	if mcp {
+		return mcpScopeAbsent(k, "grant_path_scope", p.GrantPathScope)
 	}
 	return grantPathScopePairing(k, p.GrantKind, p.GrantPathScope)
 }
@@ -1050,6 +1072,15 @@ func (p PermissionRevokeRequested) validate() error {
 	}
 	if capabilitySubjects[p.Subject] && p.EntryKind != subjectKindTool {
 		return fmt.Errorf("%s: subject %q is a reserved capability subject valid only for kind %q, got %q", k, p.Subject, subjectKindTool, p.EntryKind)
+	}
+	if isMCPToolSubject(p.EntryKind, p.Subject) {
+		if err := enum(k, "grant_kind", p.GrantKind, mcpGrantKinds); err != nil {
+			return err
+		}
+		if err := mcpScopeAbsent(k, "path_scope", p.PathScope); err != nil {
+			return err
+		}
+		return p.checkArgumentHash()
 	}
 	if err := enum(k, "grant_kind", p.GrantKind, pathGrantKinds); err != nil {
 		return err
@@ -1366,6 +1397,15 @@ func (p PermissionPersistFailed) validate() error {
 	}
 	if err := absCleanPath(k, "target_path", p.TargetPath); err != nil {
 		return err
+	}
+	if isMCPToolSubject(p.SubjectKind, p.Subject) {
+		if p.GrantKind != grantKindProject {
+			return fmt.Errorf("%s: grant_kind must be %q for an MCP tool subject, got %q", k, grantKindProject, p.GrantKind)
+		}
+		if err := mcpScopeAbsent(k, "degraded_to_path_scope", p.DegradedToPathScope); err != nil {
+			return err
+		}
+		return persistReasonFields(k, p.Reason, p.ErrorCategory, p.ErrorDetail)
 	}
 	if err := enum(k, "grant_kind", p.GrantKind, set("folder", "global")); err != nil {
 		return err
@@ -2347,6 +2387,10 @@ func unmarshalPayload(kind string, raw json.RawMessage) (EventPayload, error) {
 		return decode[InteractionMode](kind, raw)
 	case KindTurnLatency:
 		return decode[TurnLatency](kind, raw)
+	case KindMCPToolCall:
+		return decode[MCPToolCall](kind, raw)
+	case KindMCPServerState:
+		return decode[MCPServerState](kind, raw)
 	case KindProviderRoundTrip:
 		return decode[ProviderRoundTrip](kind, raw)
 	case KindProviderRequestRetry:
@@ -2677,6 +2721,17 @@ func pathScopePairing(kind, field, grantKind, pathScope string) error {
 		return fmt.Errorf("%s: %s \"*\" requires grant_kind global", kind, field)
 	}
 	return absCleanPath(kind, field, pathScope)
+}
+
+func isMCPToolSubject(subjectKind, subject string) bool {
+	return subjectKind == subjectKindTool && strings.HasPrefix(subject, "mcp__")
+}
+
+func mcpScopeAbsent(kind, field, value string) error {
+	if value != "" {
+		return fmt.Errorf("%s: %s must be absent for an MCP tool subject", kind, field)
+	}
+	return nil
 }
 
 func hostRequestFields(kind, subject, hostScope, pathScope string) error {

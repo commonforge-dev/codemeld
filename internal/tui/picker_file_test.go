@@ -1789,3 +1789,152 @@ func TestFilePicker_RevocationRejectsStaleEffects(t *testing.T) {
 		_ = timers
 	})
 }
+
+func openServerPicker(t *testing.T, before string, servers ...string) (*App, *int) {
+	t.Helper()
+	a := New(nil)
+	withFileRefSources(t, a, "main.go")
+	calls := 0
+	a.SetMCPServerNames(func() []string {
+		calls++
+		return servers
+	})
+	collectFileRefTimers(a)
+	a.input.SetText(before)
+	a.input.SetText(before + "@")
+	if a.filePicker == nil {
+		t.Fatal("typing '@' did not open the picker")
+	}
+	return a, &calls
+}
+
+func serverPickerField(t *testing.T, a *App) *tview.InputField {
+	t.Helper()
+	field, ok := a.app.GetFocus().(*tview.InputField)
+	if !ok {
+		t.Fatalf("focused widget = %T, want the query field", a.app.GetFocus())
+	}
+	return field
+}
+
+func TestFilePicker_ListsMCPServersFirstAndFiltersThem(t *testing.T) {
+	a, calls := openServerPicker(t, "", "cloudflare", "docs")
+	sess := a.filePicker
+	if got, want := fileRefListText(sess), "cloudflare  (MCP server)\ndocs  (MCP server)\n"+fileRefIdleGuidance; got != want {
+		t.Fatalf("list at open = %q, want %q", got, want)
+	}
+	field := serverPickerField(t, a)
+	field.SetText("CL")
+	if got, want := fileRefListText(sess), "cloudflare  (MCP server)\n"+fileRefSearchingRow; got != want {
+		t.Fatalf("list while searching = %q, want %q", got, want)
+	}
+	showFileRefRows(a, sess, "clients/main.go")
+	if got, want := fileRefListText(sess), "cloudflare  (MCP server)\nclients/main.go"; got != want {
+		t.Fatalf("list with a file row = %q, want %q", got, want)
+	}
+
+	field.SetText("cloud")
+	a.applyFileRefSearchFinal(sess, sess.searchGeneration, nil)
+	if got, want := fileRefListText(sess), "cloudflare  (MCP server)"; got != want {
+		t.Fatalf("list with only a server match = %q, want %q (no %q row)", got, want, fileRefNoMatchRow)
+	}
+	field.SetText("zz")
+	a.applyFileRefSearchFinal(sess, sess.searchGeneration, nil)
+	if got := fileRefListText(sess); got != fileRefNoMatchRow {
+		t.Fatalf("list with nothing matching = %q, want %q", got, fileRefNoMatchRow)
+	}
+	if *calls != 1 {
+		t.Errorf("server names read %d times, want once per open", *calls)
+	}
+}
+
+func TestFilePicker_LimitAppliesToFilesOnly(t *testing.T) {
+	a, _ := openServerPicker(t, "", "cloudflare")
+	sess := a.filePicker
+	serverPickerField(t, a).SetText("c")
+	var many []string
+	for i := range fileRefSearchLimit + 5 {
+		many = append(many, fmt.Sprintf("c%03d.go", i))
+	}
+	showFileRefRows(a, sess, many...)
+	if len(sess.shown) != fileRefSearchLimit || sess.list.GetItemCount() != fileRefSearchLimit+1 {
+		t.Fatalf("shown %d files in %d rows, want %d files plus the server row", len(sess.shown), sess.list.GetItemCount(), fileRefSearchLimit)
+	}
+}
+
+func TestFilePicker_EnterOnAServerRowInsertsTheMention(t *testing.T) {
+	a, _ := openServerPicker(t, "please use ", "cloudflare")
+	serverPickerField(t, a).InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(tview.Primitive) {})
+	if a.filePickerOpen {
+		t.Fatal("Enter on a server row left the picker open")
+	}
+	if got := a.input.GetText(); got != "please use @cloudflare" {
+		t.Fatalf("input = %q, want %q", got, "please use @cloudflare")
+	}
+}
+
+func TestFilePicker_SameNamedServerAndFileEachInsertTheirOwnText(t *testing.T) {
+	for _, tc := range []struct {
+		downs int
+		want  string
+	}{
+		{0, "@docs"},
+		{1, "@docs/"},
+		{2, "@docs.go"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			a, _ := openServerPicker(t, "", "docs")
+			sess := a.filePicker
+			field := serverPickerField(t, a)
+			field.SetText("docs")
+			showFileRefRows(a, sess, "docs/", "docs.go")
+			if got, want := fileRefListText(sess), "docs  (MCP server)\ndocs/\ndocs.go"; got != want {
+				t.Fatalf("list = %q, want %q", got, want)
+			}
+			for range tc.downs {
+				field.InputHandler()(tcell.NewEventKey(tcell.KeyDown, 0, tcell.ModNone), func(tview.Primitive) {})
+			}
+			field.InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(tview.Primitive) {})
+			if got := a.input.GetText(); got != tc.want {
+				t.Fatalf("input = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilePicker_ArrowsMoveAcrossServerAndFileRows(t *testing.T) {
+	a, _ := openServerPicker(t, "", "alpha", "beta")
+	sess := a.filePicker
+	field := serverPickerField(t, a)
+	field.SetText("a")
+	showFileRefRows(a, sess, "main.go")
+	press := func(key tcell.Key) {
+		field.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(tview.Primitive) {})
+	}
+	for _, step := range []struct {
+		key  tcell.Key
+		want int
+	}{
+		{tcell.KeyUp, 0}, {tcell.KeyDown, 1}, {tcell.KeyDown, 2}, {tcell.KeyDown, 2}, {tcell.KeyUp, 1},
+	} {
+		press(step.key)
+		if got := sess.list.GetCurrentItem(); got != step.want {
+			t.Fatalf("after %s current = %d, want %d", tcell.KeyNames[step.key], got, step.want)
+		}
+	}
+	press(tcell.KeyEnter)
+	if got := a.input.GetText(); got != "@beta" {
+		t.Fatalf("input = %q, want %q", got, "@beta")
+	}
+}
+
+func TestDropFileRefAt_KeepsAtOnRegisteredServerMentions(t *testing.T) {
+	a := New(nil)
+	withFileRefSources(t, a, "@main.go")
+	a.SetMCPRegisteredServerNames(func() []string { return []string{"cloudflare", "docs"} })
+	got := a.dropFileRefAt("ask @cloudflare, @docs @cloudflare-docs @other @main.go @Docs")
+	want := "ask @cloudflare, @docs cloudflare-docs other @main.go Docs"
+	if got != want {
+		t.Fatalf("dropFileRefAt = %q, want %q", got, want)
+	}
+}

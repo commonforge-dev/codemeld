@@ -108,21 +108,6 @@ const (
 // light and dark terminals (the earlier black-for-light-terminal trade-off no longer applies).
 var promptLabelColor = accentTeal
 
-// inputAccentPalette is the closed six-name palette a run-scoped input accent may select
-// from: the fixed tcell named colors, kept intentionally small and non-configurable — no hex
-// parsing, aliases, or a seventh name. tcell names magenta "Fuchsia" and cyan "Aqua", so those
-// two constants back "magenta"/"cyan". The accent is applied only to the input's prompt glyph
-// and rules for the running session and is never persisted; promptLabelColor stays the
-// fresh-session default until an accent overrides it.
-var inputAccentPalette = map[string]tcell.Color{
-	"red":     tcell.ColorRed,
-	"green":   tcell.ColorGreen,
-	"yellow":  tcell.ColorYellow,
-	"blue":    tcell.ColorBlue,
-	"magenta": tcell.ColorFuchsia,
-	"cyan":    tcell.ColorAqua,
-}
-
 // ghostTextColor is the foreground of the follow-up suggestion ghost text drawn in the
 // empty input. It is a fixed grey accent overriding the
 // terminal-default theme so the suggestion reads as dim, secondary text rather than a

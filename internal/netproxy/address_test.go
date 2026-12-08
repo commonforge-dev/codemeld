@@ -52,6 +52,10 @@ func TestAddressCheck(t *testing.T) {
 		"6to4 own":                  "2002:909:90a::1",
 		"NAT64 CGNAT":               "64:ff9b::6440:1",
 		"6to4 link-local":           "2002:a9fe:101::1",
+		"benchmarking low":          "198.18.0.1",
+		"benchmarking high":         "198.19.255.255",
+		"NAT64 benchmarking":        "64:ff9b::c612:1",
+		"6to4 benchmarking":         "2002:c612:1::1",
 	}
 	for name, a := range refused {
 		if got, reason := choose(addrs(a), own); reason != "not public" {
@@ -64,6 +68,7 @@ func TestAddressCheck(t *testing.T) {
 		"2606:4700::1111":  "2606:4700::1111",
 		"64:ff9b::909:909": "64:ff9b::909:909",
 		"2002:909:909::1":  "2002:909:909::1",
+		"198.17.255.255":   "198.17.255.255",
 	}
 	for a, want := range accepted {
 		got, reason := choose(addrs("127.0.0.1", a), own)

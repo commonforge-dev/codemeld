@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2272,6 +2273,97 @@ func TestPersist_WritableFolders_KeepsAnchorsSiblingAliasesUse(t *testing.T) {
 		}
 		if got := readAt(t, target); got != seed {
 			t.Fatalf("file = %q, want unchanged %q", got, seed)
+		}
+	}
+}
+
+func TestValidateLocalSettingsBytes_MCPGrantShape(t *testing.T) {
+	valid := []string{
+		`{kind: tool, subject: mcp__docs__search, grant_kind: project}`,
+		`{kind: tool, subject: "mcp__docs__*", grant_kind: project}`,
+	}
+	for _, entry := range valid {
+		if _, cat, err := ValidateLocalSettingsBytes([]byte("permissions:\n  - "+entry+"\n"), "settings.local.yaml"); cat != LoadOK || err != nil {
+			t.Errorf("ValidateLocalSettingsBytes(%s) = (%q, %v), want OK", entry, cat, err)
+		}
+		if err := Validate([]byte("permissions:\n  - "+entry+"\n"), "settings.local.yaml"); err != nil {
+			t.Errorf("schema Validate(%s) = %v, want nil", entry, err)
+		}
+	}
+	const ok = "mcp__docs__search"
+	invalid := []string{
+		`{kind: direct, subject: ` + ok + `, grant_kind: project}`,
+		`{kind: literal, subject: ` + ok + `, grant_kind: project, argument_hash: "` + permissions.ComputeArgumentHash(ok) + `"}`,
+		`{kind: tool, subject: ` + ok + `, grant_kind: folder}`,
+		`{kind: tool, subject: ` + ok + `, grant_kind: global}`,
+		`{kind: tool, subject: ` + ok + `, grant_kind: session}`,
+		`{kind: tool, subject: ` + ok + `, path_scope: /p, grant_kind: project}`,
+		`{kind: tool, subject: ` + ok + `, path_scope: "*", grant_kind: project}`,
+		`{kind: tool, subject: ` + ok + `, host_scope: x.com, grant_kind: project}`,
+		`{kind: tool, subject: ` + ok + `, argument_hash: "` + strings.Repeat("0", 64) + `", grant_kind: project}`,
+	}
+	for _, s := range []string{
+		"mcp__", "mcp__docs", "mcp__docs__", "mcp____x", "mcp__Docs__x", "mcp__-docs__x", "mcp__docs_x__y",
+		"mcp__dоcs__x", "mcp__" + strings.Repeat("s", 25) + "__x", "mcp__docs__x y", "mcp__docs__*x",
+		"mcp__docs__**", "mcp__docs__a*", "mcp__docs__" + strings.Repeat("a", 54),
+	} {
+		invalid = append(invalid, `{kind: tool, subject: "`+s+`", grant_kind: project}`)
+	}
+	for _, entry := range invalid {
+		if _, cat, err := ValidateLocalSettingsBytes([]byte("permissions:\n  - "+entry+"\n"), "settings.local.yaml"); cat == LoadOK || err == nil {
+			t.Errorf("ValidateLocalSettingsBytes(%s) = OK, want an error", entry)
+		}
+		if err := Validate([]byte("permissions:\n  - "+entry+"\n"), "settings.local.yaml"); err == nil {
+			t.Errorf("schema Validate(%s) = nil, want an error", entry)
+		}
+	}
+}
+
+func TestPersist_MCPGrantWritesAndReadsBack(t *testing.T) {
+	const seedGrants = "permissions:\n" +
+		"  - kind: direct\n    subject: ls\n    path_scope: /work\n    grant_kind: folder\n" +
+		"  - kind: tool\n    subject: web_fetch\n    host_scope: x.com\n    grant_kind: project\n"
+	seedOthers := []any{
+		map[string]any{"kind": "direct", "subject": "ls", "path_scope": "/work", "grant_kind": "folder"},
+		map[string]any{"kind": "tool", "subject": "web_fetch", "host_scope": "x.com", "grant_kind": "project"},
+	}
+	seeds := []struct {
+		name   string
+		seed   string
+		others []any
+	}{
+		{"absent", "", nil},
+		{"flow document without permissions", "{model: {}}\n", nil},
+		{"block list holding other grants", seedGrants, seedOthers},
+	}
+	for _, subject := range []string{"mcp__docs__search", "mcp__docs__*"} {
+		for _, sd := range seeds {
+			t.Run(subject+" "+sd.name, func(t *testing.T) {
+				target := filepath.Join(t.TempDir(), "settings.local.yaml")
+				if sd.seed != "" {
+					writeAt(t, target, sd.seed)
+				}
+				entry := permissions.PermissionEntry{Kind: "tool", Subject: subject, GrantKind: "project"}
+				for range 2 {
+					if reason, cat, err := Persist(target, KeyPermissions, entry); err != nil || reason != ReasonNone {
+						t.Fatalf("Persist = (%q, %q, %v), want success", reason, cat, err)
+					}
+				}
+				content := readAt(t, target)
+				raw, cat, err := ValidateLocalSettingsBytes([]byte(content), target)
+				if cat != LoadOK || err != nil {
+					t.Fatalf("ValidateLocalSettingsBytes = (%q, %v), want OK:\n%s", cat, err, content)
+				}
+				list, _ := raw["permissions"].([]any)
+				want := append(slices.Clone(sd.others), map[string]any{"kind": "tool", "subject": subject, "grant_kind": "project"})
+				if !reflect.DeepEqual(list, want) {
+					t.Fatalf("permissions = %#v, want %#v\n%s", list, want, content)
+				}
+				got, err := permissions.ParseEntry(list[len(list)-1].(map[string]any), target, len(list)-1)
+				if err != nil || got != entry {
+					t.Fatalf("decoded entry = (%+v, %v), want %+v", got, err, entry)
+				}
+			})
 		}
 	}
 }

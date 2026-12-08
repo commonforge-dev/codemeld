@@ -4,6 +4,7 @@
 package config
 
 import (
+	"maps"
 	"reflect"
 	"testing"
 
@@ -693,5 +694,208 @@ func TestCompose_CommittedConnectGrantsAloneAreDropped(t *testing.T) {
 	}
 	if v, ok := got["connect_grants"]; ok {
 		t.Fatalf("connect_grants = %#v, want the committed project list dropped", v)
+	}
+}
+
+func TestCompose_MCPServers(t *testing.T) {
+	docs := map[string]any{"name": "docs", "command": "docs-server", "args": []any{"--stdio"}, "env": map[string]any{"A": "1"}}
+	search := map[string]any{"name": "search", "url": "https://search.example.com/mcp"}
+	localDocs := map[string]any{"name": "docs", "url": "https://docs.example.com/mcp"}
+	extra := map[string]any{"name": "extra", "command": "extra"}
+	more := map[string]any{"name": "more", "url": "https://more.example.com/mcp"}
+	withSource := func(entry map[string]any, source string) map[string]any {
+		out := map[string]any{"source": source}
+		for k, v := range entry {
+			out[k] = v
+		}
+		return out
+	}
+	cases := []struct {
+		name           string
+		project, local map[string]any
+		want           []any
+	}{
+		{
+			name:    "shared only",
+			project: map[string]any{"mcp_servers": []any{docs, search}},
+			want:    []any{withSource(docs, "settings.yaml"), withSource(search, "settings.yaml")},
+		},
+		{
+			name:  "local only",
+			local: map[string]any{"mcp_servers": []any{extra, more}},
+			want:  []any{withSource(extra, "settings.local.yaml"), withSource(more, "settings.local.yaml")},
+		},
+		{
+			name:    "local replaces shared whole at its position",
+			project: map[string]any{"mcp_servers": []any{docs, search}},
+			local:   map[string]any{"mcp_servers": []any{localDocs}},
+			want:    []any{withSource(localDocs, "settings.local.yaml"), withSource(search, "settings.yaml")},
+		},
+		{
+			name:    "shared first then local-only in file order",
+			project: map[string]any{"mcp_servers": []any{search, docs}},
+			local:   map[string]any{"mcp_servers": []any{more, localDocs, extra}},
+			want: []any{
+				withSource(search, "settings.yaml"),
+				withSource(localDocs, "settings.local.yaml"),
+				withSource(more, "settings.local.yaml"),
+				withSource(extra, "settings.local.yaml"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Compose(nil, tc.project, tc.local)
+			if err != nil {
+				t.Fatalf("Compose: %v", err)
+			}
+			if !reflect.DeepEqual(got["mcp_servers"], tc.want) {
+				t.Fatalf("mcp_servers = %#v, want %#v", got["mcp_servers"], tc.want)
+			}
+		})
+	}
+}
+
+func TestCompose_MCPServersShareNothingWithInputs(t *testing.T) {
+	project := map[string]any{"mcp_servers": []any{
+		map[string]any{"name": "docs", "command": "docs", "args": []any{"a"}, "env": map[string]any{"K": "v"}},
+	}}
+	local := map[string]any{"mcp_servers": []any{
+		map[string]any{"name": "extra", "command": "extra", "args": []any{"b"}},
+	}}
+	got, err := Compose(nil, project, local)
+	if err != nil {
+		t.Fatalf("Compose: %v", err)
+	}
+	list := got["mcp_servers"].([]any)
+	list[0].(map[string]any)["args"].([]any)[0] = "changed"
+	list[0].(map[string]any)["env"].(map[string]any)["K"] = "changed"
+	list[1].(map[string]any)["args"].([]any)[0] = "changed"
+	list[0].(map[string]any)["name"] = "changed"
+	shared := project["mcp_servers"].([]any)[0].(map[string]any)
+	if shared["name"] != "docs" || shared["args"].([]any)[0] != "a" || shared["env"].(map[string]any)["K"] != "v" {
+		t.Fatalf("project input changed: %#v", shared)
+	}
+	if _, ok := shared["source"]; ok {
+		t.Fatalf("project input gained a source key: %#v", shared)
+	}
+	if got := local["mcp_servers"].([]any)[0].(map[string]any)["args"].([]any)[0]; got != "b" {
+		t.Fatalf("local input args[0] = %v, want b", got)
+	}
+}
+
+func TestCompose_NoMCPServersKeyWithoutALayerDeclaringIt(t *testing.T) {
+	got, err := Compose(map[string]any{"model": map[string]any{}}, map[string]any{"vcs": map[string]any{}}, map[string]any{})
+	if err != nil {
+		t.Fatalf("Compose: %v", err)
+	}
+	if _, ok := got["mcp_servers"]; ok {
+		t.Fatalf("mcp_servers = %#v, want absent", got["mcp_servers"])
+	}
+}
+
+func TestCompose_MCPGrantsInTheLocalLayerDedup(t *testing.T) {
+	exact := map[string]any{"kind": "tool", "subject": "mcp__docs__search", "grant_kind": "project"}
+	wildcard := map[string]any{"kind": "tool", "subject": "mcp__docs__*", "grant_kind": "project"}
+	local := map[string]any{"permissions": []any{exact, wildcard, maps.Clone(exact)}}
+	got, err := Compose(map[string]any{}, map[string]any{}, local)
+	if err != nil {
+		t.Fatalf("Compose() error = %v, want nil", err)
+	}
+	if want := []any{exact, wildcard}; !reflect.DeepEqual(got["permissions"], want) {
+		t.Fatalf("permissions = %#v, want %#v", got["permissions"], want)
+	}
+	c, err := NewCache(got, "/r", nil)
+	if err != nil {
+		t.Fatalf("NewCache() error = %v, want nil", err)
+	}
+	want := []permissions.PermissionEntry{
+		{Kind: "tool", Subject: "mcp__docs__search", GrantKind: "project"},
+		{Kind: "tool", Subject: "mcp__docs__*", GrantKind: "project"},
+	}
+	if perms := c.Permissions(); !reflect.DeepEqual(perms, want) {
+		t.Fatalf("Permissions() = %+v, want %+v", perms, want)
+	}
+}
+
+func mcpGrants() []any {
+	return []any{
+		map[string]any{"kind": "tool", "subject": "mcp__docs__search", "grant_kind": "project"},
+		map[string]any{"kind": "tool", "subject": "mcp__docs__*", "grant_kind": "project"},
+	}
+}
+
+func matchesTool(t *testing.T, composed map[string]any, subject string) bool {
+	t.Helper()
+	c, err := NewCache(composed, "/r", nil)
+	if err != nil {
+		t.Fatalf("NewCache() error = %v, want nil", err)
+	}
+	return permissions.Match(permissions.MatchRequest{Kind: "tool", Subject: subject}, c.Permissions()).Matched
+}
+
+func TestCompose_MCPGrantsInTheProjectLayerAreIgnored(t *testing.T) {
+	folder := permEntry("ls", "/proj", "folder")
+	got, err := Compose(nil, map[string]any{"permissions": append(mcpGrants(), folder)}, nil)
+	if err != nil {
+		t.Fatalf("Compose() error = %v, want nil", err)
+	}
+	if want := []any{folder}; !reflect.DeepEqual(got["permissions"], want) {
+		t.Fatalf("permissions = %#v, want %#v", got["permissions"], want)
+	}
+	if matchesTool(t, got, "mcp__docs__search") {
+		t.Fatalf("a project-layer MCP grant matched")
+	}
+
+	onlyMCP, err := Compose(nil, map[string]any{"permissions": mcpGrants()}, nil)
+	if err != nil {
+		t.Fatalf("Compose() error = %v, want nil", err)
+	}
+	if _, ok := onlyMCP["permissions"]; ok {
+		t.Fatalf("permissions = %#v, want the key omitted", onlyMCP["permissions"])
+	}
+}
+
+func TestCompose_MCPGrantsInTheLocalLayerCount(t *testing.T) {
+	tests := []struct {
+		name    string
+		project map[string]any
+	}{
+		{"local only", nil},
+		{"project and local", map[string]any{"permissions": mcpGrants()}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Compose(nil, tt.project, map[string]any{"permissions": mcpGrants()})
+			if err != nil {
+				t.Fatalf("Compose() error = %v, want nil", err)
+			}
+			if want := mcpGrants(); !reflect.DeepEqual(got["permissions"], want) {
+				t.Fatalf("permissions = %#v, want one copy of %#v", got["permissions"], want)
+			}
+			for _, subject := range []string{"mcp__docs__search", "mcp__docs__other"} {
+				if !matchesTool(t, got, subject) {
+					t.Fatalf("%s did not match a local-layer MCP grant", subject)
+				}
+			}
+		})
+	}
+}
+
+func TestLayerPermissions_OmitsProjectMCPGrants(t *testing.T) {
+	raw := map[string]any{"permissions": append(mcpGrants(), permEntry("ls", "/proj", "folder"))}
+	project, err := LayerPermissions(raw, permissions.LayerProject)
+	if err != nil {
+		t.Fatalf("LayerPermissions: %v", err)
+	}
+	if len(project) != 1 || project[0].Subject != "ls" {
+		t.Fatalf("project entries = %+v, want only the folder grant", project)
+	}
+	local, err := LayerPermissions(raw, permissions.LayerLocal)
+	if err != nil {
+		t.Fatalf("LayerPermissions: %v", err)
+	}
+	if len(local) != 3 || local[0].Subject != "mcp__docs__search" || local[1].Subject != "mcp__docs__*" {
+		t.Fatalf("local entries = %+v, want the MCP grants kept", local)
 	}
 }

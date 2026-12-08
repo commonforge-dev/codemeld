@@ -165,3 +165,6 @@ requests a refresh, or a headless `codemeld run --model` names an API-key provid
 `openai-chatgpt` renews a near-expiry stored session before discovery but never starts a login: with
 no stored session it ends as `credential_unavailable`. None of these clients follows a redirect. No
 data is sent anywhere else, and nothing but sanitized model metadata is written to the cache.
+MCP server origins are a separate destination, reached only after the user approves the server; see
+[MCP servers](mcp.md). So are
+the OAuth sign-in service origins of an MCP server, reached only once the user started a sign-in for that server (refreshing a saved sign-in reaches the same service again).

@@ -91,6 +91,9 @@ func (a *App) handleGlobalKey(ev *tcell.EventKey) *tcell.EventKey {
 		// Consume CTRL-Y so tview's TextArea redo cannot mutate the prompt.
 		return nil
 	case tcell.KeyBacktab:
+		if a.mcpApprovalOpen {
+			return ev
+		}
 		a.cycleMode()
 		return nil
 	case tcell.KeyCtrlC:

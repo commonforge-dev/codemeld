@@ -2,6 +2,7 @@
 package permissions
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -749,6 +750,110 @@ func TestParseEntry_NonHomeCompoundKeepsBytes(t *testing.T) {
 		}
 		if got.Subject != subject || got.ArgumentHash != literalHash(subject) {
 			t.Fatalf("ParseEntry(%q) = %+v, want subject and hash unchanged", subject, got)
+		}
+	}
+}
+
+func TestParseEntry_MCPValid(t *testing.T) {
+	tests := []struct {
+		subject string
+		server  string
+	}{
+		{"mcp__docs__search", "docs"},
+		{"mcp__docs__*", "docs"},
+		{"mcp__" + strings.Repeat("s", 24) + "__x", strings.Repeat("s", 24)},
+		{"mcp__docs__" + strings.Repeat("a", 53), "docs"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.subject, func(t *testing.T) {
+			raw := map[string]any{"kind": "tool", "subject": tt.subject, "grant_kind": "project"}
+			got, err := ParseEntry(raw, "settings.local.yaml", 0)
+			if err != nil {
+				t.Fatalf("ParseEntry() = %v, want nil", err)
+			}
+			want := PermissionEntry{Kind: "tool", Subject: tt.subject, GrantKind: "project"}
+			if got != want {
+				t.Fatalf("ParseEntry() = %+v, want %+v", got, want)
+			}
+			if !IsMCPSubject(tt.subject) || MCPServerOf(tt.subject) != tt.server {
+				t.Fatalf("IsMCPSubject = %v, MCPServerOf = %q, want true, %q", IsMCPSubject(tt.subject), MCPServerOf(tt.subject), tt.server)
+			}
+		})
+	}
+}
+
+func TestParseEntry_MCPRejects(t *testing.T) {
+	const subject = "mcp__docs__search"
+	entry := func(key, value string) map[string]any {
+		m := map[string]any{"kind": "tool", "subject": subject, "grant_kind": "project"}
+		m[key] = value
+		return m
+	}
+	type row struct {
+		name string
+		raw  map[string]any
+		want string
+	}
+	tests := []row{
+		{"kind direct", entry("kind", "direct"), `kind "direct"`},
+		{"kind literal", entry("kind", "literal"), `kind "literal"`},
+		{"grant_kind folder", entry("grant_kind", "folder"), `grant_kind "folder"`},
+		{"grant_kind global", entry("grant_kind", "global"), `grant_kind "global"`},
+		{"grant_kind session", entry("grant_kind", "session"), `grant_kind "session"`},
+		{"path_scope folder", entry("path_scope", "/p"), "path_scope"},
+		{"path_scope star", entry("path_scope", "*"), "path_scope"},
+		{"host_scope", entry("host_scope", "x.com"), "host_scope"},
+		{"argument_hash", entry("argument_hash", strings.Repeat("0", 64)), "argument_hash"},
+	}
+	for _, s := range []string{
+		"mcp__", "mcp__docs", "mcp__docs__", "mcp____x", "mcp__Docs__x", "mcp__-docs__x", "mcp__docs_x__y",
+		"mcp__dоcs__x", "mcp__" + strings.Repeat("s", 25) + "__x", "mcp__docs__x y", "mcp__docs__*x",
+		"mcp__docs__**", "mcp__docs__a*", "mcp__docs__" + strings.Repeat("a", 54),
+	} {
+		tests = append(tests, row{"subject " + s, entry("subject", s), "subject " + strconv.Quote(s)})
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseEntry(tt.raw, "settings.local.yaml", 2)
+			if err == nil {
+				t.Fatalf("ParseEntry() = nil, want error")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "settings.local.yaml: permissions.2") || !strings.Contains(msg, tt.want) {
+				t.Fatalf("error %q must name settings.local.yaml, permissions.2 and %q", msg, tt.want)
+			}
+			s := tt.raw["subject"].(string)
+			wantServer := ""
+			if s == subject {
+				wantServer = "docs"
+			}
+			if IsMCPSubject(s) != (wantServer != "") || MCPServerOf(s) != wantServer {
+				t.Fatalf("IsMCPSubject(%q) = %v, MCPServerOf = %q, want server %q", s, IsMCPSubject(s), MCPServerOf(s), wantServer)
+			}
+		})
+	}
+}
+
+func TestMarshalEntry_MCPEntryOmitsScopesAndRoundTrips(t *testing.T) {
+	for _, subject := range []string{"mcp__docs__search", "mcp__docs__*"} {
+		e := PermissionEntry{Kind: "tool", Subject: subject, GrantKind: "project"}
+		out, err := MarshalEntry(e)
+		if err != nil {
+			t.Fatalf("MarshalEntry() = %v, want nil", err)
+		}
+		if strings.Contains(string(out), "scope") {
+			t.Fatalf("MarshalEntry() = %q, want no scope key", out)
+		}
+		var raw map[string]any
+		if err := yaml.Unmarshal(out, &raw); err != nil {
+			t.Fatalf("yaml.Unmarshal(%q) = %v", out, err)
+		}
+		got, err := ParseEntry(raw, "settings.local.yaml", 0)
+		if err != nil {
+			t.Fatalf("ParseEntry(%q) = %v, want nil", out, err)
+		}
+		if got != e {
+			t.Fatalf("round trip = %+v, want %+v", got, e)
 		}
 	}
 }

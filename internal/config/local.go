@@ -28,6 +28,7 @@ var localAllowedKeys = map[string]bool{
 	connectGrantsKey:           true,
 	"outside_sandbox_commands": true,
 	writableFoldersKey:         true,
+	mcpServersKey:              true,
 }
 
 var localAllowedModelSubkeys = map[string]bool{"active": true}

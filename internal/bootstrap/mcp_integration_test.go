@@ -1,0 +1,601 @@
+package bootstrap
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+
+	"codemeld.dev/codemeld/internal/config"
+	"codemeld.dev/codemeld/internal/events"
+	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/mcphost"
+	"codemeld.dev/codemeld/internal/mode"
+	"codemeld.dev/codemeld/internal/model"
+	"codemeld.dev/codemeld/internal/provider"
+	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/tools"
+	"codemeld.dev/codemeld/internal/tui"
+)
+
+type mcpTestOptions struct {
+	tool      string
+	extraTool string
+	session   bool
+	status    int
+	entered   chan<- struct{}
+	release   <-chan struct{}
+	text      func(args map[string]any) string
+	onDelete  func()
+}
+
+type mcpTestServer struct {
+	*httptest.Server
+	failing  atomic.Bool
+	mu       sync.Mutex
+	requests []string
+	answered []string
+	args     []map[string]any
+}
+
+func newMCPTestServer(t *testing.T, o mcpTestOptions) *mcpTestServer {
+	t.Helper()
+	s := server.NewMCPServer("test", "1.0")
+	if o.tool == "" {
+		o.tool = "echo"
+	}
+	s.AddTool(mcp.NewTool(o.tool, mcp.WithDescription("echoes"), mcp.WithString("text")),
+		func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			args := req.GetArguments()
+			if o.text != nil {
+				return mcp.NewToolResultText(o.text(args)), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("echo: %v", args["text"])), nil
+		})
+	if o.extraTool != "" {
+		s.AddTool(mcp.NewTool(o.extraTool, mcp.WithDescription("extra")),
+			func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText(o.extraTool), nil
+			})
+	}
+	inner := server.NewStreamableHTTPServer(s, server.WithStateful(o.session))
+	ts := &mcpTestServer{}
+	var once sync.Once
+	ts.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var msg struct {
+			Method string          `json:"method"`
+			ID     json.RawMessage `json:"id"`
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &msg)
+		ts.mu.Lock()
+		ts.requests = append(ts.requests, strings.TrimSpace(r.Method+" "+msg.Method))
+		if msg.Method == "tools/call" {
+			ts.args = append(ts.args, msg.Params.Arguments)
+		}
+		ts.mu.Unlock()
+		if o.entered != nil {
+			once.Do(func() {
+				o.entered <- struct{}{}
+				<-o.release
+			})
+		}
+		switch {
+		case o.status != 0:
+			w.WriteHeader(o.status)
+			return
+		case ts.failing.Load() && msg.Method == "tools/call":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case o.session && msg.Method == "server/discover":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}`, msg.ID)
+			return
+		case r.Method == http.MethodDelete && o.onDelete != nil:
+			o.onDelete()
+		}
+		inner.ServeHTTP(w, r)
+		ts.mu.Lock()
+		ts.answered = append(ts.answered, msg.Method)
+		ts.mu.Unlock()
+	}))
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func (s *mcpTestServer) url() string { return s.URL + "/mcp" }
+
+func (s *mcpTestServer) seen() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.requests)
+}
+
+func (s *mcpTestServer) count(request string) int {
+	n := 0
+	for _, r := range s.seen() {
+		if r == request {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *mcpTestServer) calls() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.args)
+}
+
+func (s *mcpTestServer) awaitAnswered(t *testing.T, method string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		s.mu.Lock()
+		done := slices.Contains(s.answered, method)
+		s.mu.Unlock()
+		if done {
+			return
+		}
+	}
+	t.Fatalf("server never answered %s; requests %v", method, s.seen())
+}
+
+func writeMCPProject(t *testing.T, dir string, servers map[string]string, order ...string) string {
+	t.Helper()
+	settings := "mcp_servers:\n"
+	for _, name := range order {
+		settings += "  - name: " + name + "\n    url: " + servers[name] + "\n"
+	}
+	path := filepath.Join(dir, ".codemeld", "settings.yaml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(settings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func approveMCPServer(t *testing.T, home, root, name, url string) {
+	t.Helper()
+	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: url})
+}
+
+func mcpTestCache(t *testing.T, root string, servers ...config.MCPServer) *config.Cache {
+	t.Helper()
+	list := make([]any, 0, len(servers))
+	for _, s := range servers {
+		list = append(list, map[string]any{"name": s.Name, "url": s.URL})
+	}
+	composed, err := config.Compose(map[string]any{}, map[string]any{"mcp_servers": list})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	cache, err := config.NewCache(composed, root, nil)
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	return cache
+}
+
+func mcpHeadlessSteps(t *testing.T, dir, home string, store *sessions.Store, global map[string]any) FreshSteps {
+	t.Helper()
+	seedOpenAIDiscovered(t, SettingsPath(home), "gpt-5.5")
+	var order []string
+	steps := recordingSteps(&order)
+	steps.ResolveHome = func() (string, error) { return home, nil }
+	steps.ResolveProjectRoot = func(string, map[string]any) (string, []string, error) { return dir, nil, nil }
+	steps.ComposeConfig = func(map[string]any, string) (ConfigComposition, error) {
+		return defaultComposeConfig(global, dir)
+	}
+	steps.BuildToolRegistry = func(any) (any, error) { return &toolRegistryFactory{active: nil}, nil }
+	steps.DetermineModel = func(map[string]any, map[string]any, string, []string) (any, bool, error) {
+		return model.NewActiveState(&model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: model.EffortDefault}, model.SourceProject), false, nil
+	}
+	steps.EnsureFreshSession = func(string, string) (*sessions.Store, error) { return store, nil }
+	steps.InitMode = func(context.Context, *sessions.Store, map[string]any, string, []string) (any, error) {
+		return mode.NewActiveState(mode.Build, mode.SourceDefault), nil
+	}
+	return steps
+}
+
+func diskToolTexts(t *testing.T, path string) []string {
+	t.Helper()
+	var out []string
+	for _, m := range messagesByRole(sessions.New(path, readSessionFile(t, path)), "tool") {
+		out = append(out, m.Content.Text())
+	}
+	return out
+}
+
+type mcpHeadlessRun struct {
+	rounds [][]string
+	stderr string
+	texts  []string
+	denied []DeniedCall
+}
+
+func runMCPHeadless(t *testing.T, dir, home string, global map[string]any, answer string, args string) mcpHeadlessRun {
+	t.Helper()
+	return runMCPHeadlessIn(t, dir, home, global, answer, mode.Build, "mcp__docs__echo", args)
+}
+
+func runMCPHeadlessIn(t *testing.T, dir, home string, global map[string]any, answer string, m mode.Mode, tool, args string) mcpHeadlessRun {
+	t.Helper()
+	return runMCPHeadlessPrompt(t, "use @docs", dir, home, global, answer, m, tool, args)
+}
+
+func runMCPHeadlessPrompt(t *testing.T, prompt, dir, home string, global map[string]any, answer string, m mode.Mode, tool, args string) mcpHeadlessRun {
+	t.Helper()
+	if global == nil {
+		global = headlessProviderConfig()
+	}
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f1", dir)
+	var run mcpHeadlessRun
+	client := toolThenContentClient(&run.rounds, tool, args, "done")
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	var stderr bytes.Buffer
+	driver := NewHeadlessDriver(prompt, &bytes.Buffer{}, &stderr)
+	if answer != "" {
+		driver.EnablePromptForApproval(strings.NewReader(answer))
+	}
+	steps := mcpHeadlessSteps(t, dir, home, store, global)
+	steps.InitMode = func(context.Context, *sessions.Store, map[string]any, string, []string) (any, error) {
+		return mode.NewActiveState(m, mode.SourceDefault), nil
+	}
+	denied, err := RunHeadless(context.Background(), dir, steps, driver)
+	if err != nil {
+		t.Fatalf("RunHeadless: %v (stderr %q)", err, stderr.String())
+	}
+	run.stderr, run.texts, run.denied = stderr.String(), diskToolTexts(t, store.Path()), denied
+	return run
+}
+
+func TestRunHeadless_ApprovedMCPServerToolIsOfferedAndReachesTheServerAfterTheUserAllows(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	docs, other := newMCPTestServer(t, mcpTestOptions{}), newMCPTestServer(t, mcpTestOptions{})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url(), "other": other.url()}, "docs", "other")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+
+	run := runMCPHeadless(t, dir, home, nil, "1\n", `{"text":"hi"}`)
+
+	if len(run.rounds) == 0 || !slices.Contains(run.rounds[0], "mcp__docs__echo") {
+		t.Fatalf("first provider request tools = %v, want mcp__docs__echo", run.rounds)
+	}
+	if !strings.Contains(run.stderr, "Server: docs") {
+		t.Fatalf("stderr = %q, want the permission prompt naming docs", run.stderr)
+	}
+	if got := docs.calls(); !reflect.DeepEqual(got, []map[string]any{{"text": "hi"}}) {
+		t.Fatalf("server tools/call arguments = %v, want one call with the model's arguments", got)
+	}
+	if len(run.texts) != 1 || !strings.Contains(run.texts[0], "echo: hi") {
+		t.Fatalf("session tool messages on disk = %q, want the server's text", run.texts)
+	}
+	if got := other.seen(); len(got) != 0 {
+		t.Fatalf("unapproved server got requests %v", got)
+	}
+}
+
+func TestRunHeadless_MCPServerWithoutAnAtMentionIsNeitherOfferedNorCalled(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+
+	run := runMCPHeadlessPrompt(t, "use docs", dir, home, nil, "1\n", mode.Build, "mcp__docs__echo", `{"text":"hi"}`)
+
+	if len(run.rounds) == 0 || slices.Contains(run.rounds[0], "mcp__docs__echo") {
+		t.Fatalf("first provider request tools = %v, want no mcp__docs__echo", run.rounds)
+	}
+	if want := []string{"tool mcp__docs__echo is not available"}; !slices.Equal(run.texts, want) {
+		t.Fatalf("session tool messages on disk = %q, want %q", run.texts, want)
+	}
+	if got := docs.calls(); len(got) != 0 {
+		t.Fatalf("server tools/call arguments = %v, want none", got)
+	}
+}
+
+func TestRunHeadless_MCPResultIsCutAtTheConfiguredOutputCap(t *testing.T) {
+	const outputCap = 100000
+	dir, home := t.TempDir(), t.TempDir()
+	big := strings.Repeat("a", outputCap*3/2)
+	docs := newMCPTestServer(t, mcpTestOptions{text: func(map[string]any) string { return big }})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+	global := headlessProviderConfig()
+	global["sessions"] = map[string]any{"max_tool_output_bytes": outputCap}
+
+	run := runMCPHeadless(t, dir, home, global, "1\n", `{"text":"hi"}`)
+
+	if docs.count("POST tools/call") != 1 || len(run.texts) != 1 {
+		t.Fatalf("tools/call = %d, tool messages = %d; want one each", docs.count("POST tools/call"), len(run.texts))
+	}
+	text := run.texts[0]
+	if !strings.Contains(text, strings.Repeat("a", 1000)) || strings.Contains(text, big) || len(text) > outputCap+1024 {
+		t.Fatalf("tool message is %d bytes (prefix %q), want the server text cut near %d", len(text), text[:min(len(text), 120)], outputCap)
+	}
+}
+
+func TestRunHeadless_MCPCallWithoutApprovalPromptIsDenied(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+
+	run := runMCPHeadless(t, dir, home, nil, "", `{"text":"hi"}`)
+
+	if len(run.denied) != 1 || run.denied[0].Subject != "mcp__docs__echo" {
+		t.Fatalf("denied = %+v, want mcp__docs__echo", run.denied)
+	}
+	if n := docs.count("POST tools/call"); n != 0 {
+		t.Fatalf("server got %d tools/call requests, want none", n)
+	}
+}
+
+func TestRunHeadless_FailedMCPServerIsNamedOnceOnStderr(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	broken := newMCPTestServer(t, mcpTestOptions{status: http.StatusInternalServerError})
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	writeMCPProject(t, dir, map[string]string{"broken": broken.url(), "docs": docs.url()}, "broken", "docs")
+	approveMCPServer(t, home, dir, "broken", broken.url())
+	approveMCPServer(t, home, dir, "docs", docs.url())
+
+	run := runMCPHeadless(t, dir, home, nil, "", `{"text":"hi"}`)
+
+	var lines []string
+	for _, line := range strings.Split(run.stderr, "\n") {
+		if strings.HasPrefix(line, "MCP server ") {
+			lines = append(lines, line)
+		}
+	}
+	if want := []string{"MCP server broken: failed: HTTP 500"}; !slices.Equal(lines, want) {
+		t.Fatalf("MCP stderr lines = %q, want %q (full stderr %q)", lines, want, run.stderr)
+	}
+	if strings.Contains(run.stderr, broken.URL) {
+		t.Fatalf("stderr names the failing server's URL: %q", run.stderr)
+	}
+	if len(run.rounds) == 0 || !slices.Contains(run.rounds[0], "mcp__docs__echo") || slices.ContainsFunc(run.rounds[0], func(n string) bool {
+		return strings.HasPrefix(n, "mcp__broken__")
+	}) {
+		t.Fatalf("first provider request tools = %v, want docs' tools only", run.rounds)
+	}
+}
+
+func mcpTUIResult(t *testing.T, home, project string, servers map[string]string, order ...string) *BootstrapResult {
+	t.Helper()
+	path := writeMCPProject(t, project, servers, order...)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := config.ValidateProjectSettingsBytes(data, path)
+	if err != nil {
+		t.Fatalf("validate settings: %v", err)
+	}
+	composed, err := config.Compose(map[string]any{}, raw)
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	return &BootstrapResult{
+		Home:             home,
+		LaunchDir:        project,
+		ProjectRoot:      project,
+		Session:          mkStore(t),
+		Config:           composed,
+		ConfigLayerPaths: []string{SettingsPath(home), path},
+	}
+}
+
+func TestStartTUI_MCPConnectsInTheBackgroundAndClosesWhenStartTUIReturns(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	docs := newMCPTestServer(t, mcpTestOptions{session: true, entered: entered, release: release})
+	approveMCPServer(t, home, project, "docs", docs.url())
+	result := mcpTUIResult(t, home, project, map[string]string{"docs": docs.url()}, "docs")
+	free := sync.OnceFunc(func() { close(release) })
+
+	reached := make(chan struct{})
+	t.Cleanup(swapRunApp(func(*tui.App) error {
+		close(reached)
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Error("the handshake never reached the server")
+		}
+		free()
+		docs.awaitAnswered(t, "tools/list")
+		return nil
+	}))
+	t.Cleanup(free)
+	finished := make(chan error, 1)
+	go func() { finished <- StartTUI(context.Background(), result, io.Discard) }()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("StartTUI did not reach the app while the MCP handshake was blocked")
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("StartTUI: %v", err)
+	}
+	if n := docs.count("DELETE"); n != 1 {
+		t.Fatalf("server requests = %v, want one session DELETE after StartTUI returned", docs.seen())
+	}
+}
+
+func TestToolAdvertiser_LateMCPServerJoinsTheNextList(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	docs := newMCPTestServer(t, mcpTestOptions{entered: entered, release: release})
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	approveMCPServer(t, home, root, "docs", docs.url())
+	registry := tools.NewRegistry()
+	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: docs.url()}),
+		ApprovalStore: mcpapproval.StorePath(home), Registry: registry})
+	m.SetMentioned([]string{"docs"})
+	defer m.Close()
+	advertise := newToolAdvertiser(registry, mode.NewActiveState(mode.Build, mode.SourceDefault), m)
+
+	m.Start(context.Background())
+	<-entered
+	if names := toolNames(advertise()); slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("tools before the server connected = %v", names)
+	}
+	free()
+	m.Wait()
+	if names := toolNames(advertise()); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("tools after the server connected = %v, want mcp__docs__echo", names)
+	}
+}
+
+func TestStartTUI_ExitClosesMCPConnectionsBeforeTheFinalFlush(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	var result *BootstrapResult
+	exitOnDisk := func() bool {
+		data, err := os.ReadFile(result.Session.Path())
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		sess, err := sessions.Unmarshal(data)
+		if err != nil {
+			t.Errorf("parse session: %v", err)
+			return false
+		}
+		return slices.ContainsFunc(diskSlashCommands(t, sess), func(c events.SlashCommand) bool { return c.Name == "exit" })
+	}
+	var mu sync.Mutex
+	var flushedBeforeDelete []bool
+	docs := newMCPTestServer(t, mcpTestOptions{session: true, onDelete: func() {
+		mu.Lock()
+		defer mu.Unlock()
+		flushedBeforeDelete = append(flushedBeforeDelete, exitOnDisk())
+	}})
+	approveMCPServer(t, home, project, "docs", docs.url())
+	result = mcpTUIResult(t, home, project, map[string]string{"docs": docs.url()}, "docs")
+
+	code, deletesAtExit := -1, -1
+	defer swapExitProcess(func(c int) {
+		code, deletesAtExit = c, docs.count("DELETE")
+	})()
+	t.Cleanup(swapRunApp(func(a *tui.App) error {
+		docs.awaitAnswered(t, "tools/list")
+		a.SubmitInput("/exit")
+		return nil
+	}))
+	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+		t.Fatalf("StartTUI: %v", err)
+	}
+	if code != 0 || deletesAtExit != 1 {
+		t.Fatalf("exit code = %d, session DELETEs at exit = %d; want 0 and 1", code, deletesAtExit)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(flushedBeforeDelete, []bool{false}) || !exitOnDisk() {
+		t.Fatalf("exit record on disk at DELETE = %v, after exit = %v; want the DELETE before the final flush", flushedBeforeDelete, exitOnDisk())
+	}
+	if n := docs.count("DELETE"); n != 1 {
+		t.Fatalf("DELETEs after StartTUI returned = %d, want 1 (the deferred Close must do nothing more)", n)
+	}
+}
+
+func TestConnectedMCPServerNames_ListsOnlyConnectedRowsInPageOrder(t *testing.T) {
+	view := func() tui.MCPPageView {
+		return tui.MCPPageView{Rows: []tui.MCPServerRow{
+			{Name: "zeta", State: "connected"},
+			{Name: "paused", State: "paused"},
+			{Name: "alpha", State: "connected"},
+			{Name: "pending", State: "not approved"},
+			{Name: "broken", State: "failed"},
+			{Name: "signin", State: "sign-in required"},
+			{Name: "starting", State: "connecting"},
+		}}
+	}
+	if got, want := connectedMCPServerNames(view)(), []string{"zeta", "alpha"}; !slices.Equal(got, want) {
+		t.Fatalf("names = %v, want %v", got, want)
+	}
+}
+
+func TestStartTUI_MCPToolsReachTheModelOnlyAfterAnAtMention(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	var mu sync.Mutex
+	var requests [][]string
+	client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+		if !isTitleRequest(req) {
+			mu.Lock()
+			requests = append(requests, toolNames(req.Tools))
+			mu.Unlock()
+		}
+		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	home, project := t.TempDir(), t.TempDir()
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	approveMCPServer(t, home, project, "docs", docs.url())
+	result := mcpTUIResult(t, home, project, map[string]string{"docs": docs.url()}, "docs")
+	result.Model = selectedState()
+	result.Config["provider"] = modesProviderConfig()["provider"]
+	result.ToolRegistry = &toolRegistryFactory{active: nil}
+
+	offered := func(a *tui.App, input string) bool {
+		t.Helper()
+		if !a.SubmitInput(input) {
+			t.Fatalf("SubmitInput(%q) rejected", input)
+		}
+		turns.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(requests) > 0 && slices.Contains(requests[len(requests)-1], "mcp__docs__echo")
+	}
+	t.Cleanup(swapRunApp(func(a *tui.App) error {
+		deadline := time.Now().Add(10 * time.Second)
+		for !slices.ContainsFunc(kindEvents(t, a.ActiveStore(), "mcp_server_state"), func(ev sessions.Event) bool {
+			return strings.Contains(string(ev.Payload), `"state":"connected"`)
+		}) {
+			if time.Now().After(deadline) {
+				t.Fatal("docs never connected")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if offered(a, "use docs") {
+			t.Error("a bare server name offered mcp__docs__echo")
+		}
+		if !offered(a, "now use @docs") {
+			t.Error("the mentioning message did not offer mcp__docs__echo")
+		}
+		if !offered(a, "and once more") {
+			t.Error("a later message in the session lost mcp__docs__echo")
+		}
+		if !a.SubmitInput("/clear") {
+			t.Fatal("/clear rejected")
+		}
+		if offered(a, "and once more") {
+			t.Error("the session after /clear offered mcp__docs__echo")
+		}
+		return nil
+	}))
+	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+		t.Fatalf("StartTUI: %v", err)
+	}
+}

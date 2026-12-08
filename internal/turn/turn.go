@@ -222,14 +222,13 @@ type Deps struct {
 	// message.
 	SystemPrompt string
 
-	// Tools is the turn's mode-filtered advertised tool set, assembled once by
-	// the bootstrap turn wiring per dispatch from the snapshotted active mode and the
-	// realized registry plus the product-authored `bash` definition. It is threaded
-	// onto every provider round's request through BuildRequest, so the tool-call
-	// continuation rounds advertise the same set as the initial round and a /mode switch
-	// only affects the next user turn. Empty (the default) advertises no tools, so the
-	// request omits the `tools`/`tool_choice` fields.
+	// Tools is the advertised tool set threaded onto every provider round's request
+	// through BuildRequest. Empty (the default) advertises no tools, so the request
+	// omits the `tools`/`tool_choice` fields.
 	Tools []provider.ToolDefinition
+
+	// RefreshTools runs on the turn goroutine, so it must not read event-loop state.
+	RefreshTools func() []provider.ToolDefinition
 
 	// SuggestFollowupDebug gates the development-only suggest_followup trace: when
 	// true the turn loop appends ordered suggest_followup_debug events (advertised /

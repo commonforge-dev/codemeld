@@ -401,8 +401,7 @@ func connectPlaceholderHandler(ctx CommandContext, _ []string) error {
 // buildPhase == PhaseTwo flip in help.go makes valid. Phase-2 commands
 // /connect ships as a PhaseTwo placeholder (connectPlaceholderHandler: notice +
 // retain, no success event, no write) that production wiring rebinds to the real
-// NewConnectHandler via BuildRegistry. /color ships its metadata here (bound to the
-// real NewColorHandler in production).
+// NewConnectHandler via BuildRegistry.
 var builtinCommands = []Command{
 	{Name: "help", Description: "Show available commands and keyboard shortcuts", ArgSig: ArgNone, Phase: PhaseOne, Handler: helpHandler},
 	{Name: "clear", Aliases: []string{"new"}, Description: "End the current session and start a fresh one", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
@@ -413,12 +412,12 @@ var builtinCommands = []Command{
 	{Name: "model", Description: "Set the active model", ArgSig: ArgOneOptional, Phase: PhaseOne, Handler: recordHandler},
 	{Name: "mode", Description: "Set the interaction mode (plan/build/auto-edits)", ArgSig: ArgOneOptional, Phase: PhaseOne, Handler: recordHandler},
 	{Name: "resume", Description: "Open the session picker to resume a session", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
-	{Name: "settings", Description: "Show and change settings and stored permission grants", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
+	{Name: "settings", Description: "Show and change settings and stored permission grants; the settings tab's MCP servers row opens the MCP page", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
 	{Name: "openrouter", Description: "Open the OpenRouter routing settings", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
+	{Name: "mcp", Description: "Open the MCP servers page (also the MCP servers row on the /settings settings tab); Esc closes it", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
 	{Name: "blocked", Description: "Show blocked paths and where each comes from; /blocked add <path> blocks another", ArgSig: ArgRestOptional, Phase: PhaseOne, Handler: recordHandler},
 	{Name: "exit", Aliases: []string{"quit"}, Description: "Exit codemeld", ArgSig: ArgNone, Phase: PhaseOne, Handler: recordHandler},
 	{Name: "rename", Description: "Rename the current session", ArgSig: ArgRestRequired, Phase: PhaseTwo, Handler: recordHandler},
-	{Name: "color", Description: "Recolor the input area for this run (red|green|yellow|blue|magenta|cyan)", ArgSig: ArgOneRequired, Phase: PhaseTwo, Handler: NewColorHandler(ColorDeps{})},
 	{Name: "fork", Description: "Fork the current session into a new one that continues from here", ArgSig: ArgNone, Phase: PhaseTwo, Handler: recordHandler},
 	{Name: "compact", Description: "Replace the conversation with a summary in a fresh child session", ArgSig: ArgNone, Phase: PhaseTwo, Handler: recordHandler},
 	{Name: "systemone", Description: "Show or set the System One read-only check (a validated model, or off)", ArgSig: ArgOneOptional, Phase: PhaseTwo, Handler: recordHandler},

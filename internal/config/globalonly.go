@@ -62,6 +62,9 @@ func firstGlobalOnlyViolation(m map[string]any) (string, bool) {
 	if v, ok := m["confinement"]; ok {
 		return topLevelViolationKey("confinement", v), true
 	}
+	if _, ok := m[KeyMCPCredentials]; ok {
+		return KeyMCPCredentials, true
+	}
 	return "", false
 }
 

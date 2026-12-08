@@ -22,6 +22,8 @@ import (
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
 	"codemeld.dev/codemeld/internal/fserrors"
+	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/openaiauth"
@@ -361,6 +363,7 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 	if err != nil {
 		return fmt.Errorf("bootstrap: headless build config cache: %w", err)
 	}
+	noticeUnapprovedMCPServers(stderrNoticeRenderer{w: stderr}.Notice, cache.MCPServers(), cache.ProjectRoot(), result.Home)
 	execution := resolveExecutionCapability(enforce.ResolveInput{Home: result.Home})
 	owned, err := startExecutionCapability(execution, stderrNoticeRenderer{w: stderr})
 	var conf *confinement
@@ -427,6 +430,10 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 	if err != nil {
 		return fmt.Errorf("bootstrap: headless build tool registry: %w", err)
 	}
+	mcpManager := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: cache.ProjectRoot(), Cache: cache,
+		ApprovalStore: mcpapproval.StorePath(result.Home), Registry: registry, SessionStore: storeAccessor})
+	mcpManager.Start(ctx)
+	defer mcpManager.Close()
 
 	// --prompt-for-approval: bind the terminal prompt so a call that would be
 	// denied instead asks the user; without it the authorizer stays fail-closed.
@@ -455,8 +462,9 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 
 	dispatcher := newProductionToolDispatcher(registry, newShellRunner(), authorizer, result.Home, result.LaunchDir, storeAccessor, cache.MaxToolOutputBytes(), guard)
 	dispatcher.confinement = conf
+	dispatcher.mcp = mcpManager
 	dispatcher.setWebFetch(cache.WebResearch())
-	assembleTools := newToolAdvertiser(registry, modeActive)
+	assembleTools := newToolAdvertiser(registry, modeActive, mcpManager)
 	var toolDispatcher turn.ToolDispatcher = dispatcher
 	if d.experiment != nil {
 		extended, expErr := headlessExperimentAdvertiser(assembleTools, d.experiment.ExtraTools)
@@ -483,8 +491,20 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 	// headless surface has no ghost text, so only the turn-side stages are emitted here.
 	devDebug := devDebugEnabled(d.devDebug)
 	modeKey, _ := modeActive.Current()
+	mcpManager.Wait()
+	for _, s := range mcpManager.Snapshot() {
+		if s.State == mcphost.StateConnected || s.State == mcphost.StateNotApproved || s.State == mcphost.StateDeclined {
+			continue
+		}
+		line := "MCP server " + s.Name + ": " + string(s.State)
+		if s.Reason != "" {
+			line += ": " + s.Reason
+		}
+		stderrNoticeRenderer{w: stderr}.Notice(line)
+	}
 	persister := sessionturn.New(session, turnNoticeRenderer{surface: surface})
 	runErr := persister.PersistUserInputThenIssue(ctx, d.prompt, nil, func(submitStart time.Time) error {
+		noteMentions(mcpManager, session)
 		return runHeadlessTurn(ctx, session, cache, active, surface, toolDispatcher, assemblePrompt, assembleTools, result.Home, submitStart, devDebug, string(modeKey), generalAgentParent)
 	})
 	stopDelivery()

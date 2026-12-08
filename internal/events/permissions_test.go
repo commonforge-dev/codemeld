@@ -1944,3 +1944,183 @@ func TestPermissionSystemOneCheck_SkippedAcceptsEveryEligibilityReason(t *testin
 		t.Error("ValidatePayload accepted an unknown skipped reason")
 	}
 }
+
+func flushAndLoad(t *testing.T, store *sessions.Store, path string) []sessions.Event {
+	t.Helper()
+	if _, _, err := store.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush() error = %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := sessions.Unmarshal(data)
+	if err != nil {
+		t.Fatalf("sessions.Unmarshal() error = %v", err)
+	}
+	var evs []sessions.Event
+	for _, rec := range loaded.Records {
+		if ev, ok := rec.(sessions.Event); ok {
+			evs = append(evs, ev)
+		}
+	}
+	return evs
+}
+
+func TestMCPGrantEvents_RoundTripThroughTheSessionFile(t *testing.T) {
+	const proj = "/home/u/proj"
+	const settings = "/home/u/proj/.codemeld/settings.local.yaml"
+	path := filepath.Join(t.TempDir(), "session.json")
+	store := sessions.New(path, newSession())
+	cases := []struct {
+		emit func() error
+		want EventPayload
+	}{
+		{
+			func() error {
+				return EmitDecisionGrant(store, "tool", "mcp__docs__search", proj, "project", "", "mcp__docs__search", "", "")
+			},
+			PermissionDecision{SubjectKind: "tool", Subject: "mcp__docs__search", PathScope: proj, Outcome: "granted", GrantKind: "project", GrantSubject: "mcp__docs__search"},
+		},
+		{
+			func() error {
+				return EmitDecisionGrant(store, "tool", "mcp__docs__search", proj, "project", "", "mcp__docs__*", "", "")
+			},
+			PermissionDecision{SubjectKind: "tool", Subject: "mcp__docs__search", PathScope: proj, Outcome: "granted", GrantKind: "project", GrantSubject: "mcp__docs__*"},
+		},
+		{
+			func() error {
+				return EmitDecisionGrant(store, "tool", "mcp__docs__search", proj, "session", "", "mcp__docs__search", "", "")
+			},
+			PermissionDecision{SubjectKind: "tool", Subject: "mcp__docs__search", PathScope: proj, Outcome: "granted", GrantKind: "session", GrantSubject: "mcp__docs__search"},
+		},
+		{
+			func() error {
+				return EmitMatchedIdentity(store, "tool", "mcp__docs__search", proj, "project", "", "project_grant", "grant", "", "")
+			},
+			PermissionMatched{SubjectKind: "tool", Subject: "mcp__docs__search", PathScope: proj, GrantKind: "project", Outcome: "project_grant", OutcomeSource: "grant"},
+		},
+		{
+			func() error {
+				return EmitMatchedIdentity(store, "tool", "mcp__docs__search", proj, "session", "", "session_grant", "grant", "", "")
+			},
+			PermissionMatched{SubjectKind: "tool", Subject: "mcp__docs__search", PathScope: proj, GrantKind: "session", Outcome: "session_grant", OutcomeSource: "grant"},
+		},
+		{
+			func() error {
+				return EmitPersistFailed(store, settings, "project", "tool", "mcp__docs__*", "write_error", "permission_denied", "boom", "")
+			},
+			PermissionPersistFailed{TargetPath: settings, GrantKind: "project", SubjectKind: "tool", Subject: "mcp__docs__*", Reason: "write_error", ErrorCategory: "permission_denied", ErrorDetail: "boom"},
+		},
+		{
+			func() error {
+				return EmitPermissionRevokeRequested(store, "tool", "mcp__docs__search", "", "", "project", "")
+			},
+			PermissionRevokeRequested{EntryKind: "tool", Subject: "mcp__docs__search", GrantKind: "project", Source: "permissions_ui"},
+		},
+		{
+			func() error {
+				return EmitPermissionRevokeRequested(store, "tool", "mcp__docs__*", "", "", "session", "")
+			},
+			PermissionRevokeRequested{EntryKind: "tool", Subject: "mcp__docs__*", GrantKind: "session", Source: "permissions_ui"},
+		},
+	}
+	for i, tc := range cases {
+		if err := tc.emit(); err != nil {
+			t.Fatalf("case %d emit error = %v", i, err)
+		}
+	}
+	evs := flushAndLoad(t, store, path)
+	if len(evs) != len(cases) {
+		t.Fatalf("loaded %d events, want %d", len(evs), len(cases))
+	}
+	for i, ev := range evs {
+		if err := ValidatePayload(ev.Kind, ev.Payload); err != nil {
+			t.Fatalf("case %d: ValidatePayload() rejected the loaded record: %v", i, err)
+		}
+		got, err := unmarshalPayload(ev.Kind, ev.Payload)
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(got, cases[i].want) {
+			t.Fatalf("case %d loaded %+v, want %+v", i, got, cases[i].want)
+		}
+	}
+}
+
+func TestMCPGrantEvents_NothingElseLoosens(t *testing.T) {
+	const proj = "/home/u/proj"
+	const settings = "/home/u/proj/.codemeld/settings.local.yaml"
+	const mcp = "mcp__docs__search"
+	decision := func(subjectKind, subject, grantKind, grantPathScope, grantHostScope string) PermissionDecision {
+		return PermissionDecision{SubjectKind: subjectKind, Subject: subject, PathScope: proj, Outcome: "granted",
+			GrantKind: grantKind, GrantPathScope: grantPathScope, GrantHostScope: grantHostScope, GrantSubject: subject}
+	}
+	matched := func(subjectKind, subject, outcome, grantKind, grantPathScope, grantHostScope string) PermissionMatched {
+		return PermissionMatched{SubjectKind: subjectKind, Subject: subject, PathScope: proj, Outcome: outcome, OutcomeSource: "grant",
+			GrantKind: grantKind, GrantPathScope: grantPathScope, GrantHostScope: grantHostScope}
+	}
+	persistFailed := func(subject, grantKind, degraded, hostScope string) PermissionPersistFailed {
+		return PermissionPersistFailed{TargetPath: settings, GrantKind: grantKind, SubjectKind: "tool", Subject: subject,
+			Reason: "write_error", ErrorCategory: "permission_denied", ErrorDetail: "boom", DegradedToPathScope: degraded, HostScope: hostScope}
+	}
+	revoke := func(subject, grantKind, pathScope string) PermissionRevokeRequested {
+		return PermissionRevokeRequested{EntryKind: "tool", Subject: subject, PathScope: pathScope, GrantKind: grantKind, Source: "permissions_ui"}
+	}
+	const hostFields = `: host_scope and grant_host_scope are only present when subject_kind is "host"`
+	type row struct {
+		name string
+		p    EventPayload
+		want string
+	}
+	rows := []row{
+		{"decision mcp folder", decision("tool", mcp, "folder", proj, ""), `permission_decision.grant_kind: "folder" is not a recognized value`},
+		{"decision mcp global", decision("tool", mcp, "global", "*", ""), `permission_decision.grant_kind: "global" is not a recognized value`},
+		{"decision mcp project path scope", decision("tool", mcp, "project", proj, ""), `permission_decision: grant_path_scope must be absent for an MCP tool subject`},
+		{"decision mcp session path scope", decision("tool", mcp, "session", proj, ""), `permission_decision: grant_path_scope must be absent for an MCP tool subject`},
+		{"decision mcp project host scope", decision("tool", mcp, "project", "", "docs.example.com"), "permission_decision" + hostFields},
+		{"decision mcp session host scope", decision("tool", mcp, "session", "", "docs.example.com"), "permission_decision" + hostFields},
+		{"decision direct mcp project", decision("direct", mcp, "project", "", ""), `permission_decision.grant_kind: "project" is not a recognized value`},
+		{"decision literal mcp project", decision("literal", mcp, "project", "", ""), `permission_decision.grant_kind: "project" is not a recognized value`},
+		{"matched mcp folder", matched("tool", mcp, "folder_grant", "folder", proj, ""), `permission_matched.outcome: "folder_grant" is not a recognized value`},
+		{"matched mcp global", matched("tool", mcp, "global_grant", "global", "*", ""), `permission_matched.outcome: "global_grant" is not a recognized value`},
+		{"matched mcp project path scope", matched("tool", mcp, "project_grant", "project", proj, ""), `permission_matched: grant_path_scope must be absent for an MCP tool subject`},
+		{"matched mcp session path scope", matched("tool", mcp, "session_grant", "session", proj, ""), `permission_matched: grant_path_scope must be absent for an MCP tool subject`},
+		{"matched mcp project host scope", matched("tool", mcp, "project_grant", "project", "", "docs.example.com"), "permission_matched" + hostFields},
+		{"matched mcp project_grant session kind", matched("tool", mcp, "project_grant", "session", "", ""), `permission_matched: outcome "project_grant" does not mirror grant_kind "session" (expected "session_grant")`},
+		{"matched direct mcp project", matched("direct", mcp, "project_grant", "project", "", ""), `permission_matched.outcome: "project_grant" is not a recognized value`},
+		{"persist mcp folder", persistFailed("mcp__docs__*", "folder", "", ""), `permission_persist_failed: grant_kind must be "project" for an MCP tool subject, got "folder"`},
+		{"persist mcp degraded", persistFailed("mcp__docs__*", "project", proj, ""), `permission_persist_failed: degraded_to_path_scope must be absent for an MCP tool subject`},
+		{"persist mcp host scope", persistFailed("mcp__docs__*", "project", "", "docs.example.com"), "permission_persist_failed" + hostFields},
+		{"revoke mcp folder", revoke(mcp, "folder", proj), `permission_revoke_requested.grant_kind: "folder" is not a recognized value`},
+		{"revoke mcp project path scope", revoke(mcp, "project", proj), `permission_revoke_requested: path_scope must be absent for an MCP tool subject`},
+		{"revoke mcp session argument hash", PermissionRevokeRequested{EntryKind: "tool", Subject: mcp, GrantKind: "session", ArgumentHash: "x", Source: "permissions_ui"}, `permission_revoke_requested: argument_hash is only present for a literal grant`},
+		{"revoke mcp project argument hash", PermissionRevokeRequested{EntryKind: "tool", Subject: mcp, GrantKind: "project", ArgumentHash: "x", Source: "permissions_ui"}, `permission_revoke_requested: argument_hash is only present for a literal grant`},
+	}
+	for _, subject := range []string{"read", "edit", "mcpx__a__b", "Mcp__a__b"} {
+		rows = append(rows,
+			row{"decision project " + subject, decision("tool", subject, "project", "", ""), `permission_decision.grant_kind: "project" is not a recognized value`},
+			row{"decision session " + subject, decision("tool", subject, "session", "", ""), `permission_decision.grant_path_scope: required when a grant is present`},
+			row{"matched project_grant " + subject, matched("tool", subject, "project_grant", "project", "", ""), `permission_matched.outcome: "project_grant" is not a recognized value`},
+			row{"matched session_grant " + subject, matched("tool", subject, "session_grant", "session", "", ""), `permission_matched.grant_path_scope: required when a grant is present`},
+			row{"persist project " + subject, persistFailed(subject, "project", "", ""), `permission_persist_failed.grant_kind: "project" is not a recognized value`},
+			row{"revoke project " + subject, revoke(subject, "project", ""), `permission_revoke_requested.grant_kind: "project" is not a recognized value`},
+			row{"revoke session " + subject, revoke(subject, "session", ""), `permission_revoke_requested.path_scope: required when a grant is present`},
+		)
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			_, store := emitFixture()
+			if _, err := Append(store, row.p); err == nil || err.Error() != row.want {
+				t.Fatalf("Append() error = %v, want %q", err, row.want)
+			}
+			raw, err := json.Marshal(row.p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidatePayload(row.p.Kind(), raw); err == nil || err.Error() != row.want {
+				t.Fatalf("ValidatePayload() error = %v, want %q", err, row.want)
+			}
+		})
+	}
+}

@@ -2,13 +2,16 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,6 +62,15 @@ type RetrySettings struct {
 }
 
 // WebResearchSettings excludes the API key so formatted settings cannot disclose it.
+type MCPServer struct {
+	Name, URL, Command string
+	Args               []string
+	Env                map[string]string
+	Source             string
+}
+
+type MCPCredential struct{ Origin, Token, TokenEnv string }
+
 type WebResearchSettings struct {
 	Enabled        bool
 	MaxResults     int
@@ -131,6 +143,11 @@ type Cache struct {
 
 	connectGrants []string
 
+	mcpServers []MCPServer
+
+	mcpCredentialsMu sync.RWMutex
+	mcpCredentials   []MCPCredential
+
 	modelActive      any
 	hasModelActive   bool
 	modelLastUsed    any
@@ -179,6 +196,14 @@ func NewCache(composed map[string]any, projectRoot string, layerPaths []string, 
 	if err != nil {
 		return nil, err
 	}
+	mcpServers, err := parseMCPServers(composed)
+	if err != nil {
+		return nil, err
+	}
+	mcpCredentials, err := parseMCPCredentials(composed)
+	if err != nil {
+		return nil, err
+	}
 
 	c := &Cache{
 		projectRoot:            projectRoot,
@@ -200,6 +225,8 @@ func NewCache(composed map[string]any, projectRoot string, layerPaths []string, 
 		writableFolders:        parseWritableFolders(composed, projectRoot, home),
 		domainGrants:           domainGrants,
 		connectGrants:          connectGrants,
+		mcpServers:             mcpServers,
+		mcpCredentials:         mcpCredentials,
 	}
 	if len(home) > 0 {
 		c.launchHome = home[0]
@@ -349,6 +376,119 @@ func (c *Cache) VCSPriority() []string { return slices.Clone(c.vcsPriority) }
 func (c *Cache) DomainGrants() []string { return slices.Clone(c.domainGrants) }
 
 func (c *Cache) ConnectGrants() []string { return slices.Clone(c.connectGrants) }
+
+func (c *Cache) MCPServers() []MCPServer {
+	out := slices.Clone(c.mcpServers)
+	for i := range out {
+		out[i].Args = slices.Clone(out[i].Args)
+		out[i].Env = maps.Clone(out[i].Env)
+	}
+	return out
+}
+
+func (c *Cache) MCPCredentials() []MCPCredential {
+	c.mcpCredentialsMu.RLock()
+	defer c.mcpCredentialsMu.RUnlock()
+	return slices.Clone(c.mcpCredentials)
+}
+
+func (c *Cache) SetMCPCredential(cred MCPCredential) {
+	if ValidateMCPCredential(cred) != nil {
+		return
+	}
+	cred.Origin, _ = MCPOrigin(cred.Origin)
+	c.mcpCredentialsMu.Lock()
+	defer c.mcpCredentialsMu.Unlock()
+	if i := slices.IndexFunc(c.mcpCredentials, func(e MCPCredential) bool { return e.Origin == cred.Origin }); i >= 0 {
+		c.mcpCredentials[i] = cred
+		return
+	}
+	c.mcpCredentials = append(c.mcpCredentials, cred)
+}
+
+const mcpOriginSchemeDetail = "must start with https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1])"
+
+func MCPOrigin(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !allowedMCPURL(rawURL) {
+		return "", errors.New(mcpOriginSchemeDetail)
+	}
+	if u.User != nil {
+		return "", errors.New("must not contain a user name or password")
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasPrefix(u.Host, "[") {
+		if a, aerr := netip.ParseAddr(host); aerr != nil || !a.Is6() {
+			return "", errors.New("a host in [ ] must be an IPv6 address")
+		}
+		host = "[" + host + "]"
+	} else if strings.Contains(host, ":") {
+		return "", errors.New("host must not contain ':' outside [ ]; an IPv6 address goes in [ ]")
+	}
+	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return "", errors.New("port must be a whole number from 1 to 65535")
+		}
+		defaultPort := u.Scheme == "https" && n == 443 || u.Scheme == "http" && n == 80
+		if !defaultPort {
+			host += ":" + strconv.Itoa(n)
+		}
+	}
+	return u.Scheme + "://" + host, nil
+}
+
+var mcpTokenEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func ValidateMCPCredential(c MCPCredential) error {
+	if _, err := MCPOrigin(c.Origin); err != nil {
+		return fmt.Errorf("origin: %w", err)
+	}
+	u, _ := url.Parse(c.Origin)
+	if _, rest, _ := strings.Cut(c.Origin, "://"); rest != u.Host {
+		return errors.New("origin: must be scheme://host[:port] with no path, query or fragment")
+	}
+	switch {
+	case c.Token != "" && c.TokenEnv != "":
+		return errors.New("token: set exactly one of token and token_env")
+	case c.TokenEnv != "":
+		if !mcpTokenEnvName.MatchString(c.TokenEnv) {
+			return errors.New("token_env: must be an environment variable name: letters, digits and _, not starting with a digit")
+		}
+	case c.Token == "":
+		return errors.New("token: set exactly one of token and token_env")
+	}
+	return nil
+}
+
+func mcpCredentialFrom(m map[string]any) MCPCredential {
+	var c MCPCredential
+	c.Origin, _ = m["origin"].(string)
+	c.Token, _ = m["token"].(string)
+	c.TokenEnv, _ = m["token_env"].(string)
+	return c
+}
+
+func parseMCPCredentials(composed map[string]any) ([]MCPCredential, error) {
+	list, _, err := layerList(composed, KeyMCPCredentials)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	creds := make([]MCPCredential, 0, len(list))
+	for i, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("config: %s.%d is not a mapping, got %T", KeyMCPCredentials, i, item)
+		}
+		c := mcpCredentialFrom(m)
+		if err := ValidateMCPCredential(c); err != nil {
+			return nil, fmt.Errorf("config: %s.%d.%w", KeyMCPCredentials, i, err)
+		}
+		c.Origin, _ = MCPOrigin(c.Origin)
+		creds = append(creds, c)
+	}
+	return creds, nil
+}
 
 // VCSForce returns vcs.force, or "" when unset.
 func (c *Cache) VCSForce() string { return c.vcsForce }
@@ -849,6 +989,58 @@ func parseConnectGrants(composed map[string]any) ([]string, error) {
 		grants = append(grants, s)
 	}
 	return grants, nil
+}
+
+func parseMCPServers(composed map[string]any) ([]MCPServer, error) {
+	list, _, err := layerList(composed, mcpServersKey)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	servers := make([]MCPServer, 0, len(list))
+	for i, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("config: %s.%d is not a mapping, got %T", mcpServersKey, i, item)
+		}
+		var s MCPServer
+		for key, dst := range map[string]*string{"name": &s.Name, "url": &s.URL, "command": &s.Command, "source": &s.Source} {
+			v, has := m[key]
+			if !has {
+				continue
+			}
+			if *dst, ok = v.(string); !ok {
+				return nil, fmt.Errorf("config: %s.%d.%s must be a string, got %T", mcpServersKey, i, key, v)
+			}
+		}
+		if v, has := m["args"]; has {
+			args, ok := v.([]any)
+			if !ok {
+				return nil, fmt.Errorf("config: %s.%d.args must be a list, got %T", mcpServersKey, i, v)
+			}
+			s.Args = make([]string, len(args))
+			for j, a := range args {
+				if s.Args[j], ok = a.(string); !ok {
+					return nil, fmt.Errorf("config: %s.%d.args.%d must be a string, got %T", mcpServersKey, i, j, a)
+				}
+			}
+		}
+		if v, has := m["env"]; has {
+			env, ok := v.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("config: %s.%d.env must be a mapping, got %T", mcpServersKey, i, v)
+			}
+			s.Env = make(map[string]string, len(env))
+			for name, val := range env {
+				str, ok := val.(string)
+				if !ok {
+					return nil, fmt.Errorf("config: %s.%d.env.%s must be a string, got %T", mcpServersKey, i, name, val)
+				}
+				s.Env[name] = str
+			}
+		}
+		servers = append(servers, s)
+	}
+	return servers, nil
 }
 
 func domainGrantPort(v any) (int, bool) {

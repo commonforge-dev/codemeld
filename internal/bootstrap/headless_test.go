@@ -2446,7 +2446,7 @@ func TestHeadlessExperiment_ExtraToolReachesOnlyTheConfiguredRun(t *testing.T) {
 	if len(plain) == 0 || slices.Contains(plain[0], "todo_plan") {
 		t.Fatalf("unconfigured run advertised %v, want the shipped set with no experiment tool", plain)
 	}
-	if want := toolNames(advertisedTools(advRegistry(t), mode.Build)); slices.Contains(want, "todo_plan") {
+	if want := toolNames(advertisedTools(advRegistry(t), mode.Build, nil)); slices.Contains(want, "todo_plan") {
 		t.Fatalf("the shipped advertiser offers %v — the experiment leaked into the product surface", want)
 	}
 }
@@ -5974,6 +5974,16 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	// Sandbox setup lists PATH folders, and Go's test cache treats a listed folder inside the module as an input.
+	if root, err := filepath.Abs("../.."); err == nil {
+		var keep []string
+		for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+			if dir != root && !strings.HasPrefix(dir, root+string(filepath.Separator)) {
+				keep = append(keep, dir)
+			}
+		}
+		_ = os.Setenv("PATH", strings.Join(keep, string(filepath.ListSeparator)))
+	}
 	code := m.Run()
 	_ = os.RemoveAll(home)
 	if helperBuild.dir != "" {
@@ -8586,5 +8596,243 @@ func TestRunHeadless_ListAncestorSwappedToSymlinkWarnsOnStderr(t *testing.T) {
 				t.Fatalf("stderr = %q carries the raw swapped path", stderr.String())
 			}
 		})
+	}
+}
+
+func TestHeadlessAuthorizer_MCPDeniedUnlessGranted(t *testing.T) {
+	authorize := func(t *testing.T, cache *config.Cache, m mode.Mode) (permissions.Decision, *headlessAuthorizer) {
+		t.Helper()
+		store := mkStore(t)
+		auth := newHeadlessAuthorizer(cache, func() *sessions.Store { return store },
+			mode.NewActiveState(m, mode.SourceDefault), nil, &recordingNotices{})
+		dec, err := auth.Authorize(context.Background(),
+			permissions.MatchRequest{Kind: "tool", Subject: "mcp__docs__search", PathScope: cache.ProjectRoot()},
+			dispatch.PromptDisplay{Action: dispatch.ActionRunMCPTool, Subject: "mcp__docs__search"},
+			permissions.ModeContext{Class: permissions.ClassMutating, ToolName: "mcp__docs__search", NetworkEgress: true})
+		if err != nil {
+			t.Fatalf("Authorize: %v", err)
+		}
+		return dec, auth
+	}
+	modes := []mode.Mode{mode.Plan, mode.Build, mode.AutoEdits}
+
+	for _, m := range modes {
+		t.Run("ungranted "+string(m), func(t *testing.T) {
+			dec, auth := authorize(t, emptyCache(t, t.TempDir()), m)
+			if dec.Outcome != "deny" {
+				t.Fatalf("outcome = %q, want deny", dec.Outcome)
+			}
+			denied := auth.deniedSubjects()
+			if len(denied) != 1 || denied[0].Subject != "mcp__docs__search" {
+				t.Fatalf("denied calls = %+v, want one for mcp__docs__search", denied)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	local := config.LocalSettingsPath(dir)
+	if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(local, []byte("permissions:\n  - kind: tool\n    subject: mcp__docs__search\n    grant_kind: project\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	comp, err := defaultComposeConfig(nil, dir)
+	if err != nil {
+		t.Fatalf("defaultComposeConfig: %v", err)
+	}
+	for _, m := range modes {
+		t.Run("granted "+string(m), func(t *testing.T) {
+			cache, err := config.NewCache(comp.Config, dir, nil)
+			if err != nil {
+				t.Fatalf("NewCache: %v", err)
+			}
+			if dec, _ := authorize(t, cache, m); dec.Outcome != "project_grant" {
+				t.Fatalf("outcome = %q, want project_grant", dec.Outcome)
+			}
+		})
+	}
+}
+
+type mcpPromptRun struct {
+	stderr   string
+	denied   []DeniedCall
+	searches int
+	others   int
+	dir      string
+	origin   string
+}
+
+func snapshotTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		files[path] = mustReadFile(t, path)
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return files
+}
+
+func runMCPPromptHeadless(t *testing.T, answers string, calls ...string) mcpPromptRun {
+	t.Helper()
+	dir, home := t.TempDir(), t.TempDir()
+	var searches atomic.Int32
+	docs := newMCPTestServer(t, mcpTestOptions{tool: "search", extraTool: "other", text: func(map[string]any) string {
+		searches.Add(1)
+		return "found"
+	}})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f2", dir)
+	steps := mcpHeadlessSteps(t, dir, home, store, headlessProviderConfig())
+	steps.GateTrust = func(string, string, string) trust.Decision {
+		return trust.Decision{Trusted: true, Reason: trust.ReasonTrusted, Root: mustCanonical(t, dir)}
+	}
+	globalDir := filepath.Join(home, ".codemeld", "global")
+	globalBefore := snapshotTree(t, globalDir)
+
+	var round int32
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		n := int(atomic.AddInt32(&round, 1))
+		if n <= len(calls) {
+			args := `{}`
+			if calls[n-1] == "mcp__docs__search" {
+				args = `{"text":"hi"}`
+			}
+			return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, fmt.Sprintf("call_%d", n), calls[n-1], args)))}, nil
+		}
+		return provider.Response{Stream: newStream(contentChunk("done"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	var stderr bytes.Buffer
+	driver := NewHeadlessDriver("use @docs", &bytes.Buffer{}, &stderr)
+	driver.EnablePromptForApproval(strings.NewReader(answers))
+	if _, err := RunHeadless(context.Background(), dir, steps, driver); err != nil {
+		t.Fatalf("RunHeadless: %v (stderr %q)", err, stderr.String())
+	}
+	if after := snapshotTree(t, globalDir); !maps.Equal(after, globalBefore) {
+		t.Fatalf("files under %s changed:\nbefore %v\nafter %v", globalDir, slices.Sorted(maps.Keys(globalBefore)), slices.Sorted(maps.Keys(after)))
+	}
+	if strings.Contains(stderr.String(), "could not be saved") {
+		t.Fatalf("stderr reports a persist failure:\n%s", stderr.String())
+	}
+	s := int(searches.Load())
+	return mcpPromptRun{stderr: stderr.String(), denied: driver.DeniedSubjects(), searches: s,
+		others: docs.count("POST tools/call") - s, dir: dir, origin: docs.URL}
+}
+
+func assertMCPPromptText(t *testing.T, run mcpPromptRun) {
+	t.Helper()
+	for _, want := range []string{
+		"Run MCP tool: mcp__docs__search\n",
+		"Server: docs\n",
+		"Remote: " + run.origin + "\n",
+		"Tool: search\n",
+		"Arguments:\n{\n  \"text\": \"hi\"\n}\n",
+		"choose 1-5",
+	} {
+		if !strings.Contains(run.stderr, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, run.stderr)
+		}
+	}
+	labels := []string{"[1] allow this once ", "[2] deny ", "[3] allow for this session ", "[4] allow this tool in this project ", "[5] allow every tool from docs in this project "}
+	at := 0
+	for _, label := range labels {
+		i := strings.Index(run.stderr[at:], label)
+		if i < 0 {
+			t.Fatalf("stderr missing %q after offset %d:\n%s", label, at, run.stderr)
+		}
+		at += i + len(label)
+	}
+	for _, absent := range []string{"folder", "globally", "machine-wide", "path:", "applies when run from", "project root:"} {
+		if strings.Contains(run.stderr, absent) {
+			t.Fatalf("stderr contains %q:\n%s", absent, run.stderr)
+		}
+	}
+}
+
+func assertMCPProjectEntry(t *testing.T, dir, subject string) {
+	t.Helper()
+	entries := readPersistedPermissions(t, config.LocalSettingsPath(dir), dir)
+	if len(entries) != 1 {
+		t.Fatalf("local settings hold %d permission entries, want 1: %+v", len(entries), entries)
+	}
+	got := entries[0]
+	if got.Kind != "tool" || got.Subject != subject || got.GrantKind != "project" || got.PathScope != "" || got.HostScope != "" {
+		t.Fatalf("persisted entry = %+v, want {Kind: tool, Subject: %s, GrantKind: project} with no scopes", got, subject)
+	}
+}
+
+func TestRunHeadless_PromptForApprovalMCPChoices(t *testing.T) {
+	const search = "mcp__docs__search"
+	prompts := func(run mcpPromptRun) int { return strings.Count(run.stderr, "approval required") }
+
+	t.Run("allow once asks each call", func(t *testing.T) {
+		run := runMCPPromptHeadless(t, "1\n1\n", search, search)
+		assertMCPPromptText(t, run)
+		if prompts(run) != 2 || run.searches != 2 {
+			t.Fatalf("prompts = %d, search calls = %d; want 2 and 2:\n%s", prompts(run), run.searches, run.stderr)
+		}
+	})
+	t.Run("deny", func(t *testing.T) {
+		run := runMCPPromptHeadless(t, "2\n", search, search)
+		assertMCPPromptText(t, run)
+		if run.searches != 0 || !slices.ContainsFunc(run.denied, func(d DeniedCall) bool { return d.Subject == search }) {
+			t.Fatalf("search calls = %d, denied = %+v; want 0 and %s denied", run.searches, run.denied, search)
+		}
+	})
+	t.Run("session", func(t *testing.T) {
+		run := runMCPPromptHeadless(t, "3\n", search, search)
+		assertMCPPromptText(t, run)
+		if prompts(run) != 1 || run.searches != 2 {
+			t.Fatalf("prompts = %d, search calls = %d; want 1 and 2:\n%s", prompts(run), run.searches, run.stderr)
+		}
+		if _, err := os.Stat(config.LocalSettingsPath(run.dir)); !os.IsNotExist(err) {
+			t.Fatalf("session grant created %s (stat err = %v)", config.LocalSettingsPath(run.dir), err)
+		}
+	})
+	t.Run("this tool in this project", func(t *testing.T) {
+		run := runMCPPromptHeadless(t, "4\n", search, search)
+		assertMCPPromptText(t, run)
+		if prompts(run) != 1 || run.searches != 2 {
+			t.Fatalf("prompts = %d, search calls = %d; want 1 and 2:\n%s", prompts(run), run.searches, run.stderr)
+		}
+		assertMCPProjectEntry(t, run.dir, search)
+	})
+	t.Run("every tool from the server", func(t *testing.T) {
+		run := runMCPPromptHeadless(t, "5\n", search, search, "mcp__docs__other")
+		assertMCPPromptText(t, run)
+		if prompts(run) != 1 || run.searches != 2 || run.others != 1 {
+			t.Fatalf("prompts = %d, search calls = %d, other calls = %d; want 1, 2, 1:\n%s", prompts(run), run.searches, run.others, run.stderr)
+		}
+		assertMCPProjectEntry(t, run.dir, "mcp__docs__*")
+	})
+}
+
+func TestRunHeadless_MCPServerStatesGoToTheLaunchSession(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f3", dir)
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return helloClient() })()
+	var stderr bytes.Buffer
+	if _, err := RunHeadless(context.Background(), dir, mcpHeadlessSteps(t, dir, home, store, headlessProviderConfig()),
+		NewHeadlessDriver("hi", &bytes.Buffer{}, &stderr)); err != nil {
+		t.Fatalf("RunHeadless: %v (stderr %q)", err, stderr.String())
+	}
+	want := []events.MCPServerState{
+		{Server: "docs", Transport: "remote", State: "connecting"},
+		{Server: "docs", Transport: "remote", State: "connected"},
+	}
+	if got := mcpStates(t, readSessionFile(t, store.Path()).Records); !reflect.DeepEqual(got, want) {
+		t.Fatalf("launch session file events = %+v, want %+v", got, want)
 	}
 }

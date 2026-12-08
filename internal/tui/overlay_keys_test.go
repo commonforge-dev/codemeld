@@ -55,6 +55,9 @@ func req600Overlays() []req600Overlay {
 			a.OpenSecretPrompt(SecretPromptRequest{Label: "API key:", OnSubmit: func(string) {}})
 		}},
 		{name: "questionForm", open: func(t *testing.T, a *App) { openQuestions(t, a, questionFixture()) }},
+		{name: "mcpApproval", open: func(_ *testing.T, a *App) {
+			a.openMCPApprovalForm(MCPApprovalRequest{Name: "files", Command: "files-mcp"}, func(MCPApprovalAnswer) {})
+		}},
 		{name: "settingsPicker", open: func(_ *testing.T, a *App) {
 			openEntryPicker(a, permissionsFixture(), nil, nil)
 		}},

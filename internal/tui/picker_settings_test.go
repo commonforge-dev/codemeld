@@ -1680,7 +1680,7 @@ func TestSettingsPicker_HelpOnlyOnTheOpenRouterAndSettingsTabs(t *testing.T) {
 		a.settingsPicker.list.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(tview.Primitive) {})
 	}
 	want := func(tab, row int) string {
-		if id, ok := settingsRowID(tab, row); ok {
+		if id, ok := settingsRowID(a.settingsPicker.deps, tab, row); ok {
 			return rowHelpWant(id, sortHelpThroughput)
 		}
 		return ""
@@ -1814,7 +1814,7 @@ func TestSettingsPicker_ModelsHelpIsTheSameWithOrWithoutAnOpenRouterModel(t *tes
 		openEntryPicker(a, permissionsFixture(), nil, nil)
 		a.settingsPicker.activeTab = permTabIndexOpenRouter
 		a.renderSettingsTab()
-		_, i := settingsRowPlace(settingsRowModels)
+		_, i := settingsRowPlace(SettingsDeps{}, settingsRowModels)
 		a.settingsPicker.list.SetCurrentItem(i)
 		a.updateRowHelp(i)
 		if got := permissionsHelp(a); got != helpModels {
@@ -1831,7 +1831,7 @@ func TestSettingsPicker_RowHelpFitsTheHelpRowOfAnEightyColumnOverlay(t *testing.
 	screen.SetSize(80, 24)
 	check := func(sort string, id int, want string) {
 		t.Helper()
-		tab, i := settingsRowPlace(id)
+		tab, i := settingsRowPlace(SettingsDeps{}, id)
 		a := New(nil)
 		openSettingsPickerOnTab(a, sort, tab)
 		a.settingsPicker.list.SetCurrentItem(i)
@@ -2519,6 +2519,7 @@ var (
 	localHostRow     = PermissionRow{Entry: shareHostGrant, Layer: permissions.LayerLocal, Path: shareLocalPath}
 	globalRow        = PermissionRow{Entry: shareGlobalGrant, Layer: permissions.LayerGlobal, Path: shareGlobalPath}
 	sessionRow       = PermissionRow{Entry: shareSessionGrant}
+	localMCPRow      = PermissionRow{Entry: permissions.PermissionEntry{Kind: "tool", Subject: "mcp__docs__*", GrantKind: "project"}, Layer: permissions.LayerLocal, Path: shareLocalPath}
 )
 
 func layeredRowsFixture() []PermissionRow {
@@ -2586,6 +2587,7 @@ func TestSettingsPicker_ShareOfferedOnlyOnApprovedLocalRow(t *testing.T) {
 		{name: "approved local folder row", rows: layeredRowsFixture(), selected: &localFolderRow, approved: true, share: share, offered: true},
 		{name: "approved local host row", rows: layeredRowsFixture(), selected: &localHostRow, approved: true, share: share, offered: true},
 		{name: "project row", rows: layeredRowsFixture(), selected: &projectFolderRow, approved: true, share: share},
+		{name: "approved local MCP row", rows: append(layeredRowsFixture(), localMCPRow), selected: &localMCPRow, approved: true, share: share},
 		{name: "global row", rows: layeredRowsFixture(), selected: &globalRow, approved: true, share: share},
 		{name: "unlayered session row", rows: layeredRowsFixture(), selected: &sessionRow, approved: true, share: share},
 		{name: "empty tab placeholder", rows: []PermissionRow{localFolderRow}, tab: permTabIndexHosts, approved: true, share: share},
@@ -2644,6 +2646,13 @@ func TestSettingsPicker_ShareOfferedOnlyOnApprovedLocalRow(t *testing.T) {
 				t.Fatalf("settings.yaml = %q (err %v), want it unchanged", got, err)
 			}
 		})
+	}
+}
+
+func TestRenderPermissionEntry_MCPGrantReadsInThisProject(t *testing.T) {
+	got := renderPermissionEntry(localMCPRow.Entry)
+	if want := "allow the mcp__docs__* tool — in this project"; got != want {
+		t.Fatalf("renderPermissionEntry() = %q, want %q", got, want)
 	}
 }
 

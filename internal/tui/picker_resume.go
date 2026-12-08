@@ -321,6 +321,7 @@ func (a *App) showResumeDelete() {
 			}
 			a.refocusResumeTable()
 		})
+	modal.SetButtonActivatedStyle(tcell.StyleDefault.Reverse(true))
 	// tview.Modal has no built-in ESC-cancel; treat ESC as Cancel so it never deletes.
 	modal.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
 		if ev.Key() == tcell.KeyEscape {

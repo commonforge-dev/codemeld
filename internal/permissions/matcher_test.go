@@ -1470,3 +1470,46 @@ func TestAuditSubjectMatches_HomeStateFollowsLiveMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestMatch_MCPGrants(t *testing.T) {
+	project := func(subject string) PermissionEntry {
+		return PermissionEntry{Kind: "tool", Subject: subject, GrantKind: "project"}
+	}
+	mcpReq := func(subject string) MatchRequest { return MatchRequest{Kind: "tool", Subject: subject} }
+	tests := []struct {
+		name  string
+		req   MatchRequest
+		grant PermissionEntry
+		want  bool
+	}{
+		{"exact", mcpReq("mcp__docs__search"), project("mcp__docs__search"), true},
+		{"server wildcard", mcpReq("mcp__docs__search"), project("mcp__docs__*"), true},
+		{"server wildcard tool _x", mcpReq("mcp__docs___x"), project("mcp__docs__*"), true},
+		{"session exact", mcpReq("mcp__docs__search"), PermissionEntry{Kind: "tool", Subject: "mcp__docs__search", GrantKind: "session"}, true},
+		{"session wildcard", mcpReq("mcp__docs__search"), PermissionEntry{Kind: "tool", Subject: "mcp__docs__*", GrantKind: "session"}, true},
+		{"wildcard other server docs-2", mcpReq("mcp__docs-2__x"), project("mcp__docs__*"), false},
+		{"wildcard other server docs2", mcpReq("mcp__docs2__x"), project("mcp__docs__*"), false},
+		{"wildcard other server doc", mcpReq("mcp__doc__x"), project("mcp__docs__*"), false},
+		{"wildcard prefix server", mcpReq("mcp__a__bx"), project("mcp__ab__*"), false},
+		{"exact vs longer tool", mcpReq("mcp__a__x__y"), project("mcp__a__x"), false},
+		{"case sensitive", mcpReq("mcp__a__X"), project("mcp__a__x"), false},
+		{"built-in read", MatchRequest{Kind: "tool", Subject: "read", PathScope: scopeProj}, project("mcp__docs__*"), false},
+		{"built-in edit", MatchRequest{Kind: "tool", Subject: "edit", PathScope: scopeProj}, project("mcp__docs__edit"), false},
+		{"built-in web_fetch", hostReq("web_fetch", "x.com"), project("mcp__docs__*"), false},
+		{"wildcard request", mcpReq("mcp__docs__*"), project("mcp__docs__*"), false},
+		{"direct request", MatchRequest{Kind: "direct", Subject: "mcp__docs__search"}, project("mcp__docs__search"), false},
+		{"folder grant", mcpReq("mcp__docs__search"), PermissionEntry{Kind: "tool", Subject: "mcp__docs__search", GrantKind: "folder"}, false},
+		{"global grant", mcpReq("mcp__docs__search"), PermissionEntry{Kind: "tool", Subject: "mcp__docs__search", PathScope: "*", GrantKind: "global"}, false},
+		{"session grant with path", mcpReq("mcp__docs__search"), PermissionEntry{Kind: "tool", Subject: "mcp__docs__search", PathScope: scopeProj, GrantKind: "session"}, false},
+		{"capability grant", MatchRequest{Kind: "tool", Subject: "mcp__docs__read", PathScope: scopeProj}, toolGrant("read*", scopeUp, "folder"), false},
+		{"global capability grant", mcpReq("mcp__docs__read"), toolGrant("read*", "*", "global"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Match(tt.req, []PermissionEntry{tt.grant})
+			if got.Matched != tt.want {
+				t.Fatalf("Match(%+v, %+v).Matched = %v, want %v", tt.req, tt.grant, got.Matched, tt.want)
+			}
+		})
+	}
+}

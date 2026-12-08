@@ -31,6 +31,11 @@ func (a *App) overlays() []overlay {
 			dismiss: func() { a.cancelQuestionForm() },
 		},
 		{
+			name:    "mcpApproval",
+			isOpen:  func() bool { return a.mcpApprovalOpen },
+			dismiss: func() { a.finishMCPApproval(MCPApprovalAnswer{Choice: mcpChoiceNotNow}) },
+		},
+		{
 			name:    "panel",
 			isOpen:  func() bool { return a.panelOpen },
 			dismiss: func() { a.dismissPanel() },
@@ -64,6 +69,9 @@ func (a *App) overlays() []overlay {
 				}
 				if a.pages.HasPage(settingsDeletePage) {
 					a.cancelSettingsDelete()
+					return
+				}
+				if a.dismissMCPLayer() {
 					return
 				}
 				if a.dismissWritableFoldersPage() {

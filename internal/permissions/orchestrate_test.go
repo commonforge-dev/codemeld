@@ -8277,3 +8277,133 @@ func TestAuthorizeRoutineVCSWritePosture(t *testing.T) {
 		})
 	}
 }
+
+func mcpReq(subject string) MatchRequest {
+	return MatchRequest{Kind: "tool", Subject: subject, PathScope: scopeProj}
+}
+
+func TestAuthorizeMCPNeverAllowedWithoutPromptOrGrant(t *testing.T) {
+	type row struct {
+		name string
+		mc   ModeContext
+	}
+	var rows []row
+	for _, mode := range []string{"plan", "build", "auto_edits", ""} {
+		for _, class := range []OperationClass{"read_only", "mutating"} {
+			for _, egress := range []bool{true, false} {
+				rows = append(rows, row{
+					name: fmt.Sprintf("mode=%q class=%s egress=%v", mode, class, egress),
+					mc:   ModeContext{Mode: mode, Class: class, NetworkEgress: egress, ToolName: "mcp__docs__search"},
+				})
+			}
+		}
+	}
+	target := scopeProj + "/a.txt"
+	rows = append(rows,
+		row{"open read", ModeContext{Mode: "build", Class: "read_only", OpenRead: true}},
+		row{"read-only general agent", ModeContext{Mode: "build", Class: "mutating", ToolName: "general_agent", GeneralAgentResolved: true}},
+		row{"top-level general agent", ModeContext{Mode: "build", Class: "mutating", ToolName: "general_agent"}},
+		row{"declared write", ModeContext{Mode: "build", Class: "mutating", ToolName: "edit", TargetPath: target, DeclaredWrite: map[string]bool{target: true}}},
+		row{"declared delete", ModeContext{Mode: "build", Class: "mutating", ToolName: "delete", TargetPath: target, DeclaredDelete: map[string]bool{target: true}}},
+		row{"declared commands", ModeContext{Mode: "plan", Class: "mutating", DeclaredCommands: mustDeclaredCommands(t, "mcp__docs__search")}},
+		row{"execution constrained", ModeContext{Mode: "plan", Class: "read_only", ExecutionConstrained: true}},
+		row{"settings broken", ModeContext{Mode: "auto_edits", Class: "read_only", SettingsBroken: true, ExecutionConstrained: true}},
+	)
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			f := newFixture(choose(PromptDeny), nil)
+			checks := 0
+			f.deps.PrePromptCheck = func(context.Context, MatchRequest, ModeContext) PrePromptResult {
+				checks++
+				return PrePromptResult{Allow: true}
+			}
+			d := mustAuthorizeMode(t, mcpReq("mcp__docs__search"), r.mc, f.deps)
+			if f.cap.prompts != 1 || checks != 0 || d.Outcome != "deny" {
+				t.Fatalf("prompts=%d checks=%d outcome=%q, want 1, 0, deny", f.cap.prompts, checks, d.Outcome)
+			}
+		})
+	}
+}
+
+func TestAuthorizeMCPChoices(t *testing.T) {
+	ctx := context.Background()
+	req := mcpReq("mcp__docs__search")
+
+	t.Run("allow once asks again", func(t *testing.T) {
+		f := newFixture(choose(PromptAllowOnce), nil)
+		f.deps.Cache = NewTurnCache()
+		for range 2 {
+			if d := mustAuthorize(t, req, f.deps); d.Outcome != "once" {
+				t.Fatalf("outcome = %q, want once", d.Outcome)
+			}
+		}
+		if f.cap.prompts != 2 {
+			t.Fatalf("prompts = %d, want 2", f.cap.prompts)
+		}
+		recorded := newFixture(choose(PromptAllowOnce), nil)
+		mustAuthorize(t, req, recorded.deps)
+		if len(recorded.cap.records) != 0 {
+			t.Fatalf("turn cache records = %+v, want none", recorded.cap.records)
+		}
+	})
+
+	t.Run("deny is remembered for the turn", func(t *testing.T) {
+		f := newFixture(choose(PromptDeny), nil)
+		f.deps.Cache = NewTurnCache()
+		for range 2 {
+			if d := mustAuthorize(t, req, f.deps); d.Outcome != "deny" {
+				t.Fatalf("outcome = %q, want deny", d.Outcome)
+			}
+		}
+		if f.cap.prompts != 1 {
+			t.Fatalf("prompts = %d, want 1", f.cap.prompts)
+		}
+	})
+
+	t.Run("session grant", func(t *testing.T) {
+		f := newFixture(choose(PromptAllowSession), nil)
+		mustAuthorize(t, req, f.deps)
+		want := PermissionEntry{Kind: "tool", Subject: "mcp__docs__search", GrantKind: "session"}
+		if !reflect.DeepEqual(f.cap.appends, []PermissionEntry{want}) || len(f.cap.persists) != 0 {
+			t.Fatalf("appends=%+v persists=%+v, want [%+v] and none", f.cap.appends, f.cap.persists, want)
+		}
+		if d := mustAuthorize(t, req, f.deps); d.Outcome != "session_grant" || f.cap.prompts != 1 {
+			t.Fatalf("second call outcome=%q prompts=%d, want session_grant and 1", d.Outcome, f.cap.prompts)
+		}
+	})
+
+	t.Run("server-wide project grant", func(t *testing.T) {
+		f := newFixture(func(context.Context, ScopeEscalation) (PromptOutcome, error) {
+			return PromptOutcome{Choice: PromptAllowProject, StoredSubject: "mcp__docs__*"}, nil
+		}, nil)
+		mustAuthorize(t, req, f.deps)
+		want := PermissionEntry{Kind: "tool", Subject: "mcp__docs__*", GrantKind: "project"}
+		if !reflect.DeepEqual(f.cap.persists, []PermissionEntry{want}) || !reflect.DeepEqual(f.cap.appends, []PermissionEntry{want}) {
+			t.Fatalf("persists=%+v appends=%+v, want [%+v]", f.cap.persists, f.cap.appends, want)
+		}
+	})
+
+	refused := []struct {
+		name string
+		req  MatchRequest
+		out  PromptOutcome
+	}{
+		{"folder", req, PromptOutcome{Choice: PromptAllowFolder}},
+		{"global", req, PromptOutcome{Choice: PromptAllowGlobal}},
+		{"other server", req, PromptOutcome{Choice: PromptAllowProject, StoredSubject: "mcp__other__*"}},
+		{"capability", req, PromptOutcome{Choice: PromptAllowSession, StoredSubject: "read*"}},
+		{"invalid MCP name", mcpReq("mcp__Bad__x"), PromptOutcome{Choice: PromptAllowSession}},
+		{"direct mcp folder", MatchRequest{Kind: "direct", Subject: "mcp__docs__search", SubjectTokens: []string{"mcp__docs__search"}, PathScope: scopeProj}, PromptOutcome{Choice: PromptAllowFolder}},
+	}
+	for _, r := range refused {
+		t.Run("refuses "+r.name, func(t *testing.T) {
+			f := newFixture(func(context.Context, ScopeEscalation) (PromptOutcome, error) { return r.out, nil }, nil)
+			if _, err := Authorize(ctx, r.req, ModeContext{}, f.deps); err == nil {
+				t.Fatal("Authorize returned no error")
+			}
+			if len(f.cap.appends) != 0 || len(f.cap.persists) != 0 {
+				t.Fatalf("appends=%+v persists=%+v, want none", f.cap.appends, f.cap.persists)
+			}
+		})
+	}
+}

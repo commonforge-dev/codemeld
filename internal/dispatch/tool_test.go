@@ -4103,3 +4103,78 @@ func TestDispatchTool_RoutineVCSWriteRunsWithoutAskingInSandboxedAutoEdits(t *te
 		}
 	}
 }
+
+type fakeMCPTool struct {
+	fakeTool
+	remote bool
+	target string
+}
+
+func (f *fakeMCPTool) MCPServerTarget() (bool, string) { return f.remote, f.target }
+
+func prepareMCP(t *testing.T, tool tools.Tool, args map[string]any) IndependentAuthRequest {
+	t.Helper()
+	reg := tools.NewRegistry()
+	if err := reg.Register(tools.BuiltinSource, tool); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	prepared, err := PrepareTool(context.Background(), tool.Name(), args, t.TempDir(), t.TempDir(), reg)
+	if err != nil {
+		t.Fatalf("PrepareTool: %v", err)
+	}
+	return prepared.IndependentRequest()
+}
+
+func TestPrepareToolMCPPromptAndEgress(t *testing.T) {
+	remote := &fakeMCPTool{fakeTool: fakeTool{name: "mcp__docs__search"}, remote: true, target: "https://mcp.example.com"}
+	got := prepareMCP(t, remote, map[string]any{"query": "a<b", "limit": 3})
+	if !got.ModeCtx.NetworkEgress {
+		t.Fatal("NetworkEgress = false, want true")
+	}
+	want := PromptDisplay{
+		Action:  "Run MCP tool",
+		Subject: "mcp__docs__search",
+		Body:    "Server: docs\nRemote: https://mcp.example.com\nTool: search\nArguments:\n{\n  \"limit\": 3,\n  \"query\": \"a<b\"\n}",
+	}
+	if got.Display != want {
+		t.Fatalf("display = %#v\nwant %#v", got.Display, want)
+	}
+
+	local := &fakeMCPTool{fakeTool: fakeTool{name: "mcp__nav__read_file"}, target: "markdown-navigator-mcp"}
+	if body := prepareMCP(t, local, nil).Display.Body; body != "Server: nav\nLocal: markdown-navigator-mcp\nTool: read_file\nArguments:\n{}" {
+		t.Fatalf("local body = %q", body)
+	}
+
+	if body := prepareMCP(t, &fakeTool{name: "mcp__docs__search"}, nil).Display.Body; !strings.Contains(body, "\nTarget: unknown\n") {
+		t.Fatalf("body without MCPServerTarget = %q, want a Target: unknown line", body)
+	}
+}
+
+func TestPrepareToolMCPArgumentsBounded(t *testing.T) {
+	value := strings.Repeat("é", 10000)
+	tool := &fakeMCPTool{fakeTool: fakeTool{name: "mcp__docs__search"}, remote: true, target: "https://mcp.example.com"}
+	body := prepareMCP(t, tool, map[string]any{"qq": value}).Display.Body
+	full := "{\n  \"qq\": \"" + value + "\"\n}"
+	want := "Server: docs\nRemote: https://mcp.example.com\nTool: search\nArguments:\n" + full[:8191] + "\n… 11823 more bytes not shown"
+	if body != want {
+		t.Fatalf("body tail = %q\nwant tail %q", body[len(body)-80:], want[len(want)-80:])
+	}
+}
+
+func TestPrepareToolUnregisteredMCPIsNoSuchTool(t *testing.T) {
+	reg := tools.NewRegistry()
+	if err := reg.Register(tools.BuiltinSource, &fakeTool{name: "mcp__docs__search"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	var nst *NoSuchToolError
+	if _, err := PrepareTool(context.Background(), "mcp__docs__x", nil, t.TempDir(), t.TempDir(), reg); !errors.As(err, &nst) {
+		t.Fatalf("PrepareTool error = %v, want *NoSuchToolError", err)
+	}
+	auth := &fakeAuthorizer{bySubject: map[string]authBehavior{}}
+	if _, err := DispatchTool(context.Background(), "mcp__docs__x", nil, t.TempDir(), t.TempDir(), reg, auth); !errors.As(err, &nst) {
+		t.Fatalf("DispatchTool error = %v, want *NoSuchToolError", err)
+	}
+	if len(auth.requests) != 0 {
+		t.Fatalf("authorize calls = %d, want 0", len(auth.requests))
+	}
+}

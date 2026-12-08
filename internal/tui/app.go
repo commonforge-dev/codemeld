@@ -168,6 +168,12 @@ type App struct {
 	questionFormMounts chan struct{}
 	secretPrompt       *secretPrompt
 
+	mcpApprovalOpen bool
+	mcpApprovalPrev tview.Primitive
+	mcpApproval     *mcpApprovalForm
+	// mcpApprovalShown mirrors mcpApprovalOpen for test hooks polling from another goroutine.
+	mcpApprovalShown atomic.Bool
+
 	// effortPickerOpen / effortPickerPrev track the CTRL-E effort picker overlay
 	// whether it is mounted and the primitive focus returns to when it
 	// dismisses. effortDeps is the effort surface the picker reads its
@@ -252,6 +258,8 @@ type App struct {
 	filePickerPrev  tview.Primitive
 	filePicker      *filePickerSession
 	home            string
+	mcpServerNames  func() []string
+	mcpRegistered   func() []string
 	fileRefPrevText string
 
 	// slashPickerOpen / slashPickerPrev track the live '/' slash-command picker overlay:

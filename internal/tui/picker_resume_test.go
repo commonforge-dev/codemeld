@@ -997,3 +997,48 @@ func TestResumePicker_DismissWithNoCapturedFocusFallsBackToInput(t *testing.T) {
 		t.Errorf("focus = %T, want the input area when nothing was captured", a.app.GetFocus())
 	}
 }
+
+func TestResumePicker_DeleteConfirmationFocusedButtonReversed(t *testing.T) {
+	a := New(nil)
+	entries := []ResumeEntry{{ID: "id-a", Preview: "a"}}
+	actions := ResumeActions{
+		Delete: func(ResumeEntry) error { return nil },
+		ReList: func() ([]ResumeEntry, error) { return entries, nil },
+	}
+	a.openResumePicker(entries, func(PickerResult) {}, actions)
+	a.resumePickerKeys(tcell.NewEventKey(tcell.KeyCtrlD, 0, tcell.ModNone))
+
+	screen := drawPrimitive(t, a.pages, 80, 24)
+	cells, width, height := screen.GetContents()
+	labelReversed := func(label string) bool {
+		t.Helper()
+		for row := height - 1; row >= 0; row-- {
+			var line strings.Builder
+			for col := range width {
+				if r := cells[row*width+col].Runes; len(r) == 1 && r[0] < 128 {
+					line.WriteRune(r[0])
+				} else {
+					line.WriteByte(' ')
+				}
+			}
+			col := strings.Index(line.String(), label)
+			if col < 0 || !strings.Contains(line.String(), "Cancel") {
+				continue
+			}
+			for i := range len(label) {
+				if _, _, attrs := cells[row*width+col+i].Style.Decompose(); attrs&tcell.AttrReverse == 0 {
+					return false
+				}
+			}
+			return true
+		}
+		t.Fatalf("button %q not found on the button row", label)
+		return false
+	}
+	if !labelReversed("Delete") {
+		t.Error("focused Delete button not drawn in reverse video")
+	}
+	if labelReversed("Cancel") {
+		t.Error("unfocused Cancel button drawn in reverse video")
+	}
+}

@@ -762,7 +762,7 @@ func webToolMetadataJSON(t *testing.T, reg *tools.Registry, name string) string 
 
 func TestRealizeToolRegistry_WebResearchDisabledRegistersNeitherWebTool(t *testing.T) {
 	reg := webResearchRegistry(t, map[string]any{"enabled": false})
-	advertised := toolNames(advertisedTools(reg, mode.Build))
+	advertised := toolNames(advertisedTools(reg, mode.Build, nil))
 	for _, name := range []string{webSearchToolName, webFetchToolName} {
 		if _, ok := reg.Lookup(name); ok {
 			t.Fatalf("%s registered while web research is explicitly disabled", name)
@@ -775,7 +775,7 @@ func TestRealizeToolRegistry_WebResearchDisabledRegistersNeitherWebTool(t *testi
 
 func TestRealizeToolRegistry_AbsentWebResearchBlockRegistersBothWebTools(t *testing.T) {
 	reg := webResearchRegistry(t, nil)
-	advertised := toolNames(advertisedTools(reg, mode.Build))
+	advertised := toolNames(advertisedTools(reg, mode.Build, nil))
 	for _, name := range []string{webSearchToolName, webFetchToolName} {
 		if _, ok := reg.Lookup(name); !ok {
 			t.Fatalf("%s not registered with no web_research block", name)
@@ -817,7 +817,7 @@ func TestRealizeToolRegistry_WebResearchLeavesExistingRegistrationsIntact(t *tes
 
 func TestRealizeToolRegistry_WebResearchEnabledRegistersExactSchemas(t *testing.T) {
 	reg := webResearchRegistry(t, map[string]any{"enabled": true})
-	advertised := toolNames(advertisedTools(reg, mode.Build))
+	advertised := toolNames(advertisedTools(reg, mode.Build, nil))
 	for _, tc := range []struct {
 		toolName string
 		param    string
@@ -927,8 +927,8 @@ func TestRealizeToolRegistry_WebResearchAPIKeyNeverAltersOrLeaksIntoRegistration
 
 func TestRealizeToolRegistry_WebToolsCarryMutatingClassification(t *testing.T) {
 	reg := webResearchRegistry(t, map[string]any{"enabled": true})
-	build := toolNames(advertisedTools(reg, mode.Build))
-	filtered := toolNames(advertisedTools(reg, mode.Plan))
+	build := toolNames(advertisedTools(reg, mode.Build, nil))
+	filtered := toolNames(advertisedTools(reg, mode.Plan, nil))
 	for _, name := range []string{webSearchToolName, webFetchToolName} {
 		tool, ok := reg.Lookup(name)
 		if !ok {
@@ -6138,10 +6138,10 @@ func TestRealizeToolRegistry_GeneralAgentNeedsItsParentBinding(t *testing.T) {
 		t.Fatal("an unbound registry registered delegate, want none")
 	}
 
-	if got := toolNames(advertisedTools(reg, mode.Plan)); !slices.Contains(got, subagenttool.ToolName) {
+	if got := toolNames(advertisedTools(reg, mode.Plan, nil)); !slices.Contains(got, subagenttool.ToolName) {
 		t.Fatalf("Plan advertised %v, want general_agent included for its read-only form", got)
 	}
-	if got := toolNames(advertisedTools(reg, mode.Build)); !slices.Contains(got, subagenttool.ToolName) {
+	if got := toolNames(advertisedTools(reg, mode.Build, nil)); !slices.Contains(got, subagenttool.ToolName) {
 		t.Fatalf("Build advertised %v, want general_agent included", got)
 	}
 }

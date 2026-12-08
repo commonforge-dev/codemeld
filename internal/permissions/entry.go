@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -63,6 +65,35 @@ const grantKindProject = "project"
 
 var hostSubjects = map[string]bool{"web_search": true, "web_fetch": true}
 
+const mcpSubjectPrefix = "mcp__"
+
+var (
+	mcpServerPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
+	mcpToolPattern   = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+)
+
+func IsMCPSubject(subject string) bool {
+	return MCPServerOf(subject) != ""
+}
+
+func MCPServerOf(subject string) string {
+	if len(subject) > 64 {
+		return ""
+	}
+	rest, ok := strings.CutPrefix(subject, mcpSubjectPrefix)
+	if !ok {
+		return ""
+	}
+	server, tool, ok := strings.Cut(rest, "__")
+	if !ok || !mcpServerPattern.MatchString(server) {
+		return ""
+	}
+	if tool != "*" && !mcpToolPattern.MatchString(tool) {
+		return ""
+	}
+	return server
+}
+
 // ParseEntry validates one decoded YAML mapping from the permissions list and
 // returns the typed entry. index is the entry's position in the permissions
 // array; it and filePath are woven into every error so load-time callers can
@@ -82,6 +113,9 @@ func ParseEntry(raw map[string]any, filePath string, index int) (PermissionEntry
 	subject, err := requiredString(raw, "subject", loc)
 	if err != nil {
 		return PermissionEntry{}, err
+	}
+	if strings.HasPrefix(subject, mcpSubjectPrefix) {
+		return parseMCPEntry(raw, loc, kind, subject)
 	}
 	hostScope, hasHostScope, err := optionalString(raw, "host_scope", loc)
 	if err != nil {
@@ -164,6 +198,28 @@ func ParseEntry(raw map[string]any, filePath string, index int) (PermissionEntry
 	}, nil
 }
 
+func parseMCPEntry(raw map[string]any, loc, kind, subject string) (PermissionEntry, error) {
+	if !IsMCPSubject(subject) {
+		return PermissionEntry{}, fmt.Errorf("%s: subject %q is not a valid MCP subject mcp__<server>__<tool> or mcp__<server>__*", loc, subject)
+	}
+	if kind != subjectKindTool {
+		return PermissionEntry{}, fmt.Errorf("%s: kind %q is not valid for MCP subject %q, which requires kind %q", loc, kind, subject, subjectKindTool)
+	}
+	for _, key := range []string{"path_scope", "host_scope", "argument_hash"} {
+		if _, ok := raw[key]; ok {
+			return PermissionEntry{}, fmt.Errorf("%s: MCP subject %q must not set %s", loc, subject, key)
+		}
+	}
+	grantKind, err := requiredString(raw, "grant_kind", loc)
+	if err != nil {
+		return PermissionEntry{}, err
+	}
+	if grantKind != grantKindProject {
+		return PermissionEntry{}, fmt.Errorf("%s: grant_kind %q is not valid for MCP subject %q, which requires grant_kind %q", loc, grantKind, subject, grantKindProject)
+	}
+	return PermissionEntry{Kind: kind, Subject: subject, GrantKind: grantKind}, nil
+}
+
 func parseHostEntry(raw map[string]any, loc, kind, subject, hostScope string, hasHostScope bool) (PermissionEntry, error) {
 	if !hostSubjects[subject] {
 		return PermissionEntry{}, fmt.Errorf("%s: host_scope is valid only for subject web_search or web_fetch, got %q", loc, subject)
@@ -243,6 +299,9 @@ func MarshalEntry(e PermissionEntry) ([]byte, error) {
 		{Key: "subject", Value: e.Subject},
 		{Key: scopeKey, Value: scopeValue},
 		{Key: "grant_kind", Value: e.GrantKind},
+	}
+	if IsMCPSubject(e.Subject) {
+		ms = slices.Delete(ms, 2, 3)
 	}
 	if e.Kind == "literal" {
 		ms = append(ms, yaml.MapItem{Key: "argument_hash", Value: e.ArgumentHash})

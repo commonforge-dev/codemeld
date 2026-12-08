@@ -18,6 +18,8 @@ import (
 	"codemeld.dev/codemeld/internal/dispatch"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/fserrors"
+	"codemeld.dev/codemeld/internal/mcphost"
+	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/openaiauth"
 	"codemeld.dev/codemeld/internal/provider"
@@ -281,15 +283,13 @@ type turnController struct {
 	// nil yields no system message (tests that do not exercise prompt assembly).
 	assemblePrompt func() string
 
-	// assembleTools builds the turn's mode-filtered advertised tool set at dispatch time:
-	// it snapshots the current run-scoped interaction mode and enumerates
-	// the realized registry tools plus the product-authored `bash`
-	// definition, filtering to read-only tools in Plan. Like assemblePrompt it is called
-	// on the event-loop goroutine in dispatch and the result is frozen onto the turn's
-	// Deps, so every provider round in the turn advertises the same set and a /mode
-	// switch only affects the next turn. StartTUI binds it (setToolAdvertiser) once the
-	// registry is realized; nil advertises no tools (tests not exercising advertising).
 	assembleTools func() []provider.ToolDefinition
+
+	// toolsForMode is called from the turn goroutine before every ordinary provider round, so
+	// it must read only concurrency-safe state.
+	toolsForMode func(mode.Mode) []provider.ToolDefinition
+
+	mcp *mcphost.Manager
 
 	// authorizer is the run's shared production permission authorizer: the dispatch seam
 	// over permissions.Authorize, gated by the single prompt gate and safe for concurrent
@@ -390,11 +390,40 @@ func (c *turnController) setChatGPTAuth(auth chatGPTAuth, settingsPath string) {
 	c.settingsPath = settingsPath
 }
 
-// setToolAdvertiser binds the per-turn advertised-tool assembler onto the
-// controller. StartTUI calls it once, after realizing the registry, so each dispatch
-// advertises the mode-filtered tool set to the provider.
 func (c *turnController) setToolAdvertiser(assemble func() []provider.ToolDefinition) {
 	c.assembleTools = assemble
+}
+
+func (c *turnController) setModeToolAdvertiser(toolsForMode func(mode.Mode) []provider.ToolDefinition) {
+	c.toolsForMode = toolsForMode
+}
+
+func (c *turnController) setMCPManager(mgr *mcphost.Manager) { c.mcp = mgr }
+
+func noteMentions(mgr *mcphost.Manager, store *sessions.Store) {
+	if mgr == nil {
+		return
+	}
+	var texts []string
+	for _, r := range store.Records() {
+		m, ok := r.(sessions.Message)
+		if !ok || m.Role != "user" {
+			continue
+		}
+		if !m.Content.IsList() {
+			texts = append(texts, m.Content.Text())
+			continue
+		}
+		for _, p := range m.Content.Parts() {
+			var part struct {
+				Text string `json:"text"`
+			}
+			if p.Type == "text" && json.Unmarshal(p.Raw, &part) == nil {
+				texts = append(texts, part.Text)
+			}
+		}
+	}
+	mgr.SetMentioned(mgr.Mentioned(texts))
 }
 
 // setTurnCompleteHook binds the successful-turn completion hook. StartTUI calls
@@ -615,10 +644,8 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 	}
 
 	// Assemble the mode-filtered advertised tool set for this turn now, alongside the
-	// system prompt, off the same run-scoped mode snapshot. Freezing it here keeps
-	// every provider round in this turn — including tool-call continuation rounds — on the
-	// same advertised set while a later /mode switch is picked up by the next dispatch. A
-	// nil assembler (tests not exercising advertising) advertises no tools.
+	// system prompt, off the same run-scoped mode snapshot, so a later /mode switch is
+	// picked up by the next dispatch. A nil assembler advertises no tools.
 	var advertisedTools []provider.ToolDefinition
 	if c.assembleTools != nil {
 		advertisedTools = c.assembleTools()
@@ -638,6 +665,19 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 
 	if c.generalAgentParent != nil {
 		c.generalAgentParent.publish(sel, source, modeName, systemPrompt)
+	}
+
+	var refreshTools func() []provider.ToolDefinition
+	if c.toolsForMode != nil {
+		turnMode := mode.Mode(modeName)
+		supportsTools := c.cache.SelectableCatalog().SupportsTools(sel.Provider, sel.ID)
+		refreshTools = func() []provider.ToolDefinition {
+			noteMentions(c.mcp, store)
+			if !supportsTools {
+				return nil
+			}
+			return c.toolsForMode(turnMode)
+		}
 	}
 
 	// One cancellation handle for the whole agentic turn. The turn runs under turnCtx
@@ -677,6 +717,7 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 		SubmitStart:          submitStart,
 		SystemPrompt:         systemPrompt,
 		Tools:                advertisedTools,
+		RefreshTools:         refreshTools,
 		SuggestFollowupDebug: c.devDebug,
 		Mode:                 modeName,
 		Sink: func(delta string) {

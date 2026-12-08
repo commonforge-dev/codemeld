@@ -228,7 +228,7 @@ func TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter(t *testing.
 		t.Fatalf("realize production registry: %v", err)
 	}
 
-	plan := toolNames(advertisedTools(reg, mode.Plan))
+	plan := toolNames(advertisedTools(reg, mode.Plan, nil))
 	wantPlan := []string{"bash", "file_count", "general_agent", "glob", "grep", "list", "read", "read_image", "suggest_followup", "tree"}
 	if !slices.Equal(plan, wantPlan) {
 		t.Fatalf("Plan advertised %v, want %v (read-only filter keeps the read-only tools + general_agent + bash + suggest_followup)", plan, wantPlan)
@@ -239,13 +239,13 @@ func TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter(t *testing.
 		}
 	}
 
-	build := toolNames(advertisedTools(reg, mode.Build))
+	build := toolNames(advertisedTools(reg, mode.Build, nil))
 	wantBuild := []string{"bash", "create", "delete", "edit", "file_count", "general_agent", "glob", "grep", "list", "mkdir", "move", "read", "read_image", "suggest_followup", "tree", "web_fetch", "web_search"}
 	if !slices.Equal(build, wantBuild) {
 		t.Fatalf("Build advertised %v, want %v (every tool + bash + suggest_followup + the default-on web tools, no read-only filter)", build, wantBuild)
 	}
 
-	autoEdits := toolNames(advertisedTools(reg, mode.AutoEdits))
+	autoEdits := toolNames(advertisedTools(reg, mode.AutoEdits, nil))
 	if !slices.Equal(autoEdits, wantBuild) {
 		t.Fatalf("Auto edits advertised %v, want %v (Auto edits advertises every tool like Build, including mutating move)", autoEdits, wantBuild)
 	}
@@ -610,7 +610,7 @@ func TestReadToolsIntegration_ReadCallRoundTripsThroughProductionTurn(t *testing
 	}
 
 	ctl := newTurnController(ctx, &recordingSurface{}, cache, turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, auth)
-	ctl.setToolAdvertiser(newToolAdvertiser(reg, modeActive))
+	ctl.setToolAdvertiser(newToolAdvertiser(reg, modeActive, nil))
 	ctl.setToolDispatcher(newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, home, project, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{}))
 
 	if err := ctl.dispatch(store, time.Time{}); err != nil {
@@ -690,7 +690,7 @@ func TestReadToolsIntegration_ImageReadRoundTripsThroughProductionTurn(t *testin
 	}
 
 	ctl := newTurnController(ctx, &recordingSurface{}, cache, turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, auth)
-	ctl.setToolAdvertiser(newToolAdvertiser(reg, modeActive))
+	ctl.setToolAdvertiser(newToolAdvertiser(reg, modeActive, nil))
 	ctl.setToolDispatcher(newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, home, project, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{}))
 
 	if err := ctl.dispatch(store, time.Time{}); err != nil {
@@ -1024,7 +1024,7 @@ func runConfiguredGatedReadTurn(t *testing.T, project, home string, maxConcurren
 	reg := gatedReadRegistry(t, cache, home, project, store, probe, prompts.opened, cfg)
 
 	ctl := newTurnController(ctx, &recordingSurface{}, cache, turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, auth)
-	ctl.setToolAdvertiser(newToolAdvertiser(reg, modeActive))
+	ctl.setToolAdvertiser(newToolAdvertiser(reg, modeActive, nil))
 	var dispatcher turn.ToolDispatcher = newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, home, project, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{})
 	if cfg.wrapDispatcher != nil {
 		dispatcher = cfg.wrapDispatcher(dispatcher)

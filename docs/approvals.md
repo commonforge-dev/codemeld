@@ -103,10 +103,13 @@ independently of project-settings approval; see [Skills](skills.md).
 
 codemeld asks at startup, on a terminal, when the folder has its own codemeld settings or
 version-control templates. The approval names the folder, not the files' contents, so later
-changes to those files take effect without another question. If you decline, it asks again next
-launch. Approved folders are listed in
+changes to those files take effect without another question. If you answer no, it asks again next
+launch. If you answer `s` (no, and stop asking), it keeps ignoring that folder's settings and does
+not ask again. Approved folders are listed in
 `~/.codemeld/global/approved-projects.yaml`. A headless run uses that list but never asks and never
-adds to it.
+adds to it. Folders you chose not to be asked about are listed in
+`~/.codemeld/global/ignored-projects.yaml`; a folder in both lists counts as approved, and a headless
+run does not read this list.
 
 ## Reading files
 
@@ -684,6 +687,40 @@ Enabling the tools or adding an Exa key is not an approval. A search reaches onl
 and never opens the pages it lists; reading one is a separate `web_fetch` the model must ask for.
 `web_fetch` checks every redirect hop on its own host, and refuses loopback, private-network and
 cloud-metadata addresses even for an approved host.
+
+## MCP tool calls
+
+A tool from an MCP server, named `mcp__<server>__<tool>`, can send data off the machine, so every
+call asks unless a session or saved approval covers it, in every mode. No mode, read-only rule or
+[System One check](system-one.md) allows one (`resolveWithoutPrompt` in
+`internal/permissions/orchestrate.go`). The prompt shows the server, its address (`Remote:`) or
+command (`Local:`), the tool and the call's arguments as JSON, cut after 8,192 bytes
+(`mcpPromptDisplay` in `internal/dispatch/tool.go`). The choices, in order (`mcpPromptOptions` in
+`internal/tui/prompt.go`):
+
+- **allow this once**: runs this call only; the next identical call asks again.
+- **deny**: refuses the call, and an identical call in the same turn is refused without asking.
+- **allow for this session**: kept in memory until codemeld exits.
+- **allow this tool in this project**: saved as `kind: tool`, `grant_kind: project`,
+  `subject: mcp__<server>__<tool>` in `.codemeld/settings.local.yaml`.
+- **allow every tool from `<server>` in this project**: saved the same way with
+  `subject: mcp__<server>__*`, which covers every tool that server offers now or later.
+
+There is no folder or global choice for an MCP tool (`checkGrantLifetime` in
+`internal/permissions/orchestrate.go`), and the two project choices are not offered in an untrusted
+project (`mcpPromptOptions`). `codemeld run --prompt-for-approval` offers the same five choices
+in the terminal, three when the project is not trusted (`renderMCP` in
+`internal/bootstrap/headlessprompt_mcp.go`). `/settings`
+does not offer to share these approvals into `.codemeld/settings.yaml`
+(`settingsPickerSession.shareable` in `internal/tui/picker_settings.go`).
+
+A saved MCP grant counts only from the project's `.codemeld/settings.local.yaml`. The same entry in
+the committed `.codemeld/settings.yaml` passes validation (`ValidateProjectSettingsBytes` in
+`internal/config/load.go`) but is ignored: it grants nothing and does not appear in `/settings`
+(`composePermissions` and `LayerPermissions` in `internal/config/compose.go`), so a cloned
+repository cannot pre-approve MCP tool calls. In the global settings file, an MCP grant stops
+codemeld from starting, with an error that names the file, the entry's position and the tool
+(`rejectGlobalMCPGrants` in `internal/config/load.go`).
 
 ## Headless runs: `codemeld run`
 

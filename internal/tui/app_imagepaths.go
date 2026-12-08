@@ -203,6 +203,10 @@ func (a *App) dropFileRefAt(text string) string {
 	if projectRoot == "" {
 		return text
 	}
+	var servers []string
+	if a.mcpRegistered != nil {
+		servers = a.mcpRegistered()
+	}
 	var b strings.Builder
 	for i := 0; i < len(text); {
 		start := i
@@ -210,7 +214,7 @@ func (a *App) dropFileRefAt(text string) string {
 			i++
 		}
 		word := text[start:i]
-		if len(word) > 1 && word[0] == '@' {
+		if len(word) > 1 && word[0] == '@' && !mentionsServer(word[1:], servers) {
 			if _, err := os.Lstat(filepath.Join(projectRoot, filepath.FromSlash(word))); err != nil {
 				word = word[1:]
 			}
@@ -222,6 +226,19 @@ func (a *App) dropFileRefAt(text string) string {
 		}
 	}
 	return b.String()
+}
+
+func mentionsServer(word string, servers []string) bool {
+	for _, name := range servers {
+		if strings.HasPrefix(word, name) && (len(word) == len(name) || !isServerNameByte(word[len(name)])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isServerNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-'
 }
 
 // isInputSpace reports whether b is an ASCII whitespace byte, the token separator

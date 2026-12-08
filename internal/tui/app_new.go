@@ -10,9 +10,12 @@ import (
 
 var themeOnce sync.Once
 
+func ApplyTheme() { themeOnce.Do(applyTheme) }
+
 // applyTheme switches tview's process-global default theme to the terminal's own
-// colors: PrimitiveBackgroundColor, PrimaryTextColor, BorderColor, TitleColor, and
-// ContrastBackgroundColor become tcell.ColorDefault, so every primitive inherits the
+// colors: PrimitiveBackgroundColor, PrimaryTextColor, BorderColor, TitleColor,
+// ContrastBackgroundColor, and SecondaryTextColor (tview's color for every widget
+// label) become tcell.ColorDefault, so every primitive inherits the
 // terminal's background and foreground instead of tview's hardcoded black-on-white
 // (calls the phase-1 appearance "terminal-default"). It must run before any
 // widget is built, because tview snapshots Styles into a widget at construction time;
@@ -28,6 +31,7 @@ func applyTheme() {
 	tview.Styles.BorderColor = tcell.ColorDefault
 	tview.Styles.TitleColor = tcell.ColorDefault
 	tview.Styles.ContrastBackgroundColor = tcell.ColorDefault
+	tview.Styles.SecondaryTextColor = tcell.ColorDefault
 }
 
 // overlayBackground wraps a page-mounted overlay's root primitive so the whole
@@ -100,7 +104,7 @@ func New(submit SubmitFunc) *App {
 	// status/panel widgets are built immediately below. tview.Styles is process-global
 	// and tview reads it while rendering on other goroutines, so the write happens
 	// exactly once and every later App — and every render — is ordered after it.
-	themeOnce.Do(applyTheme)
+	ApplyTheme()
 	a := &App{
 		app:                tview.NewApplication(),
 		transcript:         newTranscript(),

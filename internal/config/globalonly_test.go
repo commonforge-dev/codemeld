@@ -266,6 +266,27 @@ func TestEnforceGlobalOnly_WebResearchKeyValueNotDisclosed(t *testing.T) {
 	}
 }
 
+func TestProjectAndLocalSettings_RejectMCPCredentials(t *testing.T) {
+	const secret = "sentinel-secret-value"
+	body := []byte("mcp_credentials:\n  - origin: https://a.example.com\n    token: " + secret + "\n")
+	for _, tc := range []struct {
+		path     string
+		validate func([]byte, string) (map[string]any, LoadFailure, error)
+	}{
+		{"/home/u/proj/.codemeld/settings.yaml", ValidateProjectSettingsBytes},
+		{"/home/u/proj/.codemeld/settings.local.yaml", ValidateLocalSettingsBytes},
+	} {
+		_, cat, err := tc.validate(body, tc.path)
+		want := tc.path + ": schema validation failed at mcp_credentials: global-only key must be moved to ~/.codemeld/global/settings.yaml"
+		if cat != SchemaValidationError || err == nil || err.Error() != want {
+			t.Fatalf("%s: got (%s, %v), want %q", tc.path, cat, err, want)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("%s: error contains the token value", tc.path)
+		}
+	}
+}
+
 // auth is the codemeld-owned global-only key, checked after the
 // carve-outs. A file carrying both a global-only provider map and an auth map
 // reports the provider violation first, so the offending-key message is stable.

@@ -149,6 +149,7 @@ func TestFetchText_RefusesUnsafeLiteralBeforeTheAuthorizer(t *testing.T) {
 		"169.254.169.254", "169.254.170.2", "100.100.100.200",
 		"10.0.0.1", "172.16.0.1", "192.168.0.1", "100.64.0.1",
 		"198.18.0.1", "240.0.0.1", "[fc00::1]", "[fe80::1]",
+		"[64:ff9b::a00:1]",
 	} {
 		bare := strings.Trim(host, "[]")
 		for _, authority := range []string{host, host + ":8443"} {

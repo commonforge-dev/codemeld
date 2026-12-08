@@ -282,7 +282,21 @@ func Authorize(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps 
 	return promptFlow(ctx, req, modeCtx, deps)
 }
 
+func isMCPRequest(req MatchRequest) bool {
+	return req.Kind == subjectKindTool && strings.HasPrefix(req.Subject, mcpSubjectPrefix)
+}
+
 func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps AuthorizeDeps) (Decision, bool, error) {
+	if isMCPRequest(req) {
+		if dec, matched, err := matchGrant(req, deps); matched {
+			return dec, true, err
+		}
+		if outcome, hit := deps.Cache.Lookup(req); hit && outcome == outcomeDeny {
+			dec, err := cacheHit(req, outcome, deps)
+			return dec, true, err
+		}
+		return Decision{}, false, nil
+	}
 	if req.Kind == subjectKindTool && readOnlyGeneralAgent(modeCtx) {
 		modeCtx.Class = ClassReadOnly
 		if dec, handled, err := modePosture(ctx, req, modeCtx, deps); handled {
@@ -322,15 +336,8 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 		return Decision{}, false, nil
 	}
 
-	if res := Match(req, grantsFor(req, deps)); res.Matched {
-		grant := res.Grant
-		outcome := grantOutcome(grant.GrantKind)
-		if err := deps.EmitMatched(req.Kind, grantEventSubject(req, grant.Subject), eventScope(req),
-			grant.GrantKind, grantEventScope(*grant), outcome, outcomeSourceGrant,
-			matchArgumentHash(req.Kind, *grant), directIdentityOf(req).RequestSubject); err != nil {
-			return Decision{}, true, err
-		}
-		return Decision{Outcome: outcome, Grant: grant}, true, nil
+	if dec, matched, err := matchGrant(req, deps); matched {
+		return dec, true, err
 	}
 
 	if outcome, hit := deps.Cache.Lookup(req); hit {
@@ -339,6 +346,21 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 	}
 
 	return Decision{}, false, nil
+}
+
+func matchGrant(req MatchRequest, deps AuthorizeDeps) (Decision, bool, error) {
+	res := Match(req, grantsFor(req, deps))
+	if !res.Matched {
+		return Decision{}, false, nil
+	}
+	grant := res.Grant
+	outcome := grantOutcome(grant.GrantKind)
+	if err := deps.EmitMatched(req.Kind, grantEventSubject(req, grant.Subject), eventScope(req),
+		grant.GrantKind, grantEventScope(*grant), outcome, outcomeSourceGrant,
+		matchArgumentHash(req.Kind, *grant), directIdentityOf(req).RequestSubject); err != nil {
+		return Decision{}, true, err
+	}
+	return Decision{Outcome: outcome, Grant: grant}, true, nil
 }
 
 type BatchRequest struct {
@@ -567,7 +589,10 @@ func promptFlow(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps
 	if err := deps.EmitPromptShown(req.Kind, eventSubject(req), eventScope(req), req.SubjectTokens, directIdentityOf(req)); err != nil {
 		return Decision{}, err
 	}
-	esc := FindScopeEscalation(req, grantsFor(req, deps))
+	var esc ScopeEscalation
+	if !isMCPRequest(req) {
+		esc = FindScopeEscalation(req, grantsFor(req, deps))
+	}
 	esc.Note = note
 	start := time.Now()
 	outcome, err := deps.Prompt(ctx, esc)
@@ -590,7 +615,7 @@ func finishPromptCall(ctx context.Context, start time.Time, prompts int, promptE
 	ctxErr := ctx.Err()
 	ended := promptWaitAnswered
 	switch {
-	case ctxErr != nil:
+	case ctxErr != nil, errors.Is(promptErr, context.Canceled), errors.Is(promptErr, context.DeadlineExceeded):
 		ended = promptWaitCancelled
 	case promptErr != nil:
 		ended = promptWaitFailed
@@ -641,7 +666,7 @@ func isCacheableOutcome(req MatchRequest) bool {
 }
 
 func allowOnce(req MatchRequest, deps AuthorizeDeps) (Decision, error) {
-	if isCacheableOutcome(req) {
+	if isCacheableOutcome(req) && !isMCPRequest(req) {
 		deps.Cache.Record(req, outcomeOnce)
 	}
 	if err := deps.EmitDecision(req.Kind, eventSubject(req), eventScope(req), decisionGranted, "", "", directIdentityOf(req)); err != nil {
@@ -668,7 +693,10 @@ func grant(req MatchRequest, grantKind string, outcome PromptOutcome, deps Autho
 	if err := checkGrantLifetime(req, grantKind); err != nil {
 		return Decision{}, err
 	}
-	entry := buildGrant(req, grantKind, outcome.StoredSubject)
+	entry, err := buildGrant(req, grantKind, outcome.StoredSubject)
+	if err != nil {
+		return Decision{}, err
+	}
 	cacheOutcome := grantOutcome(grantKind)
 	deps.Cache.Record(req, cacheOutcome)
 
@@ -687,6 +715,15 @@ func grant(req MatchRequest, grantKind string, outcome PromptOutcome, deps Autho
 }
 
 func checkGrantLifetime(req MatchRequest, grantKind string) error {
+	if isMCPRequest(req) {
+		if !IsMCPSubject(req.Subject) {
+			return fmt.Errorf("permissions: %q is not a valid MCP tool name, so no grant can be made for it", req.Subject)
+		}
+		if grantKind != grantKindSession && grantKind != grantKindProject {
+			return fmt.Errorf("permissions: %s grant is not valid for an MCP tool request", grantKind)
+		}
+		return nil
+	}
 	isHost := req.Kind == subjectKindHost
 	switch grantKind {
 	case grantKindFolder, grantKindGlobal:
@@ -722,14 +759,24 @@ func grantEventSubject(req MatchRequest, grantSubject string) string {
 	return eventSubject(req)
 }
 
-func buildGrant(req MatchRequest, grantKind, storedSubject string) PermissionEntry {
+func buildGrant(req MatchRequest, grantKind, storedSubject string) (PermissionEntry, error) {
 	if req.Kind == subjectKindHost {
 		return PermissionEntry{
 			Kind:      subjectKindTool,
 			Subject:   req.Subject,
 			HostScope: req.Host,
 			GrantKind: grantKind,
+		}, nil
+	}
+	if isMCPRequest(req) {
+		subject := req.Subject
+		if storedSubject != "" {
+			if storedSubject != mcpSubjectPrefix+MCPServerOf(req.Subject)+"__*" {
+				return PermissionEntry{}, fmt.Errorf("permissions: stored subject %q is not valid for MCP tool %q", storedSubject, req.Subject)
+			}
+			subject = storedSubject
 		}
+		return PermissionEntry{Kind: subjectKindTool, Subject: subject, GrantKind: grantKind}, nil
 	}
 	subject := storedSubject
 	if subject == "" {
@@ -747,7 +794,10 @@ func buildGrant(req MatchRequest, grantKind, storedSubject string) PermissionEnt
 	if req.Kind == subjectKindLiteral {
 		entry.ArgumentHash = ComputeArgumentHash(subject)
 	}
-	return entry
+	if grantKind != grantKindSession && strings.HasPrefix(entry.Subject, mcpSubjectPrefix) {
+		return PermissionEntry{}, fmt.Errorf("permissions: %s grant subject %q is reserved for MCP tools", grantKind, entry.Subject)
+	}
+	return entry, nil
 }
 
 func DirectSubjectForRequest(req MatchRequest, chosen string) string {

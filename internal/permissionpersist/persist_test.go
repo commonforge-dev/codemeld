@@ -830,3 +830,78 @@ func persistGrantForTest(store *sessions.Store, ui tui.NoticeRenderer, targetPat
 	persisted, _, err := PersistGrantReportingCreate(store, ui, targetPath, requestPath, entry)
 	return persisted, err
 }
+
+func TestPersistGrantReportingCreate_FailedProjectGrantReportsItsSubjectKind(t *testing.T) {
+	cases := []struct {
+		entry           permissions.PermissionEntry
+		wantSubjectKind string
+		wantHostScope   string
+	}{
+		{permissions.PermissionEntry{Kind: "tool", Subject: "mcp__docs__search", GrantKind: "project"}, "tool", ""},
+		{permissions.PermissionEntry{Kind: "tool", Subject: "mcp__docs__*", GrantKind: "project"}, "tool", ""},
+		{hostEntry("web_fetch", "docs.example.com"), "host", "docs.example.com"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.entry.Subject, func(t *testing.T) {
+			dir := t.TempDir()
+			blocker := filepath.Join(dir, "not-a-folder")
+			if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(blocker, "settings.local.yaml")
+			sessionPath := filepath.Join(dir, "session.json")
+			store := sessions.New(sessionPath, &sessions.Session{
+				Metadata: sessions.Metadata{ID: ids.NewV7(), Folder: scopeProj, SchemaVersion: sessions.CurrentSchemaVersion},
+			})
+			ui := &recordingUI{}
+
+			got, created, err := PersistGrantReportingCreate(store, ui, target, scopeProj, tc.entry)
+			if err == nil {
+				t.Fatalf("err = nil, want the failed write into %s", target)
+			}
+			if created {
+				t.Fatalf("created = true, want false when the write fails")
+			}
+			degraded := tc.entry
+			degraded.GrantKind = "session"
+			if got != degraded {
+				t.Fatalf("degraded entry = %+v, want %+v", got, degraded)
+			}
+
+			if _, _, err := store.Flush(context.Background()); err != nil {
+				t.Fatalf("Flush() error = %v", err)
+			}
+			data, err := os.ReadFile(sessionPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := sessions.Unmarshal(data)
+			if err != nil {
+				t.Fatalf("sessions.Unmarshal() error = %v", err)
+			}
+			var failed []sessions.Event
+			for _, rec := range loaded.Records {
+				if ev, ok := rec.(sessions.Event); ok && ev.Kind == events.KindPermissionPersistFailed {
+					failed = append(failed, ev)
+				}
+			}
+			if len(failed) != 1 {
+				t.Fatalf("permission_persist_failed events on disk = %d, want 1", len(failed))
+			}
+			if err := events.ValidatePayload(failed[0].Kind, failed[0].Payload); err != nil {
+				t.Fatalf("ValidatePayload() rejected the loaded record: %v", err)
+			}
+			p := decodePersistFailed(t, failed[0])
+			if p.SubjectKind != tc.wantSubjectKind || p.Subject != tc.entry.Subject || p.GrantKind != "project" {
+				t.Fatalf("event subject_kind/subject/grant_kind = %q/%q/%q, want %q/%q/project", p.SubjectKind, p.Subject, p.GrantKind, tc.wantSubjectKind, tc.entry.Subject)
+			}
+			if p.HostScope != tc.wantHostScope || p.DegradedToPathScope != "" {
+				t.Fatalf("event host_scope/degraded_to_path_scope = %q/%q, want %q/empty", p.HostScope, p.DegradedToPathScope, tc.wantHostScope)
+			}
+			want := tui.RenderPersistFailureNotice(target, p.Reason, fserrors.Category(p.ErrorCategory))
+			if len(ui.notices) != 1 || ui.notices[0] != want {
+				t.Fatalf("notices = %q, want [%q]", ui.notices, want)
+			}
+		})
+	}
+}

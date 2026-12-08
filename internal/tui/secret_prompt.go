@@ -42,7 +42,6 @@ func (a *App) OpenSecretPrompt(req SecretPromptRequest) {
 	}
 	field := tview.NewInputField()
 	field.SetMaskCharacter('*')
-	field.SetLabelColor(tcell.ColorBlack)
 	if req.Label != "" {
 		field.SetLabel(req.Label + " ")
 	}

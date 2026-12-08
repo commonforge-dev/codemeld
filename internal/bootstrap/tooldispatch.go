@@ -23,6 +23,7 @@ import (
 	"codemeld.dev/codemeld/internal/filetools"
 	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/ids"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/openaiauth"
@@ -355,7 +356,7 @@ func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turn
 				SupportedEffort: catalog.SupportedEffort,
 				SystemPrompt:    parent.systemPrompt,
 				Client:          client,
-				Tools:           advertisedTools(reg, mode.Mode(modeName)),
+				Tools:           advertisedTools(reg, mode.Mode(modeName), nil),
 				Registered:      reg.List(),
 			}, true
 		},
@@ -449,6 +450,7 @@ type productionToolDispatcher struct {
 	childInvocationID string
 	confinement       *confinement
 	childMode         *string
+	mcp               *mcphost.Manager
 }
 
 var _ turn.ToolDispatcher = (*productionToolDispatcher)(nil)
@@ -1078,6 +1080,20 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 	if call.Name == provider.AskUserToolName && d.askUser != nil {
 		return d.dispatchAskUser(ctx, call.Arguments)
 	}
+	var report *mcphost.CallReport
+	if strings.HasPrefix(call.Name, "mcp__") {
+		modeName, _ := vcs.ConfinementMode(ctx)
+		if ok, refusal := d.mcp.Availability(call.Name, modeName); !ok {
+			outcome := "unavailable"
+			if !strings.HasSuffix(refusal, " is not available") {
+				outcome = "mode_refused"
+			}
+			d.recordMCPCall(call, outcome, 0, len(refusal))
+			return turn.ToolResult{Content: refusal}, nil
+		}
+		report = &mcphost.CallReport{}
+		ctx = mcphost.WithCallReport(ctx, report)
+	}
 	args, err := decodeToolArgs(call.Arguments)
 	if err != nil {
 		return inbandToolError(err), nil
@@ -1102,7 +1118,23 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 		return d.dispatchGeneralAgent(ctx, args)
 	}
 	res, derr := dispatch.DispatchTool(ctx, call.Name, args, d.home, d.processCWD, d.registry, d.authorizer, d.guard)
-	return d.adaptTool(call.Name, res, derr)
+	result, err := d.adaptTool(call.Name, res, derr)
+	if report != nil && report.Outcome != "" {
+		d.recordMCPCall(call, report.Outcome, report.Duration, len(result.Content))
+	}
+	return result, err
+}
+
+func (d *productionToolDispatcher) recordMCPCall(call turn.AssembledToolCall, outcome string, duration time.Duration, resultBytes int) {
+	server, tool, _ := strings.Cut(strings.TrimPrefix(call.Name, "mcp__"), "__")
+	_, _ = events.Append(d.activeStore(), events.MCPToolCall{
+		Server:      server,
+		Tool:        tool,
+		ToolCallID:  call.ID,
+		DurationMs:  duration.Milliseconds(),
+		Outcome:     outcome,
+		ResultBytes: int64(resultBytes),
+	})
 }
 
 const (

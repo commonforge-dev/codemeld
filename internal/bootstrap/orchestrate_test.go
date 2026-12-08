@@ -3900,3 +3900,38 @@ func TestRunFresh_StopsWhenSettingsCannotBeReloadedAfterTheVCSQuestion(t *testin
 		}
 	}
 }
+
+func TestRunFresh_MCPServersComeOnlyFromATrustedProject(t *testing.T) {
+	files := map[string]string{
+		"settings.yaml":       "mcp_servers:\n  - {name: docs, url: \"https://docs.example.com/mcp\"}\n",
+		"settings.local.yaml": "mcp_servers:\n  - {name: tool, command: /usr/bin/tool}\n",
+	}
+	for _, trusted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("trusted=%v", trusted), func(t *testing.T) {
+			var order []string
+			steps, _, projectRoot := localLayerFixture(t, &order, trusted, files)
+			res, err := RunFresh(context.Background(), projectRoot, steps)
+			if err != nil {
+				t.Fatalf("RunFresh error: %v", err)
+			}
+			if res.TrustDecision.Trusted != trusted {
+				t.Fatalf("decision = %#v, want Trusted %v", res.TrustDecision, trusted)
+			}
+			cache, err := config.NewCache(res.Config, res.ProjectRoot, res.ConfigLayerPaths, res.Home)
+			if err != nil {
+				t.Fatalf("NewCache: %v", err)
+			}
+			var want []config.MCPServer
+			if trusted {
+				want = []config.MCPServer{
+					{Name: "docs", URL: "https://docs.example.com/mcp", Source: "settings.yaml"},
+					{Name: "tool", Command: "/usr/bin/tool", Source: "settings.local.yaml"},
+				}
+			}
+			got := cache.MCPServers()
+			if len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
+				t.Fatalf("MCPServers() = %#v, want %#v", got, want)
+			}
+		})
+	}
+}

@@ -141,3 +141,25 @@ func TestOpenRouterHandler_RejectsAnArgumentBeforeRunning(t *testing.T) {
 		t.Fatalf("presented %d, events %d; want neither", len(picker.presented), len(host.events()))
 	}
 }
+
+func TestMCPHandler_FlushesSuccessThenPresentsTheSettingsTabDirect(t *testing.T) {
+	host := newFakeHost()
+	picker := &fakeSettingsPicker{host: host}
+	reg, err := NewRegistry([]Command{{Name: "mcp", Description: "MCP servers", ArgSig: ArgNone, Phase: PhaseOne,
+		Handler: NewMCPHandler(SettingsDeps{Lister: &fakePermissionLister{}, Picker: picker})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := reg.DispatchSlashInput("/mcp", host); res.Status != StatusHandled || res.Err != nil {
+		t.Fatalf("dispatch /mcp = %+v, want Handled/nil-err", res)
+	}
+	if len(picker.presented) != 1 || picker.deps.tab != permTabIndexSettings || !picker.deps.mcpDirect {
+		t.Fatalf("presented %d times with tab %d direct %v, want once on the settings tab, direct", len(picker.presented), picker.deps.tab, picker.deps.mcpDirect)
+	}
+	if evs := host.events(); len(evs) != 1 || decodeSlash(t, evs[0]).Outcome != "success" {
+		t.Fatalf("slash_command events = %v, want one success", evs)
+	}
+	if picker.slashEvtAtPresent != 1 || picker.flushesAtPresent != 1 {
+		t.Fatalf("at Present: events %d flushes %d, want 1 and 1", picker.slashEvtAtPresent, picker.flushesAtPresent)
+	}
+}

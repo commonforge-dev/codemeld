@@ -252,7 +252,7 @@ func TestSecretPrompt_TopAlignedHelpAndField(t *testing.T) {
 	}
 }
 
-func TestSecretPrompt_LabelStyleBlackAndNoYellow(t *testing.T) {
+func TestSecretPrompt_LabelStyleDefaultAndNoYellow(t *testing.T) {
 	a := New(nil)
 	a.OpenSecretPrompt(SecretPromptRequest{
 		Label:    "API key",
@@ -263,8 +263,8 @@ func TestSecretPrompt_LabelStyleBlackAndNoYellow(t *testing.T) {
 	cells, width, height := s.GetContents()
 
 	row, col := findCell(t, s, "API key")
-	if fg, _, _ := cells[row*width+col].Style.Decompose(); fg.Hex() != 0x000000 {
-		t.Errorf("label foreground = %06X, want black (000000)", fg.Hex())
+	if fg, _, _ := cells[row*width+col].Style.Decompose(); fg != tcell.ColorDefault {
+		t.Errorf("label foreground = %v, want tcell.ColorDefault", fg)
 	}
 
 	for r := 0; r < height; r++ {

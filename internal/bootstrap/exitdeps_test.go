@@ -7,21 +7,28 @@ package bootstrap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
 
+	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/events"
+	"codemeld.dev/codemeld/internal/locks"
+	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tui"
@@ -432,5 +439,334 @@ func TestStartTUI_ExitRecordsACapabilityChangeQueuedBehindADelivery(t *testing.T
 	}
 	if want := []events.ExecutionCapability{launchCapability(constrainedCapability), brokenCapability, constrainedCapability}; code != 0 || !reflect.DeepEqual(atExit, want) {
 		t.Fatalf("exit code = %d, execution_capability on disk at process exit = %+v; want 0 and %+v", code, atExit, want)
+	}
+}
+
+func TestExitController_NoFailedMCPSavesPrintsOnlyTheHint(t *testing.T) {
+	var buf bytes.Buffer
+	defer swapExitProcess(func(int) {})()
+	exitController{stop: func() {}, stdout: &buf, retryMCP: newMCPUnsaved().retry}.Finish(0, "hint")
+	if buf.String() != "hint\n" {
+		t.Fatalf("stdout = %q, want only the hint", buf.String())
+	}
+}
+
+func TestMCPUnsaved_RetryRunsOnce(t *testing.T) {
+	u := newMCPUnsaved()
+	u.failed("/store.yaml", "add", mcpapproval.Entry{Name: "docs"}, errors.New("disk full"))
+	var buf bytes.Buffer
+	u.retry(&buf)
+	u.retry(&buf)
+	want := `MCP server "docs": approval not saved to /store.yaml (disk full); nothing was saved, so codemeld will ask again next session` + "\n"
+	if buf.String() != want {
+		t.Fatalf("output = %q, want %q once", buf.String(), want)
+	}
+}
+
+func swapExitSignals(t *testing.T) <-chan chan<- os.Signal {
+	t.Helper()
+	sigs := make(chan chan<- os.Signal, 1)
+	prev := notifyExitSignals
+	notifyExitSignals = func(c chan<- os.Signal) { sigs <- c }
+	t.Cleanup(func() { notifyExitSignals = prev })
+	return sigs
+}
+
+func swapExitStderr(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := exitStderr
+	exitStderr = &buf
+	t.Cleanup(func() { exitStderr = prev })
+	return &buf
+}
+
+var exitSignalCodes = []struct {
+	sig  syscall.Signal
+	code int
+}{{syscall.SIGTERM, 143}, {syscall.SIGHUP, 129}, {syscall.SIGINT, 130}}
+
+func signalWithMCPRetry(t *testing.T, u *mcpUnsaved, sig syscall.Signal) (stderr string, code int) {
+	t.Helper()
+	sigs, buf := swapExitSignals(t), swapExitStderr(t)
+	exited := make(chan int, 2)
+	defer swapExitProcess(func(c int) { exited <- c })()
+	stopped := false
+	stopSignals := exitController{stop: func() { stopped = true }, exiting: new(atomic.Bool), retryMCP: u.retry}.handleSignals()
+	(<-sigs) <- sig
+	code = <-exited
+	stopSignals()
+	if !stopped || len(exited) != 0 {
+		t.Fatalf("TUI stopped = %v, later exits = %d; want stopped and one exit", stopped, len(exited))
+	}
+	return buf.String(), code
+}
+
+func TestExitSignal_RetryWritesTheIntendedState(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	for _, c := range mcpUnsavedCases(docs.url) {
+		for _, s := range exitSignalCodes {
+			t.Run(fmt.Sprintf("%s %v", c.name, s.sig), func(t *testing.T) {
+				f, unlock := c.setUp(t, docs.url())
+				u := c.act(t, f)
+				f.manager.Wait()
+				unlock()
+				out, code := signalWithMCPRetry(t, u, s.sig)
+				if code != s.code {
+					t.Fatalf("exit code = %d, want %d", code, s.code)
+				}
+				if c.name == "page add" {
+					checkMCPUnsavedLine(t, out, mcpStoreFile(f.home), c.change, c.consequence, "")
+				} else if out != "" {
+					t.Fatalf("stderr = %q, want nothing", out)
+				}
+				got, found := readMCPStore(t, f.home)["docs"]
+				c.check(t, f, got, found)
+			})
+		}
+	}
+}
+
+func TestExitSignal_RetryThatFailsPrintsALineAndExitsWithTheSignalStatus(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	for _, c := range mcpUnsavedCases(docs.url) {
+		for _, s := range exitSignalCodes {
+			t.Run(fmt.Sprintf("%s %v", c.name, s.sig), func(t *testing.T) {
+				f, _ := c.setUp(t, docs.url())
+				u := c.act(t, f)
+				f.manager.Wait()
+				out, code := signalWithMCPRetry(t, u, s.sig)
+				if code != s.code {
+					t.Fatalf("exit code = %d, want %d", code, s.code)
+				}
+				checkMCPUnsavedLine(t, out, mcpStoreFile(f.home), c.change, c.consequence, "")
+			})
+		}
+	}
+}
+
+func TestExitSignal_NoFailedMCPSavesPrintsNothing(t *testing.T) {
+	for _, s := range exitSignalCodes {
+		out, code := signalWithMCPRetry(t, newMCPUnsaved(), s.sig)
+		if out != "" || code != s.code {
+			t.Fatalf("%v: stderr = %q, exit code = %d; want nothing and %d", s.sig, out, code, s.code)
+		}
+	}
+}
+
+func TestExitSignal_DuringACleanExitRetryDoesNotRetryOrExitAgain(t *testing.T) {
+	u := newMCPUnsaved()
+	u.failed("/store.yaml", "add", mcpapproval.Entry{Name: "docs"}, errors.New("disk full"))
+	sigs, stderr := swapExitSignals(t), swapExitStderr(t)
+	var codes []int
+	var mu sync.Mutex
+	defer swapExitProcess(func(c int) { mu.Lock(); codes = append(codes, c); mu.Unlock() })()
+	var stdout bytes.Buffer
+	var retries atomic.Int32
+	var sigCh chan<- os.Signal
+	ctrl := exitController{stop: func() {}, stdout: &stdout, exiting: new(atomic.Bool), retryMCP: func(w io.Writer) {
+		if retries.Add(1) == 1 {
+			sigCh <- syscall.SIGTERM
+			for deadline := time.Now().Add(5 * time.Second); len(sigCh) > 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Error("the signal handler never took the signal")
+					break
+				}
+			}
+		}
+		u.retry(w)
+	}}
+	stopSignals := ctrl.handleSignals()
+	sigCh = <-sigs
+	ctrl.Finish(0, "hint")
+	stopSignals()
+	want := `MCP server "docs": approval not saved to /store.yaml (disk full); nothing was saved, so codemeld will ask again next session` + "\nhint\n"
+	if retries.Load() != 1 || !reflect.DeepEqual(codes, []int{0}) || stdout.String() != want || stderr.Len() != 0 {
+		t.Fatalf("retries = %d, exits = %v, stdout = %q, stderr = %q; want 1, [0], %q, nothing", retries.Load(), codes, stdout.String(), stderr.String(), want)
+	}
+}
+
+func TestExitSignal_ClaimedBeforeACleanExitOwnsTheOutputAndStatus(t *testing.T) {
+	u := newMCPUnsaved()
+	u.failed("/store.yaml", "add", mcpapproval.Entry{Name: "docs"}, errors.New("disk full"))
+	sigs, stderr := swapExitSignals(t), swapExitStderr(t)
+	var codes []int
+	var mu sync.Mutex
+	defer swapExitProcess(func(c int) { mu.Lock(); codes = append(codes, c); mu.Unlock() })()
+	claimed, release := make(chan struct{}), make(chan struct{})
+	var stops atomic.Int32
+	var stdout bytes.Buffer
+	ctrl := exitController{stdout: &stdout, exiting: new(atomic.Bool), retryMCP: u.retry, stop: func() {
+		if stops.Add(1) == 1 {
+			close(claimed)
+			<-release
+		}
+	}}
+	stopSignals := ctrl.handleSignals()
+	(<-sigs) <- syscall.SIGTERM
+	<-claimed
+	ctrl.Finish(0, "hint")
+	close(release)
+	stopSignals()
+	want := `MCP server "docs": approval not saved to /store.yaml (disk full); nothing was saved, so codemeld will ask again next session` + "\n"
+	if !reflect.DeepEqual(codes, []int{143}) || stdout.Len() != 0 || stderr.String() != want {
+		t.Fatalf("exits = %v, stdout = %q, stderr = %q; want [143], nothing, %q", codes, stdout.String(), stderr.String(), want)
+	}
+}
+
+func TestExitSignal_WaitsForAPageApprovalChangeInFlight(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, docsSettings(docs.url()))
+	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
+	f.begin(t)
+	f.manager.Wait()
+	unlock, _, err := locks.Acquire(mcpStoreFile(f.home)+".lock", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	sigs, stderr := swapExitSignals(t), swapExitStderr(t)
+	exited := make(chan int, 2)
+	var lineAtExit string
+	defer swapExitProcess(func(c int) { lineAtExit = stderr.String(); exited <- c })()
+	stopSignals := exitController{stop: func() {}, exiting: new(atomic.Bool), retryMCP: f.page.unsaved.retry}.handleSignals()
+	revoked := make(chan string, 1)
+	go func() { revoked <- f.page.deps().Revoke("docs") }()
+	for deadline := time.Now().Add(5 * time.Second); mcpManageStatus(t, f.manager, "docs").State != mcphost.StateNotApproved; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the revoke never started")
+		}
+	}
+	(<-sigs) <- syscall.SIGTERM
+	code := <-exited
+	stopSignals()
+	<-revoked
+	prefix := `MCP server "docs": revoke not saved to ` + mcpStoreFile(f.home) + " ("
+	suffix := "); its approval is still saved, so it will connect without asking next session\n"
+	if code != 143 || len(exited) != 0 || !strings.HasPrefix(lineAtExit, prefix) || !strings.HasSuffix(lineAtExit, suffix) || !strings.Contains(lineAtExit, "lock store") {
+		t.Fatalf("exit code = %d (later exits %d), stderr at exit = %q; want 143 once and %q<lock reason>%q", code, len(exited), lineAtExit, prefix, suffix)
+	}
+}
+
+func holdMCPApprovalRecord(t *testing.T) (inFlight <-chan struct{}, release func()) {
+	t.Helper()
+	in, rel := make(chan struct{}), make(chan struct{})
+	prev := recordMCPApproval
+	recordMCPApproval = func(path string, e mcpapproval.Entry) error {
+		close(in)
+		<-rel
+		return prev(path, e)
+	}
+	t.Cleanup(func() { recordMCPApproval = prev })
+	return in, func() { close(rel) }
+}
+
+// With held, the save is in flight when end runs and fails only after the TUI has stopped, late
+// enough that a retry not waiting for it has already run.
+func startTUIWithAnApprovalSave(t *testing.T, runErr error, held bool, end func(app *tui.App)) (home string, err error) {
+	t.Helper()
+	home, project := t.TempDir(), t.TempDir()
+	settingsPath := filepath.Join(project, ".codemeld", "settings.yaml")
+	settings := docsSettings(newMCPTestServer(t, mcpTestOptions{}).url())
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settingsPath, []byte(settings), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := config.ValidateProjectSettingsBytes([]byte(settings), settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	composed, err := config.Compose(map[string]any{}, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockMCPStoreFolder(t, home)
+	var inFlight <-chan struct{}
+	var release func()
+	if held {
+		inFlight, release = holdMCPApprovalRecord(t)
+	}
+	apps := make(chan *tui.App, 1)
+	screen := tcell.NewSimulationScreen("UTF-8")
+	t.Cleanup(swapRunApp(func(a *tui.App) error {
+		a.SetScreenFactoryForTest(func() (tcell.Screen, error) { return screen, nil })
+		apps <- a
+		if err := a.Run(); err != nil {
+			return err
+		}
+		return runErr
+	}))
+	result := &BootstrapResult{Home: home, LaunchDir: project, ProjectRoot: project, Session: mkStore(t), Config: composed,
+		ConfigLayerPaths: []string{SettingsPath(home), settingsPath}}
+	finished := make(chan error, 1)
+	go func() { finished <- StartTUI(context.Background(), result, io.Discard) }()
+	var app *tui.App
+	select {
+	case app = <-apps:
+	case err := <-finished:
+		t.Fatalf("StartTUI returned before running the app: %v", err)
+	}
+	if !app.AwaitMCPApprovalForTest(5*time.Second) || !app.AnswerMCPApprovalForTest("approve", nil) {
+		app.Stop()
+		t.Fatal("could not answer the docs approval form")
+	}
+	if held {
+		<-inFlight
+		end(app)
+		<-app.Done()
+		time.Sleep(50 * time.Millisecond)
+		release()
+	} else {
+		waitScreen(t, app, screen, "approval not saved", true)
+		end(app)
+	}
+	select {
+	case err = <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("StartTUI did not return")
+	}
+	return home, err
+}
+
+func TestStartTUI_SignalRetriesFailedMCPSavesAndExitsWithTheSignalStatus(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("save in flight %v", held), func(t *testing.T) {
+			sigs, stderr := swapExitSignals(t), swapExitStderr(t)
+			exited := make(chan int, 2)
+			var lineAtExit string
+			defer swapExitProcess(func(c int) { lineAtExit = stderr.String(); exited <- c })()
+			home, err := startTUIWithAnApprovalSave(t, nil, held, func(app *tui.App) {
+				select {
+				case c := <-sigs:
+					c <- syscall.SIGHUP
+				case <-time.After(5 * time.Second):
+					app.Stop()
+					t.Fatal("StartTUI installed no signal handler")
+				}
+			})
+			if err != nil {
+				t.Fatalf("StartTUI: %v", err)
+			}
+			if code := <-exited; code != 129 || len(exited) != 0 {
+				t.Fatalf("exit code = %d (later exits %d), want 129 once", code, len(exited))
+			}
+			checkMCPUnsavedLine(t, lineAtExit, mcpStoreFile(home), "approval", "nothing was saved, so codemeld will ask again next session", "")
+		})
+	}
+}
+
+func TestStartTUI_RunErrorRetriesFailedMCPSavesBeforeReturning(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(fmt.Sprintf("save in flight %v", held), func(t *testing.T) {
+			stderr := swapExitStderr(t)
+			home, err := startTUIWithAnApprovalSave(t, errors.New("terminal gone"), held, func(app *tui.App) { app.Stop() })
+			if err == nil || !strings.Contains(err.Error(), "terminal gone") {
+				t.Fatalf("StartTUI error = %v, want the run error", err)
+			}
+			checkMCPUnsavedLine(t, stderr.String(), mcpStoreFile(home), "approval", "nothing was saved, so codemeld will ask again next session", "")
+		})
 	}
 }

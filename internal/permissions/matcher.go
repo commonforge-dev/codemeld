@@ -83,6 +83,9 @@ func Match(req MatchRequest, grants []PermissionEntry) MatchResult {
 }
 
 func grantMatches(req MatchRequest, grant PermissionEntry) bool {
+	if IsMCPSubject(req.Subject) || IsMCPSubject(grant.Subject) {
+		return mcpGrantMatches(req, grant)
+	}
 	if req.Kind == subjectKindHost {
 		return hostGrantMatches(req, grant)
 	}
@@ -90,6 +93,20 @@ func grantMatches(req MatchRequest, grant PermissionEntry) bool {
 		return false
 	}
 	return grant.Kind == req.Kind && subjectMatches(req, grant) && pathScopeMatches(req.PathScope, grant)
+}
+
+func mcpGrantMatches(req MatchRequest, grant PermissionEntry) bool {
+	server := MCPServerOf(req.Subject)
+	if req.Kind != subjectKindTool || server == "" || req.Subject == mcpSubjectPrefix+server+"__*" {
+		return false
+	}
+	if grant.Kind != subjectKindTool || grant.PathScope != "" || grant.HostScope != "" {
+		return false
+	}
+	if grant.GrantKind != grantKindProject && grant.GrantKind != grantKindSession {
+		return false
+	}
+	return grant.Subject == req.Subject || grant.Subject == mcpSubjectPrefix+server+"__*"
 }
 
 func hostGrantMatches(req MatchRequest, grant PermissionEntry) bool {

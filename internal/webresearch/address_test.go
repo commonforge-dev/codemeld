@@ -43,6 +43,19 @@ func TestMustNotDial_RefusesEveryNonPublicAddressClass(t *testing.T) {
 		"metadata ecs task":         "169.254.170.2",
 		"metadata alibaba":          "100.100.100.200",
 		"mapped metadata":           "::ffff:169.254.169.254",
+		"nat64 private 10":          "64:ff9b::a00:1",
+		"6to4 private 10":           "2002:a00:1::1",
+		"nat64 loopback":            "64:ff9b::7f00:1",
+		"6to4 loopback":             "2002:7f00:1::1",
+		"nat64 metadata":            "64:ff9b::a9fe:a9fe",
+		"6to4 metadata":             "2002:a9fe:a9fe::1",
+		"nat64 private 192":         "64:ff9b::c0a8:101",
+		"6to4 private 192":          "2002:c0a8:101::1",
+		"nat64 benchmarking":        "64:ff9b::c612:1",
+		"6to4 benchmarking":         "2002:c612:1::1",
+		"local-use nat64":           "64:ff9b:1::1",
+		"ipv4-compatible":           "::a00:1",
+		"site-local":                "fec0::1",
 	}
 	for name, raw := range refused {
 		t.Run(name, func(t *testing.T) {
@@ -65,6 +78,8 @@ func TestMustNotDial_RefusesEveryNonPublicAddressClass(t *testing.T) {
 		"public ipv6 below fc00":    "fbff::1",
 		"public ipv6 above fdff":    "fe00::1",
 		"mapped public ipv4":        "::ffff:93.184.216.34",
+		"nat64 public ipv4":         "64:ff9b::808:808",
+		"6to4 public ipv4":          "2002:808:808::1",
 	}
 	for name, raw := range allowed {
 		t.Run(name, func(t *testing.T) {

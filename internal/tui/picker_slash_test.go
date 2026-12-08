@@ -178,8 +178,8 @@ func TestSlashPicker_PrefixFilterThroughWiring(t *testing.T) {
 	if got := slashNames(a.slashPicker.shown); !slices.Equal(got, []string{"settings"}) {
 		t.Errorf("shown for %q = %v, want [settings]", "sett", got)
 	}
-	if got := slashRowText(a.slashPicker.shown[0]); got != "/settings  Show and change settings and stored permission grants" {
-		t.Errorf("row text = %q, want %q", got, "/settings  Show and change settings and stored permission grants")
+	if got := slashRowText(a.slashPicker.shown[0]); got != "/settings  Show and change settings and stored permission grants; the settings tab's MCP servers row opens the MCP page" {
+		t.Errorf("row text = %q, want %q", got, "/settings  Show and change settings and stored permission grants; the settings tab's MCP servers row opens the MCP page")
 	}
 
 	field.SetText("perm")

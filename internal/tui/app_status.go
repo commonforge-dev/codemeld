@@ -330,18 +330,6 @@ func (a *App) RefreshSessionBadge(store *sessions.Store) {
 
 func (a *App) SessionBadgeText() string { return a.input.sessionName() }
 
-// ApplyInputAccent recolors the input's prompt glyph and both horizontal rules to a
-// run-scoped accent and requests a redraw so the change is visible immediately. The
-// accent lives only on the input field for the running session — nothing is persisted and it
-// is not carried across --resume. Global tview.Styles and every surface outside the input area
-// are left untouched. The /color command drives this after resolving a palette name to color.
-func (a *App) ApplyInputAccent(color tcell.Color) {
-	a.input.applyAccent(color)
-	if a.draw != nil {
-		a.draw()
-	}
-}
-
 // ModeHintText returns the footer's second-row text (the filled "• <mode>" pill plus the
 // shift+tab hint), with tview color tags stripped (GetText(true)). It is a cross-package
 // read-only test seam (like StatusLineText): bootstrap's StartTUI assembly test reads it back

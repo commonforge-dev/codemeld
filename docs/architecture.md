@@ -202,6 +202,7 @@ What codemeld stores, all on your machine:
   login, in plain text at mode `0600`. Credentials are read only from this file and the
   environment, never from project settings.
 - `~/.codemeld/global/approved-projects.yaml`: the project folders you approved.
+- `~/.codemeld/global/ignored-projects.yaml`: the project folders you chose not to be asked about.
 - `<project>/.codemeld/settings.yaml` and `settings.local.yaml`: project settings and project
   approvals.
 - `~/.codemeld/sessions/`: one JSON-lines file per session, holding the transcript and event log.

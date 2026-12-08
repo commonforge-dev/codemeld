@@ -20,11 +20,8 @@ import (
 	"github.com/openai/openai-go/v3/shared"
 )
 
-// toolNamePattern is the provider-safe function-tool name alphabet OpenAI-compatible
-// providers (OpenRouter, OpenAI) accept: it must start with a letter or underscore and
-// contain only letters, digits, and underscores. A name outside it is rejected by the
-// provider with HTTP 400, so codemeld validates locally first.
-var toolNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+// toolNamePattern accepts letters, digits, underscores and hyphens, a letter or underscore first, at most 64 characters.
+var toolNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
 
 // validateToolNames rejects any advertised tool definition or replayed assistant
 // tool-call name that is not provider-safe, before the request reaches the network.

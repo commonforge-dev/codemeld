@@ -774,6 +774,16 @@ func TestMapOutcome(t *testing.T) {
 			want: permissions.PromptOutcome{Choice: permissions.PromptAllowFolder, StoredSubject: "compound/v1 B gofmt :* && go build :*"},
 		},
 		{
+			name: "MCP tool in this project",
+			in:   tui.PromptDecision{Option: tui.OptionAllowProject},
+			want: permissions.PromptOutcome{Choice: permissions.PromptAllowProject},
+		},
+		{
+			name: "every tool from the MCP server in this project",
+			in:   tui.PromptDecision{Option: tui.OptionAllowServer, StoredSubject: "mcp__docs__*"},
+			want: permissions.PromptOutcome{Choice: permissions.PromptAllowProject, StoredSubject: "mcp__docs__*"},
+		},
+		{
 			// allow-once creates no grant, so even a populated stored subject is dropped — the same
 			// guarantee the deny case proves, on the non-persisting allow path.
 			name: "allow-once drops any stored subject",
@@ -2729,5 +2739,24 @@ func TestAddOutsideCommand_RefusesWithoutWriting(t *testing.T) {
 	}
 	if after, err := os.ReadFile(config.LocalSettingsPath(root)); err != nil || string(after) != string(before) {
 		t.Fatalf("local file after the refusal = %q, %v; want it unchanged", after, err)
+	}
+}
+
+func TestBuildPromptRequest_MCPServer(t *testing.T) {
+	for _, tc := range []struct {
+		req  permissions.MatchRequest
+		want string
+	}{
+		{permissions.MatchRequest{Kind: "tool", Subject: "mcp__docs__search", PathScope: "/work/proj"}, "docs"},
+		{permissions.MatchRequest{Kind: "tool", Subject: "read_file", PathScope: "/work/proj"}, ""},
+		{permissions.MatchRequest{Kind: "direct", Subject: "mcp__docs__search", SubjectTokens: []string{"mcp__docs__search"}, PathScope: "/work/proj"}, ""},
+	} {
+		got, err := buildPromptRequest(tc.req, PromptDisplay{Action: "Run MCP tool", Subject: tc.req.Subject}, permissions.ScopeEscalation{})
+		if err != nil {
+			t.Fatalf("buildPromptRequest(%+v): %v", tc.req, err)
+		}
+		if got.MCPServer != tc.want {
+			t.Errorf("%s %s: MCPServer = %q, want %q", tc.req.Kind, tc.req.Subject, got.MCPServer, tc.want)
+		}
 	}
 }

@@ -247,9 +247,14 @@ func TestChatCompletion_AdvertisesToolsWithAutoChoice(t *testing.T) {
 	}
 }
 
-// A tool definition or a replayed assistant tool-call whose name is outside the
-// provider-safe alphabet (e.g. an old dotted "vcs.status") is rejected locally before
-// any HTTP request is made — OpenRouter/OpenAI would otherwise answer HTTP 400.
+var rejectedToolNames = []string{"", "1tool", "vcs.status", "vcs status", "a" + strings.Repeat("b", 64)}
+
+var acceptedToolNames = []string{
+	"mcp__cloudflare-docs__search_cloudflare_documentation",
+	"mcp__a-b__tool-name",
+	"mcp__" + strings.Repeat("x", 59),
+}
+
 func TestChatCompletion_RejectsUnsafeToolNamesBeforeHTTP(t *testing.T) {
 	hit := false
 	c := clientWithTransport("openai", roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -257,10 +262,7 @@ func TestChatCompletion_RejectsUnsafeToolNamesBeforeHTTP(t *testing.T) {
 		return nil, errors.New("network should not be reached")
 	}))
 
-	// Every name outside ^[A-Za-z_][A-Za-z0-9_]*$ must be rejected on both the
-	// advertised-tool and replayed-tool-call branches: blank, digit-leading,
-	// hyphenated, and the stale dotted VCS name.
-	for _, name := range []string{"", "1tool", "vcs-status", "vcs.status"} {
+	for _, name := range rejectedToolNames {
 		for _, tc := range unsafeNameBranches(name) {
 			t.Run(fmt.Sprintf("%s/%q", tc.branch, name), func(t *testing.T) {
 				if _, err := c.ChatCompletion(context.Background(), tc.req); err == nil {
@@ -299,11 +301,8 @@ func unsafeNameBranches(name string) []struct {
 	}
 }
 
-// Boundary-valid names — leading underscore, trailing digit, underscore separator —
-// must pass validation and reach HTTP on both branches, guarding against a regex
-// tightened past the ^[A-Za-z_][A-Za-z0-9_]*$ contract.
 func TestChatCompletion_AcceptsSafeToolNamesReachHTTP(t *testing.T) {
-	for _, name := range []string{"_tool", "tool1", "vcs_status"} {
+	for _, name := range append([]string{"_tool", "tool1", "vcs_status"}, acceptedToolNames...) {
 		for _, tc := range unsafeNameBranches(name) {
 			t.Run(fmt.Sprintf("%s/%q", tc.branch, name), func(t *testing.T) {
 				hit := false

@@ -21,6 +21,8 @@ const domainGrantsKey = "domain_grants"
 
 const connectGrantsKey = "connect_grants"
 
+const mcpServersKey = "mcp_servers"
+
 // composeMergeMapKeys are the top-level keys whose values are merged by subkey
 // (nearest-wins per subkey). Every other top-level key is replaced
 // wholesale by the nearer layer, and `permissions`, `declared_commands`,
@@ -61,6 +63,9 @@ func Compose(globalLayer, projectLayer map[string]any, localLayer ...map[string]
 			return nil, err
 		}
 	}
+	if err := composeMCPServers(projectLayer, local, composed); err != nil {
+		return nil, err
+	}
 
 	for _, k := range unionKeys(layers) {
 		if k == "permissions" {
@@ -69,7 +74,7 @@ func Compose(globalLayer, projectLayer map[string]any, localLayer ...map[string]
 		if k == declaredCommandsKey {
 			continue // handled by composeDeclaredCommands
 		}
-		if k == blockedPathsKey || k == writableFoldersKey || k == domainGrantsKey || k == connectGrantsKey {
+		if k == blockedPathsKey || k == writableFoldersKey || k == domainGrantsKey || k == connectGrantsKey || k == mcpServersKey {
 			continue
 		}
 		var current any
@@ -114,6 +119,9 @@ func LayerPermissions(raw map[string]any, kind permissions.LayerKind) ([]permiss
 		entry, perr := permissions.ParseEntry(m, source, i)
 		if perr != nil {
 			return nil, perr
+		}
+		if kind == permissions.LayerProject && permissions.IsMCPSubject(entry.Subject) {
+			continue
 		}
 		entry.Layer = kind
 		out = append(out, entry)
@@ -185,6 +193,59 @@ func composeUserGrants(key string, globalLayer, localLayer, composed map[string]
 	return nil
 }
 
+// The global layer is left out because its validator already rejects the key.
+func composeMCPServers(projectLayer, localLayer, composed map[string]any) error {
+	shared, sharedHas, err := mcpServerLayer(projectLayer)
+	if err != nil {
+		return err
+	}
+	local, localHas, err := mcpServerLayer(localLayer)
+	if err != nil {
+		return err
+	}
+	if !sharedHas && !localHas {
+		return nil
+	}
+	out := make([]any, 0, len(shared)+len(local))
+	replaced := make([]bool, len(local))
+	for _, s := range shared {
+		entry, source := s, "settings.yaml"
+		if i := slices.IndexFunc(local, func(l map[string]any) bool { return l["name"] == s["name"] }); i >= 0 {
+			entry, source, replaced[i] = local[i], localSettingsName, true
+		}
+		out = append(out, sourcedMCPServer(entry, source))
+	}
+	for i, l := range local {
+		if !replaced[i] {
+			out = append(out, sourcedMCPServer(l, localSettingsName))
+		}
+	}
+	composed[mcpServersKey] = out
+	return nil
+}
+
+func mcpServerLayer(layer map[string]any) ([]map[string]any, bool, error) {
+	list, has, err := layerList(layer, mcpServersKey)
+	if err != nil {
+		return nil, false, err
+	}
+	entries := make([]map[string]any, len(list))
+	for i, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, false, fmt.Errorf("compose: %s.%d is not a mapping, got %T", mcpServersKey, i, item)
+		}
+		entries[i] = m
+	}
+	return entries, has, nil
+}
+
+func sourcedMCPServer(entry map[string]any, source string) map[string]any {
+	copied := deepCopyValue(entry).(map[string]any)
+	copied["source"] = source
+	return copied
+}
+
 // mergeMapOneLevel returns a one-level merge of two map values: every global
 // subkey is carried over, then each project subkey overrides it wholesale
 // (nearest-wins). Subkey values are deep-copied so the result aliases
@@ -213,10 +274,13 @@ func composePermissions(layers []map[string]any, composed map[string]any) error 
 	}
 	concat := slices.Clone(globalList) // global first, then project, then local (ordering)
 	contributes := globalHas
-	for _, layer := range layers[1:] {
+	for li, layer := range layers[1:] {
 		list, has, lerr := layerList(layer, "permissions")
 		if lerr != nil {
 			return lerr
+		}
+		if li == 0 {
+			list = withoutMCPGrants(list)
 		}
 		// an explicit empty permissions list in a project-scope layer behaves
 		// the same as omitting the key, so only a non-empty list contributes.
@@ -235,6 +299,14 @@ func composePermissions(layers []map[string]any, composed map[string]any) error 
 	}
 	composed["permissions"] = deduped
 	return nil
+}
+
+func withoutMCPGrants(list []any) []any {
+	return slices.DeleteFunc(slices.Clone(list), func(item any) bool {
+		m, _ := item.(map[string]any)
+		subject, _ := m["subject"].(string)
+		return permissions.IsMCPSubject(subject)
+	})
 }
 
 // layerList returns the layer's value for key as a list, whether it was
@@ -285,6 +357,13 @@ func dedupKeyOf(raw any, index int) (permissions.DedupKey, error) {
 	}
 	if _, isHost := m["host_scope"]; isHost {
 		return hostDedupKey(m, kind, subject, index)
+	}
+	if permissions.IsMCPSubject(subject) {
+		grantKind, err := tupleField(m, "grant_kind", index)
+		if err != nil {
+			return permissions.DedupKey{}, err
+		}
+		return permissions.DedupKey{Kind: kind, Subject: subject, GrantKind: grantKind}, nil
 	}
 	pathScope, err := tupleField(m, "path_scope", index)
 	if err != nil {

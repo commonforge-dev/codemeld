@@ -26,6 +26,7 @@ import (
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/trust"
 	"codemeld.dev/codemeld/internal/tui"
+	"github.com/gdamore/tcell/v2"
 	"golang.org/x/term"
 )
 
@@ -2205,6 +2206,60 @@ func TestRunResume_StopsWhenSettingsCannotBeReloadedAfterTheVCSQuestion(t *testi
 	for _, step := range []string{"2.5:ScaffoldProjectIgnore", "2.6:RecoverJournals", "3:ComposeConfig"} {
 		if slices.Contains(order, step) {
 			t.Fatalf("%s ran after the reload failed; order = %v", step, order)
+		}
+	}
+}
+
+func TestResumeColdStartList_ThemedWithReversedSelection(t *testing.T) {
+	tui.ApplyTheme()
+	list := newResumeColdStartList([]sessions.ListEntry{
+		{ID: "session-one", Title: "alpha"},
+		{ID: "session-two", Title: "bravo"},
+	}, func(string) {}, func() {})
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatalf("screen init: %v", err)
+	}
+	screen.SetSize(60, 10)
+	list.SetRect(0, 0, 60, 10)
+	list.Draw(screen)
+	screen.Show()
+
+	cells, width, height := screen.GetContents()
+	titleReversed := func(title string) bool {
+		t.Helper()
+		for row := range height {
+			var line strings.Builder
+			for col := range width {
+				if r := cells[row*width+col].Runes; len(r) == 1 && r[0] < 128 {
+					line.WriteRune(r[0])
+				} else {
+					line.WriteByte(' ')
+				}
+			}
+			col := strings.Index(line.String(), title)
+			if col < 0 {
+				continue
+			}
+			for i := range len(title) {
+				if _, _, attrs := cells[row*width+col+i].Style.Decompose(); attrs&tcell.AttrReverse == 0 {
+					return false
+				}
+			}
+			return true
+		}
+		t.Fatalf("row %q not drawn", title)
+		return false
+	}
+	if !titleReversed("alpha") {
+		t.Error("highlighted first row not drawn in reverse video")
+	}
+	if titleReversed("bravo") {
+		t.Error("second row drawn in reverse video")
+	}
+	for i, c := range cells {
+		if _, bg, _ := c.Style.Decompose(); bg == tcell.ColorBlack {
+			t.Fatalf("cell %d has a black background", i)
 		}
 	}
 }

@@ -6160,3 +6160,122 @@ func TestPromptUser_AllowKeysDoNothingWhileTheRequestIsOffScreen(t *testing.T) {
 		}
 	})
 }
+
+func mcpPromptRequest(untrusted bool) PromptRequest {
+	body := "Server: docs\nRemote: https://mcp.example.com\nTool: search\nArguments:\n{\n  \"query\": \"x\"\n}"
+	return PromptRequest{
+		Action:           "Run MCP tool",
+		Subject:          "mcp__docs__search",
+		Body:             body,
+		Kind:             SubjectStructuredTool,
+		RunFolder:        "/work/elsewhere",
+		ProjectRoot:      "/work/project",
+		ProjectUntrusted: untrusted,
+		MCPServer:        "docs",
+		Summary: permissions.PromptSummary(
+			permissions.MatchRequest{Kind: "tool", Subject: "mcp__docs__search", PathScope: "/work/elsewhere"},
+			permissions.PromptSummaryInput{Action: "Run MCP tool", Command: "mcp__docs__search", Body: body},
+		),
+	}
+}
+
+func startMCPPrompt(t *testing.T, untrusted bool) (*promptHarness, string) {
+	t.Helper()
+	a := New(nil)
+	h := startPrompt(t, a, mcpPromptRequest(untrusted))
+	h.screen.SetSize(200, 50)
+	screen := readScreenSync(t, a, h.screen)
+	lower := strings.ToLower(screen)
+	if strings.Contains(lower, "folder") || strings.Contains(lower, "globally") {
+		a.app.Stop()
+		t.Fatalf("MCP prompt mentions a folder or global grant\n%s", screen)
+	}
+	return h, screen
+}
+
+func mcpListLabels(h *promptHarness) []string {
+	var labels []string
+	h.a.app.QueueUpdate(func() {
+		list := h.a.app.GetFocus().(rowList)
+		for i := range list.GetItemCount() {
+			text, _ := list.GetItemText(i)
+			labels = append(labels, text)
+		}
+	})
+	return labels
+}
+
+func TestPromptOverlay_MCPShowsCallAndFiveChoices(t *testing.T) {
+	h, screen := startMCPPrompt(t, false)
+	for _, want := range []string{"Server: docs", "Remote: https://mcp.example.com", "Tool: search", "  \"query\": \"x\"",
+		"until codemeld exits", ".codemeld/settings.local.yaml", "now or later"} {
+		if !strings.Contains(screen, want) {
+			h.a.app.Stop()
+			t.Fatalf("screen lacks %q\n%s", want, screen)
+		}
+	}
+	want := []string{
+		promptRowLabel(promptOptionRow{OptionAllowOnce, "allow this once"}),
+		promptRowLabel(promptOptionRow{OptionDeny, "deny"}),
+		promptRowLabel(promptOptionRow{OptionAllowSession, "allow for this session"}),
+		promptRowLabel(promptOptionRow{OptionAllowProject, "allow this tool in this project"}),
+		promptRowLabel(promptOptionRow{OptionAllowServer, "allow every tool from docs in this project"}),
+	}
+	if got := mcpListLabels(h); !slices.Equal(got, want) {
+		h.a.app.Stop()
+		t.Fatalf("option rows = %q\nwant %q", got, want)
+	}
+	if current, _ := focusedListItem(h); current != 0 {
+		h.a.app.Stop()
+		t.Fatalf("highlighted row = %d, want 0 (allow once)", current)
+	}
+	h.key(tcell.KeyEnter)
+	if d := h.await(); d.Option != OptionAllowOnce {
+		t.Fatalf("Enter chose %d, want allow once", d.Option)
+	}
+}
+
+func TestPromptOverlay_MCPProjectChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pick  func(h *promptHarness)
+		want  PromptOption
+		saved string
+	}{
+		{"fourth row", func(h *promptHarness) { h.down(3); h.key(tcell.KeyEnter) }, OptionAllowProject, ""},
+		{"fifth row", func(h *promptHarness) { h.down(4); h.key(tcell.KeyEnter) }, OptionAllowServer, "mcp__docs__*"},
+		{"e mnemonic", func(h *promptHarness) { h.typeText("e") }, OptionAllowServer, "mcp__docs__*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := startMCPPrompt(t, false)
+			tc.pick(h)
+			if d := h.await(); d.Option != tc.want || d.StoredSubject != tc.saved {
+				t.Fatalf("decision = %+v, want option %d stored subject %q", d, tc.want, tc.saved)
+			}
+		})
+	}
+}
+
+func TestPromptOverlay_MCPUntrustedOffersNoProjectChoice(t *testing.T) {
+	h, _ := startMCPPrompt(t, true)
+	want := []string{
+		promptRowLabel(promptOptionRow{OptionAllowOnce, "allow this once"}),
+		promptRowLabel(promptOptionRow{OptionDeny, "deny"}),
+		promptRowLabel(promptOptionRow{OptionAllowSession, "allow for this session"}),
+	}
+	if got := mcpListLabels(h); !slices.Equal(got, want) {
+		h.a.app.Stop()
+		t.Fatalf("option rows = %q\nwant %q", got, want)
+	}
+	h.typeText("pe")
+	select {
+	case d := <-h.decc:
+		h.a.app.Stop()
+		t.Fatalf("p/e chose %+v in an untrusted project", d)
+	case <-time.After(200 * time.Millisecond):
+	}
+	h.key(tcell.KeyEnter)
+	if d := h.await(); d.Option != OptionAllowOnce {
+		t.Fatalf("Enter chose %d, want allow once", d.Option)
+	}
+}

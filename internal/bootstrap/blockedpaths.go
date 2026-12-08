@@ -483,34 +483,32 @@ func readSettingsAt(dir *os.File, name string) ([]byte, fs.FileInfo, error) {
 type settingsValidator func(b []byte, path string) (map[string]any, config.LoadFailure, error)
 
 func (r *blockedReread) apply(file *blockedSettingsFile, data []byte, found, ok bool, validate settingsValidator) {
-	entries, problem, rejected := r.parseEntries(file.path, data, found, ok, validate)
-	if problem == "" || (file.kind == securitystate.LayerLocal && rejected) {
+	entries, problem := r.parseEntries(file.path, data, found, ok, validate)
+	if problem == "" {
 		file.entries = entries
 	}
 	file.problem = problem
 }
 
-// rejected separates a layer the validator refused, whose entries a local layer then drops, from a
-// file that cannot be read or parsed, which keeps its last valid entries.
-func (r *blockedReread) parseEntries(path string, data []byte, found, ok bool, validate settingsValidator) (entries []permissions.BlockedEntry, problem string, rejected bool) {
+func (r *blockedReread) parseEntries(path string, data []byte, found, ok bool, validate settingsValidator) (entries []permissions.BlockedEntry, problem string) {
 	switch {
 	case !ok:
-		return nil, "can't be read", false
+		return nil, "can't be read"
 	case !found:
-		return nil, "is missing", false
+		return nil, "is missing"
 	}
 	raw, category, err := validate(data, path)
 	if err != nil {
 		if category == config.YAMLParseError {
-			return nil, "is not valid YAML", false
+			return nil, "is not valid YAML"
 		}
-		return nil, "doesn't match the settings schema", true
+		return nil, "doesn't match the settings schema"
 	}
 	entries, err = blockedLayerEntries(r.home, path, raw)
 	if err != nil {
-		return nil, "has an invalid blocked_paths item", false
+		return nil, "has an invalid blocked_paths item"
 	}
-	return entries, "", false
+	return entries, ""
 }
 
 func (r *blockedReread) combined() []permissions.BlockedEntry {

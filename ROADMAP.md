@@ -7,11 +7,18 @@
 ### 2026
 - FreeBSD
 - Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible server added from the editor
-- MCP support
 
 ## Ongoing
 
 ## Completed
+- **0.5.0 Beta — December 2026:**
+  MCP support
+  - A server's tools are offered to the model only after you mention the server in the conversation
+  - Add, pause, sign in to and remove MCP servers from settings
+  - Choose which modes can use each server; its tool calls ask before running unless you save an approval
+  - codemeld connects to an MCP server only after you approve it, and asks again when its settings change
+  - Sign in to MCP servers through your browser or with a saved token
+  - Support remote and local MCP servers
 - **0.4.17 Beta:**
   - Writable folders can use environment variables such as $GOCACHE, and can be kept in the uncommitted settings.local.yaml
   - Shorter 12-character session IDs

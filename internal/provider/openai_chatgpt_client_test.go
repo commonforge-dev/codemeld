@@ -551,56 +551,41 @@ func TestChatGPTClient_SendsAndReceivesToolNamesVerbatim(t *testing.T) {
 	}
 }
 
-// An advertised or replayed tool name outside the provider-safe alphabet (e.g. a stale
-// dotted "vcs.status") is rejected locally on the Responses path before any HTTP request,
-// mirroring the chat-completions path.
 func TestChatGPTClient_RejectsUnsafeToolNamesBeforeHTTP(t *testing.T) {
-	// Each branch — advertised tool and replayed assistant tool-call — is exercised
-	// independently, each with a non-dotted invalid name plus the stale dotted VCS
-	// name, so a regression in either validation branch fails this test on its own.
-	cases := []struct {
-		name string
-		req  Request
-	}{
-		{"advertised/hyphen", Request{
-			Model:    "gpt-5.5",
-			Stream:   true,
-			Messages: []Message{{Role: "user", Content: "hi"}},
-			Tools:    []ToolDefinition{{Name: "vcs-status", Description: "show status"}},
-		}},
-		{"advertised/dotted", Request{
-			Model:    "gpt-5.5",
-			Stream:   true,
-			Messages: []Message{{Role: "user", Content: "hi"}},
-			Tools:    []ToolDefinition{{Name: "vcs.status", Description: "show status"}},
-		}},
-		{"replayed/digit-leading", Request{
-			Model:  "gpt-5.5",
-			Stream: true,
-			Messages: []Message{
-				{Role: "assistant", ToolCalls: []ToolCall{{ID: "call_1", Name: "1tool", Arguments: `{}`}}},
-			},
-		}},
-		{"replayed/dotted", Request{
-			Model:  "gpt-5.5",
-			Stream: true,
-			Messages: []Message{
-				{Role: "assistant", ToolCalls: []ToolCall{{ID: "call_1", Name: "vcs.status", Arguments: `{}`}}},
-			},
-		}},
+	for _, name := range rejectedToolNames {
+		for _, tc := range unsafeNameBranches(name) {
+			t.Run(fmt.Sprintf("%s/%q", tc.branch, name), func(t *testing.T) {
+				var cap capturedRequest
+				srv := sseServer(t, &cap, http.StatusOK)
+				c := testClient(srv, "t", "a")
+				tc.req.Stream = true
+				if _, err := c.ChatCompletion(context.Background(), tc.req); err == nil {
+					t.Fatal("ChatCompletion accepted an unsafe tool name, want a local validation error")
+				}
+				if cap.method != "" {
+					t.Fatalf("an HTTP request reached the server (%s) despite an invalid tool name; validation must fail before HTTP", cap.method)
+				}
+			})
+		}
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var cap capturedRequest
-			srv := sseServer(t, &cap, http.StatusOK)
-			c := testClient(srv, "t", "a")
-			if _, err := c.ChatCompletion(context.Background(), tc.req); err == nil {
-				t.Fatal("ChatCompletion accepted an unsafe tool name, want a local validation error")
-			}
-			if cap.method != "" {
-				t.Fatalf("an HTTP request reached the server (%s) despite an invalid tool name; validation must fail before HTTP", cap.method)
-			}
-		})
+}
+
+func TestChatGPTClient_AcceptsHyphenatedAndMaxLengthToolNames(t *testing.T) {
+	for _, name := range acceptedToolNames {
+		for _, tc := range unsafeNameBranches(name) {
+			t.Run(fmt.Sprintf("%s/%q", tc.branch, name), func(t *testing.T) {
+				var cap capturedRequest
+				srv := sseServer(t, &cap, http.StatusOK)
+				c := testClient(srv, "t", "a")
+				tc.req.Stream = true
+				if _, err := c.ChatCompletion(context.Background(), tc.req); err != nil {
+					t.Fatalf("ChatCompletion rejected safe tool name %q: %v", name, err)
+				}
+				if cap.method == "" {
+					t.Fatalf("safe tool name %q did not reach HTTP; validation over-rejected", name)
+				}
+			})
+		}
 	}
 }
 

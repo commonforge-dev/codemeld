@@ -293,7 +293,7 @@ func (a *App) finishOpenRouterModelsChild(want string) {
 func (a *App) repaintModelsRow() {
 	pp := a.settingsPicker
 	a.renderSettingsTab()
-	if tab, i := settingsRowPlace(settingsRowModels); tab == pp.activeTab {
+	if tab, i := settingsRowPlace(pp.deps, settingsRowModels); tab == pp.activeTab {
 		pp.list.SetCurrentItem(i)
 		a.updateRowHelp(i)
 	}

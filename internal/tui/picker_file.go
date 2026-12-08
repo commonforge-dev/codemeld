@@ -31,6 +31,7 @@ const (
 	fileRefSearchingRow = "searching..."
 	fileRefFailedRow    = "search failed"
 	fileRefNoMatchRow   = "no matches"
+	fileRefServerSuffix = "  (MCP server)"
 )
 
 type fileRefSearchFunc func(ctx context.Context, query string, emit func(path string)) error
@@ -40,6 +41,8 @@ type filePickerSession struct {
 	projectRoot      string
 	home             string
 	query            string
+	allServers       []string
+	servers          []string
 	shown            []string
 	list             *wrapList
 	searchGeneration uint64
@@ -53,6 +56,10 @@ type filePickerSession struct {
 // App can be constructed in unit tests without bootstrap state. Set once before Run.
 func (a *App) SetHome(home string) { a.home = home }
 
+func (a *App) SetMCPServerNames(names func() []string) { a.mcpServerNames = names }
+
+func (a *App) SetMCPRegisteredServerNames(names func() []string) { a.mcpRegistered = names }
+
 func (a *App) openFilePicker(atByte int) {
 	if a.anyOverlayOpen() {
 		return
@@ -65,6 +72,10 @@ func (a *App) openFilePicker(atByte int) {
 		return // no production sources installed: the trigger is inert
 	}
 	sess := &filePickerSession{atByte: atByte, projectRoot: projectRoot, home: a.home}
+	if a.mcpServerNames != nil {
+		sess.allServers = a.mcpServerNames()
+		sess.servers = sess.allServers
+	}
 	sess.search = func(ctx context.Context, query string, emit func(path string)) error {
 		return searchFileRefs(ctx, sess.projectRoot, sess.home, query, emit)
 	}
@@ -100,7 +111,7 @@ func (a *App) buildFilePicker(sess *filePickerSession) (tview.Primitive, *tview.
 		AddItem(field, 1, 0, true).
 		AddItem(list, 0, 1, false)
 	body.SetBorder(true)
-	body.SetTitle(" file reference ")
+	body.SetTitle(" reference ")
 	return body, field
 }
 
@@ -131,21 +142,30 @@ func (a *App) filePickerFieldKeys(ev *tcell.EventKey) *tcell.EventKey {
 // It is a no-op when the list is empty.
 func (a *App) moveFilePickerSelection(delta int) {
 	sess := a.filePicker
-	if sess == nil || sess.list == nil || len(sess.shown) == 0 {
+	if sess == nil || sess.list == nil || sess.rows() == 0 {
 		return
 	}
 	i := sess.list.GetCurrentItem() + delta
 	if i < 0 {
 		i = 0
 	}
-	if i >= len(sess.shown) {
-		i = len(sess.shown) - 1
+	if i >= sess.rows() {
+		i = sess.rows() - 1
 	}
 	sess.list.SetCurrentItem(i)
 }
 
+func (sess *filePickerSession) rows() int { return len(sess.servers) + len(sess.shown) }
+
 func (a *App) onFileRefQueryChanged(sess *filePickerSession, query string) {
 	sess.query = query
+	q := strings.ToLower(query)
+	sess.servers = nil
+	for _, name := range sess.allServers {
+		if strings.Contains(strings.ToLower(name), q) {
+			sess.servers = append(sess.servers, name)
+		}
+	}
 	if query == "" {
 		a.invalidateFileRefSearch(sess)
 		a.renderFileRefPlaceholder(sess, fileRefIdleGuidance)
@@ -158,9 +178,18 @@ func (a *App) onFileRefQueryChanged(sess *filePickerSession, query string) {
 }
 
 func (a *App) renderFileRefPlaceholder(sess *filePickerSession, text string) {
+	a.resetFileRefList(sess)
+	if text != fileRefNoMatchRow || len(sess.servers) == 0 {
+		sess.list.AddItem(text, "", 0, nil)
+	}
+}
+
+func (a *App) resetFileRefList(sess *filePickerSession) {
 	sess.shown = nil
 	sess.list.Clear()
-	sess.list.AddItem(text, "", 0, nil)
+	for _, name := range sess.servers {
+		sess.list.AddItem(name+fileRefServerSuffix, "", 0, nil)
+	}
 }
 
 func (a *App) startFileRefSearch(sess *filePickerSession, gen uint64, query string) {
@@ -184,7 +213,7 @@ func (a *App) applyFileRefSearchRow(sess *filePickerSession, gen uint64, path st
 		return
 	}
 	if len(sess.shown) == 0 {
-		sess.list.Clear()
+		a.resetFileRefList(sess)
 	}
 	sess.shown = append(sess.shown, path)
 	sess.list.AddItem(path, "", 0, nil)
@@ -224,11 +253,17 @@ func (a *App) confirmFileRef() {
 		return
 	}
 	idx := sess.list.GetCurrentItem()
-	if len(sess.shown) == 0 || idx < 0 || idx >= len(sess.shown) {
+	if idx < 0 || idx >= sess.rows() {
 		a.dismissFilePicker(true)
 		return
 	}
-	path := sess.shown[idx]
+	server := idx < len(sess.servers)
+	var path string
+	if server {
+		path = sess.servers[idx]
+	} else {
+		path = sess.shown[idx-len(sess.servers)]
+	}
 	atByte := sess.atByte
 	projectRoot := a.refProjectRoot()
 	a.dismissFilePicker(false)
@@ -237,7 +272,7 @@ func (a *App) confirmFileRef() {
 		return
 	}
 	end := fileRefTokenEnd(text, atByte)
-	if isImageExtension(path) && projectRoot != "" && a.home != "" {
+	if !server && isImageExtension(path) && projectRoot != "" && a.home != "" {
 		att, err := resolveImageAttachment(projectRoot, a.home, path)
 		switch {
 		case err == nil:

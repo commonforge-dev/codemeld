@@ -79,19 +79,54 @@ func mustCanonical(t *testing.T, path string) string {
 	return canonical
 }
 
+func ignoredRoots(t *testing.T, home string) []string {
+	t.Helper()
+	roots, ok := trust.IgnoredProjects(home)
+	if !ok {
+		t.Fatalf("ignore file under %s is unreadable", home)
+	}
+	return roots
+}
+
+func ignoredStoreAbsent(t *testing.T, home string) {
+	t.Helper()
+	if _, err := os.Stat(trust.IgnoredStorePath(home)); !os.IsNotExist(err) {
+		t.Fatalf("stat ignore file = %v, want nothing written", err)
+	}
+}
+
+func seedMalformedIgnoreFile(t *testing.T, home, root string) string {
+	t.Helper()
+	path := trust.IgnoredStorePath(home)
+	mkdirAll(t, filepath.Dir(path))
+	data := "version: 1\nprojects: [" + root + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatalf("write malformed ignore file: %v", err)
+	}
+	return data
+}
+
 func TestGateTrust_TerminalAnswers(t *testing.T) {
+	const (
+		askedAgain = iota
+		approved
+		stopAsking
+	)
 	cases := []struct {
-		name     string
-		answer   string
-		approved bool
+		name    string
+		answer  string
+		outcome int
 	}{
-		{"eof", "", false},
-		{"empty line", "\n", false},
-		{"malformed", "yes please\n", false},
-		{"explicit no", "n\n", false},
-		{"retired always answer", "a\n", false},
-		{"short yes", "y\n", true},
-		{"spelled yes", " YES \n", true},
+		{"eof", "", askedAgain},
+		{"empty line", "\n", askedAgain},
+		{"malformed", "yes please\n", askedAgain},
+		{"explicit no", "n\n", askedAgain},
+		{"retired always answer", "a\n", askedAgain},
+		{"malformed stop", "s please\n", askedAgain},
+		{"short yes", "y\n", approved},
+		{"spelled yes", " YES \n", approved},
+		{"short stop", "s\n", stopAsking},
+		{"spelled stop", " STOP \n", stopAsking},
 	}
 
 	for _, tc := range cases {
@@ -102,8 +137,8 @@ func TestGateTrust_TerminalAnswers(t *testing.T) {
 
 			decision := gateTrust(home, root, root, strings.NewReader(tc.answer), &stderr, true)
 
-			if !strings.Contains(stderr.String(), approvePrompt) || !strings.Contains(stderr.String(), "[y/N]") {
-				t.Fatalf("stderr = %q, want the two-way approval prompt", stderr.String())
+			if !strings.Contains(stderr.String(), approvePrompt) || !strings.Contains(stderr.String(), "[y/N/s]") {
+				t.Fatalf("stderr = %q, want the three-way approval prompt", stderr.String())
 			}
 			if !strings.Contains(stderr.String(), "Do you trust "+root+"?") {
 				t.Fatalf("prompt = %q, want it to ask about the project root", stderr.String())
@@ -111,34 +146,117 @@ func TestGateTrust_TerminalAnswers(t *testing.T) {
 			if strings.Contains(stderr.String(), agentinstr.FileName) || strings.Contains(stderr.String(), " 0 ") {
 				t.Fatalf("stderr = %q, want no instruction file mention and no zero count", stderr.String())
 			}
-			if decision.Trusted != tc.approved {
-				t.Fatalf("decision = %#v, want approved=%v", decision, tc.approved)
+			if decision.Trusted != (tc.outcome == approved) {
+				t.Fatalf("decision = %#v, want approved=%v", decision, tc.outcome == approved)
 			}
 
 			var next strings.Builder
 			nextDecision := gateTrust(home, root, root, strings.NewReader(""), &next, true)
 
-			if !tc.approved {
+			switch tc.outcome {
+			case askedAgain:
 				if countNotices(stderr.String()) != 1 {
 					t.Fatalf("stderr = %q, want exactly one ignored-settings notice", stderr.String())
 				}
 				trustStoreAbsent(t, home)
+				ignoredStoreAbsent(t, home)
 				if nextDecision.Trusted || !strings.Contains(next.String(), approvePrompt) {
 					t.Fatalf("next launch decision = %#v, stderr = %q, want it asked again", nextDecision, next.String())
 				}
-				return
-			}
-
-			if countNotices(stderr.String()) != 0 {
-				t.Fatalf("stderr = %q, want no notice on an approved launch", stderr.String())
-			}
-			if got := trustStore(t, home).Projects; !slices.Equal(got, []string{mustCanonical(t, root)}) {
-				t.Fatalf("stored projects = %v, want exactly the canonical root", got)
-			}
-			if !nextDecision.Trusted || nextDecision.Reason != trust.ReasonTrusted || next.Len() != 0 {
-				t.Fatalf("next launch decision = %#v, stderr = %q, want a silent approved launch", nextDecision, next.String())
+			case stopAsking:
+				if countNotices(stderr.String()) != 1 {
+					t.Fatalf("stderr = %q, want exactly one ignored-settings notice", stderr.String())
+				}
+				trustStoreAbsent(t, home)
+				if got := ignoredRoots(t, home); !slices.Equal(got, []string{mustCanonical(t, root)}) {
+					t.Fatalf("ignored projects = %v, want exactly the canonical root", got)
+				}
+				if nextDecision.Trusted || strings.Contains(next.String(), approvePrompt) || countNotices(next.String()) != 1 {
+					t.Fatalf("next launch decision = %#v, stderr = %q, want an unapproved launch with no prompt and one notice", nextDecision, next.String())
+				}
+			case approved:
+				if countNotices(stderr.String()) != 0 {
+					t.Fatalf("stderr = %q, want no notice on an approved launch", stderr.String())
+				}
+				if got := trustStore(t, home).Projects; !slices.Equal(got, []string{mustCanonical(t, root)}) {
+					t.Fatalf("stored projects = %v, want exactly the canonical root", got)
+				}
+				if !nextDecision.Trusted || nextDecision.Reason != trust.ReasonTrusted || next.Len() != 0 {
+					t.Fatalf("next launch decision = %#v, stderr = %q, want a silent approved launch", nextDecision, next.String())
+				}
 			}
 		})
+	}
+}
+
+func TestGateTrust_MalformedIgnoreFileListingTheRootIsAskedAgain(t *testing.T) {
+	home := t.TempDir()
+	root := trustProject(t, "model: {}\n")
+	seedMalformedIgnoreFile(t, home, mustCanonical(t, root))
+	var stderr strings.Builder
+
+	decision := gateTrust(home, root, root, strings.NewReader("\n"), &stderr, true)
+
+	if decision.Trusted || !strings.Contains(stderr.String(), approvePrompt) {
+		t.Fatalf("decision = %#v, stderr = %q, want an unapproved launch that asks", decision, stderr.String())
+	}
+}
+
+func TestGateTrust_RootInBothListsIsApprovedSilently(t *testing.T) {
+	home := t.TempDir()
+	root := trustProject(t, "model: {}\n")
+	approveRoot(t, home, root)
+	if err := trust.SetIgnored(home, root, true); err != nil {
+		t.Fatalf("SetIgnored: %v", err)
+	}
+	var stderr strings.Builder
+
+	decision := gateTrust(home, root, root, strings.NewReader("n\n"), &stderr, true)
+
+	if !decision.Trusted || decision.Reason != trust.ReasonTrusted || stderr.Len() != 0 {
+		t.Fatalf("decision = %#v, stderr = %q, want a silent approved launch", decision, stderr.String())
+	}
+}
+
+func TestGateTrust_HeadlessLaunchOfAnIgnoredProjectIsUnchanged(t *testing.T) {
+	home := t.TempDir()
+	root := trustProject(t, "model: {}\n")
+	if err := trust.SetIgnored(home, root, true); err != nil {
+		t.Fatalf("SetIgnored: %v", err)
+	}
+	before := mustReadFile(t, trust.IgnoredStorePath(home))
+	var stderr strings.Builder
+
+	decision := gateTrust(home, root, root, strings.NewReader("s\n"), &stderr, false)
+
+	if decision.Trusted || strings.Contains(stderr.String(), approvePrompt) || countNotices(stderr.String()) != 1 {
+		t.Fatalf("decision = %#v, stderr = %q, want an unapproved launch with no prompt and one notice", decision, stderr.String())
+	}
+	trustStoreAbsent(t, home)
+	if after := mustReadFile(t, trust.IgnoredStorePath(home)); after != before {
+		t.Fatalf("ignore file = %q, want it unchanged %q", after, before)
+	}
+}
+
+func TestGateTrust_StopAskingWithAMalformedIgnoreFileAsksAgain(t *testing.T) {
+	home := t.TempDir()
+	root := trustProject(t, "model: {}\n")
+	malformed := seedMalformedIgnoreFile(t, home, "/elsewhere")
+	var stderr strings.Builder
+
+	decision := gateTrust(home, root, root, strings.NewReader("s\n"), &stderr, true)
+
+	failure := "codemeld: could not record that you chose not to be asked about " + root + "; codemeld will ask again next launch: trust: store is unreadable or malformed\n"
+	if decision.Trusted || !strings.Contains(stderr.String(), failure) || countNotices(stderr.String()) != 1 {
+		t.Fatalf("decision = %#v, stderr = %q, want unapproved with %q and one notice", decision, stderr.String(), failure)
+	}
+	if got := mustReadFile(t, trust.IgnoredStorePath(home)); got != malformed {
+		t.Fatalf("ignore file = %q, want it unchanged %q", got, malformed)
+	}
+	var next strings.Builder
+	gateTrust(home, root, root, strings.NewReader(""), &next, true)
+	if !strings.Contains(next.String(), approvePrompt) {
+		t.Fatalf("next launch stderr = %q, want it asked again", next.String())
 	}
 }
 
@@ -660,6 +778,7 @@ func writeLocalProjectSettings(t *testing.T, root, content string) {
 }
 
 const (
+	stopAskingLine     = "Answer s to say no and stop asking about this folder.\n"
 	controlName        = "proj\x1b[2J\nx\ry\u009bz"
 	escapedControlName = `proj\x1B[2J\x0Ax\x0Dy\u009Bz`
 	settingsOnlyBody   = "This folder has its own codemeld settings, which can let commands run and files be changed without asking you.\n" +
@@ -681,7 +800,7 @@ func TestGateTrust_ControlCharactersInTheFolderNameAreEscapedButRecordedRaw(t *t
 
 	decision := gateTrust(home, root, root, strings.NewReader("y\n"), &stderr, true)
 
-	want := "Do you trust " + escapedRoot + "?\n" + settingsOnlyBody + "Trust this folder? [y/N] "
+	want := "Do you trust " + escapedRoot + "?\n" + settingsOnlyBody + stopAskingLine + "Trust this folder? [y/N/s] "
 	if stderr.String() != want {
 		t.Fatalf("prompt = %q, want %q", stderr.String(), want)
 	}
@@ -718,7 +837,7 @@ func TestGateTrust_RecordFailureAndNoticeEscapeControlCharacters(t *testing.T) {
 
 	decision := gateTrust(home, root, root, strings.NewReader("y\n"), &stderr, true)
 
-	want := "Do you trust " + escapedRoot + "?\n" + settingsOnlyBody + "Trust this folder? [y/N] " +
+	want := "Do you trust " + escapedRoot + "?\n" + settingsOnlyBody + stopAskingLine + "Trust this folder? [y/N/s] " +
 		"codemeld: could not record approval of " + escapedRoot + ", project stays unapproved: trust: ensure store directory: mkdir " +
 		escapedHome + "/.codemeld/global: not a directory\n" +
 		"codemeld: unapproved project " + escapedRoot + ": ignoring project settings " + escapedRoot + "/.codemeld/settings.yaml\n"
@@ -767,7 +886,7 @@ func TestAskTrust_PromptMatchesThePresentGatedInputs(t *testing.T) {
 			var stderr strings.Builder
 			askTrust(strings.NewReader("n\n"), &stderr, root, present)
 
-			want := "Do you trust " + root + "?\n" + tc.body + "Trust this folder? [y/N] "
+			want := "Do you trust " + root + "?\n" + tc.body + stopAskingLine + "Trust this folder? [y/N/s] "
 			if stderr.String() != want {
 				t.Fatalf("prompt = %q, want %q", stderr.String(), want)
 			}

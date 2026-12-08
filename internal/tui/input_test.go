@@ -735,56 +735,10 @@ func inputChromeColors(t *testing.T, in *inputField) (topRule, bottomRule, label
 	return fg(2, 0), fg(2, h-1), fg(0, 1)
 }
 
-// TestInputField_ColorAccentStylesPromptAndRules pins the accent styling: applying each of the six palette
-// accents styles the input's top rule, bottom rule, and prompt glyph together on a simulation
-// screen.
-func TestInputField_ColorAccentStylesPromptAndRules(t *testing.T) {
-	// Independent oracle: the six required names pinned to their exact tcell constants, so a
-	// dropped name, an added seventh name, or a remapped color fails rather than being
-	// silently absorbed by ranging over the production map.
-	cases := map[string]tcell.Color{
-		"red":     tcell.ColorRed,
-		"green":   tcell.ColorGreen,
-		"yellow":  tcell.ColorYellow,
-		"blue":    tcell.ColorBlue,
-		"magenta": tcell.ColorFuchsia,
-		"cyan":    tcell.ColorAqua,
-	}
-	if len(inputAccentPalette) != len(cases) {
-		t.Fatalf("inputAccentPalette has %d names, want %d", len(inputAccentPalette), len(cases))
-	}
-	for name, want := range cases {
-		t.Run(name, func(t *testing.T) {
-			got, ok := inputAccentPalette[name]
-			if !ok {
-				t.Fatalf("inputAccentPalette missing required name %q", name)
-			}
-			if got != want {
-				t.Fatalf("inputAccentPalette[%q] = %v, want %v", name, got, want)
-			}
-			in := newInput()
-			in.applyAccent(got)
-			top, bottom, label := inputChromeColors(t, in)
-			if top != want {
-				t.Errorf("top rule = %v, want %v", top, want)
-			}
-			if bottom != want {
-				t.Errorf("bottom rule = %v, want %v", bottom, want)
-			}
-			if label != want {
-				t.Errorf("prompt glyph = %v, want %v", label, want)
-			}
-		})
-	}
-}
-
 // TestInputField_FreshDefaultAppearance pins the default appearance: a freshly constructed input renders the
-// terminal-default rules and the teal brand prompt glyph until an accent is applied.
+// terminal-default rules and the teal brand prompt glyph.
 func TestInputField_FreshDefaultAppearance(t *testing.T) {
 	in := newInput()
-	if in.accented {
-		t.Fatal("fresh input should start unaccented")
-	}
 	top, bottom, label := inputChromeColors(t, in)
 	if top != tcell.ColorDefault || bottom != tcell.ColorDefault {
 		t.Errorf("fresh rules = %v/%v, want terminal default", top, bottom)
@@ -815,39 +769,16 @@ func TestInputField_SessionBadgeDrawsOnTheTopRule(t *testing.T) {
 		t.Errorf("top rule = %q, want the badge right-aligned inside the margin: %q", got, want)
 	}
 
-	in.applyAccent(tcell.ColorFuchsia)
-	screen := drawPrimitive(t, in, w, h)
-	if got := string([]rune(screenText(screen))[:w]); got != want {
-		t.Errorf("accented top rule = %q, want the badge placed as before: %q", got, want)
-	}
-	str, style, _ := screen.Get(w-sessionBadgeRightMargin-2, 0)
+	str, style, _ := drawPrimitive(t, in, w, h).Get(w-sessionBadgeRightMargin-2, 0)
 	if str != "n" {
 		t.Fatalf("cell %d of the top rule = %q, want the last rune of the drawn name", w-sessionBadgeRightMargin-2, str)
 	}
-	if fg, _, _ := style.Decompose(); fg != tcell.ColorFuchsia {
-		t.Errorf("badge foreground = %v, want the applied accent %v", fg, tcell.ColorFuchsia)
+	if fg, _, _ := style.Decompose(); fg != promptLabelColor {
+		t.Errorf("badge foreground = %v, want %v", fg, promptLabelColor)
 	}
 
 	in.setSessionName("work [red]zone")
 	if got := topRow(in); !strings.Contains(got, "work [red]zone") {
 		t.Errorf("top rule = %q, want a bracketed name drawn literally rather than read as a color tag", got)
-	}
-}
-
-// TestNewApp_InputAccentNotPersisted pins the run-scoped accent: a fresh App's input carries no accent, and
-// ApplyInputAccent sets the run-scoped accent and requests a redraw.
-func TestNewApp_InputAccentNotPersisted(t *testing.T) {
-	a := New(nil)
-	if a.input.accented {
-		t.Fatal("fresh App input should start unaccented")
-	}
-	drew := false
-	a.draw = func() { drew = true }
-	a.ApplyInputAccent(inputAccentPalette["red"])
-	if !a.input.accented || a.input.accent != tcell.ColorRed {
-		t.Fatalf("ApplyInputAccent did not set the red accent (accented=%v color=%v)", a.input.accented, a.input.accent)
-	}
-	if !drew {
-		t.Error("ApplyInputAccent did not request a redraw")
 	}
 }

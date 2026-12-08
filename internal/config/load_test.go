@@ -888,3 +888,154 @@ func TestValidateProjectSettingsBytes_OutsideSandboxCommandsShape(t *testing.T) 
 		}
 	}
 }
+
+var mcpProjectValidators = map[string]func([]byte, string) (map[string]any, LoadFailure, error){
+	"settings.yaml":       ValidateProjectSettingsBytes,
+	"settings.local.yaml": ValidateLocalSettingsBytes,
+}
+
+func TestValidateProjectSettingsBytes_AcceptsMCPServers(t *testing.T) {
+	content := `mcp_servers:
+  - name: docs
+    url: https://mcp.example.com/mcp
+  - name: local-tool
+    command: /usr/bin/tool
+    args: ["--stdio", "-v"]
+    env:
+      my.var: "1"
+      1X: two
+      lower-case: three
+      EMPTY: ""
+  - {name: lh, url: "http://localhost:8080/mcp"}
+  - {name: lh-upper, url: "http://LOCALHOST/mcp"}
+  - {name: v4, url: "http://127.0.0.1:3000/mcp"}
+  - {name: v6, url: "http://[::1]:3000/mcp"}
+`
+	for file, validate := range mcpProjectValidators {
+		t.Run(file, func(t *testing.T) {
+			path := "/proj/.codemeld/" + file
+			raw, cat, err := validate([]byte(content), path)
+			if cat != LoadOK || err != nil {
+				t.Fatalf("cat = %q, err = %v; want LoadOK and nil", cat, err)
+			}
+			list, _ := raw["mcp_servers"].([]any)
+			if len(list) != 6 {
+				t.Fatalf("mcp_servers = %v, want 6 entries", raw["mcp_servers"])
+			}
+		})
+	}
+}
+
+func TestValidateProjectSettingsBytes_RejectsInvalidMCPServers(t *testing.T) {
+	entry := func(fields string) string { return "mcp_servers:\n  - " + fields + "\n" }
+	urlEntry := func(u string) string { return entry(`{name: docs, url: "` + u + `"}`) }
+	rows := []struct {
+		name, content string
+		at            []string
+	}{
+		{"unknown field headers", entry(`{name: docs, url: "https://x/", headers: {A: b}}`), nil},
+		{"unknown field modes", entry(`{name: docs, command: tool, modes: {a: b}}`), nil},
+		{"url and command", entry(`{name: docs, url: "https://x/", command: tool}`), nil},
+		{"neither url nor command", entry(`{name: docs}`), nil},
+		{"args with url", entry(`{name: docs, url: "https://x/", args: [a]}`), nil},
+		{"env with url", entry(`{name: docs, url: "https://x/", env: {A: b}}`), nil},
+		{"empty command", entry(`{name: docs, command: ""}`), nil},
+		{"args number", entry(`{name: docs, command: tool, args: [1]}`), nil},
+		{"env value number", entry(`{name: docs, command: tool, env: {A: 1}}`), nil},
+		{"env empty name", entry(`{name: docs, command: tool, env: {"": b}}`), nil},
+		{"env name with equals", entry(`{name: docs, command: tool, env: {"A=B": b}}`), nil},
+		{"env name with NUL", entry(`{name: docs, command: tool, env: {"A\0B": b}}`), []string{"mcp_servers.0.env"}},
+		{"env value with NUL", entry(`{name: docs, command: tool, env: {A: "b\0c"}}`), []string{"mcp_servers.0.env"}},
+		{"name uppercase", entry(`{name: Docs, command: tool}`), nil},
+		{"name 25 characters", entry(`{name: ` + strings.Repeat("a", 25) + `, command: tool}`), nil},
+		{"name leading dash", entry(`{name: -docs, command: tool}`), nil},
+		{"name underscore", entry(`{name: my_docs, command: tool}`), nil},
+		{"name empty", entry(`{name: "", command: tool}`), nil},
+		{"duplicate name", "mcp_servers:\n  - {name: docs, command: a}\n  - {name: other, command: b}\n  - {name: docs, url: \"https://x/\"}\n", []string{"mcp_servers.2.name", "mcp_servers.0"}},
+	}
+	for _, u := range []string{
+		"http://example.com/mcp",
+		"http://localhost.evil.com/mcp",
+		"http://127.0.0.1.nip.io/mcp",
+		"http://evil.com#@localhost",
+		"http://localhost@evil.com/",
+		"http://[::1].evil.com/",
+		"http://::1:80/mcp",
+		"http://127.1/",
+		"http://[0:0:0:0:0:0:0:1]/",
+		"ftp://x/",
+		"ws://localhost/",
+		"https:///mcp",
+		"//host/mcp",
+		"mcp.example.com",
+	} {
+		rows = append(rows, struct {
+			name, content string
+			at            []string
+		}{"url " + u, urlEntry(u), []string{"mcp_servers.0.url"}})
+	}
+	for _, row := range rows {
+		for file, validate := range mcpProjectValidators {
+			t.Run(row.name+"/"+file, func(t *testing.T) {
+				path := "/proj/.codemeld/" + file
+				raw, cat, err := validate([]byte(row.content), path)
+				if cat != SchemaValidationError || err == nil || raw != nil {
+					t.Fatalf("raw = %v, cat = %q, err = %v; want a SchemaValidationError", raw, cat, err)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, path) || !strings.Contains(msg, "mcp_servers.") {
+					t.Fatalf("error %q does not name %s and an mcp_servers path", msg, path)
+				}
+				for _, at := range row.at {
+					if !strings.Contains(msg, at) {
+						t.Fatalf("error %q missing %q", msg, at)
+					}
+				}
+				if strings.HasPrefix(row.name, "url ") && strings.Contains(msg, strings.TrimPrefix(row.name, "url ")) {
+					t.Fatalf("error %q echoes the url", msg)
+				}
+			})
+		}
+	}
+}
+
+func TestValidateGlobalSettingsBytes_RejectsMCPServers(t *testing.T) {
+	path := "/home/u/.codemeld/global/settings.yaml"
+	for _, content := range []string{
+		"mcp_servers: []\n",
+		"mcp_servers:\n  - {name: docs, url: \"https://x/\"}\n",
+	} {
+		t.Run(content, func(t *testing.T) {
+			raw, cat, err := ValidateGlobalSettingsBytes([]byte(content), path)
+			if cat != SchemaValidationError || err == nil || raw != nil {
+				t.Fatalf("raw = %v, cat = %q, err = %v; want a SchemaValidationError", raw, cat, err)
+			}
+			msg := FormatLoadError(path, cat, err, LaunchAborted)
+			if !strings.Contains(msg, path) || !strings.Contains(msg, "mcp_servers") {
+				t.Fatalf("message %q does not name %s and mcp_servers", msg, path)
+			}
+		})
+	}
+}
+
+func TestValidateGlobalSettingsBytes_RejectsMCPGrants(t *testing.T) {
+	for _, subject := range []string{"mcp__docs__search", "mcp__docs__*"} {
+		t.Run(subject, func(t *testing.T) {
+			yaml := "permissions:\n  - kind: direct\n    subject: ls\n    path_scope: /proj\n    grant_kind: folder\n  - kind: tool\n    subject: " + subject + "\n    grant_kind: project\n"
+			path := writeFile(t, yaml, 0o600)
+			raw, cat, err := ValidateGlobalSettingsBytes([]byte(yaml), path)
+			if cat != SchemaValidationError || err == nil || raw != nil {
+				t.Fatalf("cat = %q, err = %v, raw = %v; want a schema rejection", cat, err, raw)
+			}
+			msg := FormatLoadError(path, cat, err, LaunchAborted)
+			for _, part := range []string{path, "permissions.1", subject, "settings.local.yaml"} {
+				if !strings.Contains(msg, part) {
+					t.Fatalf("message %q missing %q", msg, part)
+				}
+			}
+			if _, cat, err := ValidateProjectSettingsBytes([]byte(yaml), path); cat != LoadOK || err != nil {
+				t.Fatalf("project validation cat = %q, err = %v; want MCP grants accepted", cat, err)
+			}
+		})
+	}
+}

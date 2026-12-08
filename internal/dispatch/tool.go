@@ -3,6 +3,7 @@
 package dispatch
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"codemeld.dev/codemeld/internal/filetools"
 	"codemeld.dev/codemeld/internal/permissions"
@@ -311,6 +314,9 @@ func (p PreparedTool) authorizationInputs() (permissions.MatchRequest, PromptDis
 		PathScope: p.scope,
 	}
 	display := toolPromptDisplay(p.name, p.args, p.editPatch)
+	if permissions.IsMCPSubject(p.name) {
+		display = mcpPromptDisplay(p.name, p.args, p.tool)
+	}
 	display.OutOfRootFileWrite = p.outOfRootFileWrite
 	// An external read re-enables the folder grant option for that read-only scope (mirroring the
 	// edit/create out-of-root signal), so the user can persist a folder/session/global read grant for it.
@@ -744,7 +750,53 @@ const (
 )
 
 func isNetworkEgressTool(name string) bool {
-	return name == webSearchToolName || name == webFetchToolName
+	return name == webSearchToolName || name == webFetchToolName || strings.HasPrefix(name, "mcp__")
+}
+
+const (
+	ActionRunMCPTool       = "Run MCP tool"
+	mcpPromptArgumentBytes = 8192
+)
+
+type mcpServerTargetTool interface {
+	MCPServerTarget() (remote bool, target string)
+}
+
+func mcpPromptDisplay(name string, args map[string]any, tool tools.Tool) PromptDisplay {
+	server := permissions.MCPServerOf(name)
+	target := "Target: unknown"
+	if t, ok := tool.(mcpServerTargetTool); ok {
+		remote, where := t.MCPServerTarget()
+		if remote {
+			target = "Remote: " + where
+		} else {
+			target = "Local: " + where
+		}
+	}
+	body := "Server: " + server + "\n" + target + "\nTool: " + strings.TrimPrefix(name, "mcp__"+server+"__") + "\nArguments:\n" + mcpPromptArguments(args)
+	return PromptDisplay{Action: ActionRunMCPTool, Subject: name, Body: body}
+}
+
+func mcpPromptArguments(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(args); err != nil {
+		return "(arguments cannot be shown as JSON)"
+	}
+	text := strings.TrimSuffix(buf.String(), "\n")
+	if len(text) <= mcpPromptArgumentBytes {
+		return text
+	}
+	cut := mcpPromptArgumentBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s\n… %d more bytes not shown", text[:cut], len(text)-cut)
 }
 
 // toolOperationClass maps a tool's read-only classification (Advertise().ReadOnly) to the

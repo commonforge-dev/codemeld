@@ -319,6 +319,9 @@ func (l *ToolLoop) run(ctx context.Context) error {
 		}
 		recordsBefore := len(l.deps.Store.Records())
 		deps := l.deps
+		if !wrapUpRound && deps.RefreshTools != nil {
+			deps.Tools = deps.RefreshTools()
+		}
 		deps.Retry.MaxAttempts = min(deps.Retry.MaxAttempts, RoundLimit-1-l.acct.attempts)
 		if wrapUpRound {
 			deps.Retry.MaxAttempts = 1

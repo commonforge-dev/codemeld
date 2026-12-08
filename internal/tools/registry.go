@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -77,6 +78,8 @@ type Tool interface {
 // built-in/built-in collision occurs (a programmer error).
 const BuiltinSource = "built-in"
 
+const MCPSource = "mcp"
+
 // DuplicateNameError reports two tools registered under the same name from the same source —
 // a programmer error. Its Error is the exact stderr line, with sources in
 // first-seen-then-duplicate order so the rendered bytes are deterministic.
@@ -101,6 +104,7 @@ type entry struct {
 // Registry is a flat, exact-name map of tools. It performs no regex or
 // shell-equivalence matching; Lookup is exact-name only.
 type Registry struct {
+	mu      sync.RWMutex
 	byName  map[string]entry
 	warnOut io.Writer
 }
@@ -118,6 +122,8 @@ func NewRegistry() *Registry {
 // and leaves the registry unchanged.
 func (r *Registry) Register(source string, t Tool) error {
 	name := t.Name()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if prior, exists := r.byName[name]; exists {
 		if prior.source == source {
 			dup := &DuplicateNameError{Name: name, SourceA: prior.source, SourceB: source}
@@ -132,9 +138,25 @@ func (r *Registry) Register(source string, t Tool) error {
 	return nil
 }
 
+func (r *Registry) Replace(source string, t Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.byName[t.Name()] = entry{tool: t, source: source}
+}
+
+func (r *Registry) Remove(source, name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e, ok := r.byName[name]; ok && e.source == source {
+		delete(r.byName, name)
+	}
+}
+
 // Lookup returns the tool registered under name and whether one exists. Matching is exact-name
 // only; there is no pattern or shell-equivalence fallback.
 func (r *Registry) Lookup(name string) (Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	e, ok := r.byName[name]
 	return e.tool, ok
 }
@@ -145,10 +167,12 @@ func (r *Registry) Lookup(name string) (Tool, bool) {
 // (last-registered) tool, because a cross-source replacement overwrites the map entry and a
 // same-source duplicate is rejected without changing it.
 func (r *Registry) List() []Tool {
+	r.mu.RLock()
 	out := make([]Tool, 0, len(r.byName))
 	for _, e := range r.byName {
 		out = append(out, e.tool)
 	}
+	r.mu.RUnlock()
 	slices.SortFunc(out, func(a, b Tool) int {
 		return strings.Compare(a.Name(), b.Name())
 	})

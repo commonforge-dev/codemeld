@@ -85,13 +85,6 @@ func modesProviderConfig() map[string]any {
 	}
 }
 
-// TestModesIntegration_CapturedRequestCarriesSystemMessageAndModeFilteredTools covers
-// integration scenario 1: a prompt submitted through the production StartTUI submit
-// path produces a captured provider request whose single leading system message is the
-// system-message assembly in the fixed order (base prompt → environment block → AGENTS.md) and
-// whose advertised tool set is the mode-filtered set for the active mode. Driving
-// it through StartTUI exercises the real newSystemPromptAssembler + newToolAdvertiser +
-// realized registry, not a unit-level stand-in.
 func TestModesIntegration_CapturedRequestCarriesSystemMessageAndModeFilteredTools(t *testing.T) {
 	ctx := context.Background()
 	var turns sync.WaitGroup
@@ -829,7 +822,7 @@ func TestModesIntegration_ModeSwitchChangesAuthorizationAndAdvertisedTools(t *te
 
 	run := &fakeDispatchRunner{result: cmdrunner.RunResult{Stdout: []byte("ok\n")}}
 	ctl := newTurnController(ctx, &recordingSurface{}, cache, turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, auth)
-	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), modeActive))
+	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), modeActive, nil))
 	ctl.setToolDispatcher(newProductionToolDispatcher(advRegistry(t), run, auth, home, cwd, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{}))
 
 	// Turn 1: Build — the mutating call prompts and runs.
@@ -1078,7 +1071,7 @@ func TestModesIntegration_FreshSessionToolCallRoundTripsWithAdvertisedTools(t *t
 	run := &fakeDispatchRunner{result: cmdrunner.RunResult{Stdout: []byte("hi\n")}}
 	auth := &recordingAuthorizer{decision: allow()}
 	ctl := newTurnController(ctx, &recordingSurface{}, providerCache(t, cwd), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
-	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault)))
+	ctl.setToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil))
 	ctl.setToolDispatcher(newProductionToolDispatcher(tools.NewRegistry(), run, auth, t.TempDir(), cwd, func() *sessions.Store { return store }, 65536, securitystate.Policy{}))
 
 	if err := ctl.dispatch(store, time.Time{}); err != nil {

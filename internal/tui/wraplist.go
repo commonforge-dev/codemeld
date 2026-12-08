@@ -94,12 +94,7 @@ func (w *wrapList) Draw(screen tcell.Screen) {
 	}
 	if current < len(rows) {
 		end := start + len(rows[current])
-		switch {
-		case end-start > height || start < w.offset:
-			w.offset = start
-		case end > w.offset+height:
-			w.offset = end - height
-		}
+		w.offset = max(min(start, end-height), min(w.offset, max(start, end-height)))
 	}
 	w.offset = max(0, min(w.offset, total-height))
 

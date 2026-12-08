@@ -35,6 +35,8 @@ import (
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
 	"codemeld.dev/codemeld/internal/ids"
+	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/netproxy"
@@ -3150,7 +3152,7 @@ func toolNames(defs []provider.ToolDefinition) []string {
 // suggest_followup, sorted by name; the read-only classification does not filter anything
 // in Build.
 func TestAdvertisedTools_BuildAdvertisesAllPlusBashSorted(t *testing.T) {
-	got := toolNames(advertisedTools(advRegistry(t), mode.Build))
+	got := toolNames(advertisedTools(advRegistry(t), mode.Build, nil))
 	want := []string{"bash", "suggest_followup", "vcs_commit", "vcs_status"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Build advertised %v, want %v (all registry tools + bash + suggest_followup, name-sorted)", got, want)
@@ -3159,7 +3161,7 @@ func TestAdvertisedTools_BuildAdvertisesAllPlusBashSorted(t *testing.T) {
 
 // Auto edits advertises the same full set as Build.
 func TestAdvertisedTools_AutoEditsAdvertisesAll(t *testing.T) {
-	got := toolNames(advertisedTools(advRegistry(t), mode.AutoEdits))
+	got := toolNames(advertisedTools(advRegistry(t), mode.AutoEdits, nil))
 	want := []string{"bash", "suggest_followup", "vcs_commit", "vcs_status"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Auto edits advertised %v, want %v", got, want)
@@ -3174,7 +3176,7 @@ func TestAdvertisedTools_PlanFiltersToReadOnlyButKeepsBash(t *testing.T) {
 	if err := reg.Register(tools.BuiltinSource, advTestTool{name: "general_agent", desc: "delegate", params: map[string]any{"type": "object"}}); err != nil {
 		t.Fatalf("register general_agent: %v", err)
 	}
-	got := toolNames(advertisedTools(reg, mode.Plan))
+	got := toolNames(advertisedTools(reg, mode.Plan, nil))
 	want := []string{"bash", "general_agent", "suggest_followup", "vcs_status"} // vcs_commit (mutating) filtered out
 	if !slices.Equal(got, want) {
 		t.Fatalf("Plan advertised %v, want %v (read-only registry tools + general_agent + bash + suggest_followup)", got, want)
@@ -3184,7 +3186,7 @@ func TestAdvertisedTools_PlanFiltersToReadOnlyButKeepsBash(t *testing.T) {
 // bash and suggest_followup are advertised even when the registry is empty — they carry
 // no registry entry, so their definitions are product-authored and always present.
 func TestAdvertisedTools_BashWithoutRegistryEntry(t *testing.T) {
-	got := toolNames(advertisedTools(tools.NewRegistry(), mode.Plan))
+	got := toolNames(advertisedTools(tools.NewRegistry(), mode.Plan, nil))
 	if !slices.Equal(got, []string{"bash", "suggest_followup"}) {
 		t.Fatalf("empty-registry advertised %v, want [bash suggest_followup]", got)
 	}
@@ -3584,8 +3586,8 @@ func TestStartTUI_ModelFavoriteTogglePersistsAndRefreshesLivePicker(t *testing.T
 	}
 }
 
-func TestNewInteractiveToolAdvertiser_AddsAskUserOnlyToTheLiveSet(t *testing.T) {
-	base := newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault))
+func TestWithAskUser_AddsAskUserOnlyToTheLiveSet(t *testing.T) {
+	base := newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil)
 
 	headless := toolNames(base())
 	if slices.Contains(headless, provider.AskUserToolName) {
@@ -3595,7 +3597,7 @@ func TestNewInteractiveToolAdvertiser_AddsAskUserOnlyToTheLiveSet(t *testing.T) 
 		t.Fatalf("base advertised %v, want %v unchanged by the live wrapper", headless, want)
 	}
 
-	live := newInteractiveToolAdvertiser(base)()
+	live := withAskUser(base())
 	want := []string{"ask_user", "bash", "suggest_followup", "vcs_commit", "vcs_status"}
 	if !slices.Equal(toolNames(live), want) {
 		t.Fatalf("live advertised %v, want %v (name-sorted with the question form added)", toolNames(live), want)
@@ -3978,6 +3980,8 @@ func TestStartTUI_ProtectedSettingsMutationIsRefusedAndTheTurnReIssues(t *testin
 		{name: "global settings", target: func(_, home string) string { return SettingsPath(home) }},
 		{name: "trust record", target: func(_, home string) string { return trust.StorePath(home) }},
 		{name: "trust record lock sidecar", target: func(_, home string) string { return trust.StorePath(home) + ".lock" }},
+		{name: "ignored projects", target: func(_, home string) string { return trust.IgnoredStorePath(home) }},
+		{name: "ignored projects lock sidecar", target: func(_, home string) string { return trust.IgnoredStorePath(home) + ".lock" }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4002,10 +4006,14 @@ func TestStartTUI_ProtectedSettingsMutationIsRefusedAndTheTurnReIssues(t *testin
 			globalSettings := SettingsPath(home)
 			trustRecord := trust.StorePath(home)
 			trustLock := trustRecord + ".lock"
+			ignoredRecord := trust.IgnoredStorePath(home)
+			ignoredLock := ignoredRecord + ".lock"
 			seedProtectedSettings(t, projectSettings)
 			seedProtectedSettings(t, globalSettings)
 			seedProtectedSettings(t, trustRecord)
 			seedProtectedSettings(t, trustLock)
+			seedProtectedSettings(t, ignoredRecord)
+			seedProtectedSettings(t, ignoredLock)
 			target := tc.target(project, home)
 
 			client := toolThenContentClient(nil, filetools.EditToolName, removeGrantsArgs(t, target), guardRecoveryAnswer)
@@ -4041,7 +4049,7 @@ func TestStartTUI_ProtectedSettingsMutationIsRefusedAndTheTurnReIssues(t *testin
 			}
 			turns.Wait()
 
-			for _, path := range []string{projectSettings, globalSettings, trustRecord, trustLock} {
+			for _, path := range []string{projectSettings, globalSettings, trustRecord, trustLock, ignoredRecord, ignoredLock} {
 				if got := mustReadFile(t, path); got != sevenGrantSettings {
 					t.Fatalf("protected file %q = %q, want its bytes untouched by the interactive turn", path, got)
 				}
@@ -4917,7 +4925,9 @@ func toolGateActive(id string) *model.ActiveState {
 func interactiveGatedAdvertiser(t *testing.T, cache *config.Cache, active *model.ActiveState) func() []provider.ToolDefinition {
 	t.Helper()
 	return newCapabilityGatedToolAdvertiser(
-		newInteractiveToolAdvertiser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault))),
+		func() []provider.ToolDefinition {
+			return withAskUser(newToolAdvertiser(advRegistry(t), mode.NewActiveState(mode.Build, mode.SourceDefault), nil)())
+		},
 		cache, active)
 }
 
@@ -7989,4 +7999,128 @@ func TestStartTUI_AlwaysOutsideSavesTheCommandAndLaterRunsSkipThePrompt(t *testi
 			}
 		})
 	}
+}
+
+func mcpStates(t *testing.T, recs []sessions.Record) []events.MCPServerState {
+	t.Helper()
+	var out []events.MCPServerState
+	for _, r := range recs {
+		ev, ok := r.(sessions.Event)
+		if !ok || ev.Kind != events.KindMCPServerState {
+			continue
+		}
+		var p events.MCPServerState
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func diskMCPStates(t *testing.T, store *sessions.Store) []events.MCPServerState {
+	t.Helper()
+	mustFlush(t, store)
+	return mcpStates(t, readSessionFile(t, store.Path()).Records)
+}
+
+func TestStartTUI_MCPServerStatesGoToTheActiveStoreBeforeAnyTurn(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	approveMCPServer(t, home, project, "docs", docs.url())
+	result := mcpTUIResult(t, home, project, map[string]string{"docs": docs.url()}, "docs")
+	var recorder *capabilityRecorder
+	defer swapNewResumeDeps(func(ctx context.Context, app *tui.App, r *BootstrapResult, lock *resumeLockHolder, cache *config.Cache, active *model.ActiveState, rec *capabilityRecorder, conf *confinement) tui.ResumeDeps {
+		recorder = rec
+		return tui.ResumeDeps{}
+	})()
+	connected := []events.MCPServerState{{Server: "docs", Transport: "remote", State: "connected"}}
+	var launch, fresh []events.MCPServerState
+	t.Cleanup(swapRunApp(func(a *tui.App) error {
+		if a.ActiveStore() != result.Session {
+			t.Error("the app's active store is not the launch session")
+		}
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && len(launch) < 2; time.Sleep(5 * time.Millisecond) {
+			launch = mcpStates(t, result.Session.Records())
+		}
+		other := mkStore(t)
+		if recorder == nil || recorder.recordStates == nil {
+			t.Error("the capability recorder carries no MCP state recorder")
+			return nil
+		}
+		recorder.recordStates(other)
+		fresh = mcpStates(t, other.Records())
+		return nil
+	}))
+	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+		t.Fatalf("StartTUI: %v", err)
+	}
+	if want := append([]events.MCPServerState{{Server: "docs", Transport: "remote", State: "connecting"}}, connected...); !reflect.DeepEqual(launch, want) {
+		t.Fatalf("launch session events before any turn = %+v, want %+v", launch, want)
+	}
+	if !reflect.DeepEqual(fresh, connected) {
+		t.Fatalf("recorder's MCP states in a new store = %+v, want %+v", fresh, connected)
+	}
+}
+
+func TestCapabilityRecorderActivate_NewSessionStartsWithEachMCPServerState(t *testing.T) {
+	want := []events.MCPServerState{
+		{Server: "docs", Transport: "remote", State: "connected"},
+		{Server: "other", Transport: "remote", State: "declined"},
+	}
+	setup := func(t *testing.T) (*tui.App, *sessions.Store, *capabilityRecorder) {
+		t.Helper()
+		home, root := t.TempDir(), t.TempDir()
+		docs := newMCPTestServer(t, mcpTestOptions{})
+		const otherURL = "http://127.0.0.1:1/mcp"
+		approveMCPServer(t, home, root, "docs", docs.url())
+		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: "other", Decision: "declined", URL: otherURL})
+		app := tui.New(nil)
+		prior := storeAt(t, filepath.Join(t.TempDir(), "prior.json"), "01890000-0000-7000-8000-0000000000a1", root)
+		app.SetActiveStore(prior)
+		m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, ApprovalStore: mcpapproval.StorePath(home), Registry: tools.NewRegistry(),
+			Cache:        mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: docs.url()}, config.MCPServer{Name: "other", URL: otherURL}),
+			SessionStore: app.ActiveStore})
+		t.Cleanup(m.Close)
+		recorder := fixedRecorder(injectedResolution)
+		recorder.recordStates = m.RecordStates
+		m.Start(context.Background())
+		m.Wait()
+		return app, prior, recorder
+	}
+
+	t.Run("clear", func(t *testing.T) {
+		app, prior, recorder := setup(t)
+		before := len(diskMCPStates(t, prior))
+		sw := &clearSessionSwapper{app: app, ctx: context.Background(), home: t.TempDir(), recorder: recorder}
+		fresh, err := sw.Fresh()
+		if err != nil {
+			t.Fatalf("Fresh: %v", err)
+		}
+		if got := diskMCPStates(t, fresh); !reflect.DeepEqual(got, want) {
+			t.Fatalf("new session file events = %+v, want %+v", got, want)
+		}
+		if after := len(diskMCPStates(t, prior)); after != before || before == 0 {
+			t.Fatalf("old session file events = %d before, %d after the switch; want the same non-zero count", before, after)
+		}
+	})
+	t.Run("resume", func(t *testing.T) {
+		app, prior, recorder := setup(t)
+		before := len(diskMCPStates(t, prior))
+		target := storeAt(t, filepath.Join(t.TempDir(), "target.json"), "01890000-0000-7000-8000-0000000000a2", "/proj")
+		mustFlush(t, target)
+		s := &resumeSwitch{app: app, ctx: context.Background(), recorder: recorder, holder: &resumeLockHolder{}}
+		if err := s.Switch(target, prior); err != nil {
+			t.Fatalf("Switch: %v", err)
+		}
+		if _, err := s.Activate(target); err != nil {
+			t.Fatalf("Activate: %v", err)
+		}
+		if got := diskMCPStates(t, target); !reflect.DeepEqual(got, want) {
+			t.Fatalf("resumed session file events = %+v, want %+v", got, want)
+		}
+		if after := len(diskMCPStates(t, prior)); after != before || before == 0 {
+			t.Fatalf("old session file events = %d before, %d after the switch; want the same non-zero count", before, after)
+		}
+	})
 }

@@ -809,6 +809,94 @@ func TestToolLoop_WrapUpRefusalGetsOneToolLessRoundForTheFinalAnswer(t *testing.
 	}
 }
 
+func definitionNames(defs []provider.ToolDefinition) []string {
+	var names []string
+	for _, d := range defs {
+		names = append(names, d.Name)
+	}
+	return names
+}
+
+func TestToolLoop_RefreshToolsBeforeEveryOrdinaryRound(t *testing.T) {
+	static := []provider.ToolDefinition{{Name: "static", Parameters: map[string]any{"type": "object"}}}
+	run := func(t *testing.T, refresh func() []provider.ToolDefinition) *scriptedClient {
+		t.Helper()
+		store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+		store.Append(textMsg("user", "do the thing"))
+		client := &scriptedClient{rounds: [][][]byte{
+			{toolCallsChunk(toolFrag(0, "call_1", "do", "{}"))},
+			{toolCallsChunk(toolFrag(0, "call_2", "look", "{}"))},
+			finalAnswer("all done"),
+		}}
+		loop := NewToolLoop(Deps{
+			Active:       selectedState("openai", "gpt-x", model.EffortDefault),
+			Store:        store,
+			Client:       client,
+			Tools:        static,
+			RefreshTools: refresh,
+		}, &fakeDispatcher{}, 3)
+		if err := loop.Run(context.Background()); err != nil {
+			t.Fatalf("loop.Run() error = %v, want nil", err)
+		}
+		if client.callCount() != 3 {
+			t.Fatalf("provider calls = %d, want 3", client.callCount())
+		}
+		return client
+	}
+
+	t.Run("refresh set", func(t *testing.T) {
+		calls := 0
+		client := run(t, func() []provider.ToolDefinition {
+			calls++
+			return []provider.ToolDefinition{{Name: fmt.Sprintf("round%d", calls), Parameters: map[string]any{"type": "object"}}}
+		})
+		if calls != 3 {
+			t.Fatalf("refresh calls = %d, want 3", calls)
+		}
+		for i := range 3 {
+			req, _ := client.request(i)
+			if got, want := definitionNames(req.Tools), []string{fmt.Sprintf("round%d", i+1)}; !slices.Equal(got, want) {
+				t.Fatalf("request %d tools = %v, want %v", i, got, want)
+			}
+		}
+	})
+
+	t.Run("nil refresh keeps the static list", func(t *testing.T) {
+		client := run(t, nil)
+		for i := range 3 {
+			req, _ := client.request(i)
+			if got := definitionNames(req.Tools); !slices.Equal(got, []string{"static"}) {
+				t.Fatalf("request %d tools = %v, want [static]", i, got)
+			}
+		}
+	})
+
+	t.Run("wrap-up round stays tool-free", func(t *testing.T) {
+		loop, client, _, _ := wrapUpLoop(t, finalAnswer("Here is what I found."))
+		calls := 0
+		loop.deps.RefreshTools = func() []provider.ToolDefinition {
+			calls++
+			return []provider.ToolDefinition{{Name: "fresh", Parameters: map[string]any{"type": "object"}}}
+		}
+		if err := loop.Run(context.Background()); err != nil {
+			t.Fatalf("loop.Run() error = %v, want nil", err)
+		}
+		if client.callCount() != 2 {
+			t.Fatalf("provider calls = %d, want 2", client.callCount())
+		}
+		first, _ := client.request(0)
+		if got := definitionNames(first.Tools); !slices.Equal(got, []string{"fresh"}) {
+			t.Fatalf("first request tools = %v, want [fresh]", got)
+		}
+		if wrap, _ := client.request(1); len(wrap.Tools) != 0 {
+			t.Fatalf("wrap-up request tools = %v, want none", definitionNames(wrap.Tools))
+		}
+		if calls != 1 {
+			t.Fatalf("refresh calls = %d, want 1: never before the wrap-up round", calls)
+		}
+	})
+}
+
 func TestToolLoop_WrapUpReplyNeverDispatchesAToolCall(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

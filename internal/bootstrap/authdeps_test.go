@@ -7203,3 +7203,101 @@ func TestProductionAuthorizer_AlwaysOutsideScopeThatCannotMatchTheRequestSavesNo
 	}
 	wantRuns(t, inner, 1, 0)
 }
+
+func mcpTestAuthorizer(t *testing.T, cwd string, decide func(tui.PromptRequest) tui.PromptDecision) (*productionAuthorizer, *recordingNotices, *int) {
+	t.Helper()
+	store := mkStore(t)
+	app := tui.New(nil)
+	app.SetActiveStore(store)
+	prompts := 0
+	show := func(req tui.PromptRequest) (tui.PromptDecision, error) {
+		prompts++
+		return decide(req), nil
+	}
+	auth := newProductionAuthorizer(app, emptyCache(t, cwd), permissions.NewTurnCache(), newPromptGateBuilder(show), t.TempDir(), cwd, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	notices := &recordingNotices{}
+	auth.notices = notices
+	return auth, notices, &prompts
+}
+
+func authorizeMCP(t *testing.T, auth *productionAuthorizer, cwd, subject string) permissions.Decision {
+	t.Helper()
+	req := permissions.MatchRequest{Kind: "tool", Subject: subject, PathScope: cwd}
+	d, err := auth.Authorize(context.Background(), req, dispatch.PromptDisplay{Action: dispatch.ActionRunMCPTool, Subject: subject},
+		permissions.ModeContext{Mode: "build", Class: permissions.ClassMutating, ToolName: subject, NetworkEgress: true})
+	if err != nil {
+		t.Fatalf("Authorize %s: %v", subject, err)
+	}
+	return d
+}
+
+func localMCPEntries(t *testing.T, cwd string) []any {
+	t.Helper()
+	path := config.LocalSettingsPath(cwd)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	raw, cat, err := config.ValidateLocalSettingsBytes(b, path)
+	if err != nil || cat != config.LoadOK {
+		t.Fatalf("ValidateLocalSettingsBytes(%s) cat=%v err=%v", path, cat, err)
+	}
+	entries, _ := raw["permissions"].([]any)
+	return entries
+}
+
+func TestProductionAuthorizer_MCPProjectGrantsSavedAndReadBack(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		option  tui.PromptOption
+		subject string
+		covered string
+	}{
+		{"this tool", tui.OptionAllowProject, "mcp__docs__search", "mcp__docs__search"},
+		{"every tool from docs", tui.OptionAllowServer, "mcp__docs__*", "mcp__docs__other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd := t.TempDir()
+			auth, _, prompts := mcpTestAuthorizer(t, cwd, func(req tui.PromptRequest) tui.PromptDecision {
+				if tc.option == tui.OptionAllowServer {
+					return tui.PromptDecision{Option: tc.option, StoredSubject: "mcp__" + req.MCPServer + "__*"}
+				}
+				return tui.PromptDecision{Option: tc.option}
+			})
+			if d := authorizeMCP(t, auth, cwd, "mcp__docs__search"); d.PersistErr != nil {
+				t.Fatalf("PersistErr = %v", d.PersistErr)
+			}
+			want := []any{map[string]any{"kind": "tool", "subject": tc.subject, "grant_kind": "project"}}
+			if got := localMCPEntries(t, cwd); !reflect.DeepEqual(got, want) {
+				t.Fatalf("settings.local.yaml permissions = %#v, want %#v", got, want)
+			}
+			if d := authorizeMCP(t, auth, cwd, tc.covered); d.Outcome != "project_grant" || *prompts != 1 {
+				t.Fatalf("%s: outcome=%q prompts=%d, want project_grant and 1", tc.covered, d.Outcome, *prompts)
+			}
+			authorizeMCP(t, auth, cwd, "mcp__docs2__x")
+			if *prompts != 2 {
+				t.Fatalf("mcp__docs2__x prompts = %d, want 2", *prompts)
+			}
+		})
+	}
+}
+
+func TestProductionAuthorizer_MCPProjectGrantWriteFailureKeepsSessionGrant(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, ".codemeld"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed settings parent as a file: %v", err)
+	}
+	auth, notices, prompts := mcpTestAuthorizer(t, cwd, func(tui.PromptRequest) tui.PromptDecision {
+		return tui.PromptDecision{Option: tui.OptionAllowProject}
+	})
+	if d := authorizeMCP(t, auth, cwd, "mcp__docs__search"); d.PersistErr == nil {
+		t.Fatal("PersistErr = nil, want the write failure")
+	}
+	if d := authorizeMCP(t, auth, cwd, "mcp__docs__search"); d.Outcome != "session_grant" || *prompts != 1 {
+		t.Fatalf("next call outcome=%q prompts=%d, want session_grant and 1", d.Outcome, *prompts)
+	}
+	target := config.LocalSettingsPath(cwd)
+	if len(notices.texts) != 1 || !strings.HasPrefix(notices.texts[0], "session-only — failed to persist to "+target) {
+		t.Fatalf("notices = %q, want one persist-failure notice for %s", notices.texts, target)
+	}
+}

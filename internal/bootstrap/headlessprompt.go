@@ -119,6 +119,9 @@ func (p *terminalPrompter) buildWithReasons(req permissions.MatchRequest, disp d
 		// readDirectScope and the Program confirmation long after the first choice.
 		notifier := tui.StartPromptNotifier(ctx, p.after, p.notify)
 		defer notifier.Stop()
+		if req.Kind == matchKindTool && permissions.IsMCPSubject(req.Subject) {
+			return p.promptMCP(ctx, readCtx, req, disp)
+		}
 		p.render(req, disp, esc, reasons)
 		host := req.Kind == matchKindHost
 		outcome, err := p.readChoice(readCtx, host, (host && req.FreshConfirmation) || disp.ExceptionalAuthority != "")

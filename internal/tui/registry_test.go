@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gdamore/tcell/v2"
-
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/skills"
@@ -91,7 +89,7 @@ func TestCommands_ReturnsSourceOrder(t *testing.T) {
 	for i, c := range got {
 		names[i] = c.Name
 	}
-	want := []string{"help", "clear", "connect", "status", "context", "effort", "model", "mode", "resume", "settings", "openrouter", "blocked", "exit", "rename", "color", "fork", "compact", "systemone", "skills"}
+	want := []string{"help", "clear", "connect", "status", "context", "effort", "model", "mode", "resume", "settings", "openrouter", "mcp", "blocked", "exit", "rename", "fork", "compact", "systemone", "skills"}
 	if !equalStrings(names, want) {
 		t.Fatalf("Commands() names = %v, want %v", names, want)
 	}
@@ -105,7 +103,7 @@ func TestRegistry_PermissionsIsNotRegistered(t *testing.T) {
 	if res := r.DispatchSlashInput("/permissions", newFakeHost()); res.Status != StatusUnknownCommand {
 		t.Fatalf("dispatch /permissions status = %v, want StatusUnknownCommand", res.Status)
 	}
-	if cmd, ok := r.resolve("settings"); !ok || cmd.Name != "settings" || cmd.Description != "Show and change settings and stored permission grants" {
+	if cmd, ok := r.resolve("settings"); !ok || cmd.Name != "settings" || cmd.Description != "Show and change settings and stored permission grants; the settings tab's MCP servers row opens the MCP page" {
 		t.Fatalf("settings resolved to (%+v, %v), want the settings command", cmd, ok)
 	}
 }
@@ -122,6 +120,21 @@ func TestRegistry_SkillsIsANoArgumentPhaseOneBuiltin(t *testing.T) {
 	clash, _ := SkillCommands([]skills.Skill{{Name: "skills", Description: "Mine", Body: "b"}}, SkillDeps{})
 	if _, err := NewRegistry(append(r.Commands(), clash...)); err == nil {
 		t.Fatal("a skill named skills joined the built-in registry, want a clash")
+	}
+}
+
+func TestRegistry_MCPIsANoArgumentPhaseOneBuiltin(t *testing.T) {
+	r := BuildRegistry(nil)
+	cmd, ok := r.resolve("mcp")
+	if !ok || cmd.Name != "mcp" || cmd.ArgSig != ArgNone || cmd.Phase != PhaseOne {
+		t.Fatalf("mcp resolved to (%+v, %v), want a no-argument PhaseOne built-in", cmd, ok)
+	}
+	if res := r.DispatchSlashInput("/mcp extra", newFakeHost()); res.Status != StatusWrongArity || res.Canonical != "mcp" {
+		t.Fatalf("dispatch /mcp extra = %+v, want StatusWrongArity for mcp", res)
+	}
+	clash, _ := SkillCommands([]skills.Skill{{Name: "mcp", Description: "Mine", Body: "b"}}, SkillDeps{})
+	if _, err := NewRegistry(append(r.Commands(), clash...)); err == nil {
+		t.Fatal("a skill named mcp joined the built-in registry, want a clash")
 	}
 }
 
@@ -311,6 +324,25 @@ func TestDispatch_UnknownCommand(t *testing.T) {
 	}
 }
 
+func TestDispatch_ColorIsUnknown(t *testing.T) {
+	host := newFakeHost()
+	res := BuildRegistry(nil).DispatchSlashInput("/color red", host)
+
+	if res.Status != StatusUnknownCommand {
+		t.Fatalf("status = %v, want StatusUnknownCommand", res.Status)
+	}
+	want := "unknown command: /color — type /help to see available commands"
+	if len(host.notices) != 1 || host.notices[0] != want {
+		t.Errorf("host notices = %v, want exactly [%q]", host.notices, want)
+	}
+	if evs := host.events(); len(evs) != 0 {
+		t.Errorf("/color appended %d events, want 0", len(evs))
+	}
+	if out := RenderHelp(BuildRegistry(nil)); strings.Contains(out, "/color") {
+		t.Errorf("help output lists /color:\n%s", out)
+	}
+}
+
 func TestDispatch_WrongArity(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -320,8 +352,6 @@ func TestDispatch_WrongArity(t *testing.T) {
 		{"none-with-arg", "/help extra", "help"},
 		{"effort-too-many", "/effort a b", "effort"},
 		{"model-too-many", "/model a b", "model"},
-		{"color-missing", "/color", "color"},
-		{"color-too-many", "/color red blue", "color"},
 		{"fork-with-arg", "/fork now", "fork"},
 	}
 	for _, tc := range cases {
@@ -383,28 +413,6 @@ func TestDispatch_NotASlashCommand(t *testing.T) {
 	}
 	if len(host.notices) != 0 || len(host.events()) != 0 {
 		t.Errorf("notices=%v events=%d, want none", host.notices, len(host.events()))
-	}
-}
-
-// TestColorPaletteNames_MatchPalette pins the command's ordered choice list against
-// the closed palette (colors.go) so the two cannot drift — a seventh palette entry or
-// a renamed name fails here rather than silently dropping out of the /color error text.
-func TestColorPaletteNames_MatchPalette(t *testing.T) {
-	if len(colorPaletteNames) != len(inputAccentPalette) {
-		t.Fatalf("colorPaletteNames has %d names, palette has %d", len(colorPaletteNames), len(inputAccentPalette))
-	}
-	for _, name := range colorPaletteNames {
-		if _, ok := inputAccentPalette[name]; !ok {
-			t.Errorf("colorPaletteNames lists %q which is not in inputAccentPalette", name)
-		}
-	}
-}
-
-// TestRenderHelp_IncludesColor confirms /color appears in the phase-2 help listing
-// (buildPhase == PhaseTwo), the user-visible half of wiring the command.
-func TestRenderHelp_IncludesColor(t *testing.T) {
-	if out := RenderHelp(BuildRegistry(nil)); !strings.Contains(out, "/color") {
-		t.Error("help output missing /color (a phase-2 command must be listed)")
 	}
 }
 
@@ -525,96 +533,6 @@ func TestBuildRegistry_CompactReplacementDispatches(t *testing.T) {
 	}
 	if evs := host.events(); len(evs) != 1 {
 		t.Fatalf("appended events = %+v, want no event for the rejected arity", evs)
-	}
-}
-
-// TestColorHandler_AppliesAllPaletteValues drives every palette name through the
-// production dispatch path: the apply seam receives the resolved color, a success
-// event is recorded, and the success is flushed before the visible accent change.
-func TestColorHandler_AppliesAllPaletteValues(t *testing.T) {
-	for _, name := range colorPaletteNames {
-		t.Run(name, func(t *testing.T) {
-			host := newFakeHost()
-			var applied tcell.Color
-			var appliedCount, flushesAtApply int
-			reg := BuildRegistry(map[string]HandlerFunc{
-				"color": NewColorHandler(ColorDeps{Apply: func(c tcell.Color) {
-					applied = c
-					appliedCount++
-					flushesAtApply = host.flushes
-				}}),
-			})
-			res := reg.DispatchSlashInput("/color "+name, host)
-
-			if res.Status != StatusHandled || res.Canonical != "color" || res.Err != nil {
-				t.Fatalf("dispatch /color %s = %+v, want Handled/color/nil-err", name, res)
-			}
-			if res.RetainInput {
-				t.Error("success retained input, want cleared")
-			}
-			if appliedCount != 1 {
-				t.Fatalf("Apply called %d times, want 1", appliedCount)
-			}
-			if want := inputAccentPalette[name]; applied != want {
-				t.Errorf("applied color = %v, want %v", applied, want)
-			}
-			if flushesAtApply != 1 {
-				t.Errorf("flushes before Apply = %d, want 1 (success must flush before the accent change)", flushesAtApply)
-			}
-			evs := host.events()
-			if len(evs) != 1 {
-				t.Fatalf("appended %d slash_command events, want 1", len(evs))
-			}
-			if p := decodeSlash(t, evs[0]); p.Name != "color" || p.Outcome != "success" ||
-				!equalStrings(p.Args, []string{name}) || p.ErrorDetail != "" {
-				t.Errorf("event = %+v, want name=color args=[%s] outcome=success no-error", p, name)
-			}
-		})
-	}
-}
-
-// TestColorHandler_RejectsUnknownColorAndRetainsInput covers the bad-value path: a
-// one-line notice naming the value and all six choices, retained input, a flushed
-// error event, and no accent apply.
-func TestColorHandler_RejectsUnknownColorAndRetainsInput(t *testing.T) {
-	host := newFakeHost()
-	applied := 0
-	reg := BuildRegistry(map[string]HandlerFunc{
-		"color": NewColorHandler(ColorDeps{Apply: func(tcell.Color) { applied++ }}),
-	})
-	res := reg.DispatchSlashInput("/color orange", host)
-
-	if res.Status != StatusHandled || res.Canonical != "color" || res.Err != nil {
-		t.Fatalf("dispatch /color orange = %+v, want Handled/color/nil-err", res)
-	}
-	if !res.RetainInput {
-		t.Error("RetainInput = false, want true (a bad value keeps the typed input)")
-	}
-	if applied != 0 {
-		t.Errorf("Apply called %d times on a bad value, want 0 (prior accent unchanged)", applied)
-	}
-	if host.flushes != 1 {
-		t.Errorf("flushes = %d, want 1 (error event must be flushed)", host.flushes)
-	}
-	if len(host.notices) != 1 {
-		t.Fatalf("notices = %v, want exactly one", host.notices)
-	}
-	notice := host.notices[0]
-	if !strings.Contains(notice, "orange") {
-		t.Errorf("notice %q does not name the supplied value", notice)
-	}
-	for _, name := range colorPaletteNames {
-		if !strings.Contains(notice, name) {
-			t.Errorf("notice %q does not list valid color %q", notice, name)
-		}
-	}
-	evs := host.events()
-	if len(evs) != 1 {
-		t.Fatalf("appended %d slash_command events, want 1", len(evs))
-	}
-	if p := decodeSlash(t, evs[0]); p.Name != "color" || p.Outcome != "error" ||
-		p.ErrorDetail != notice || !equalStrings(p.Args, []string{"orange"}) {
-		t.Errorf("event = %+v, want name=color args=[orange] outcome=error error_detail=notice", p)
 	}
 }
 

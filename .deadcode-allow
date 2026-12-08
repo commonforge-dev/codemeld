@@ -95,3 +95,7 @@ internal/config/rewrite.go RewriteKey
 # Test entrypoint for the vcs invocation tests: ActionTool resolves the action cwd itself so
 # the amend shared-commit query runs in the same folder, so Invoke has no production caller.
 internal/vcs/invoke.go Invoke
+
+# Test-only seam: the TUI binds the per-round refresher (setModeToolAdvertiser) in production;
+# controller tests bind a static tool list through this one.
+internal/bootstrap/turndeps.go turnController.setToolAdvertiser

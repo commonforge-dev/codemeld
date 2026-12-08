@@ -131,6 +131,8 @@ Then follow the steps below, using `./codemeld` in place of `codemeld`.
 | `AGENTS.md` | Project guidance for the agent |
 | `~/.codemeld/sessions/` | Per-session transcripts and event logs |
 
+MCP servers a project declares, and how they are approved and connected: [docs/mcp.md](docs/mcp.md).
+
 By default, codemeld reads only the `.codemeld/settings.yaml` in the folder you launch from. To let it search upward for the nearest one, set `discovery.boundary: project-root` in the global settings file; project files reject that key.
 
 ### Skills

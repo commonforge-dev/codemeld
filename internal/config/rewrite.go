@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -41,8 +42,19 @@ const (
 	KeyDomainGrants           = domainGrantsKey
 	KeyWritableFolders        = writableFoldersKey
 	KeyOutsideSandboxCommands = "outside_sandbox_commands"
+	KeyMCPServers             = mcpServersKey
+	KeyMCPCredentials         = "mcp_credentials"
+	KeyAuthMCPOAuth           = "auth.mcp_oauth"
 	keyModelFavorites         = "model.favorites"
 )
+
+type MCPCredentialSet struct{ Origin, Token, TokenEnv string }
+
+type MCPOAuthSet struct {
+	ServerURL, Issuer, ClientID, ClientSecret, AccessToken, RefreshToken, ExpiresAt, TokenEndpoint string
+}
+
+type MCPOAuthDelete struct{ ServerURL string }
 
 type DomainGrant struct {
 	Host string
@@ -53,8 +65,9 @@ const favoritesSub = "favorites"
 
 // auth container/sub-key names for the nested auth.openai-chatgpt mapping.
 const (
-	authKey        = "auth"
-	authChatGPTSub = "openai-chatgpt"
+	authKey         = "auth"
+	authChatGPTSub  = "openai-chatgpt"
+	authMCPOAuthSub = "mcp_oauth"
 )
 
 const KeyProviderPrefix = "provider."
@@ -275,6 +288,28 @@ func rewriteKey(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWrit
 		return addDomainGrant(r, g)
 	case KeyWritableFolders, KeyOutsideSandboxCommands:
 		return rewriteWritableFolders(r, key, newValue)
+	case KeyMCPServers:
+		switch v := newValue.(type) {
+		case MCPServer:
+			return addMCPServer(r, v)
+		case mcpServerRemove:
+			return removeMCPServer(r, string(v))
+		}
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an MCPServerAdd or MCPServerRemove payload, got %T", key, newValue)
+	case KeyMCPCredentials:
+		v, ok := newValue.(MCPCredentialSet)
+		if !ok {
+			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an MCPCredentialSet payload, got %T", key, newValue)
+		}
+		return setMCPCredential(r, MCPCredential(v))
+	case KeyAuthMCPOAuth:
+		switch v := newValue.(type) {
+		case MCPOAuthSet:
+			return rewriteMCPOAuth(r, v.ServerURL, &v)
+		case MCPOAuthDelete:
+			return rewriteMCPOAuth(r, v.ServerURL, nil)
+		}
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an MCPOAuthSet or MCPOAuthDelete payload, got %T", key, newValue)
 	case KeyOpenRouterRoutingDataCollection, KeyOpenRouterRoutingSort:
 		v, ok := newValue.(string)
 		if !ok {
@@ -660,8 +695,7 @@ func removePermissionEntry(r *settingsRewrite, op *PermissionDeleteOp) (fsutil.A
 // first entry's start is taken from the line after the permissions: key, not its
 // leading edge: goccy attaches a comment between the key and the first dash to the
 // block region rather than to entry 0, so this is what lets that comment go with
-// the entry it labels. Caller guarantees len(seq.Values) > 1 and
-// 0 <= j < len(seq.Values).
+// the entry it labels. Caller guarantees 0 <= j < len(seq.Values).
 func removeBlockSequenceEntry(data []byte, seq *ast.SequenceNode, rootSiblings []*ast.MappingValueNode, permsIdx, j int) []byte {
 	var start int
 	if j == 0 {
@@ -673,7 +707,7 @@ func removeBlockSequenceEntry(data []byte, seq *ast.SequenceNode, rootSiblings [
 	if j+1 < len(seq.Values) {
 		end = seqEntryLeadingEdge(data, seq, j+1)
 	} else {
-		end, _ = appendInsertionPoint(data, blockEnd(data, rootSiblings, permsIdx))
+		end = lineEndAfter(data, subtreeEnd(data, seq))
 	}
 	return spliceBytes(data, start, end, "")
 }
@@ -719,33 +753,63 @@ func seqEntryLeadingEdge(data []byte, seq *ast.SequenceNode, k int) int {
 	return 0
 }
 
-// removeFlowSequenceEntry returns data with flow-sequence entry j removed along
-// with one adjacent comma separator, preserving every other entry's bytes and the
-// surrounding bracket spacing. Entry 0 takes the trailing separator (up to the
-// next entry's '{'); any later entry takes the leading separator (from the
-// previous entry's '}'). Caller guarantees len(seq.Values) > 1 and
+// removeFlowSequenceEntry returns data with flow-sequence entry j and one
+// adjacent comma removed; no comment is ever removed, since a comment between
+// entries may belong to a retained one. Caller guarantees
 // 0 <= j < len(seq.Values).
 func removeFlowSequenceEntry(data []byte, seq *ast.SequenceNode, j int) ([]byte, error) {
-	start, _, err := flowEntryBraces(data, seq, j)
+	start, end, err := flowEntryBraces(data, seq, j)
 	if err != nil {
 		return nil, err
 	}
-	if j == 0 {
-		nextStart, _, nErr := flowEntryBraces(data, seq, 1)
-		if nErr != nil {
-			return nil, nErr
+	prevEnd := -1
+	if j > 0 {
+		if _, prevEnd, err = flowEntryBraces(data, seq, j-1); err != nil {
+			return nil, err
 		}
-		return spliceBytes(data, start, nextStart, ""), nil
+		if !bytes.ContainsAny(data[prevEnd:start], "\r\n") {
+			return spliceBytes(data, prevEnd, end, ""), nil
+		}
 	}
-	_, prevEnd, pErr := flowEntryBraces(data, seq, j-1)
-	if pErr != nil {
-		return nil, pErr
+	bound := len(data)
+	if seq.End != nil && seq.End.Position != nil {
+		bound = tokenOffset(data, seq.End)
 	}
-	_, end, eErr := flowEntryBraces(data, seq, j)
-	if eErr != nil {
-		return nil, eErr
+	if comma := skipFlowGapComments(data, end, bound); comma < bound && data[comma] == ',' {
+		if skipFlowBlanks(data, end, bound) == comma {
+			s, e := flowRemovalRange(data, start, comma+1)
+			return spliceBytes(data, s, e, ""), nil
+		}
+		s, e := flowRemovalRange(data, start, end)
+		return spliceBytes(spliceBytes(data, comma, comma+1, ""), s, e, ""), nil
 	}
-	return spliceBytes(data, prevEnd, end, ""), nil
+	if j == 0 {
+		if len(seq.Values) == 1 {
+			s, e := flowRemovalRange(data, start, end)
+			return spliceBytes(data, s, e, ""), nil
+		}
+		return nil, errors.New("config.RewriteKey: flow entry 0 has no ',' after it")
+	}
+	comma := skipFlowGapComments(data, prevEnd, start)
+	if comma >= start || data[comma] != ',' {
+		return nil, fmt.Errorf("config.RewriteKey: flow entry %d has no ',' before it", j)
+	}
+	s, e := flowRemovalRange(data, start, end)
+	return spliceBytes(spliceBytes(data, s, e, ""), comma, comma+1, ""), nil
+}
+
+func skipFlowGapComments(data []byte, p, bound int) int {
+	for p < bound {
+		switch {
+		case data[p] == '#':
+			p = min(lineEnd(data, p), bound)
+		case isFlowSpace(data[p]):
+			p++
+		default:
+			return p
+		}
+	}
+	return p
 }
 
 // flowEntryBraces returns [start, end) byte offsets of flow-sequence entry k:
@@ -1694,13 +1758,6 @@ func writeAuthSubkey(b *strings.Builder, valueLines []string, subCol, valCol int
 	}
 }
 
-// deleteAuthChatGPT removes auth.openai-chatgpt (logout). Because
-// the settings schema makes openai-chatgpt the only key permitted under auth
-// (additionalProperties:false) and Persist re-reads + schema-validates before
-// this runs, an auth: block that contains the session contains nothing else, so
-// removing the whole auth: block removes only the session and preserves every
-// unrelated key, comment, and whitespace byte. Deleting an absent session (no
-// file, no auth:, or no openai-chatgpt subkey) is a no-op that writes nothing.
 func deleteAuthChatGPT(r *settingsRewrite) (fsutil.AtomicWriteStep, fserrors.Category, error) {
 	data, exists, step, cat, rerr := r.read()
 	if rerr != nil {
@@ -1727,11 +1784,19 @@ func deleteAuthChatGPT(r *settingsRewrite) (fsutil.AtomicWriteStep, fserrors.Cat
 		// auth: present but null/scalar (no session mapping): nothing to delete.
 		return "", "", nil
 	}
-	if _, idx := findSubMV(authMap.Values, authChatGPTSub); idx < 0 {
+	subMV, idx := findSubMV(authMap.Values, authChatGPTSub)
+	if idx < 0 {
 		return "", "", nil
 	}
 
-	body, err := removeTopLevelBlock(data, doc, authMV, vals)
+	var body []byte
+	var err error
+	if len(authMap.Values) > 1 {
+		m, _ := asYAMLMapping(authMV.Value)
+		body, err = removeMappingEntry(data, m, subMV)
+	} else {
+		body, err = removeTopLevelBlock(data, doc, authMV, vals)
+	}
 	if err != nil {
 		return fsutil.LoadStep, "", err
 	}
@@ -3836,7 +3901,7 @@ func addDomainGrant(r *settingsRewrite, g DomainGrant) (fsutil.AtomicWriteStep, 
 	if err != nil {
 		return fsutil.LoadStep, "", err
 	}
-	body, err := spliceDomainGrant(data, lines, flow)
+	body, err := spliceListEntry(data, KeyDomainGrants, lines, flow)
 	if err != nil {
 		return fsutil.LoadStep, "", err
 	}
@@ -3844,6 +3909,293 @@ func addDomainGrant(r *settingsRewrite, g DomainGrant) (fsutil.AtomicWriteStep, 
 		return "", "", nil
 	}
 	return publishDomainGrants(r, body, append(existing, want))
+}
+
+func MCPServerAdd(s MCPServer) any { return s }
+
+func addMCPServer(r *settingsRewrite, s MCPServer) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+	fields := yaml.MapSlice{{Key: "name", Value: s.Name}}
+	if s.URL != "" {
+		fields = append(fields, yaml.MapItem{Key: "url", Value: s.URL})
+	} else {
+		fields = append(fields, yaml.MapItem{Key: "command", Value: s.Command})
+	}
+	if len(s.Args) > 0 {
+		fields = append(fields, yaml.MapItem{Key: "args", Value: s.Args})
+	}
+	if len(s.Env) > 0 {
+		env := yaml.MapSlice{}
+		for _, name := range slices.Sorted(maps.Keys(s.Env)) {
+			env = append(env, yaml.MapItem{Key: name, Value: s.Env[name]})
+		}
+		fields = append(fields, yaml.MapItem{Key: "env", Value: env})
+	}
+	var lines []string
+	for _, f := range fields {
+		v, err := flowYAML(f.Value, KeyMCPServers)
+		if err != nil {
+			return fsutil.LoadStep, "", err
+		}
+		lines = append(lines, f.Key.(string)+": "+v)
+	}
+
+	data, exists, step, cat, err := r.read()
+	if err != nil {
+		return step, cat, err
+	}
+	var body []byte
+	if !exists || len(bytes.TrimSpace(data)) == 0 {
+		var b strings.Builder
+		b.WriteString(KeyMCPServers + ":\n")
+		writeSequenceEntry(&b, lines, 2)
+		body = []byte(b.String())
+	} else if body, err = spliceListEntry(data, KeyMCPServers, lines, "{"+strings.Join(lines, ", ")+"}"); err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	validate := ValidateProjectSettingsBytes
+	if filepath.Base(r.path) == localSettingsName {
+		validate = ValidateLocalSettingsBytes
+	}
+	raw, loaded, err := validate(body, r.path)
+	if loaded != LoadOK {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: mcp_servers edit failed validation: %w", err)
+	}
+	list, _ := raw[KeyMCPServers].([]any)
+	var last map[string]any
+	if len(list) > 0 {
+		last, _ = list[len(list)-1].(map[string]any)
+	}
+	if last["name"] != s.Name {
+		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_servers edit did not append the entry")
+	}
+	return r.publish(body)
+}
+
+type mcpServerRemove string
+
+func MCPServerRemove(name string) any { return mcpServerRemove(name) }
+
+func removeMCPServer(r *settingsRewrite, name string) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+	data, exists, step, cat, err := r.read()
+	if err != nil {
+		return step, cat, err
+	}
+	if !exists || len(bytes.TrimSpace(data)) == 0 {
+		return "", "", nil
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: re-decode for %s: %w", KeyMCPServers, err)
+	}
+	list, _ := raw[KeyMCPServers].([]any)
+	j := slices.IndexFunc(list, func(item any) bool {
+		m, _ := item.(map[string]any)
+		return m["name"] == name
+	})
+	if j < 0 {
+		return "", "", nil
+	}
+	doc, err := parser.ParseBytes(data, parser.ParseComments)
+	if err != nil {
+		return fsutil.LoadStep, fserrors.IOError, err
+	}
+	vals, err := rootValues(doc)
+	if err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	mv := findMV(vals, KeyMCPServers)
+	var seq *ast.SequenceNode
+	if mv != nil {
+		seq, _ = mv.Value.(*ast.SequenceNode)
+	}
+	if seq == nil || len(seq.Values) != len(list) {
+		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_servers is not a plain list; remove the entry by hand")
+	}
+	var body []byte
+	if seq.IsFlowStyle {
+		if body, err = removeFlowSequenceEntry(data, seq, j); err != nil {
+			return fsutil.LoadStep, "", err
+		}
+		if open := tokenOffset(data, seq.Start); len(list) == 1 {
+			// goccy rejects an empty flow list holding a comment line, so the ']' moves up beside '[' and the comments follow it.
+			if end := skipFlowGapComments(body, open+1, len(body)); end > open+1 && end < len(body) && body[end] == ']' {
+				s, e := flowRemovalRange(body, end, end+1)
+				body = spliceBytes(spliceBytes(body, s, e, ""), open+1, open+1, "]")
+			}
+		}
+	} else {
+		body = removeBlockSequenceEntry(data, seq, vals, indexInValues(vals, mv), j)
+		if len(list) == 1 {
+			colon := tokenOffset(data, mv.Start) + 1
+			body = spliceBytes(body, colon, colon, " []")
+		}
+	}
+	if err := Validate(body, r.path); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %s failed schema validation: %w", KeyMCPServers, err)
+	}
+	return r.publish(body)
+}
+
+func setMCPCredential(r *settingsRewrite, c MCPCredential) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+	if err := ValidateMCPCredential(c); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %s %w", KeyMCPCredentials, err)
+	}
+	c.Origin, _ = MCPOrigin(c.Origin)
+	fields := yaml.MapSlice{{Key: "origin", Value: c.Origin}, {Key: "token", Value: c.Token}}
+	if c.Token == "" {
+		fields[1] = yaml.MapItem{Key: "token_env", Value: c.TokenEnv}
+	}
+	var lines []string
+	rendered := map[string]string{}
+	for _, f := range fields {
+		v, err := flowYAML(f.Value, KeyMCPCredentials)
+		if err != nil {
+			return fsutil.LoadStep, "", err
+		}
+		rendered[f.Key.(string)] = v
+		lines = append(lines, f.Key.(string)+": "+v)
+	}
+	flow := "{" + strings.Join(lines, ", ") + "}"
+
+	data, exists, step, cat, err := r.read()
+	if err != nil {
+		return step, cat, err
+	}
+	var body []byte
+	if !exists || len(bytes.TrimSpace(data)) == 0 {
+		var b strings.Builder
+		b.WriteString(KeyMCPCredentials + ":\n")
+		writeSequenceEntry(&b, lines, 2)
+		body = []byte(b.String())
+	} else if body, err = spliceMCPCredential(data, c, rendered, lines, flow); err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	raw, loaded, _ := ValidateGlobalSettingsBytes(body, r.path)
+	if loaded != LoadOK {
+		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_credentials edit failed validation")
+	}
+	list, _ := raw[KeyMCPCredentials].([]any)
+	var matches []MCPCredential
+	for _, item := range list {
+		m, _ := item.(map[string]any)
+		if got := mcpCredentialFrom(m); got.Origin == c.Origin {
+			matches = append(matches, got)
+		}
+	}
+	if len(matches) != 1 || matches[0] != c {
+		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_credentials edit did not produce the expected entry")
+	}
+	return r.publish(body)
+}
+
+func spliceMCPCredential(data []byte, c MCPCredential, rendered map[string]string, lines []string, flow string) ([]byte, error) {
+	entry, found, err := mcpCredentialEntry(data, c.Origin)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return spliceListEntry(data, KeyMCPCredentials, lines, flow)
+	}
+	if raw, _ := mcpCredentialFieldValue(entry, "origin"); raw != c.Origin {
+		if data, err = setMCPCredentialField(data, entry, "origin", rendered["origin"]); err != nil {
+			return nil, err
+		}
+	}
+	key, other := "token", "token_env"
+	if c.Token == "" {
+		key, other = other, key
+	}
+	if entry, _, err = mcpCredentialEntry(data, c.Origin); err != nil {
+		return nil, err
+	}
+	if findMV(entry.values, key) == nil {
+		if mv := findMV(entry.values, other); mv != nil {
+			at := tokenOffset(data, mv.Key.GetToken())
+			if at < len(data) && (data[at] == '"' || data[at] == '\'') && bytes.HasPrefix(data[at+1:], []byte(other+string(data[at]))) {
+				at++
+			}
+			if !bytes.HasPrefix(data[at:], []byte(other)) {
+				return nil, errors.New("config.RewriteKey: mcp_credentials entry key is not plain or quoted text; change the entry by hand")
+			}
+			data = spliceBytes(data, at, at+len(other), key)
+			if entry, _, err = mcpCredentialEntry(data, c.Origin); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return setMCPCredentialField(data, entry, key, rendered[key])
+}
+
+func setMCPCredentialField(data []byte, m yamlMapping, key, rendered string) ([]byte, error) {
+	mv := findMV(m.values, key)
+	if mv == nil || m.flow != nil {
+		return setMappingScalar(data, m, key, rendered)
+	}
+	if yamlNodeValue(mv.Value).Type() == ast.LiteralType {
+		return replaceBlockScalar(data, mv, rendered), nil
+	}
+	tok := yamlNodeValue(mv.Value).GetToken()
+	if tok == nil || !strings.Contains(strings.TrimSpace(tok.Origin), "\n") {
+		return setMappingScalar(data, m, key, rendered)
+	}
+	raw := strings.TrimSpace(tok.Origin)
+	start := tokenOffset(data, tok)
+	if !bytes.HasPrefix(data[start:], []byte(raw)) {
+		return nil, fmt.Errorf("config.RewriteKey: mcp_credentials %s value could not be located; change the entry by hand", key)
+	}
+	return spliceBytes(data, start, start+len(raw), rendered), nil
+}
+
+func mcpCredentialFieldValue(m yamlMapping, key string) (string, bool) {
+	mv := findMV(m.values, key)
+	if mv == nil {
+		return "", false
+	}
+	switch v := yamlNodeValue(mv.Value).(type) {
+	case *ast.StringNode:
+		return v.Value, true
+	case *ast.LiteralNode:
+		if v.Value != nil {
+			return v.Value.Value, true
+		}
+	}
+	return "", false
+}
+
+func mcpCredentialEntry(data []byte, origin string) (yamlMapping, bool, error) {
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return yamlMapping{}, false, errors.New("config.RewriteKey: re-decode for mcp_credentials failed")
+	}
+	list, _ := raw[KeyMCPCredentials].([]any)
+	j := slices.IndexFunc(list, func(item any) bool {
+		m, _ := item.(map[string]any)
+		got, err := MCPOrigin(mcpCredentialFrom(m).Origin)
+		return err == nil && got == origin
+	})
+	if j < 0 {
+		return yamlMapping{}, false, nil
+	}
+	doc, err := parser.ParseBytes(data, parser.ParseComments)
+	if err != nil {
+		return yamlMapping{}, false, errors.New("config.RewriteKey: parse for mcp_credentials failed")
+	}
+	vals, err := rootValues(doc)
+	if err != nil {
+		return yamlMapping{}, false, err
+	}
+	var seq *ast.SequenceNode
+	if mv := findMV(vals, KeyMCPCredentials); mv != nil {
+		seq, _ = mv.Value.(*ast.SequenceNode)
+	}
+	if seq == nil || len(seq.Values) != len(list) {
+		return yamlMapping{}, false, errors.New("config.RewriteKey: mcp_credentials is not a plain list; change the entry by hand")
+	}
+	m, ok := asYAMLMapping(seq.Values[j])
+	if !ok || len(m.values) == 0 {
+		return yamlMapping{}, false, errors.New("config.RewriteKey: mcp_credentials entry is not a mapping; change the entry by hand")
+	}
+	return m, true, nil
 }
 
 func decodeDomainGrants(data []byte) ([]string, error) {
@@ -3871,11 +4223,11 @@ func publishDomainGrants(r *settingsRewrite, body []byte, want []string) (fsutil
 	return r.publish(body)
 }
 
-func spliceDomainGrant(data []byte, lines []string, flow string) ([]byte, error) {
+func spliceListEntry(data []byte, key string, lines []string, flow string) ([]byte, error) {
 	for _, tk := range lexer.Tokenize(string(data)) {
 		switch tk.Type {
 		case token.AnchorType, token.TagType:
-			return nil, errors.New("config.RewriteKey: domain_grants is not written to a settings file that uses anchors, aliases or tags")
+			return nil, fmt.Errorf("config.RewriteKey: %s is not written to a settings file that uses anchors, aliases or tags", key)
 		}
 	}
 	doc, err := parser.ParseBytes(data, parser.ParseComments)
@@ -3884,7 +4236,7 @@ func spliceDomainGrant(data []byte, lines []string, flow string) ([]byte, error)
 	}
 	for _, d := range doc.Docs[min(1, len(doc.Docs)):] {
 		if _, comment := d.Body.(*ast.CommentGroupNode); d.Body != nil && !comment {
-			return nil, errors.New("config.RewriteKey: domain_grants is not written to a multi-document settings file")
+			return nil, fmt.Errorf("config.RewriteKey: %s is not written to a multi-document settings file", key)
 		}
 	}
 	if len(doc.Docs) > 0 {
@@ -3896,15 +4248,15 @@ func spliceDomainGrant(data []byte, lines []string, flow string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	mv := findMV(vals, KeyDomainGrants)
+	mv := findMV(vals, key)
 	if mv == nil {
 		var b strings.Builder
-		b.WriteString(KeyDomainGrants + ":\n")
+		b.WriteString(key + ":\n")
 		writeSequenceEntry(&b, lines, 2)
-		return insertTopLevelEntry(data, doc, b.String(), KeyDomainGrants+": ["+flow+"]")
+		return insertTopLevelEntry(data, doc, b.String(), key+": ["+flow+"]")
 	}
 	if mv.Start == nil || mv.Start.Position == nil {
-		return nil, errors.New("config.RewriteKey: domain_grants key has no ':' position")
+		return nil, fmt.Errorf("config.RewriteKey: %s key has no ':' position", key)
 	}
 	seq, ok := mv.Value.(*ast.SequenceNode)
 	if !ok {
@@ -3925,7 +4277,7 @@ func spliceDomainGrant(data []byte, lines []string, flow string) ([]byte, error)
 	if !seq.IsFlowStyle {
 		dashCol := dashColumnFromSource(data, seq)
 		if dashCol < 0 {
-			return nil, errors.New("config.RewriteKey: domain_grants block list has no '-' position")
+			return nil, fmt.Errorf("config.RewriteKey: %s block list has no '-' position", key)
 		}
 		at, needNL := appendInsertionPoint(data, blockEnd(data, vals, indexInValues(vals, mv)))
 		var b strings.Builder
@@ -3936,13 +4288,13 @@ func spliceDomainGrant(data []byte, lines []string, flow string) ([]byte, error)
 		return spliceBytes(data, at, at, b.String()), nil
 	}
 	if seq.Start == nil || seq.Start.Position == nil || seq.End == nil || seq.End.Position == nil {
-		return nil, errors.New("config.RewriteKey: domain_grants flow list has no '[' or ']' position")
+		return nil, fmt.Errorf("config.RewriteKey: %s flow list has no '[' or ']' position", key)
 	}
 	open, closing := tokenOffset(data, seq.Start), tokenOffset(data, seq.End)
 	if bytes.ContainsAny(data[open:closing], "\r\n") {
 		for _, tk := range lexer.Tokenize(string(data)) {
 			if at := tokenOffset(data, tk); tk.Type == token.CommentType && at > open && at < closing {
-				return nil, errors.New("config.RewriteKey: domain_grants is a multi-line flow list with comments inside it")
+				return nil, fmt.Errorf("config.RewriteKey: %s is a multi-line flow list with comments inside it", key)
 			}
 		}
 	}
@@ -3951,8 +4303,149 @@ func spliceDomainGrant(data []byte, lines []string, flow string) ([]byte, error)
 	}
 	last := seq.Values[len(seq.Values)-1].GetToken()
 	if last == nil || last.Position == nil {
-		return nil, errors.New("config.RewriteKey: domain_grants flow entry has no position")
+		return nil, fmt.Errorf("config.RewriteKey: %s flow entry has no position", key)
 	}
 	end := flowValueEnd(data, tokenOffset(data, last), closing)
 	return spliceBytes(data, end, end, ", "+flow), nil
+}
+
+func rewriteMCPOAuth(r *settingsRewrite, serverURL string, set *MCPOAuthSet) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+	data, exists, step, cat, err := r.read()
+	if err != nil {
+		return step, cat, err
+	}
+	empty := !exists || len(bytes.TrimSpace(data)) == 0
+	var old []MCPOAuthSet
+	if !empty {
+		var raw map[string]any
+		if err := yaml.Unmarshal(data, &raw); err != nil {
+			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: re-decode for %s failed", KeyAuthMCPOAuth)
+		}
+		old = mcpOAuthEntries(raw)
+	}
+	next := slices.DeleteFunc(slices.Clone(old), func(e MCPOAuthSet) bool { return e.ServerURL == serverURL })
+	if set == nil {
+		if len(next) == len(old) {
+			return "", "", nil
+		}
+	} else {
+		at := slices.IndexFunc(old, func(e MCPOAuthSet) bool { return e.ServerURL == serverURL })
+		if at < 0 {
+			at = len(next)
+		}
+		next = slices.Insert(next, at, *set)
+	}
+	lines, flow, err := mcpOAuthValue(next)
+	if err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	var body []byte
+	if empty {
+		body = []byte(authKey + ":\n  " + authMCPOAuthSub + ":\n" + indentLines(lines, 4))
+	} else if body, err = spliceMCPOAuth(data, next, lines, flow); err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	raw, loaded, _ := ValidateGlobalSettingsBytes(body, r.path)
+	if loaded != LoadOK {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %s edit failed validation", KeyAuthMCPOAuth)
+	}
+	if !slices.Equal(mcpOAuthEntries(raw), next) {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %s edit did not produce the expected entries", KeyAuthMCPOAuth)
+	}
+	return r.publish(body)
+}
+
+func spliceMCPOAuth(data []byte, next []MCPOAuthSet, lines []string, flow string) ([]byte, error) {
+	doc, err := parser.ParseBytes(data, parser.ParseComments)
+	if err != nil {
+		return nil, errors.New("config.RewriteKey: parse for auth.mcp_oauth failed")
+	}
+	vals, err := rootValues(doc)
+	if err != nil {
+		return nil, err
+	}
+	authMV := findMV(vals, authKey)
+	if authMV == nil {
+		block := authKey + ":\n  " + authMCPOAuthSub + ":\n" + indentLines(lines, 4)
+		return insertTopLevelEntry(data, doc, block, authKey+": {"+authMCPOAuthSub+": "+flow+"}")
+	}
+	auth, ok := asYAMLMapping(authMV.Value)
+	if !ok {
+		return nil, fmt.Errorf("config.RewriteKey: auth: value has unsupported shape %T", authMV.Value)
+	}
+	subMV := findMV(auth.values, authMCPOAuthSub)
+	switch {
+	case subMV == nil:
+		return insertMappingEntry(data, auth, strings.Split(authMCPOAuthSub+":\n"+strings.TrimSuffix(indentLines(lines, 2), "\n"), "\n"), authMCPOAuthSub+": "+flow)
+	case len(next) == 0 && len(auth.values) == 1:
+		if rootMapping(doc).flow != nil || indexInValues(vals, authMV) < len(vals)-1 {
+			return removeTopLevelBlock(data, doc, authMV, vals)
+		}
+		end := lineEndAfter(data, subtreeEnd(data, authMV))
+		out := spliceBytes(data, startOfLine(data, tokenOffset(data, authMV.Key.GetToken())), end, "")
+		if len(bytes.TrimSpace(data[end:])) == 0 {
+			out = trimToSingleTrailingNewline(out)
+		}
+		return out, nil
+	case len(next) == 0:
+		return removeMappingEntry(data, auth, subMV)
+	case auth.flow != nil:
+		return setMappingScalar(data, auth, authMCPOAuthSub, flow)
+	}
+	start, _ := blockSubkeyValueRange(data, subMV, auth.values, vals, indexInValues(vals, authMV))
+	end := max(start, trimBackToContent(data, lineEndAfter(data, subtreeEnd(data, subMV))))
+	subCol := subMV.Key.GetToken().Position.Column - 1
+	return spliceBytes(data, start, end, "\n"+strings.TrimSuffix(indentLines(lines, subCol+2), "\n")), nil
+}
+
+func mcpOAuthEntries(raw map[string]any) []MCPOAuthSet {
+	auth, _ := raw[authKey].(map[string]any)
+	list, _ := auth[authMCPOAuthSub].([]any)
+	var out []MCPOAuthSet
+	for _, item := range list {
+		m, _ := item.(map[string]any)
+		field := func(k string) string { s, _ := m[k].(string); return s }
+		out = append(out, MCPOAuthSet{
+			ServerURL: field("server_url"), Issuer: field("issuer"), ClientID: field("client_id"), ClientSecret: field("client_secret"),
+			AccessToken: field("access_token"), RefreshToken: field("refresh_token"), ExpiresAt: field("expires_at"), TokenEndpoint: field("token_endpoint"),
+		})
+	}
+	return out
+}
+
+func mcpOAuthValue(entries []MCPOAuthSet) (lines []string, flow string, err error) {
+	var flows []string
+	for _, e := range entries {
+		fields := yaml.MapSlice{{Key: "server_url", Value: e.ServerURL}, {Key: "issuer", Value: e.Issuer}, {Key: "client_id", Value: e.ClientID}}
+		if e.ClientSecret != "" {
+			fields = append(fields, yaml.MapItem{Key: "client_secret", Value: e.ClientSecret})
+		}
+		fields = append(fields, yaml.MapSlice{{Key: "access_token", Value: e.AccessToken}, {Key: "refresh_token", Value: e.RefreshToken},
+			{Key: "expires_at", Value: e.ExpiresAt}, {Key: "token_endpoint", Value: e.TokenEndpoint}}...)
+		var entry []string
+		for i, f := range fields {
+			v, err := flowYAML(f.Value, KeyAuthMCPOAuth)
+			if err != nil {
+				return nil, "", err
+			}
+			entry = append(entry, f.Key.(string)+": "+v)
+			prefix := "  "
+			if i == 0 {
+				prefix = "- "
+			}
+			lines = append(lines, prefix+entry[i])
+		}
+		flows = append(flows, "{"+strings.Join(entry, ", ")+"}")
+	}
+	return lines, "[" + strings.Join(flows, ", ") + "]", nil
+}
+
+func indentLines(lines []string, n int) string {
+	var b strings.Builder
+	for _, ln := range lines {
+		b.WriteString(strings.Repeat(" ", n))
+		b.WriteString(ln)
+		b.WriteString("\n")
+	}
+	return b.String()
 }

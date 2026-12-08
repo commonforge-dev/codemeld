@@ -73,16 +73,18 @@ type OutsideCommandDeps struct {
 // explicit root approval, never inferred from the loaded rows, and Boundary is
 // discovery.boundary.
 type SettingsDeps struct {
-	Lister   PermissionLister
-	Picker   SettingsPicker
-	Rows     func() []PermissionRow
-	Revoke   func(PermissionRow)
-	Share    func(PermissionRow) ShareResult
-	Writable WritableFolderDeps
-	Outside  OutsideCommandDeps
-	Approved bool
-	Boundary string
-	tab      int
+	Lister    PermissionLister
+	Picker    SettingsPicker
+	Rows      func() []PermissionRow
+	Revoke    func(PermissionRow)
+	Share     func(PermissionRow) ShareResult
+	Writable  WritableFolderDeps
+	Outside   OutsideCommandDeps
+	MCP       MCPPageDeps
+	Approved  bool
+	Boundary  string
+	tab       int
+	mcpDirect bool
 }
 
 // NewSettingsHandler returns the /settings handler bound to deps. It records the
@@ -109,6 +111,12 @@ func NewSettingsHandler(deps SettingsDeps) HandlerFunc {
 
 func NewOpenRouterHandler(deps SettingsDeps) HandlerFunc {
 	deps.tab = permTabIndexOpenRouter
+	return NewSettingsHandler(deps)
+}
+
+func NewMCPHandler(deps SettingsDeps) HandlerFunc {
+	deps.tab = permTabIndexSettings
+	deps.mcpDirect = true
 	return NewSettingsHandler(deps)
 }
 

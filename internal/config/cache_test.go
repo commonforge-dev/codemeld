@@ -2691,3 +2691,47 @@ func TestCacheConnectGrants_ReturnedSliceIsACopy(t *testing.T) {
 		t.Fatalf("ConnectGrants() = %q, want the grant from construction", got)
 	}
 }
+
+func TestNewCache_MCPServers(t *testing.T) {
+	composed := map[string]any{"mcp_servers": []any{
+		map[string]any{"name": "docs", "url": "https://docs.example.com/mcp", "source": "settings.yaml"},
+		map[string]any{"name": "tool", "command": "/usr/bin/tool", "args": []any{"--stdio", "-v"}, "env": map[string]any{"A": "1", "B": ""}, "source": "settings.local.yaml"},
+	}}
+	c := newCacheOrFatal(t, composed, "", nil)
+	want := []MCPServer{
+		{Name: "docs", URL: "https://docs.example.com/mcp", Source: "settings.yaml"},
+		{Name: "tool", Command: "/usr/bin/tool", Args: []string{"--stdio", "-v"}, Env: map[string]string{"A": "1", "B": ""}, Source: "settings.local.yaml"},
+	}
+	got := c.MCPServers()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCPServers() = %#v, want %#v", got, want)
+	}
+	got[0].Name = "changed"
+	got[1].Args[0] = "changed"
+	got[1].Env["A"] = "changed"
+	if again := c.MCPServers(); !reflect.DeepEqual(again, want) {
+		t.Fatalf("second MCPServers() = %#v after mutating the first result, want %#v", again, want)
+	}
+}
+
+func TestNewCache_MCPServersAbsentIsEmpty(t *testing.T) {
+	if got := newCacheOrFatal(t, map[string]any{}, "", nil).MCPServers(); len(got) != 0 {
+		t.Fatalf("MCPServers() = %#v, want empty", got)
+	}
+}
+
+func TestNewCache_MCPServersMalformedShapeFails(t *testing.T) {
+	for _, value := range []any{
+		"docs",
+		[]any{"docs"},
+		[]any{map[string]any{"name": 1}},
+		[]any{map[string]any{"name": "docs", "args": "a"}},
+		[]any{map[string]any{"name": "docs", "args": []any{1}}},
+		[]any{map[string]any{"name": "docs", "env": []any{"A"}}},
+		[]any{map[string]any{"name": "docs", "env": map[string]any{"A": 1}}},
+	} {
+		if _, err := NewCache(map[string]any{"mcp_servers": value}, "", nil); err == nil {
+			t.Errorf("NewCache(mcp_servers: %#v) succeeded, want an error", value)
+		}
+	}
+}

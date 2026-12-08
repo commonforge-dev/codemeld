@@ -813,8 +813,21 @@ func TestBlockedPathsReread_LocalEditIsValidatedAsTheLocalLayer(t *testing.T) {
 	requireDegraded(t, blocked, notices, false)
 
 	rewriteSettings(t, f.localFile, blockedYAML(f.paths([]string{"l3"})...)+"agent:\n  max_concurrency: 2\n")
-	requireBlockedEntries(t, blocked, f.fromGlobal("g1"), f.fromProject("p1"))
+	requireBlockedEntries(t, blocked, f.fromGlobal("g1"), f.fromProject("p1"), f.fromLocal("l2"))
+	if _, ok := blocked.Blocking(filepath.Join(f.paths([]string{"l2"})[0], "k")); !ok {
+		t.Fatal("Blocking = false, want the last valid local entry still refused after a schema-rejected rewrite")
+	}
 	requireDegraded(t, blocked, notices, true, problemNotice(f.localFile, "doesn't match the settings schema"))
+
+	f.editLocal(t, "l3")
+	requireBlockedEntries(t, blocked, f.fromGlobal("g1"), f.fromProject("p1"), f.fromLocal("l3"))
+	if _, ok := blocked.Blocking(filepath.Join(f.paths([]string{"l3"})[0], "k")); !ok {
+		t.Fatal("Blocking = false, want the new local entry refused")
+	}
+	if entry, ok := blocked.Blocking(filepath.Join(f.paths([]string{"l2"})[0], "k")); ok {
+		t.Fatalf("Blocking = %+v, want the replaced local entry to refuse nothing", entry)
+	}
+	requireDegraded(t, blocked, notices, false, fixedNotice(f.localFile))
 }
 
 func TestBlockedPathsReread_HeldLocalLockChangesNothingUntilItIsReleased(t *testing.T) {
@@ -897,6 +910,16 @@ func TestBlockedPathsReread_UnreadableLocalFileKeepsTheLastValidEntriesAndReport
 	if _, ok := blocked.Blocking(filepath.Join(f.paths([]string{"l1"})[0], "k")); !ok {
 		t.Fatal("Entries from the last valid list stay refused.")
 	}
+
+	if err := os.Chmod(f.localFile, 0o600); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	f.editLocal(t, "l2")
+	requireBlockedEntries(t, blocked, f.fromGlobal("g1"), f.fromLocal("l2"))
+	if entry, ok := blocked.Blocking(filepath.Join(f.paths([]string{"l1"})[0], "k")); ok {
+		t.Fatalf("Blocking = %+v, want the replaced local entry to refuse nothing", entry)
+	}
+	requireDegraded(t, blocked, notices, false, fixedNotice(f.localFile))
 }
 
 func TestBlockedPathsFromLayers_UnknownLayerKindIsNeitherReadNorWatched(t *testing.T) {

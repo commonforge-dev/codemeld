@@ -50,12 +50,22 @@ func gateTrust(home, projectRoot, launchDir string, stdin io.Reader, stderr io.W
 		return trust.Decision{Trusted: true, Reason: trust.ReasonNothingCovered, Root: decision.Root}
 	case len(present) == 0:
 		return decision
-	case interactive && askTrust(stdin, stderr, projectRoot, present):
-		err := trust.Record(home, decision.Root)
-		if err == nil {
-			return trust.Decision{Trusted: true, Reason: trust.ReasonTrusted, Root: decision.Root}
+	case interactive:
+		if ignored, ok := trust.IgnoredProjects(home); ok && slices.Contains(ignored, decision.Root) {
+			break
 		}
-		_, _ = fmt.Fprintf(stderr, "codemeld: could not record approval of %s, project stays unapproved: %s\n", permissions.SingleLineControlEscape(projectRoot), permissions.SingleLineControlEscape(err.Error()))
+		switch askTrust(stdin, stderr, projectRoot, present) {
+		case trustApprove:
+			err := trust.Record(home, decision.Root)
+			if err == nil {
+				return trust.Decision{Trusted: true, Reason: trust.ReasonTrusted, Root: decision.Root}
+			}
+			_, _ = fmt.Fprintf(stderr, "codemeld: could not record approval of %s, project stays unapproved: %s\n", permissions.SingleLineControlEscape(projectRoot), permissions.SingleLineControlEscape(err.Error()))
+		case trustStopAsking:
+			if err := trust.SetIgnored(home, decision.Root, true); err != nil {
+				_, _ = fmt.Fprintf(stderr, "codemeld: could not record that you chose not to be asked about %s; codemeld will ask again next launch: %s\n", permissions.SingleLineControlEscape(projectRoot), permissions.SingleLineControlEscape(err.Error()))
+			}
+		}
 	}
 
 	noticeUntrustedProject(stderr, projectRoot, withheldInputs(projectRoot, false))
@@ -89,15 +99,29 @@ func headlessTrustGate(stderr io.Writer) func(home, projectRoot, launchDir strin
 	}
 }
 
-func askTrust(stdin io.Reader, stderr io.Writer, projectRoot string, present []string) bool {
+type trustAnswer int
+
+const (
+	trustNo trustAnswer = iota
+	trustApprove
+	trustStopAsking
+)
+
+func askTrust(stdin io.Reader, stderr io.Writer, projectRoot string, present []string) trustAnswer {
 	_, _ = fmt.Fprint(stderr, trustPrompt(projectRoot, present))
 	line, _ := bufio.NewReader(stdin).ReadString('\n')
-	answer := strings.ToLower(strings.TrimSpace(line))
-	return answer == "y" || answer == "yes"
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return trustApprove
+	case "s", "stop":
+		return trustStopAsking
+	}
+	return trustNo
 }
 
-// protectedStatePolicy is the protected set both tool dispatchers bind. The approved-project
-// store is in it so a model cannot approve the repository it is running in through the file tools.
+// protectedStatePolicy is the protected set both tool dispatchers bind. The approved-project and
+// ignored-project stores are in it so a model cannot approve the repository it is running in, or
+// change which projects are asked about, through the file tools.
 func protectedStatePolicy(home, projectRoot string, layers []securitystate.LayerSnapshot) (securitystate.Policy, error) {
 	blocked, err := blockedPathsFromLayers(home, projectRoot, layers)
 	if err != nil {
@@ -107,7 +131,7 @@ func protectedStatePolicy(home, projectRoot string, layers []securitystate.Layer
 	if local := config.LocalSettingsPath(projectRoot); local != "" {
 		settingsPaths = append(settingsPaths, local)
 	}
-	settingsPaths = append(settingsPaths, SettingsPath(home), trust.StorePath(home))
+	settingsPaths = append(settingsPaths, SettingsPath(home), trust.StorePath(home), trust.IgnoredStorePath(home))
 	return securitystate.Policy{
 		SettingsPaths: settingsPaths,
 		Blocked:       blocked,
@@ -123,7 +147,7 @@ func trustPrompt(projectRoot string, present []string) string {
 	case vcs:
 		body = "has its own codemeld settings and version-control commands, which can let commands run and files be changed without asking you.\nIf you say no, codemeld still runs but ignores those settings and commands."
 	}
-	return fmt.Sprintf("Do you trust %s?\nThis folder %s\nTrust this folder? [y/N] ", permissions.SingleLineControlEscape(projectRoot), body)
+	return fmt.Sprintf("Do you trust %s?\nThis folder %s\nAnswer s to say no and stop asking about this folder.\nTrust this folder? [y/N/s] ", permissions.SingleLineControlEscape(projectRoot), body)
 }
 
 // withheldInputs is the run-fixed record of what a degraded launch did not load. Both the

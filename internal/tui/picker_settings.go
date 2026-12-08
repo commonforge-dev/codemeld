@@ -74,6 +74,7 @@ const (
 	modelsRowLabel         = "models"
 	retentionRowLabel      = "session retention (days)"
 	writableRowLabel       = "writable folders"
+	mcpRowLabel            = "MCP servers"
 )
 
 const (
@@ -83,6 +84,7 @@ const (
 	settingsRowModels
 	settingsRowRetention
 	settingsRowWritable
+	settingsRowMCP
 )
 
 const (
@@ -111,6 +113,7 @@ type settingsPickerSession struct {
 	writable     WritableFoldersView
 	writableList *wrapList
 	outside      WritableFoldersView
+	mcp          *mcpPage
 }
 
 type maxPriceEditor struct {
@@ -217,6 +220,9 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 	a.renderSettingsTab()
 	a.pages.AddPage(settingsPickerPage, wrapOverlayPage(body), true, true)
 	a.app.SetFocus(pp.list)
+	if deps.mcpDirect {
+		a.openMCPPage()
+	}
 }
 
 // Backtab is consumed by the app-level capture for mode cycling.
@@ -230,7 +236,7 @@ func (a *App) settingsPickerKeys(ev *tcell.EventKey) *tcell.EventKey {
 		return nil
 	case tcell.KeyEnter:
 		if pp := a.settingsPicker; pp != nil && (pp.activeTab == permTabIndexOpenRouter || pp.activeTab == permTabIndexSettings) {
-			if id, ok := settingsRowID(pp.activeTab, pp.list.GetCurrentItem()); ok {
+			if id, ok := settingsRowID(pp.deps, pp.activeTab, pp.list.GetCurrentItem()); ok {
 				a.actOnSettingsRow(id)
 			}
 			return nil
@@ -280,8 +286,12 @@ func (a *App) settingsTabRows(tab int) []string {
 		}
 	case permTabIndexSettings:
 		rows := []string{renderSettingsRow(retentionRowLabel, a.retentionRowValue())}
-		if pp := a.settingsPicker; pp != nil && pp.deps.Writable.List != nil {
+		pp := a.settingsPicker
+		if pp != nil && pp.deps.Writable.List != nil {
 			rows = append(rows, renderSettingsRow(writableRowLabel, writableRowValue(pp.deps.Writable.List())))
+		}
+		if pp != nil && pp.deps.MCP.View != nil {
+			rows = append(rows, renderSettingsRow(mcpRowLabel, strconv.Itoa(len(pp.deps.MCP.View().Rows))+" configured ›"))
 		}
 		return rows
 	}
@@ -295,24 +305,32 @@ func writableRowValue(v WritableFoldersView) string {
 	return strconv.Itoa(len(v.Rows)) + " listed ›"
 }
 
-func settingsRowPlace(id int) (tab, index int) {
+func settingsRowPlace(deps SettingsDeps, id int) (tab, index int) {
 	switch id {
 	case settingsRowRetention:
 		return permTabIndexSettings, 0
 	case settingsRowWritable:
 		return permTabIndexSettings, 1
+	case settingsRowMCP:
+		if deps.Writable.List != nil {
+			return permTabIndexSettings, 2
+		}
+		return permTabIndexSettings, 1
 	}
 	return permTabIndexOpenRouter, id
 }
 
-func settingsRowID(tab, index int) (int, bool) {
+func settingsRowID(deps SettingsDeps, tab, index int) (int, bool) {
+	_, mcpIndex := settingsRowPlace(deps, settingsRowMCP)
 	switch {
 	case tab == permTabIndexOpenRouter && index >= settingsRowAttribution && index <= settingsRowModels:
 		return index, true
 	case tab == permTabIndexSettings && index == 0:
 		return settingsRowRetention, true
-	case tab == permTabIndexSettings && index == 1:
+	case tab == permTabIndexSettings && index == 1 && deps.Writable.List != nil:
 		return settingsRowWritable, true
+	case tab == permTabIndexSettings && index == mcpIndex && deps.MCP.View != nil:
+		return settingsRowMCP, true
 	}
 	return 0, false
 }
@@ -393,6 +411,9 @@ func (a *App) actOnSettingsRow(row int) {
 	case settingsRowWritable:
 		a.openWritableFolders()
 		return
+	case settingsRowMCP:
+		a.openMCPPage()
+		return
 	default:
 		return
 	}
@@ -405,7 +426,7 @@ func (a *App) writeSettingsRow(row int, label string, write func() error) {
 	}
 	a.renderSettingsTab()
 	if pp := a.settingsPicker; pp != nil {
-		if tab, i := settingsRowPlace(row); tab == pp.activeTab {
+		if tab, i := settingsRowPlace(pp.deps, row); tab == pp.activeTab {
 			pp.list.SetCurrentItem(i)
 			a.updateRowHelp(i)
 		}
@@ -862,7 +883,7 @@ func (a *App) updateRowHelp(i int) {
 		return
 	}
 	text := ""
-	if id, ok := settingsRowID(pp.activeTab, i); ok {
+	if id, ok := settingsRowID(pp.deps, pp.activeTab, i); ok {
 		text = a.settingsRowHelp(id)
 	}
 	pp.help.SetText(text)
@@ -882,6 +903,8 @@ func (a *App) settingsRowHelp(id int) string {
 		return "Idle days before auto-deletion; pruning runs at a fresh launch, not on resume"
 	case settingsRowWritable:
 		return "Folders outside the project that sandboxed commands may write; Enter manages them"
+	case settingsRowMCP:
+		return "Servers this project declares, their state and tools; Enter opens the MCP page"
 	}
 	return ""
 }
@@ -938,7 +961,7 @@ func (pp *settingsPickerSession) updateFooter(i int) {
 }
 
 func (pp *settingsPickerSession) shareable(row PermissionRow) bool {
-	return pp.deps.Share != nil && pp.deps.Approved && row.Layer == permissions.LayerLocal
+	return pp.deps.Share != nil && pp.deps.Approved && row.Layer == permissions.LayerLocal && !permissions.IsMCPSubject(row.Entry.Subject)
 }
 
 // dismissSettingsPicker removes the overlay and restores focus to whatever held it when
@@ -951,6 +974,8 @@ func (a *App) dismissSettingsPicker() {
 	a.settingsPickerOpen = false
 	a.pages.RemovePage(settingsDeletePage)
 	a.pages.RemovePage(settingsWritablePage)
+	a.pages.RemovePage(settingsMCPPage)
+	a.pages.RemovePage(settingsMCPDetailPage)
 	for _, page := range openRouterModelsPages {
 		a.pages.RemovePage(page)
 	}
@@ -1106,7 +1131,7 @@ func (a *App) dismissWritableFoldersPage() bool {
 	a.pages.RemovePage(settingsWritablePage)
 	pp.writableList = nil
 	a.renderSettingsTab()
-	if tab, i := settingsRowPlace(settingsRowWritable); tab == pp.activeTab {
+	if tab, i := settingsRowPlace(pp.deps, settingsRowWritable); tab == pp.activeTab {
 		pp.list.SetCurrentItem(i)
 		a.updateRowHelp(i)
 	}
@@ -1461,7 +1486,10 @@ func (a *App) refreshSettingsRows() {
 
 func (a *App) refocusSettingsList() {
 	pp, list := a.settingsList()
-	if pp != nil && pp.writableList != nil {
+	switch {
+	case pp != nil && pp.mcp != nil:
+		list = pp.mcp.list
+	case pp != nil && pp.writableList != nil:
 		list = pp.writableList
 	}
 	if list != nil {
@@ -1544,7 +1572,7 @@ func (a *App) showSettingsTabForTest(tab int) bool {
 
 func (a *App) SortRowForTest() string {
 	pp := a.settingsPicker
-	tab, i := settingsRowPlace(settingsRowSort)
+	tab, i := settingsRowPlace(SettingsDeps{}, settingsRowSort)
 	if pp == nil || pp.activeTab != tab {
 		return ""
 	}
@@ -1575,7 +1603,7 @@ func (a *App) pressEnterOnSettingsRowForTest(row int) string {
 	if pp == nil {
 		return ""
 	}
-	tab, i := settingsRowPlace(row)
+	tab, i := settingsRowPlace(pp.deps, row)
 	pp.activeTab = tab
 	a.renderSettingsTab()
 	pp.list.SetCurrentItem(i)
@@ -1584,7 +1612,11 @@ func (a *App) pressEnterOnSettingsRowForTest(row int) string {
 }
 
 func (a *App) settingsRowTextForTest(row int) string {
-	tab, i := settingsRowPlace(row)
+	var deps SettingsDeps
+	if pp := a.settingsPicker; pp != nil {
+		deps = pp.deps
+	}
+	tab, i := settingsRowPlace(deps, row)
 	return a.settingsTabRows(tab)[i]
 }
 
@@ -1667,6 +1699,9 @@ func permissionSubjectPhrase(e permissions.PermissionEntry) string {
 // permissionScopePhrase renders the "where" of a grant: the folder path for a folder-scoped
 // grant, or "globally" for a global one.
 func permissionScopePhrase(e permissions.PermissionEntry) string {
+	if permissions.IsMCPSubject(e.Subject) {
+		return "in this project"
+	}
 	if !permissionIsFolderGrant(e) {
 		return "globally"
 	}

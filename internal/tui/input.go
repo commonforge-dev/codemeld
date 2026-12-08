@@ -100,16 +100,6 @@ type inputField struct {
 	// pastes keep their placeholder behavior and are not image-reference input.
 	onPaste func(text string, start, end int)
 
-	// accent is the run-scoped input color override: when accented is true, the
-	// prompt "› " glyph and both horizontal rules draw in this tcell color instead of their
-	// defaults (teal glyph, terminal-default rules); when false the field renders the fresh
-	// terminal appearance. It is set only through applyAccent, is not persisted, and is not
-	// carried across --resume — a fresh inputField starts unaccented. accented is a separate
-	// flag because tcell.Color's zero value is itself a real color, so it cannot double as
-	// "no accent".
-	accent   tcell.Color
-	accented bool
-
 	// ghost is the raw follow-up suggestion label currently offered as dim ghost text in
 	// the empty input, or "" when none is pending. It is rendered through
 	// tview.TextArea's native placeholder (drawn only while the buffer is empty, after the
@@ -152,13 +142,13 @@ func newInput() *inputField {
 		if width < 1 || height < 2 {
 			return x, y, width, height
 		}
-		rule := field.ruleStyle()
+		rule := tcell.StyleDefault.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault)
 		for col := x; col < x+width; col++ {
 			screen.SetContent(col, y, tcell.RuneHLine, nil, rule)
 			screen.SetContent(col, y+height-1, tcell.RuneHLine, nil, rule)
 		}
 		if badge := fitSessionBadge(field.sessionName(), width); badge != "" {
-			tview.Print(screen, tview.Escape(badge), x, y, width-sessionBadgeRightMargin, tview.AlignRight, field.labelColor())
+			tview.Print(screen, tview.Escape(badge), x, y, width-sessionBadgeRightMargin, tview.AlignRight, promptLabelColor)
 		}
 		// Inner rect is the rows between the two rules, so the prompt + text land
 		// between them rather than under the top one.
@@ -212,38 +202,6 @@ func (in *inputField) sessionName() string {
 	in.sessionMu.RLock()
 	defer in.sessionMu.RUnlock()
 	return in.sessionTitle
-}
-
-// ruleStyle is the tcell style the top/bottom input rules draw in: the run-scoped accent
-// color when one is set, else the terminal default. The draw func reads it every frame, so
-// ruleStyle recolors both rules on the next draw without re-touching the draw func.
-func (in *inputField) ruleStyle() tcell.Style {
-	fg := tcell.ColorDefault
-	if in.accented {
-		fg = in.accent
-	}
-	return tcell.StyleDefault.Foreground(fg).Background(tcell.ColorDefault)
-}
-
-// labelColor is the prompt "› " glyph foreground: the run-scoped accent when set, else the
-// teal brand default (promptLabelColor), so a fresh input keeps the default glyph until an
-// accent is applied.
-func (in *inputField) labelColor() tcell.Color {
-	if in.accented {
-		return in.accent
-	}
-	return promptLabelColor
-}
-
-// applyAccent sets the run-scoped input accent so the prompt glyph and both horizontal rules
-// share one color: it restyles the label immediately via SetLabelStyle and marks the field
-// accented so the next draw picks up the matching rule style (ruleStyle). The accent is not
-// persisted and is scoped to the input chrome only — it never touches global tview.Styles or
-// any other surface. App.ApplyInputAccent drives it from the resolved palette color.
-func (in *inputField) applyAccent(color tcell.Color) {
-	in.accent = color
-	in.accented = true
-	in.SetLabelStyle(tcell.StyleDefault.Foreground(in.labelColor()).Background(tcell.ColorDefault))
 }
 
 // SetText replaces the buffer and parks the cursor at the end, matching the old

@@ -2364,6 +2364,8 @@ var showKinds = []string{
 	events.KindExecutionCapability,
 	events.KindInteractionMode,
 	events.KindLaunchBegan,
+	events.KindMCPServerState,
+	events.KindMCPToolCall,
 	events.KindModelCatalogRefreshed,
 	events.KindModelChanged,
 	events.KindModelEffortUnsupported,

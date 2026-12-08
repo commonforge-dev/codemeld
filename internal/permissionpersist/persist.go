@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"strings"
 
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/events"
@@ -46,7 +47,9 @@ func persistGrant(store *sessions.Store, ui tui.NoticeRenderer, targetPath, requ
 	case grantKindGlobal:
 		scope = requestPath
 	case grantKindProject:
-		subjectKind, scope = subjectKindHost, entry.HostScope
+		if entry.Kind != "tool" || !strings.HasPrefix(entry.Subject, "mcp__") {
+			subjectKind, scope = subjectKindHost, entry.HostScope
+		}
 	}
 
 	if eerr := events.EmitPersistFailed(store, targetPath, entry.GrantKind, subjectKind, entry.Subject,
