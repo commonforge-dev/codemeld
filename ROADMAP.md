@@ -9,6 +9,13 @@
 - Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible server added from the editor
 
 ## Ongoing
+- **0.5.1 Beta — December 2026:**
+  - Agent questions show what the agent wrote just before asking, so its explanation is never hidden behind the question screen
+  - An MCP server's tools reach the model only in a message that mentions it, not for the rest of the session
+  - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
+  - Fixes for the v0.5.0 known issues with the security and MCP documentation
+  - MCP servers can ask you questions during a tool call; you answer in a form, open a link they give you, or decline
+  - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
 
 ## Completed
 - **0.5.0 Beta — December 2026:**

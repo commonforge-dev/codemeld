@@ -39,7 +39,7 @@ A mode sets how much the agent may do before it stops to ask. It never replaces 
 
 | Mode | What it is for | What it asks about |
 |---|---|---|
-| **Plan** | Reading, searching, and planning. | Refuses changes. |
+| **Plan** | Reading, searching, and planning. | Refuses changes, except through [MCP servers](docs/mcp.md#modes): approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes. |
 | **Build** (default) | Normal work. | Asks before changes, unless you already approved them. |
 | **Auto edits** | Continuous work with fewer interruptions. | Makes routine file changes inside your project, and folders you declared, without asking, and asks about the rest. |
 
