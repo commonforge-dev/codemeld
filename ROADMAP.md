@@ -7,15 +7,19 @@
 ### 2026
 - FreeBSD
 - Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible server added from the editor
+- **0.5.2 Beta — December 2026:**
+  - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
+  - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
 
 ## Ongoing
 - **0.5.1 Beta — December 2026:**
   - Agent questions show what the agent wrote just before asking, so its explanation is never hidden behind the question screen
-  - An MCP server's tools reach the model only in a message that mentions it, not for the rest of the session
-  - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
-  - Fixes for the v0.5.0 known issues with the security and MCP documentation
-  - MCP servers can ask you questions during a tool call; you answer in a form, open a link they give you, or decline
-  - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
+  - Fix: sandboxed commands no longer fail at random to connect to their own local servers in long runs
+  - MCP
+    - An MCP server's tools reach the model only in a message that mentions it; mentioning it once no longer keeps them for the rest of the session
+    - Fix: a local server that is slow to start the first time (while its package downloads) connects instead of failing
+    - Fixes for the v0.5.0 known issues with the security and MCP documentation
+    - Servers can ask you questions during a tool call; you answer in a form, open a link they give you, or decline
 
 ## Completed
 - **0.5.0 Beta — December 2026:**
