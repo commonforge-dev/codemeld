@@ -3,10 +3,12 @@
 ## Future work
 ### 2027
 - Mac - currently compiles, but not tested
+- FreeBSD confinement
 
 ### 2026
-- FreeBSD
+- FreeBSD with prompts and no sandbox
 - Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible server added from the editor
+
 - **0.5.2 Beta — December 2026:**
   - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
   - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
