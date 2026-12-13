@@ -28,6 +28,9 @@ type mcpPage struct {
 	trusted bool
 	manager *mcphost.Manager
 	unsaved *mcpUnsaved
+
+	grants      func() []tui.PermissionRow
+	revokeGrant func(tui.PermissionRow, tui.NoticeRenderer)
 }
 
 func newMCPPage(home string, cache *config.Cache, trusted bool, manager *mcphost.Manager) mcpPage {
@@ -118,10 +121,14 @@ func (p mcpPage) server(d tui.MCPServerDraft, withName bool) (config.MCPServer, 
 	if withName && !mcpapproval.ValidName(d.Name) {
 		return config.MCPServer{}, "This name is not allowed. " + tui.MCPNameRule
 	}
-	rawURL, command := strings.TrimSpace(d.URL), strings.TrimSpace(d.Command)
+	rawURL, command := d.URL, d.Command
 	switch {
-	case rawURL == "" && command == "":
+	case strings.TrimSpace(rawURL) == "" && strings.TrimSpace(command) == "":
 		return config.MCPServer{}, "Enter a URL or a program to start."
+	case strings.TrimSpace(command) != command:
+		return config.MCPServer{}, "The program starts or ends with a space; remove it."
+	case strings.TrimSpace(rawURL) != rawURL:
+		return config.MCPServer{}, "The URL starts or ends with a space; remove it."
 	case rawURL != "":
 		if _, err := config.MCPOrigin(rawURL); err != nil {
 			return config.MCPServer{}, "URL: " + err.Error()
@@ -467,6 +474,24 @@ func (p mcpPage) remove(name string) string {
 	}
 	p.manager.Remove(name, shared)
 	notice := fmt.Sprintf("%s removed from %s", name, shown)
+	prefix := "mcp__" + name + "__"
+	deleted := 0
+	var revokeNotices heldNotices
+	for _, row := range p.grants() {
+		if row.Entry.Kind == "tool" && (row.Layer == permissions.LayerLocal || row.Layer == "") && strings.HasPrefix(row.Entry.Subject, prefix) {
+			p.revokeGrant(row, &revokeNotices)
+			deleted++
+		}
+	}
+	switch {
+	case deleted == 1:
+		notice += "; 1 saved tool permission deleted"
+	case deleted > 1:
+		notice += fmt.Sprintf("; %d saved tool permissions deleted", deleted)
+	}
+	for _, n := range revokeNotices {
+		notice += "; " + n
+	}
 	store := mcpapproval.StorePath(p.home)
 	err = mcpapproval.Remove(store, root, name)
 	if err == nil {

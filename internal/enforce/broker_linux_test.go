@@ -21,6 +21,8 @@ import (
 	"time"
 	"unsafe"
 
+	"codemeld.dev/codemeld/internal/netproxy"
+	"codemeld.dev/codemeld/internal/testsupport"
 	"github.com/elastic/go-seccomp-bpf/arch"
 	"golang.org/x/sys/unix"
 )
@@ -152,6 +154,13 @@ func (s *brkChildState) run(f []string) string {
 		return errName(rawSockaddrCall(unix.SYS_BIND, s.fd(f[1]), brkSockaddr(netip.MustParseAddrPort(addr))))
 	case "listen":
 		return errName(unix.Listen(s.fd(f[1]), 1))
+	case "linger":
+		return errName(unix.SetsockoptLinger(s.fd(f[1]), unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1}))
+	case "send":
+		fd := s.fd(f[1])
+		_ = unix.Sendto(fd, []byte("CONNECT "+f[2]+" HTTP/1.1\r\nHost: "+f[2]+"\r\n\r\n"), unix.MSG_NOSIGNAL, nil)
+		_, err := pollFD(fd, unix.POLLIN, brkBound)
+		return errName(err)
 	case "soerror":
 		fd := s.fd(f[1])
 		if _, err := pollFD(fd, unix.POLLOUT, brkBound); err != nil {
@@ -315,6 +324,7 @@ type brkChild struct {
 
 func brkStart(t *testing.T, mode string) *brkChild {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1352,8 +1362,9 @@ func TestBrokerRegistrationFailureDenies(t *testing.T) {
 		t.Errorf("published %v after a failed registration", got)
 	}
 	brkStop(t, b, brkBound)
-	if got := b.Refusals(); len(got) != 0 {
-		t.Errorf("an admitted connect whose registration failed was recorded: %+v", got)
+	want := []Refusal{{Host: "127.0.0.1", Port: strconv.Itoa(int(a.Port())), Reason: "proxy connection not registered: refused"}}
+	if got := b.Refusals(); !slices.Equal(got, want) {
+		t.Errorf("refusals %+v, want %+v", got, want)
 	}
 }
 
@@ -1444,10 +1455,19 @@ func brkUnixAddr(path string) string {
 	return hex.EncodeToString(unixDestAddr(unix.AF_UNIX, path))
 }
 
+// t.TempDir's test-name prefix can push socket paths past the 108-byte limit under a long temp root.
 func brkRealDir(t *testing.T) string {
 	t.Helper()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	dir, err := os.MkdirTemp("", "brk")
 	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("fixture: removing %s: %v", dir, err)
+		}
+	})
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -1517,8 +1537,8 @@ func TestBrokerConnectModeDecidesInRuleSixOrder(t *testing.T) {
 	if got := b.Refusals(); !slices.Equal(got, want) {
 		t.Errorf("refusals:\n got %+v\nwant %+v", got, want)
 	}
-	if got := r.published(); len(got) != 2 {
-		t.Errorf("published %v, want only the two TCP connections", got)
+	if got, want := r.published(), brkUnmapped(t, c.do(t, "local p")); len(got) != 1 || got[0] != want {
+		t.Errorf("published %v, want only the proxy connection's %v", got, want)
 	}
 }
 
@@ -1555,10 +1575,13 @@ func TestConnectRulesPathGrantMatchesTheHeldFile(t *testing.T) {
 	if err := os.Rename(next, grant); err != nil {
 		t.Fatal(err)
 	}
-	unixDestDial(t, &unix.SockaddrUnix{Name: "/proc/self/fd/" + strconv.Itoa(held)})
-	if !unixDestAccepted(t, lnA, brkBound) || unixDestAccepted(t, lnB, 200*time.Millisecond) {
-		t.Error("replacing the grant path after the check redirected the connect")
-	}
+	t.Run("connect through the held descriptor", func(t *testing.T) {
+		testsupport.SkipIfConfined(t)
+		unixDestDial(t, &unix.SockaddrUnix{Name: "/proc/self/fd/" + strconv.Itoa(held)})
+		if !unixDestAccepted(t, lnA, brkBound) || unixDestAccepted(t, lnB, 200*time.Millisecond) {
+			t.Error("replacing the grant path after the check redirected the connect")
+		}
+	})
 	if ok, _ := rules.decideUnix(held); ok {
 		t.Error("the grant, now leading to another socket, still admits the held destination")
 	}
@@ -2397,6 +2420,7 @@ func TestBrokerWatchSeesResolvedPaths(t *testing.T) {
 }
 
 func TestBrokerWatchMarksArgumentsItCannotModel(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	dir := brkRealDir(t)
 	file := filepath.Join(dir, "file")
 	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
@@ -2620,5 +2644,257 @@ func TestBrokerInspectionLimitContinuesWithoutInspecting(t *testing.T) {
 	}
 	if !brkExists(t, filepath.Join(dir, "second")) {
 		t.Errorf("the uninspected mkdir was not continued")
+	}
+}
+
+type brkOnceRegistry struct {
+	mu   sync.Mutex
+	seen map[netip.AddrPort]bool
+}
+
+func (r *brkOnceRegistry) register(local netip.AddrPort) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seen[local] {
+		return errors.New("endpoint " + local.String() + " was already used")
+	}
+	r.seen[local] = true
+	return nil
+}
+
+func brkStartReuseBroker(t *testing.T, c *brkChild, proxy netip.AddrPort) *Broker {
+	t.Helper()
+	deny := newDenyList(nil, nil)
+	t.Cleanup(deny.Close)
+	r := &brkOnceRegistry{seen: map[netip.AddrPort]bool{}}
+	b, err := StartConnectBroker(c.take(), ConnectRules{Deny: deny, Proxy: (&brkDecisions{allow: map[netip.AddrPort]bool{proxy: true}}).decide}, r.register)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Stop)
+	return b
+}
+
+func brkConnectTwiceFrom(t *testing.T, c *brkChild, local, dest netip.AddrPort) (first, second string) {
+	t.Helper()
+	c.expect(t, "socket s inet", "0")
+	for i, got := range []*string{&first, &second} {
+		if i > 0 {
+			c.expect(t, "reuse s", "0")
+		}
+		c.expect(t, "linger s", "0")
+		c.expect(t, "bind s "+local.String(), "0")
+		*got = c.do(t, "connect s "+dest.String())
+	}
+	return first, second
+}
+
+func TestBrokerOwnListenerConnectsFromAReusedEndpointBothSucceed(t *testing.T) {
+	c := brkStart(t, "full")
+	b := brkStartReuseBroker(t, c, netip.AddrPort{})
+	c.expect(t, "socket l inet", "0")
+	c.expect(t, "bind l 127.0.0.1:0", "0")
+	c.expect(t, "listen l", "0")
+	own := netip.MustParseAddrPort(c.do(t, "local l"))
+	if first, second := brkConnectTwiceFrom(t, c, brkFreePort(t), own); first != "0" || second != "0" {
+		t.Errorf("connects from one reused endpoint to the command's own listener: got %s then %s, want 0 both times", first, second)
+	}
+	brkStop(t, b, brkBound)
+	want := []ConnectDecision{{Destination: own.String(), Allowed: true, Step: "own listener", Count: 2}}
+	if got := b.Decisions(); !slices.Equal(got, want) {
+		t.Errorf("decisions:\n got %+v\nwant %+v", got, want)
+	}
+	if got := b.Refusals(); len(got) != 0 {
+		t.Errorf("refusals %+v, want none", got)
+	}
+}
+
+func TestBrokerProxyConnectFromAQuarantinedEndpointIsRecordedRefused(t *testing.T) {
+	c := brkStart(t, "full")
+	_, proxy := brkListen(t)
+	b := brkStartReuseBroker(t, c, proxy)
+	local := brkFreePort(t)
+	if first, second := brkConnectTwiceFrom(t, c, local, proxy); first != "0" || second != "EPERM" {
+		t.Errorf("proxy connects from one reused endpoint: got %s then %s, want 0 then EPERM", first, second)
+	}
+	brkStop(t, b, brkBound)
+	reason := "proxy connection not registered: endpoint " + local.String() + " was already used"
+	wantDecisions := []ConnectDecision{
+		{Destination: proxy.String(), Allowed: true, Step: "proxy", Count: 1},
+		{Destination: proxy.String(), Reason: reason, Count: 1},
+	}
+	if got := b.Decisions(); !slices.Equal(got, wantDecisions) {
+		t.Errorf("decisions:\n got %+v\nwant %+v", got, wantDecisions)
+	}
+	wantRefusals := []Refusal{{Host: "127.0.0.1", Port: strconv.Itoa(int(proxy.Port())), Reason: reason}}
+	if got := b.Refusals(); !slices.Equal(got, wantRefusals) {
+		t.Errorf("refusals %+v, want %+v", got, wantRefusals)
+	}
+}
+
+func TestBrokerProxyAliasConnectKeepsItsOwnerAfterEndpointReuse(t *testing.T) {
+	c := brkStart(t, "full")
+	srv, err := netproxy.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := srv.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+	proxy := netip.MustParseAddrPort(addr)
+	asked := make(chan string, 8)
+	owner := func(name string) *netproxy.Owner {
+		o := srv.NewOwner(func(_ context.Context, host, _ string, _ func() bool, _ func(netproxy.Decision) bool) (netproxy.Decision, error) {
+			asked <- name + " " + host
+			return netproxy.DecisionDeny, nil
+		})
+		t.Cleanup(o.Close)
+		return o
+	}
+	first, later := owner("first"), owner("later")
+	deny := newDenyList(nil, nil)
+	t.Cleanup(deny.Close)
+	alias := netip.AddrPortFrom(netip.IPv4Unspecified(), proxy.Port())
+	b, err := StartConnectBroker(c.take(), ConnectRules{Grants: []string{alias.String()}, Deny: deny, Proxy: (&brkDecisions{allow: map[netip.AddrPort]bool{proxy: true}}).decide}, first.Register)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Stop)
+	local := brkFreePort(t)
+	c.expect(t, "socket s inet", "0")
+	c.expect(t, "linger s", "0")
+	c.expect(t, "bind s "+local.String(), "0")
+	c.expect(t, "connect s "+alias.String(), "0")
+	if err := later.Register(local); err == nil {
+		t.Error("a later owner registered the endpoint an admitted alias connection to the proxy still uses")
+	}
+	c.expect(t, "send s first.invalid:443", "0")
+	c.expect(t, "reuse s", "0")
+	conn, err := (&net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(local)}).Dial("tcp4", proxy.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = conn.Write([]byte("CONNECT later.invalid:443 HTTP/1.1\r\nHost: later.invalid:443\r\n\r\n"))
+	_ = conn.SetReadDeadline(time.Now().Add(brkBound))
+	_, _ = conn.Read(make([]byte, 64))
+	_ = conn.Close()
+	for {
+		select {
+		case got := <-asked:
+			if got != "first first.invalid" {
+				t.Errorf("proxy asked %q; only the alias connection's own owner may ask, and only for its own request", got)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func TestBrokerUnreadableSocketCookieIsRecordedRefused(t *testing.T) {
+	c := brkStart(t, "connect")
+	_, proxy := brkListen(t)
+	socketCookie = func(int) (uint64, error) { return 0, unix.EBADF }
+	t.Cleanup(func() {
+		socketCookie = func(sock int) (uint64, error) { return unix.GetsockoptUint64(sock, unix.SOL_SOCKET, unix.SO_COOKIE) }
+	})
+	b := brkStartReuseBroker(t, c, proxy)
+	c.expect(t, "socket s inet", "0")
+	c.expect(t, "connect s "+proxy.String(), "EPERM")
+	brkStop(t, b, brkBound)
+	wantDecisions := []ConnectDecision{{Destination: proxy.String(), Reason: "connect not inspectable", Count: 1}}
+	if got := b.Decisions(); !slices.Equal(got, wantDecisions) {
+		t.Errorf("decisions:\n got %+v\nwant %+v", got, wantDecisions)
+	}
+	wantRefusals := []Refusal{{Host: "127.0.0.1", Port: strconv.Itoa(int(proxy.Port())), Reason: "connect not inspectable"}}
+	if got := b.Refusals(); !slices.Equal(got, wantRefusals) {
+		t.Errorf("refusals %+v, want %+v", got, wantRefusals)
+	}
+}
+
+func brkManualConnect(t *testing.T, mode string, decide ConnectDecider) (*brkChild, *Broker, netip.AddrPort, <-chan string, seccompNotification) {
+	t.Helper()
+	c := brkStart(t, mode)
+	listener := c.take()
+	t.Cleanup(func() { closed(t, "the listener", listener.Close()) })
+	_, a := brkListen(t)
+	deny := newDenyList(nil, nil)
+	t.Cleanup(deny.Close)
+	b := newBroker(int(listener.Fd()), decide)
+	b.rules = &ConnectRules{Deny: deny}
+	c.expect(t, "socket s inet", "0")
+	res := c.start(t, "connect s "+a.String())
+	if revents, err := pollFD(b.fd, unix.POLLIN, brkBound); err != nil || revents&unix.POLLIN == 0 {
+		c.fatalf(t, "no notification (revents %#x): %v", revents, err)
+	}
+	n, err := recvNotification(b.fd)
+	if err != nil {
+		c.fatalf(t, "recvNotification: %v", err)
+	}
+	return c, b, a, res, n
+}
+
+func TestBrokerNotificationCheckFailingAtConnectIsRefused(t *testing.T) {
+	other, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closed(t, "the eventfd", unix.Close(other)) })
+	var b *Broker
+	var listenerFD int
+	c, b, a, res, n := brkManualConnect(t, "connect", func(netip.AddrPort) bool {
+		listenerFD, b.fd = b.fd, other
+		return true
+	})
+	resp, why, dec, ok := b.answer(n)
+	b.fd = listenerFD
+	reason := "connect request no longer valid"
+	if !ok || resp.Error != -int32(unix.EPERM) {
+		t.Errorf("answer %+v sent=%v, want EPERM sent", resp, ok)
+	}
+	if want := (Refusal{Host: "127.0.0.1", Port: strconv.Itoa(int(a.Port())), Reason: reason}); why == nil || *why != want {
+		t.Errorf("refusal %+v, want %+v", why, want)
+	}
+	if want := (ConnectDecision{Destination: a.String(), Reason: reason}); dec == nil || *dec != want {
+		t.Errorf("decision %+v, want %+v", dec, want)
+	}
+	if err := sendNotificationResponse(b.fd, resp); err != nil {
+		c.fatalf(t, "send: %v", err)
+	}
+	if got := c.await(t, res, "connect"); got != "EPERM" {
+		t.Errorf("connect: got %s, want EPERM", got)
+	}
+}
+
+func TestBrokerNotificationExpiredBeforeConnectIsDropped(t *testing.T) {
+	var c *brkChild
+	c, b, _, _, n := brkManualConnect(t, "connect", func(netip.AddrPort) bool {
+		_ = c.cmd.Process.Kill()
+		<-c.done
+		return true
+	})
+	if resp, why, dec, ok := b.answer(n); ok {
+		t.Errorf("a notification whose caller exited before the connect was answered with %+v, refusal %+v, decision %+v", resp, why, dec)
+	}
+}
+
+func TestBrokerStopBetweenDecisionAndConnectRecordsNothing(t *testing.T) {
+	var b *Broker
+	c, b, _, res, n := brkManualConnect(t, "connect", func(netip.AddrPort) bool {
+		b.mu.Lock()
+		close(b.stopping)
+		b.mu.Unlock()
+		return true
+	})
+	b.handle(n)
+	if got := c.await(t, res, "connect"); got != "EPERM" {
+		t.Errorf("connect admitted as the broker stopped: got %s, want EPERM", got)
+	}
+	if got := b.Decisions(); len(got) != 0 {
+		t.Errorf("decisions %+v, want none", got)
+	}
+	if got := b.Refusals(); len(got) != 0 {
+		t.Errorf("refusals %+v, want none", got)
 	}
 }

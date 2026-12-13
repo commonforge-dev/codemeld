@@ -1,9 +1,6 @@
 package tui
 
 import (
-	"net/url"
-	"path"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -21,21 +18,16 @@ const MCPNameRule = "Use lowercase letters, digits and dashes, up to 24 characte
 const MCPURLRule = "Use a URL starting with https:// (http:// only for localhost, 127.0.0.1 or [::1])."
 
 const (
-	mcpAddRemoteChoice     = "Remote (URL)"
-	mcpAddLocalChoice      = "Local (program)"
-	mcpAddSharedFileChoice = "settings.yaml — shared with the team; everyone who pulls it is asked to approve this server"
-	mcpAddLocalFileChoice  = "settings.local.yaml — just you"
+	mcpAddJustYouChoice = "just you (settings.local.yaml)"
+	mcpAddTeamChoice    = "team (settings.yaml, everyone who pulls it is asked to approve)"
 )
 
 const (
-	mcpAddStepKind    = "kind"
-	mcpAddStepURL     = "url"
-	mcpAddStepCommand = "command"
-	mcpAddStepName    = "name"
-	mcpAddStepModes   = "modes"
-	mcpAddStepFile    = "file"
+	mcpAddStepForm    = "form"
 	mcpAddStepSummary = "summary"
 )
+
+var mcpAddFieldStyle = tcell.StyleDefault.Underline(true)
 
 type MCPServerDraft struct {
 	Local              bool
@@ -48,39 +40,123 @@ type MCPServerDraft struct {
 }
 
 type mcpAddFlow struct {
-	draft     MCPServerDraft
-	step      string
-	field     *tview.InputField
-	command   *tview.InputField
-	args, env *tview.TextArea
-	next      *tview.Button
-	modes     *mcpModesField
-	choices   *wrapList
-	msg       *tview.TextView
+	draft              MCPServerDraft
+	step               string
+	back               func()
+	form               *tview.Form
+	body               *tview.Flex
+	name, url, command *tview.InputField
+	env                *tview.TextArea
+	runs               *mcpAddNote
+	problem            *tview.TextView
+	kind, saveTo       *tview.DropDown
+	modes              *mcpAddModesItem
+	next               *tview.Button
+	field              *tview.InputField
+	choices            *wrapList
+	msg                *tview.TextView
 
 	origin         string
+	cred           mcpAddCredentialInput
 	keepCredential bool
 }
 
-var mcpNameJunk = regexp.MustCompile(`[^a-z0-9-]+`)
+type mcpAddCredentialInput struct {
+	choice, existingChoice, replaceChoice int
+	token, tokenEnv                       string
+}
 
-func mcpNamePrefill(source string, remote bool) string {
-	source = strings.TrimSpace(source)
-	if remote {
-		u, err := url.Parse(source)
-		if err != nil {
-			return "server"
+type mcpAddInput struct{ *tview.InputField }
+
+func (f mcpAddInput) SetFormAttributes(labelWidth int, labelColor, bgColor, fieldTextColor, fieldBgColor tcell.Color) tview.FormItem {
+	f.InputField.SetFormAttributes(labelWidth, labelColor, bgColor, fieldTextColor, fieldBgColor)
+	f.SetFieldStyle(mcpAddFieldStyle)
+	return f
+}
+
+type mcpAddArea struct{ *tview.TextArea }
+
+func (f mcpAddArea) SetFormAttributes(labelWidth int, labelColor, bgColor, fieldTextColor, fieldBgColor tcell.Color) tview.FormItem {
+	f.TextArea.SetFormAttributes(labelWidth, labelColor, bgColor, fieldTextColor, fieldBgColor)
+	f.SetTextStyle(mcpAddFieldStyle)
+	return f
+}
+
+type mcpAddNote struct {
+	*tview.TextView
+	form    *tview.Form
+	fullRow bool
+}
+
+func (n *mcpAddNote) SetFormAttributes(labelWidth int, labelColor, bgColor, fieldTextColor, fieldBgColor tcell.Color) tview.FormItem {
+	if n.fullRow {
+		labelWidth = 0
+	}
+	n.TextView.SetFormAttributes(labelWidth, labelColor, bgColor, fieldTextColor, fieldBgColor)
+	return n
+}
+
+func (n *mcpAddNote) GetFieldHeight() int {
+	_, _, width, _ := n.form.GetInnerRect()
+	if !n.fullRow {
+		width -= mcpAddLabelColumn(n.form)
+	}
+	return max(1, len(tview.WordWrap(n.GetText(false), max(1, width))))
+}
+
+func mcpAddLabelColumn(form *tview.Form) int {
+	width := 0
+	for i := range form.GetFormItemCount() {
+		width = max(width, tview.TaggedStringWidth(form.GetFormItem(i).GetLabel()))
+	}
+	return width + 1
+}
+
+type mcpAddModesItem struct {
+	*mcpModesField
+	form       *tview.Form
+	labelWidth int
+	finished   func(tcell.Key)
+}
+
+func (m *mcpAddModesItem) GetLabel() string { return "modes" }
+
+func (m *mcpAddModesItem) SetFormAttributes(labelWidth int, _, _, _, _ tcell.Color) tview.FormItem {
+	m.labelWidth = labelWidth
+	return m
+}
+
+func (m *mcpAddModesItem) GetFieldWidth() int { return 0 }
+
+func (m *mcpAddModesItem) GetFieldHeight() int {
+	_, _, width, _ := m.form.GetInnerRect()
+	return m.height(max(1, width-mcpAddLabelColumn(m.form)))
+}
+
+func (m *mcpAddModesItem) SetFinishedFunc(handler func(tcell.Key)) tview.FormItem {
+	m.finished = handler
+	return m
+}
+
+func (m *mcpAddModesItem) SetDisabled(bool) tview.FormItem { return m }
+
+func (m *mcpAddModesItem) Draw(screen tcell.Screen) {
+	x, y, width, height := m.GetRect()
+	tview.Print(screen, m.GetLabel(), x, y, m.labelWidth, tview.AlignLeft, tcell.ColorDefault)
+	m.SetRect(x+m.labelWidth, y, max(0, width-m.labelWidth), height)
+	m.mcpModesField.Draw(screen)
+	m.SetRect(x, y, width, height)
+}
+
+func (m *mcpAddModesItem) InputHandler() func(*tcell.EventKey, func(tview.Primitive)) {
+	inner := m.mcpModesField.InputHandler()
+	return func(ev *tcell.EventKey, setFocus func(tview.Primitive)) {
+		if (ev.Key() == tcell.KeyTab || ev.Key() == tcell.KeyBacktab) && m.finished != nil {
+			m.finished(ev.Key())
+			return
 		}
-		source = u.Hostname()
-	} else {
-		source = path.Base(source)
+		inner(ev, setFocus)
 	}
-	name := strings.TrimLeft(mcpNameJunk.ReplaceAllString(strings.ToLower(source), "-"), "-")
-	name = strings.TrimRight(name[:min(len(name), 24)], "-")
-	if name == "" {
-		return "server"
-	}
-	return name
 }
 
 func mcpAddLines(text string) []string {
@@ -91,6 +167,59 @@ func mcpAddLines(text string) []string {
 		}
 	}
 	return lines
+}
+
+func splitMCPCommandLine(line string) ([]string, string) {
+	line = strings.TrimRight(line, "\r\n")
+	if strings.ContainsAny(line, "\r\n") {
+		return nil, "the command line must be one line"
+	}
+	var words []string
+	var word []rune
+	inWord := false
+	var quote rune
+	rs := []rune(line)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case quote == 0 && (r == ' ' || r == '\t'):
+			if inWord {
+				words = append(words, string(word))
+				word, inWord = nil, false
+			}
+		case quote == 0 && (r == '"' || r == '\''):
+			quote, inWord = r, true
+		case r == quote:
+			quote = 0
+		case quote == '"' && r == '\\' && i+1 < len(rs) && (rs[i+1] == '"' || rs[i+1] == '\\'):
+			i++
+			word = append(word, rs[i])
+		default:
+			word, inWord = append(word, r), true
+		}
+	}
+	if quote != 0 {
+		return nil, "unmatched quote in the command line"
+	}
+	if inWord {
+		words = append(words, string(word))
+	}
+	if len(words) == 0 {
+		return nil, "Enter the program to start."
+	}
+	return words, ""
+}
+
+func mcpRunsLine(line string) string {
+	words, problem := splitMCPCommandLine(line)
+	if problem != "" {
+		return problem
+	}
+	text := "runs: " + words[0]
+	for _, arg := range words[1:] {
+		text += " [" + arg + "]"
+	}
+	return text
 }
 
 func (pp *settingsPickerSession) mcpCanAdd() bool {
@@ -104,15 +233,154 @@ func (pp *settingsPickerSession) mcpCheck(withName bool) string {
 	return fserrors.CollapseControls(pp.deps.MCP.Check(pp.mcp.add.draft, withName))
 }
 
+func mcpAddUnderlined(field *tview.InputField) *tview.InputField {
+	mcpAddInput{field}.SetFormAttributes(0, tcell.ColorDefault, tcell.ColorReset, tcell.ColorDefault, tcell.ColorDefault)
+	return field
+}
+
 func (a *App) openMCPAdd() {
-	a.settingsPicker.mcp.add = &mcpAddFlow{}
-	a.showMCPAddChoices(mcpAddStepKind, " Add MCP server ", []string{mcpAddRemoteChoice, mcpAddLocalChoice}, func(i int) {
-		if i == 0 {
-			a.showMCPAddURL()
+	fl := &mcpAddFlow{
+		name:    tview.NewInputField().SetLabel("name"),
+		url:     tview.NewInputField().SetLabel("URL"),
+		command: tview.NewInputField().SetLabel("command line"),
+		env:     tview.NewTextArea().SetSize(3, 0),
+		problem: tview.NewTextView().SetWordWrap(true),
+		kind:    newDropDown(a.app, "type", []string{"Remote", "Local"}, 0, nil),
+		saveTo:  newDropDown(a.app, "save to", []string{mcpAddJustYouChoice, mcpAddTeamChoice}, 0, nil),
+		form:    tview.NewForm().SetItemPadding(0),
+	}
+	fl.runs = fl.note(mcpRunsLine(""), false)
+	fl.modes = &mcpAddModesItem{mcpModesField: newMCPModesField(nil, nil), form: fl.form}
+	a.settingsPicker.mcp.add = fl
+	fl.name.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
+		if ev.Key() == tcell.KeyRune && ev.Modifiers()&tcell.ModAlt == 0 {
+			return tcell.NewEventKey(tcell.KeyRune, unicode.ToLower(ev.Rune()), ev.Modifiers())
+		}
+		return ev
+	})
+	fl.command.SetChangedFunc(func(text string) { fl.runs.SetText(mcpRunsLine(text)) })
+	fl.kind.SetSelectedFunc(func(string, int) {
+		fl.layoutForm()
+		if fl.kind.HasFocus() {
+			fl.form.SetFocus(2)
+		}
+	})
+	// tview fills an empty field with its style only when the field background differs from the form's.
+	fl.form.SetBackgroundColor(tcell.ColorReset)
+	fl.form.SetBorderPadding(0, 0, 1, 1)
+	fl.form.SetButtonActivatedStyle(tcell.StyleDefault.Reverse(true))
+	fl.form.AddButton("Next", a.mcpAddNext).AddButton("Cancel", a.endMCPAdd)
+	fl.next = fl.form.GetButton(0)
+	fl.layoutForm()
+	fl.body = tview.NewFlex().SetDirection(tview.FlexRow).
+		AddItem(mcpAddClippedForm{fl.form}, 0, 1, true).
+		AddItem(fl.problem, 0, 0, false)
+	a.showMCPAddForm()
+}
+
+func (fl *mcpAddFlow) remote() bool {
+	i, _ := fl.kind.GetCurrentOption()
+	return i == 0
+}
+
+func (fl *mcpAddFlow) note(text string, fullRow bool) *mcpAddNote {
+	view := tview.NewTextView().SetScrollable(false).SetWordWrap(true).SetText(text)
+	return &mcpAddNote{TextView: view, form: fl.form, fullRow: fullRow}
+}
+
+func (fl *mcpAddFlow) layoutForm() {
+	fl.form.Clear(false)
+	fl.form.AddFormItem(mcpAddInput{fl.name}).AddFormItem(fl.note(MCPNameRule, false)).AddFormItem(fl.kind)
+	if fl.remote() {
+		fl.form.AddFormItem(mcpAddInput{fl.url})
+	} else {
+		fl.form.AddFormItem(mcpAddInput{fl.command}).AddFormItem(fl.runs).
+			AddFormItem(fl.note("environment, NAME=value per line", true)).AddFormItem(mcpAddArea{fl.env})
+	}
+	fl.form.AddFormItem(fl.modes).AddFormItem(fl.saveTo)
+}
+
+func (a *App) showMCPAddForm() {
+	fl := a.settingsPicker.mcp.add
+	fl.step, fl.back = mcpAddStepForm, a.endMCPAdd
+	fl.body.SetBorder(true)
+	fl.body.SetTitle(" Add MCP server ")
+	a.pages.AddPage(settingsMCPAddPage, wrapOverlayPage(mcpAddBody{fl.body, fl.problem}), true, true)
+	a.app.SetFocus(fl.form)
+}
+
+type mcpAddBody struct {
+	*tview.Flex
+	problem *tview.TextView
+}
+
+func (b mcpAddBody) Draw(screen tcell.Screen) {
+	_, _, width, _ := b.GetInnerRect()
+	text := b.problem.GetText(false)
+	lines := 0
+	if text != "" {
+		lines = len(tview.WordWrap(text, max(1, width)))
+	}
+	b.ResizeItem(b.problem, lines, 0)
+	b.Flex.Draw(screen)
+}
+
+// tview.Form draws a scrolled multi-row item at its full height, past the form's top edge.
+type mcpAddClippedForm struct{ *tview.Form }
+
+func (f mcpAddClippedForm) Draw(screen tcell.Screen) {
+	_, y, _, height := f.GetRect()
+	f.Form.Draw(mcpAddRows{Screen: screen, top: y, bottom: y + height})
+}
+
+type mcpAddRows struct {
+	tcell.Screen
+	top, bottom int
+}
+
+func (s mcpAddRows) SetContent(x, y int, primary rune, combining []rune, style tcell.Style) {
+	if y >= s.top && y < s.bottom {
+		s.Screen.SetContent(x, y, primary, combining, style)
+	}
+}
+
+func (a *App) mcpAddEsc() {
+	a.settingsPicker.mcp.add.back()
+}
+
+func (a *App) mcpAddNext() {
+	pp := a.settingsPicker
+	fl := pp.mcp.add
+	fl.problem.SetText("")
+	name := strings.ToLower(fl.name.GetText())
+	if name != fl.name.GetText() {
+		fl.name.SetText(name)
+	}
+	saveTo, _ := fl.saveTo.GetCurrentOption()
+	fl.draft = MCPServerDraft{Local: saveTo == 0, Name: name, Modes: fl.modes.Modes()}
+	if fl.remote() {
+		if strings.TrimSpace(fl.url.GetText()) == "" {
+			fl.problem.SetText(MCPURLRule)
 			return
 		}
-		a.showMCPAddCommand()
-	})
+		fl.draft.URL = fl.url.GetText()
+	} else {
+		words, problem := splitMCPCommandLine(fl.command.GetText())
+		if problem != "" {
+			fl.problem.SetText(problem)
+			return
+		}
+		fl.draft.Command, fl.draft.Args, fl.draft.EnvLines = words[0], words[1:], mcpAddLines(fl.env.GetText())
+	}
+	if problem := pp.mcpCheck(true); problem != "" {
+		fl.problem.SetText(problem)
+		return
+	}
+	if fl.remote() {
+		a.showMCPAddCredential()
+		return
+	}
+	a.showMCPAddSummary()
 }
 
 func (a *App) endMCPAdd() {
@@ -137,21 +405,10 @@ func (a *App) mountMCPAdd(step, title string, height int, body *tview.Flex, focu
 	a.app.SetFocus(focus)
 }
 
-func (a *App) showMCPAddChoices(step, title string, choices []string, pick func(int)) {
-	fl := a.settingsPicker.mcp.add
-	fl.choices = newWrapList()
-	fl.choices.SetUseStyleTags(false, false)
-	for i, choice := range choices {
-		fl.choices.AddItem(choice, "", 0, func() { pick(i) })
-	}
-	body := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(fl.choices, 0, 1, true)
-	a.mountMCPAdd(step, title, 8, body, fl.choices)
-}
-
 func (a *App) showMCPAddLine(step, title, label, value string, submit func(string) string) {
 	fl := a.settingsPicker.mcp.add
 	msg := tview.NewTextView().SetWordWrap(true)
-	field := tview.NewInputField().SetLabel(label).SetText(value)
+	field := mcpAddUnderlined(tview.NewInputField().SetLabel(label).SetText(value))
 	field.SetDoneFunc(func(key tcell.Key) {
 		if key == tcell.KeyEnter {
 			if problem := submit(field.GetText()); problem != "" {
@@ -164,111 +421,6 @@ func (a *App) showMCPAddLine(step, title, label, value string, submit func(strin
 		AddItem(field, 1, 0, true).
 		AddItem(msg, 0, 1, false)
 	a.mountMCPAdd(step, title, 7, body, field)
-}
-
-func (a *App) showMCPAddURL() {
-	pp := a.settingsPicker
-	a.showMCPAddLine(mcpAddStepURL, " Remote server URL ", "URL ", "", func(text string) string {
-		if strings.TrimSpace(text) == "" {
-			return MCPURLRule
-		}
-		fl := pp.mcp.add
-		fl.draft.URL, fl.draft.Name = text, mcpNamePrefill(text, true)
-		if problem := pp.mcpCheck(false); problem != "" {
-			return problem
-		}
-		a.showMCPAddName()
-		return ""
-	})
-}
-
-func (a *App) showMCPAddCommand() {
-	pp := a.settingsPicker
-	fl := pp.mcp.add
-	fl.command = tview.NewInputField().SetLabel("command ")
-	fl.args = tview.NewTextArea().SetLabel("arguments, one per line ").SetSize(3, 0)
-	fl.env = tview.NewTextArea().SetLabel("environment, NAME=value per line ").SetSize(3, 0)
-	fl.msg = tview.NewTextView().SetWordWrap(true)
-	form := tview.NewForm().AddFormItem(fl.command).AddFormItem(fl.args).AddFormItem(fl.env)
-	form.SetButtonActivatedStyle(tcell.StyleDefault.Reverse(true))
-	form.AddButton("Next", func() {
-		if strings.TrimSpace(fl.command.GetText()) == "" {
-			fl.msg.SetText("Enter the program to start.")
-			return
-		}
-		fl.draft.Command, fl.draft.Name = fl.command.GetText(), mcpNamePrefill(fl.command.GetText(), false)
-		fl.draft.Args, fl.draft.EnvLines = mcpAddLines(fl.args.GetText()), mcpAddLines(fl.env.GetText())
-		if problem := pp.mcpCheck(false); problem != "" {
-			fl.msg.SetText(problem)
-			return
-		}
-		a.showMCPAddName()
-	})
-	fl.next = form.GetButton(0)
-	body := tview.NewFlex().SetDirection(tview.FlexRow).
-		AddItem(form, 0, 1, true).
-		AddItem(fl.msg, 2, 0, false)
-	a.mountMCPAdd(mcpAddStepCommand, " Local server program ", 16, body, form)
-}
-
-func (a *App) showMCPAddName() {
-	pp := a.settingsPicker
-	a.showMCPAddLine(mcpAddStepName, " Server name ", "name ", pp.mcp.add.draft.Name, func(text string) string {
-		name := strings.ToLower(text)
-		if name != text {
-			pp.mcp.add.field.SetText(name)
-		}
-		pp.mcp.add.draft.Name = name
-		if problem := pp.mcpCheck(true); problem != "" {
-			return problem
-		}
-		if pp.mcp.add.draft.URL != "" {
-			a.showMCPAddCredential()
-			return ""
-		}
-		a.showMCPAddModes()
-		return ""
-	})
-	fl := pp.mcp.add
-	fl.msg.SetText(MCPNameRule)
-	fl.field.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
-		if ev.Key() == tcell.KeyRune && ev.Modifiers()&tcell.ModAlt == 0 {
-			return tcell.NewEventKey(tcell.KeyRune, unicode.ToLower(ev.Rune()), ev.Modifiers())
-		}
-		return ev
-	})
-}
-
-func (a *App) showMCPAddModes() {
-	fl := a.settingsPicker.mcp.add
-	fl.modes = newMCPModesField(nil, nil)
-	fl.next = tview.NewButton("Next").SetSelectedFunc(func() {
-		fl.draft.Modes = fl.modes.Modes()
-		a.showMCPAddFile()
-	})
-	fl.next.SetActivatedStyle(tcell.StyleDefault.Reverse(true))
-	tab := func(to tview.Primitive) func(*tcell.EventKey) *tcell.EventKey {
-		return func(ev *tcell.EventKey) *tcell.EventKey {
-			if ev.Key() == tcell.KeyTab {
-				a.app.SetFocus(to)
-				return nil
-			}
-			return ev
-		}
-	}
-	fl.modes.SetInputCapture(tab(fl.next))
-	fl.next.SetInputCapture(tab(fl.modes))
-	body := tview.NewFlex().SetDirection(tview.FlexRow).
-		AddItem(fl.modes, 0, 1, true).
-		AddItem(tview.NewFlex().AddItem(fl.next, 6, 0, false).AddItem(tview.NewBox(), 0, 1, false), 1, 0, false)
-	a.mountMCPAdd(mcpAddStepModes, " Modes ", 10, body, fl.modes)
-}
-
-func (a *App) showMCPAddFile() {
-	a.showMCPAddChoices(mcpAddStepFile, " Where to save ", []string{mcpAddSharedFileChoice, mcpAddLocalFileChoice}, func(i int) {
-		a.settingsPicker.mcp.add.draft.Local = i == 1
-		a.showMCPAddSummary()
-	})
 }
 
 func mcpAddSummary(d MCPServerDraft, file, credential string) string {
@@ -311,6 +463,10 @@ func (a *App) showMCPAddSummary() {
 		file = pg.view.LocalFile
 	}
 	pg.add.step = mcpAddStepSummary
+	pg.add.back = a.showMCPAddForm
+	if d.URL != "" {
+		pg.add.back = a.showMCPAddCredential
+	}
 	a.showConfirmPage(settingsMCPAddPage, mcpAddSummary(d, file, pg.add.credentialSummary()), "Confirm", func() {
 		pg.add = nil
 		a.Notice(pp.deps.MCP.Add(d))

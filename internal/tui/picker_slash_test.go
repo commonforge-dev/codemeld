@@ -210,22 +210,27 @@ func TestSlashPicker_NoMatchClosesLeavingLiteral(t *testing.T) {
 // canonical "/settings" once through submitCurrent and clears the input on accept, after
 // narrowing to a single command.
 func TestSlashPicker_FieldEnterConfirms(t *testing.T) {
+	assertFieldKeyConfirms(t, "se", tcell.KeyEnter, "Enter")
+}
+
+func assertFieldKeyConfirms(t *testing.T, typed string, key tcell.Key, keyName string) {
+	t.Helper()
 	a := New(nil)
 	a.SetRegistry(BuildRegistry(nil))
 	got := recordSlashSubmit(a, true)
 	field := focusedSlashField(t, a)
-	field.SetText("se") // narrows to settings through the production change hook
+	field.SetText(typed)
 
-	field.InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(tview.Primitive) {})
+	field.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(tview.Primitive) {})
 
 	if !slices.Equal(*got, []string{"/settings"}) {
-		t.Errorf("submitted = %v, want [/settings] (Enter must submit the canonical command once)", *got)
+		t.Errorf("submitted = %v, want [/settings] (%s must submit the canonical command once)", *got, keyName)
 	}
 	if txt := a.input.GetText(); txt != "" {
 		t.Errorf("input = %q, want empty (accepted submit clears the input)", txt)
 	}
 	if a.slashPickerOpen || a.pages.HasPage(slashPickerPage) {
-		t.Error("picker still open after Enter confirmed a command")
+		t.Errorf("picker still open after %s confirmed a command", keyName)
 	}
 }
 
@@ -318,23 +323,7 @@ func TestSlashPicker_RepeatedDismissDoesNotDuplicateQuery(t *testing.T) {
 // SetInputCapture registration) to prove Tab, like Enter, submits the canonical command
 // immediately. Removing tcell.KeyTab from slashPickerFieldKeys fails this test.
 func TestSlashPicker_FieldTabConfirms(t *testing.T) {
-	a := New(nil)
-	a.SetRegistry(BuildRegistry(nil))
-	got := recordSlashSubmit(a, true)
-	field := focusedSlashField(t, a)
-	field.SetText("sett") // narrows to settings through the production change hook
-
-	field.InputHandler()(tcell.NewEventKey(tcell.KeyTab, 0, tcell.ModNone), func(tview.Primitive) {})
-
-	if !slices.Equal(*got, []string{"/settings"}) {
-		t.Errorf("submitted = %v, want [/settings] (Tab must submit the canonical command once)", *got)
-	}
-	if txt := a.input.GetText(); txt != "" {
-		t.Errorf("input = %q, want empty (accepted submit clears the input)", txt)
-	}
-	if a.slashPickerOpen || a.pages.HasPage(slashPickerPage) {
-		t.Error("picker still open after Tab confirmed a command")
-	}
+	assertFieldKeyConfirms(t, "sett", tcell.KeyTab, "Tab")
 }
 
 func noopSlashHandler(CommandContext, []string) error { return nil }

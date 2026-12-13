@@ -202,6 +202,7 @@ func failIfAsked(t *testing.T) netproxy.Asker {
 }
 
 func TestLaunchConfinement_GlobalDomainGrantSkipsTheAsker(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	granted := sessionWithGlobalGrant(t, "127.0.0.1")
 	if got := sessionProxyRefusal(t, granted, failIfAsked(t), "127.0.0.1:9"); got != "not public" {
 		t.Fatalf("granted session refusal = %q, want the address check to refuse after the grant skipped the asker", got)
@@ -213,6 +214,7 @@ func TestLaunchConfinement_GlobalDomainGrantSkipsTheAsker(t *testing.T) {
 }
 
 func TestSessionProxy_SessionsKeepTheirOwnSavedGrants(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	a, b := sessionWithGlobalGrant(t, "127.0.0.1"), sessionWithGlobalGrant(t, "127.0.0.2")
 	real := startSessionProxy
 	var together sync.WaitGroup

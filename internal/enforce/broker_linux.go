@@ -29,6 +29,10 @@ const (
 	refusedBind   = "bind not allowed (only 127.0.0.1 or ::1)"
 	refusedListen = "listen not allowed (bind to 127.0.0.1 or ::1 first)"
 
+	refusedExpired      = "connect request no longer valid"
+	refusedStopping     = "sandbox stopping"
+	refusedUnregistered = "proxy connection not registered: "
+
 	refusedAlways     = "always denied: "
 	refusedAbstract   = refusedAlways + "abstract Unix address"
 	refusedUnresolved = "Unix socket path not checkable"
@@ -43,6 +47,7 @@ const (
 
 var (
 	pidfdGetfd        = unix.PidfdGetfd
+	socketCookie      = func(sock int) (uint64, error) { return unix.GetsockoptUint64(sock, unix.SOL_SOCKET, unix.SO_COOKIE) }
 	bindOrListenPause = func(nr int32, afterSyscall bool) {}
 	afterConfinedBind = func() {}
 	watchWait         = time.Second
@@ -414,15 +419,30 @@ func (b *Broker) answer(n seccompNotification) (seccompNotificationResponse, *Re
 	default:
 		step, reason = b.ask(n.ID, dest, -1, refusedDirect)
 	}
+	resp, ok := deny, true
+	if step != "" {
+		if resp, reason, ok = b.connect(n.ID, sock, addr, step == stepProxy || b.proxyAlias(dest)); reason == "" {
+			var dec *ConnectDecision
+			if b.rules != nil {
+				dec = &ConnectDecision{Destination: dest.String(), Allowed: true, Step: step}
+			}
+			return resp, nil, dec, ok
+		}
+	}
 	var dec *ConnectDecision
 	if b.rules != nil {
-		dec = &ConnectDecision{Destination: dest.String(), Allowed: step != "", Step: step, Reason: reason}
+		dec = &ConnectDecision{Destination: dest.String(), Reason: reason}
 	}
-	if step == "" {
-		return deny, &Refusal{Host: dest.Addr().String(), Port: strconv.Itoa(int(dest.Port())), Reason: reason}, dec, true
+	return resp, &Refusal{Host: dest.Addr().String(), Port: strconv.Itoa(int(dest.Port())), Reason: reason}, dec, ok
+}
+
+// Linux connects 0.0.0.0 to 127.0.0.1, and :: to ::1 or, from a socket bound to a v4-mapped address, to 127.0.0.1.
+func (b *Broker) proxyAlias(dest netip.AddrPort) bool {
+	if b.decide == nil || !dest.Addr().IsUnspecified() {
+		return false
 	}
-	resp, ok := b.connect(n.ID, sock, addr)
-	return resp, nil, dec, ok
+	return b.decide(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), dest.Port())) ||
+		dest.Addr().Is6() && b.decide(netip.AddrPortFrom(netip.IPv6Loopback(), dest.Port()))
 }
 
 func (b *Broker) stopped() bool {

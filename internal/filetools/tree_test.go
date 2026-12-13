@@ -412,15 +412,21 @@ func TestTreeTool_NonDirectoryPathRejected(t *testing.T) {
 // refuses a directory-symlink `path` fail-closed before any walk (so a recursive walk cannot be redirected
 // through it), mirroring grep — unlike the non-recursive list, which resolves and lists it.
 func TestTreeTool_DirectorySymlinkPathRejected(t *testing.T) {
+	assertDirectorySymlinkPathRejected(t, func(root string, args map[string]any) (tools.Result, error) {
+		return invokeTree(t, newTreeToolIn(t, root), args)
+	})
+}
+
+func assertDirectorySymlinkPathRejected(t *testing.T, invoke func(root string, args map[string]any) (tools.Result, error)) {
+	t.Helper()
 	root := t.TempDir()
 	mkdirAll(t, filepath.Join(root, "realdir"))
 	writeFile(t, filepath.Join(root, "realdir", "a.go"), "package realdir\n")
 	if err := os.Symlink(filepath.Join(root, "realdir"), filepath.Join(root, "linkdir")); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
-	tool := newTreeToolIn(t, root)
 
-	res, err := invokeTree(t, tool, map[string]any{"path": "linkdir"})
+	res, err := invoke(root, map[string]any{"path": "linkdir"})
 	if err != nil {
 		t.Fatalf("Invoke error = %v, want nil (in-band rejection)", err)
 	}

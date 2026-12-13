@@ -112,6 +112,12 @@ func TestInvokeRefusals(t *testing.T) {
 			Result:               mcp.Result{ResultType: mcp.ResultTypeInputRequired},
 			MultiRoundTripResult: mcp.MultiRoundTripResult{InputRequests: mcp.InputRequests{"q1": {Method: mcp.MethodListRoots, Roots: &mcp.ListRootsParams{}}}},
 		}, nil, "server docs asked for user input during the call, which codemeld does not support yet; nothing was sent back"},
+		{"elicitation with roots", &mcp.CallToolResult{
+			Result: mcp.Result{ResultType: mcp.ResultTypeInputRequired},
+			MultiRoundTripResult: mcp.MultiRoundTripResult{InputRequests: mcp.InputRequests{
+				"e1": mcp.NewElicitationInputRequest(elicitNameForm()), "q1": mcp.NewRootsInputRequest(),
+			}},
+		}, nil, "server docs asked for user input during the call, which codemeld does not support yet; nothing was sent back"},
 		{"retry later", &mcp.CallToolResult{
 			Result:               mcp.Result{ResultType: mcp.ResultTypeInputRequired},
 			MultiRoundTripResult: mcp.MultiRoundTripResult{InputRequests: mcp.InputRequests{}, RequestState: "s"},
@@ -452,5 +458,205 @@ func TestCallReportExcludesReconnectHandshake(t *testing.T) {
 		if r.Outcome != "ok" || string(results[i].Stdout) != "ok" || r.Duration <= 0 || r.Duration >= hold {
 			t.Fatalf("caller %d: report %+v, result %+v; want ok with a duration under %v", i, r, results[i], hold)
 		}
+	}
+}
+
+func inputRequired(params mcp.ElicitationParams) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Result:               mcp.Result{ResultType: mcp.ResultTypeInputRequired},
+		MultiRoundTripResult: mcp.MultiRoundTripResult{InputRequests: mcp.InputRequests{"e1": mcp.NewElicitationInputRequest(params)}, RequestState: "s1"},
+	}
+}
+
+func TestInvokeStopsAfterTenInputRounds(t *testing.T) {
+	f := &fakeCaller{res: inputRequired(elicitNameForm())}
+	got, err := invokeFake(t, f, nil)
+	if err != nil || got.ExitCode != 1 || !strings.HasSuffix(string(got.Stderr), "\nserver docs kept asking for input; stopped after 10 rounds\n") {
+		t.Fatalf("Invoke = exit %d, stderr %q, %v", got.ExitCode, got.Stderr, err)
+	}
+	if len(f.reqs) != 11 {
+		t.Fatalf("sent %d requests, want 11", len(f.reqs))
+	}
+}
+
+func TestElicitationUnsupportedRequestsAreDeclined(t *testing.T) {
+	const (
+		cannotShow = "codemeld: server docs asked for input with a form codemeld cannot show; declined\n"
+		link       = "codemeld: server docs asked you to open a link codemeld cannot show; declined\n"
+	)
+	form := func(prop map[string]any) mcp.ElicitationParams {
+		return mcp.ElicitationParams{Message: "m", RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"p": prop}}}
+	}
+	tests := []struct {
+		name   string
+		params mcp.ElicitationParams
+		mode   string
+		note   string
+	}{
+		{"link without a site", mcp.ElicitationParams{Mode: "url", Message: "m", ElicitationID: "id", URL: "mailto:a@example.com"}, "url", link},
+		{"link without a URL", mcp.ElicitationParams{Mode: "url", Message: "m", ElicitationID: "id"}, "url", link},
+		{"nested object property", form(map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}}), "form", cannotShow},
+		{"array property", form(map[string]any{"type": "array", "items": map[string]any{"type": "string"}}), "form", cannotShow},
+		{"multi-select enum array", form(map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []any{"a", "b"}}}), "form", cannotShow},
+		{"unknown format", form(map[string]any{"type": "string", "format": "ipv4"}), "form", cannotShow},
+		{"unknown format on enum", form(map[string]any{"type": "string", "enum": []any{"10.0.0.1"}, "format": "ipv4"}), "form", cannotShow},
+		{"unknown format on oneOf", form(map[string]any{"type": "string", "oneOf": []any{map[string]any{"const": "10.0.0.1", "title": "Home"}}, "format": "ipv4"}), "form", cannotShow},
+		{"unknown type", form(map[string]any{"type": "color"}), "form", cannotShow},
+		{"missing requestedSchema", mcp.ElicitationParams{Message: "m"}, "form", cannotShow},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeCaller{}
+			f.fn = func(context.Context) (*mcp.CallToolResult, error) {
+				if len(f.reqs) == 1 {
+					return inputRequired(tt.params), nil
+				}
+				return textRes("done"), nil
+			}
+			var report CallReport
+			ctx := WithElicitor(WithCallReport(context.Background(), &report), func(context.Context, ElicitRequest) (ElicitAnswer, error) {
+				t.Error("elicitor called for an unsupported request")
+				return ElicitAnswer{Action: "accept"}, nil
+			})
+			got, err := NewTool("docs", true, "https://mcp.example.com", searchDef(), f, nil).Invoke(ctx, nil)
+			assertResult(t, got, err, tools.Result{Stdout: []byte(tt.note + "done")})
+			if len(f.reqs) != 2 {
+				t.Fatalf("sent %d requests, want 2", len(f.reqs))
+			}
+			retry := f.reqs[1].Params
+			if answer := retry.InputResponses["e1"].Elicitation; answer == nil || answer.Action != "decline" || answer.Content != nil || retry.RequestState != "s1" {
+				t.Fatalf("retry = %+v, want a decline for e1 and request state s1", retry)
+			}
+			if want := []Elicitation{{Mode: tt.mode, Action: "decline"}}; !reflect.DeepEqual(report.Elicitations, want) {
+				t.Fatalf("elicitations = %+v, want %+v", report.Elicitations, want)
+			}
+		})
+	}
+}
+
+func TestElicitationAnswers(t *testing.T) {
+	const asked = "codemeld: server docs asked "
+	expired, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	tests := []struct {
+		name   string
+		ctx    context.Context
+		answer ElicitAnswer
+		err    error
+		action string
+		note   string
+	}{
+		{"accepted", context.Background(), ElicitAnswer{Action: "accept", Values: map[string]any{"name": "x-typed-value"}}, nil, "accept",
+			asked + "the user for input (form); the user accepted\n"},
+		{"declined with values", context.Background(), ElicitAnswer{Action: "decline", Values: map[string]any{"name": "x-typed-value"}}, nil, "decline",
+			asked + "the user for input (form); the user declined\n"},
+		{"cancelled", context.Background(), ElicitAnswer{Action: "cancel"}, nil, "cancel", asked + "the user for input (form); the user cancelled\n"},
+		{"dialog busy", context.Background(), ElicitAnswer{}, fmt.Errorf("tui: %w", ErrElicitBusy), "cancel",
+			asked + "for input (form); could not be shown: another dialog is open\n"},
+		{"other error", context.Background(), ElicitAnswer{}, errors.New("closed"), "cancel", asked + "the user for input (form); the user cancelled\n"},
+		{"server time limit", expired, ElicitAnswer{}, context.DeadlineExceeded, "cancel", asked + "for input (form); the server's time limit was reached\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := &CallReport{}
+			st := &callState{server: "docs", report: report}
+			var seen ElicitRequest
+			ctx := WithElicitor(context.WithValue(tt.ctx, callStateKey{}, st), func(_ context.Context, req ElicitRequest) (ElicitAnswer, error) {
+				seen = req
+				return tt.answer, tt.err
+			})
+			res := answerElicitation(ctx, elicitNameForm())
+			if string(res.Action) != tt.action {
+				t.Fatalf("action = %q, want %q", res.Action, tt.action)
+			}
+			if wantContent := tt.action == "accept"; (res.Content != nil) != wantContent {
+				t.Fatalf("content = %v, want present only on accept", res.Content)
+			}
+			if seen.Server != "docs" || seen.Message != "your name?" || seen.Mode != "form" || seen.URL != "" || len(seen.Fields) != 1 {
+				t.Fatalf("elicitor saw %+v", seen)
+			}
+			if notes := st.finish(); notes != tt.note {
+				t.Fatalf("notes = %q, want %q", notes, tt.note)
+			}
+			if want := []Elicitation{{Mode: "form", Action: tt.action}}; !reflect.DeepEqual(report.Elicitations, want) {
+				t.Fatalf("elicitations = %+v, want %+v", report.Elicitations, want)
+			}
+		})
+	}
+}
+
+func TestElicitationFields(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	i := func(v int) *int { return &v }
+	schema := map[string]any{
+		"type":     "object",
+		"required": []any{"email", "size"},
+		"properties": map[string]any{
+			"email":  map[string]any{"type": "string", "title": "Email", "description": "work address", "format": "email", "minLength": 3, "maxLength": 80},
+			"count":  map[string]any{"type": "integer", "minimum": 1, "maximum": 9, "default": 2},
+			"ratio":  map[string]any{"type": "number", "minimum": 0.5},
+			"ok":     map[string]any{"type": "boolean", "default": true},
+			"size":   map[string]any{"type": "string", "enum": []any{"s", "l"}},
+			"color":  map[string]any{"type": "string", "oneOf": []any{map[string]any{"const": "r", "title": "Red"}, map[string]any{"const": "g", "title": "Green"}}},
+			"legacy": map[string]any{"type": "string", "enum": []any{"a", "b"}, "enumNames": []any{"Alpha", "Beta"}},
+			"day":    map[string]any{"type": "string", "enum": []any{"2026-01-01"}, "format": "date"},
+			"inbox":  map[string]any{"type": "string", "oneOf": []any{map[string]any{"const": "a@example.com", "title": "Work"}}, "format": "email"},
+		},
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := elicitFields(mcp.ElicitationParams{RequestedSchema: decoded})
+	if !ok {
+		t.Fatal("schema refused")
+	}
+	want := []ElicitField{
+		{Name: "color", Kind: "enum", Options: []ElicitOption{{Value: "r", Title: "Red"}, {Value: "g", Title: "Green"}}},
+		{Name: "count", Kind: "integer", Default: float64(2), Min: f64(1), Max: f64(9)},
+		{Name: "day", Kind: "enum", Format: "date", Options: []ElicitOption{{Value: "2026-01-01", Title: "2026-01-01"}}},
+		{Name: "email", Title: "Email", Description: "work address", Kind: "string", Format: "email", MinLength: i(3), MaxLength: i(80), Required: true},
+		{Name: "inbox", Kind: "enum", Format: "email", Options: []ElicitOption{{Value: "a@example.com", Title: "Work"}}},
+		{Name: "legacy", Kind: "enum", Options: []ElicitOption{{Value: "a", Title: "Alpha"}, {Value: "b", Title: "Beta"}}},
+		{Name: "ok", Kind: "boolean", Default: true},
+		{Name: "ratio", Kind: "number", Min: f64(0.5)},
+		{Name: "size", Kind: "enum", Options: []ElicitOption{{Value: "s", Title: "s"}, {Value: "l", Title: "l"}}, Required: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("fields =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestPausableTimerTeardownIsTerminal(t *testing.T) {
+	newTimer := func() *pausableTimer {
+		p := &pausableTimer{left: time.Hour, started: time.Now()}
+		p.timer = time.AfterFunc(time.Hour, func() {})
+		return p
+	}
+	p := newTimer()
+	resume := p.pause()
+	p.stop()
+	resume()
+	if p.timer.Stop() {
+		t.Fatal("resume after teardown rearmed the timer")
+	}
+
+	p = newTimer()
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.pause()()
+		}()
+	}
+	p.stop()
+	wg.Wait()
+	if p.timer.Stop() {
+		t.Fatal("a resume racing teardown rearmed the timer")
 	}
 }

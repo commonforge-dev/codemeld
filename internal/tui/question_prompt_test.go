@@ -3280,3 +3280,137 @@ func TestAskQuestions_AnInterruptedFormRecordsNothingAndSealsNoStream(t *testing
 		t.Errorf("transcript = %q, want the open stream untouched and no answer record", got)
 	}
 }
+
+func replyQuestion(reply, context string) QuestionRequest {
+	return QuestionRequest{
+		ReplyText: reply,
+		Questions: []QuestionSpec{{ID: "pick", Prompt: "Pick one?", Context: context, Options: []string{"Alpha", "Beta"}}},
+	}
+}
+
+func lineOf(lines []string, want string) int {
+	for i, line := range lines {
+		if strings.Contains(line, want) {
+			return i
+		}
+	}
+	return -1
+}
+
+func assertInsideForm(t *testing.T, lines []string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if row := lineOf(lines, want); row < 1 || row > len(lines)-2 {
+			t.Errorf("%q is drawn on row %d, want inside the form's border (rows 1-%d):\n%s", want, row, len(lines)-2, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+func TestQuestionPrompt_ReplyTextIsDrawnAboveTheQuestions(t *testing.T) {
+	a := New(nil)
+	openQuestions(t, a, replyQuestion("Both designs work; they differ in what a rename changes.", "Per-question context."))
+
+	lines := screenRows(drawPrimitive(t, a.pages, 100, 24))
+
+	reply, context, prompt := lineOf(lines, "Both designs work"), lineOf(lines, "Per-question context."), lineOf(lines, "Pick one?")
+	if reply < 1 || reply >= context || context >= prompt {
+		t.Errorf("rows: reply %d, context %d, prompt %d; want the reply first, then the context, then the question:\n%s",
+			reply, context, prompt, strings.Join(lines, "\n"))
+	}
+}
+
+func TestQuestionPrompt_BlankReplyTextDrawsTheFormAsBefore(t *testing.T) {
+	for _, context := range []string{"", "Per-question context."} {
+		before := New(nil)
+		openQuestions(t, before, replyQuestion("", context))
+		blank := New(nil)
+		openQuestions(t, blank, replyQuestion(" \n\t\u200b\n ", context))
+
+		want := screenText(drawPrimitive(t, before.pages, 60, 16))
+		got := screenText(drawPrimitive(t, blank.pages, 60, 16))
+
+		if got != want {
+			t.Errorf("context %q: a reply with nothing visible changed the form:\n%s\nwant\n%s", context, got, want)
+		}
+		if blank.questionForm.reply != nil {
+			t.Errorf("context %q: a reply with nothing visible mounted a reply section", context)
+		}
+	}
+}
+
+func TestQuestionPrompt_LongReplyTextScrolls(t *testing.T) {
+	var reply []string
+	for i := 0; i < 40; i++ {
+		reply = append(reply, fmt.Sprintf("reply-line-%02d", i))
+	}
+	a := New(nil)
+	openQuestions(t, a, replyQuestion(strings.Join(reply, "\n"), ""))
+
+	screen := drawPrimitive(t, a.pages, 80, 24)
+	text := screenText(screen)
+	if !strings.Contains(text, "reply-line-00") || strings.Contains(text, "reply-line-39") {
+		t.Fatalf("setup: want the first reply line shown and the last one cut off:\n%s", text)
+	}
+	assertInsideForm(t, screenRows(screen), "Pick one?", "Alpha", "Submit")
+
+	view := a.questionForm.reply
+	view.InputHandler()(tcell.NewEventKey(tcell.KeyPgDn, 0, tcell.ModNone), func(tview.Primitive) {})
+	text = screenText(drawPrimitive(t, a.pages, 80, 24))
+
+	if !strings.Contains(text, "reply-line-15") {
+		t.Errorf("PgDn in the reply section did not reveal a later line:\n%s", text)
+	}
+}
+
+func TestQuestionPrompt_ReplyAndContextLeaveTheQuestionOnSmallTerminals(t *testing.T) {
+	long := strings.Repeat("a long explanation that wraps ", 30)
+	t.Run("12 rows with reply and context", func(t *testing.T) {
+		a := New(nil)
+		openQuestions(t, a, replyQuestion("Reply first. "+long, "Context first. "+long))
+
+		lines := screenRows(drawPrimitive(t, a.pages, 60, 12))
+
+		assertInsideForm(t, lines, "Reply first.", "Context first.", "Pick one?", "Alpha", "Submit")
+	})
+	t.Run("10 rows with reply only", func(t *testing.T) {
+		a := New(nil)
+		openQuestions(t, a, replyQuestion("Reply first. "+long, ""))
+
+		lines := screenRows(drawPrimitive(t, a.pages, 60, 10))
+
+		assertInsideForm(t, lines, "Reply first.", "Pick one?", "Alpha", "Submit")
+	})
+}
+
+func TestQuestionPrompt_ReplyLayoutSurvivesSwitchingQuestions(t *testing.T) {
+	a := New(nil)
+	req := replyQuestion("Reply first. "+strings.Repeat("a long explanation that wraps ", 30), "")
+	req.Questions = append(req.Questions, QuestionSpec{ID: "other", Prompt: "Pick two?", Options: []string{"Gamma", "Delta"}})
+	openQuestions(t, a, req)
+	first := screenText(drawPrimitive(t, a.pages, 60, 10))
+
+	a.questionForm.showAdjacent(1)
+	lines := screenRows(drawPrimitive(t, a.pages, 60, 10))
+	assertInsideForm(t, lines, "Reply first.", "Pick two?", "Gamma", "Next ›", "Submit")
+
+	a.questionForm.showAdjacent(-1)
+	if got := screenText(drawPrimitive(t, a.pages, 60, 10)); got != first {
+		t.Errorf("returning to the first question changed the layout:\n%s\nwant\n%s", got, first)
+	}
+}
+
+func TestQuestionPrompt_ReplyTextKeepsVisibleTextAroundUndrawableCharacters(t *testing.T) {
+	a := New(nil)
+	openQuestions(t, a, replyQuestion("visible\tanswer\x07 here\nsecond line", ""))
+
+	text := screenText(drawPrimitive(t, a.pages, 80, 24))
+
+	for _, want := range []string{"visible answer here", "second line"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("reply text %q is not drawn:\n%s", want, text)
+		}
+	}
+	if strings.ContainsRune(text, '\x07') || strings.ContainsRune(text, '\t') {
+		t.Errorf("an undrawable character reached the screen:\n%s", text)
+	}
+}

@@ -15,7 +15,7 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 
 | Mode | Reads | Changes through codemeld's own tools | Shell commands |
 |---|---|---|---|
-| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
+| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
 | **Build** (default) | Allowed | Asked, unless a saved approval covers the request | Sandboxed where available, with Auto edits' reach for files, [history stores](#history-stores) and network; asked unless read-only or already approved, as without the sandbox |
 | **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
 
@@ -82,8 +82,9 @@ global approval, an approval applies in its folder and below.
 
 codemeld writes the shared `.codemeld/settings.yaml` only when you share an approval into it or
 remove one through `/settings`, add a shared entry with `/blocked add`, remove a shared entry
-in `/blocked` after you confirm it, or add or remove a `writable_folders` entry on the `/settings`
-writable folders page.
+in `/blocked` after you confirm it, add or remove a `writable_folders` entry on the `/settings`
+writable folders page, or add or remove a shared (`settings.yaml`) MCP server on the
+[MCP page](mcp.md#the-mcp-page).
 
 ## Reviewing and revoking approvals
 
@@ -721,6 +722,12 @@ the committed `.codemeld/settings.yaml` passes validation (`ValidateProjectSetti
 repository cannot pre-approve MCP tool calls. In the global settings file, an MCP grant stops
 codemeld from starting, with an error that names the file, the entry's position and the tool
 (`rejectGlobalMCPGrants` in `internal/config/load.go`).
+
+Removing a server on the [MCP page](mcp.md#the-mcp-page) deletes its saved and session tool
+permissions with it (`mcpPage.remove` in `internal/bootstrap/mcpdeps.go`). A server that is no
+longer declared in either project settings file when codemeld starts, for example because a pulled
+change removed it from `.codemeld/settings.yaml`, loses its saved tool permissions and its approval
+the same way (`forgetUndeclaredMCPServers` in `internal/bootstrap/mcpapproval.go`).
 
 ## Headless runs: `codemeld run`
 

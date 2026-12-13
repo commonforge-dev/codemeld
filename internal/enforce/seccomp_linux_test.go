@@ -19,6 +19,7 @@ import (
 	"time"
 	"unsafe"
 
+	"codemeld.dev/codemeld/internal/testsupport"
 	"github.com/elastic/go-seccomp-bpf/arch"
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -882,6 +883,7 @@ type seccompListenerChild struct {
 
 func startSeccompListenerChild(t *testing.T, mode string) (*seccompListenerChild, string, int) {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)

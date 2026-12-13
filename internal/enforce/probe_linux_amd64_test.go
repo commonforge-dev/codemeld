@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"codemeld.dev/codemeld/internal/testsupport"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,6 +23,7 @@ func TestX32SyscallProbeMapsENOSYSToDenied(t *testing.T) {
 }
 
 func TestI386SyscallProbeRunsCgoFree(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	if gap := hostIA32EmulationGap(); gap != "" {
 		t.Skipf("ia32 emulation unavailable: %s", gap)
 	}

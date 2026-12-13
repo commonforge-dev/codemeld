@@ -58,6 +58,9 @@ func req600Overlays() []req600Overlay {
 		{name: "mcpApproval", open: func(_ *testing.T, a *App) {
 			a.openMCPApprovalForm(MCPApprovalRequest{Name: "files", Command: "files-mcp"}, func(MCPApprovalAnswer) {})
 		}},
+		{name: "mcpElicit", open: func(_ *testing.T, a *App) {
+			a.openMCPElicitForm(MCPElicitRequest{Server: "docs", Fields: []MCPElicitField{{Name: "n", Kind: "string"}}}, func(MCPElicitAnswer) {})
+		}},
 		{name: "settingsPicker", open: func(_ *testing.T, a *App) {
 			openEntryPicker(a, permissionsFixture(), nil, nil)
 		}},

@@ -218,6 +218,13 @@ codemeld itself connects only to:
   if you use the ChatGPT subscription login;
 - Exa at `mcp.exa.ai` for `web_search`, and the page and redirect hops of a
   `web_fetch`;
+- the URL of each remote [MCP server](docs/mcp.md#network-traffic) you
+  approved, for the handshake, tool listing and tool calls, and its
+  authorization server: discovery, and for some servers client registration,
+  when you start a sign-in on the MCP page; discovery again each time codemeld
+  connects with a saved login, even when no refresh is needed, and before each
+  refresh; and token requests to exchange the sign-in code or refresh a saved
+  login. You open the sign-in URL in a browser yourself;
 - in Auto edits and Build, for a sandboxed shell command, a TCP endpoint or Unix socket
   that a `connect_grants` entry names or that the connect prompt allowed, and a
   loopback TCP endpoint the same command bound; these direct connections can
@@ -229,8 +236,15 @@ codemeld itself connects only to:
   unsandboxed commands.
 
 Model requests to a configured provider, and ChatGPT login, token refresh, and
-logout, refuse redirects. Only `web_fetch` follows redirects, and it authorizes
-each hop on its own host.
+logout, refuse redirects. `web_fetch` follows redirects and authorizes each hop
+on its own host. MCP server connections and their sign-in and token requests
+follow a redirect only to the same origin and refuse one to another origin.
+
+Approved local MCP programs are started by codemeld outside the shell sandbox
+and run with your account's own file and network access
+([Local programs](docs/mcp.md#local-programs)); their connections are not in
+the list above. Approving a server is separate from approving each of its tool
+calls, and from shell command confinement.
 
 Model requests and model discovery, ChatGPT login, token refresh, and logout,
 and `web_search` honor the standard proxy variables: an `https://` request goes

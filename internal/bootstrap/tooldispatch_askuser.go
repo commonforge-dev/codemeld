@@ -13,11 +13,12 @@ func (d *productionToolDispatcher) setAskUser(ask func(context.Context, tui.Ques
 	d.askUser = ask
 }
 
-func (d *productionToolDispatcher) dispatchAskUser(ctx context.Context, arguments string) (turn.ToolResult, error) {
+func (d *productionToolDispatcher) dispatchAskUser(ctx context.Context, arguments, assistantText string) (turn.ToolResult, error) {
 	req, err := decodeAskUserRequest(arguments)
 	if err != nil {
 		return inbandToolError(err), nil
 	}
+	req.ReplyText = assistantText
 	res, err := d.askUser(ctx, req)
 	if err != nil {
 		// The cancellation identity is the context's, not the form's: a form failure racing a

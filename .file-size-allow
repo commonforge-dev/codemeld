@@ -24,10 +24,8 @@ internal/fsutil/atomic.go
 internal/permissions/compound.go
 internal/permissions/orchestrate.go
 internal/permissions/promptsummary.go
-internal/provider/openai_chatgpt_client.go
 internal/provider/tooldefs.go
 internal/runner/runner.go
-internal/sessions/schema.go
 internal/subagent/journal.go
 internal/subagent/journal_finish.go
 internal/subagent/journal_mutations.go
@@ -37,7 +35,6 @@ internal/tui/app_selection.go
 internal/tui/markdown.go
 internal/tui/picker_settings.go
 internal/tui/prompt.go
-internal/tui/transcript.go
 internal/turn/tools.go
 internal/turn/turn.go
 internal/vcs/tool.go

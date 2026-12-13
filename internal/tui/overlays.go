@@ -36,6 +36,11 @@ func (a *App) overlays() []overlay {
 			dismiss: func() { a.finishMCPApproval(MCPApprovalAnswer{Choice: mcpChoiceNotNow}) },
 		},
 		{
+			name:    "mcpElicit",
+			isOpen:  func() bool { return a.mcpElicitOpen },
+			dismiss: func() { a.finishMCPElicit(MCPElicitAnswer{Action: mcpElicitCancel}) },
+		},
+		{
 			name:    "panel",
 			isOpen:  func() bool { return a.panelOpen },
 			dismiss: func() { a.dismissPanel() },

@@ -794,3 +794,20 @@ func TestRunHeadless_NeverAdvertisesOrOpensTheQuestionForm(t *testing.T) {
 		t.Fatalf("headless ask_user result = %q, want the unknown-tool refusal", got)
 	}
 }
+
+func TestProductionDispatcher_AskUserShowsTheTextTheModelWroteBeforeAsking(t *testing.T) {
+	for _, text := range []string{"Both designs work; here is how they differ.", ""} {
+		d := dispatcherFor(t, tools.NewRegistry(), &fakeDispatchRunner{}, &recordingAuthorizer{decision: allow()})
+		asker := &fakeQuestionAsker{res: tui.QuestionResult{Cancelled: true}}
+		d.setAskUser(asker.ask)
+		call := askUserCall(askUserValidArgs)
+		call.AssistantText = text
+
+		if _, err := d.Dispatch(context.Background(), call); err != nil {
+			t.Fatalf("Dispatch error = %v, want nil", err)
+		}
+		if asker.req.ReplyText != text {
+			t.Errorf("ReplyText = %q, want %q", asker.req.ReplyText, text)
+		}
+	}
+}

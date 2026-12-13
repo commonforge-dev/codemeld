@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"codemeld.dev/codemeld/internal/fsutil"
+	"codemeld.dev/codemeld/internal/testsupport"
 )
 
 // newMoveToolIn builds a move tool whose project root and relative-path base are root, with a separate
@@ -738,32 +739,6 @@ func (f *authorizedMoveFixture) invoke(t *testing.T) string {
 	return string(res.Stderr)
 }
 
-func snapshotTrees(t *testing.T, roots ...string) map[string]string {
-	t.Helper()
-	out := map[string]string{}
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			switch {
-			case d.Type()&os.ModeSymlink != 0:
-				target, _ := os.Readlink(path)
-				out[path] = "link:" + target
-			case d.IsDir():
-				out[path] = "dir"
-			default:
-				out[path] = readFile(t, path)
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("WalkDir: %v", err)
-		}
-	}
-	return out
-}
-
 func replaceWithDir(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.Rename(dir, dir+"-orig"); err != nil {
@@ -845,13 +820,13 @@ func TestMoveTool_InvokeWithAuthorizedMoveRefusesAParentReplacedBeforeConfirmati
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAuthorizedMoveFixture(t, tc.same)
 			tc.swap(t, f)
-			before := snapshotTrees(t, f.root, f.outside)
+			before := testsupport.SnapshotTrees(t, f.root, f.outside)
 
 			stderr := f.invoke(t)
 			if !strings.Contains(stderr, authorizedScopeReplaced) {
 				t.Fatalf("stderr = %q, want the authorized-directory-replaced refusal", stderr)
 			}
-			if after := snapshotTrees(t, f.root, f.outside); !reflect.DeepEqual(after, before) {
+			if after := testsupport.SnapshotTrees(t, f.root, f.outside); !reflect.DeepEqual(after, before) {
 				t.Fatalf("trees changed:\nbefore %v\nafter  %v", before, after)
 			}
 			if len(f.journal.events) != 0 {
@@ -868,12 +843,12 @@ func TestMoveTool_InvokeWithAuthorizedMoveRefusesAnEndpointOutsideItsScope(t *te
 	if f.dstID, err = CaptureScopeIdentity(f.resolved.DestinationScope); err != nil {
 		t.Fatalf("CaptureScopeIdentity: %v", err)
 	}
-	before := snapshotTrees(t, f.root)
+	before := testsupport.SnapshotTrees(t, f.root)
 
 	if stderr := f.invoke(t); !strings.Contains(stderr, "not directly inside its authorized directory") {
 		t.Fatalf("stderr = %q, want the endpoint-scope refusal", stderr)
 	}
-	if after := snapshotTrees(t, f.root); !reflect.DeepEqual(after, before) || len(f.journal.events) != 0 {
+	if after := testsupport.SnapshotTrees(t, f.root); !reflect.DeepEqual(after, before) || len(f.journal.events) != 0 {
 		t.Fatalf("trees changed or journal ran (%v)", f.journal.events)
 	}
 }
@@ -958,11 +933,11 @@ func TestMoveTool_InvokeWithAuthorizedMoveJournalLifecycle(t *testing.T) {
 	t.Run("journal refusal leaves both endpoints and skips AfterRename", func(t *testing.T) {
 		f := newAuthorizedMoveFixture(t, false)
 		f.journal.beginMoveErr = errors.New("not a declared move pair")
-		before := snapshotTrees(t, f.root)
+		before := testsupport.SnapshotTrees(t, f.root)
 		if stderr := f.invoke(t); !strings.Contains(stderr, "not a declared move pair") {
 			t.Fatalf("stderr = %q, want the journal refusal", stderr)
 		}
-		if after := snapshotTrees(t, f.root); !reflect.DeepEqual(after, before) {
+		if after := testsupport.SnapshotTrees(t, f.root); !reflect.DeepEqual(after, before) {
 			t.Fatalf("trees changed after a journal refusal")
 		}
 		if want := []string{"begin_move:" + f.src + ">" + f.dst}; !reflect.DeepEqual(f.journal.events, want) {

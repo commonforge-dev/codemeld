@@ -28,7 +28,7 @@ func TestMCPToolCall_RoundTripsThroughAppend(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantFields := map[string]any{"server": "docs", "tool": "search", "tool_call_id": "call_1", "duration_ms": 42.0, "outcome": "ok", "result_bytes": 17.0}
-	if len(fields) != len(wantFields) {
+	if _, ok := fields["elicitations"]; ok || len(fields) != len(wantFields) {
 		t.Fatalf("payload = %s, want exactly %v", ev.Payload, wantFields)
 	}
 	for k, v := range wantFields {
@@ -56,6 +56,14 @@ func TestMCPToolCall_Validation(t *testing.T) {
 			t.Errorf("outcome %q rejected: %v", outcome, err)
 		}
 	}
+	for _, mode := range []string{"form", "url"} {
+		for _, action := range []string{"accept", "decline", "cancel", "unavailable"} {
+			raw := mcpToolCallJSON(map[string]any{"elicitations": []any{map[string]any{"mode": mode, "action": action}}})
+			if err := ValidatePayload("mcp_tool_call", raw); err != nil {
+				t.Errorf("elicitation %s/%s rejected: %v", mode, action, err)
+			}
+		}
+	}
 	rejected := map[string]json.RawMessage{
 		"unknown outcome":     mcpToolCallJSON(map[string]any{"outcome": "cancelled"}),
 		"negative duration":   mcpToolCallJSON(map[string]any{"duration_ms": -1}),
@@ -65,6 +73,9 @@ func TestMCPToolCall_Validation(t *testing.T) {
 		"empty tool_call_id":  mcpToolCallJSON(map[string]any{"tool_call_id": ""}),
 		"missing duration_ms": mcpToolCallJSON(nil, "duration_ms"),
 	}
+	rejected["unknown elicitation mode"] = mcpToolCallJSON(map[string]any{"elicitations": []any{
+		map[string]any{"mode": "form", "action": "accept"}, map[string]any{"mode": "link", "action": "accept"}}})
+	rejected["unknown elicitation action"] = mcpToolCallJSON(map[string]any{"elicitations": []any{map[string]any{"mode": "form", "action": "ignore"}}})
 	for name, raw := range rejected {
 		if err := ValidatePayload("mcp_tool_call", raw); err == nil {
 			t.Errorf("%s accepted: %s", name, raw)

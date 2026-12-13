@@ -438,6 +438,7 @@ type productionToolDispatcher struct {
 	// never dials with an untimed default client.
 	fetchClient *http.Client
 	askUser     func(context.Context, tui.QuestionRequest) (tui.QuestionResult, error)
+	elicit      func(context.Context, tui.MCPElicitRequest) (tui.MCPElicitAnswer, error)
 	guard       securitystate.Policy
 	// childCeiling marks the dispatcher a child agent's own calls run through, where the parent's
 	// declared write set is a ceiling every call is judged against — including a nested general_agent call whose
@@ -1078,7 +1079,7 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 		return d.shellResult(again, aerr)
 	}
 	if call.Name == provider.AskUserToolName && d.askUser != nil {
-		return d.dispatchAskUser(ctx, call.Arguments)
+		return d.dispatchAskUser(ctx, call.Arguments, call.AssistantText)
 	}
 	var report *mcphost.CallReport
 	if strings.HasPrefix(call.Name, "mcp__") {
@@ -1088,11 +1089,14 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 			if !strings.HasSuffix(refusal, " is not available") {
 				outcome = "mode_refused"
 			}
-			d.recordMCPCall(call, outcome, 0, len(refusal))
+			d.recordMCPCall(call, outcome, 0, len(refusal), nil)
 			return turn.ToolResult{Content: refusal}, nil
 		}
 		report = &mcphost.CallReport{}
 		ctx = mcphost.WithCallReport(ctx, report)
+		if d.elicit != nil {
+			ctx = mcphost.WithElicitor(ctx, d.askElicitation)
+		}
 	}
 	args, err := decodeToolArgs(call.Arguments)
 	if err != nil {
@@ -1120,21 +1124,46 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 	res, derr := dispatch.DispatchTool(ctx, call.Name, args, d.home, d.processCWD, d.registry, d.authorizer, d.guard)
 	result, err := d.adaptTool(call.Name, res, derr)
 	if report != nil && report.Outcome != "" {
-		d.recordMCPCall(call, report.Outcome, report.Duration, len(result.Content))
+		d.recordMCPCall(call, report.Outcome, report.Duration, len(result.Content), report.Elicitations)
 	}
 	return result, err
 }
 
-func (d *productionToolDispatcher) recordMCPCall(call turn.AssembledToolCall, outcome string, duration time.Duration, resultBytes int) {
+func (d *productionToolDispatcher) recordMCPCall(call turn.AssembledToolCall, outcome string, duration time.Duration, resultBytes int, elicitations []mcphost.Elicitation) {
 	server, tool, _ := strings.Cut(strings.TrimPrefix(call.Name, "mcp__"), "__")
-	_, _ = events.Append(d.activeStore(), events.MCPToolCall{
+	ev := events.MCPToolCall{
 		Server:      server,
 		Tool:        tool,
 		ToolCallID:  call.ID,
 		DurationMs:  duration.Milliseconds(),
 		Outcome:     outcome,
 		ResultBytes: int64(resultBytes),
-	})
+	}
+	for _, e := range elicitations {
+		ev.Elicitations = append(ev.Elicitations, events.MCPElicitation{Mode: e.Mode, Action: e.Action})
+	}
+	_, _ = events.Append(d.activeStore(), ev)
+}
+
+func (d *productionToolDispatcher) setElicit(elicit func(context.Context, tui.MCPElicitRequest) (tui.MCPElicitAnswer, error)) {
+	d.elicit = elicit
+}
+
+func (d *productionToolDispatcher) askElicitation(ctx context.Context, req mcphost.ElicitRequest) (mcphost.ElicitAnswer, error) {
+	fields := make([]tui.MCPElicitField, len(req.Fields))
+	for i, f := range req.Fields {
+		var options []tui.MCPElicitOption
+		for _, o := range f.Options {
+			options = append(options, tui.MCPElicitOption(o))
+		}
+		fields[i] = tui.MCPElicitField{Name: f.Name, Title: f.Title, Description: f.Description, Kind: f.Kind, Format: f.Format, Options: options,
+			Default: f.Default, Min: f.Min, Max: f.Max, MinLength: f.MinLength, MaxLength: f.MaxLength, Required: f.Required}
+	}
+	ans, err := d.elicit(ctx, tui.MCPElicitRequest{Server: req.Server, Message: req.Message, Mode: req.Mode, URL: req.URL, Fields: fields})
+	if errors.Is(err, tui.ErrMCPElicitBusy) {
+		return mcphost.ElicitAnswer{}, mcphost.ErrElicitBusy
+	}
+	return mcphost.ElicitAnswer(ans), err
 }
 
 const (

@@ -2271,6 +2271,19 @@ func stagedCtxs(t *testing.T, mode, input string) []stagedStage {
 	return out
 }
 
+func assertPlanStageDenied(t *testing.T, input string) {
+	t.Helper()
+	f := newFixture(neverPrompt, nil)
+	s := stagedCtxs(t, modePlan, input)[0]
+	d := mustAuthorizeMode(t, s.req, s.mc, f.deps)
+	if d.Outcome != outcomeDeny || d.DenyEnvelope == "" {
+		t.Fatalf("decision for %q stage %q = %+v, want a mode deny with an envelope", input, s.req.Subject, d)
+	}
+	if len(f.cap.records) != 0 || len(f.cap.appends) != 0 {
+		t.Fatalf("a denied stage must not touch the cache or grant table: records=%v appends=%v", f.cap.records, f.cap.appends)
+	}
+}
+
 func TestStagedCompoundArgSensitiveStagesReadOnly(t *testing.T) {
 	for _, input := range []string{
 		"find . -type f; ls",
@@ -2340,15 +2353,7 @@ func TestStagedArgSensitiveCompoundAutoAllowsInEveryMode(t *testing.T) {
 func TestStagedFailingArgSensitiveStageDeniesInPlan(t *testing.T) {
 	for _, input := range []string{"sed -i s/a/b/ f; ls", "find . -delete; ls"} {
 		t.Run(input, func(t *testing.T) {
-			f := newFixture(neverPrompt, nil)
-			s := stagedCtxs(t, modePlan, input)[0]
-			d := mustAuthorizeMode(t, s.req, s.mc, f.deps)
-			if d.Outcome != outcomeDeny || d.DenyEnvelope == "" {
-				t.Fatalf("decision for %q stage %q = %+v, want a mode deny with an envelope", input, s.req.Subject, d)
-			}
-			if len(f.cap.records) != 0 || len(f.cap.appends) != 0 {
-				t.Fatalf("a denied stage must not touch the cache or grant table: records=%v appends=%v", f.cap.records, f.cap.appends)
-			}
+			assertPlanStageDenied(t, input)
 		})
 	}
 }
@@ -3080,15 +3085,7 @@ func TestAwkStagedCompoundRejectedStageDeniesInPlan(t *testing.T) {
 		`awk 'NR>=1 && NR<=10 {system("id")}' a && ls`,
 	} {
 		t.Run(input, func(t *testing.T) {
-			f := newFixture(neverPrompt, nil)
-			s := stagedCtxs(t, modePlan, input)[0]
-			d := mustAuthorizeMode(t, s.req, s.mc, f.deps)
-			if d.Outcome != outcomeDeny || d.DenyEnvelope == "" {
-				t.Fatalf("decision for %q stage %q = %+v, want a mode deny with an envelope", input, s.req.Subject, d)
-			}
-			if len(f.cap.records) != 0 || len(f.cap.appends) != 0 {
-				t.Fatalf("a denied stage must not touch the cache or grant table: records=%v appends=%v", f.cap.records, f.cap.appends)
-			}
+			assertPlanStageDenied(t, input)
 		})
 	}
 }

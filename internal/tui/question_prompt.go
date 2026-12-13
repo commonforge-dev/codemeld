@@ -56,6 +56,7 @@ type QuestionSpec struct {
 
 type QuestionRequest struct {
 	Questions []QuestionSpec
+	ReplyText string
 }
 
 type QuestionAnswer struct {
@@ -114,8 +115,11 @@ type questionForm struct {
 	active       tview.Primitive
 	stage        *questionStage
 	body         *tview.Flex
+	reply        *tview.TextView
+	replyRow     *tview.Flex
 	context      *tview.TextView
 	contextRow   *tview.Flex
+	gap          *tview.Box
 	buttons      *tview.Flex
 	hint         *tview.TextView
 	prev         *tview.Button

@@ -174,6 +174,11 @@ type App struct {
 	// mcpApprovalShown mirrors mcpApprovalOpen for test hooks polling from another goroutine.
 	mcpApprovalShown atomic.Bool
 
+	mcpElicitOpen  bool
+	mcpElicitPrev  tview.Primitive
+	mcpElicit      *mcpElicitForm
+	mcpElicitShown atomic.Bool
+
 	// effortPickerOpen / effortPickerPrev track the CTRL-E effort picker overlay
 	// whether it is mounted and the primitive focus returns to when it
 	// dismisses. effortDeps is the effort surface the picker reads its
@@ -524,6 +529,10 @@ func (a *App) queueModalFocusRestore() {
 }
 
 func (a *App) restoreModalFocusOnTerminalFocus() {
+	if a.mcpElicitOpen && a.mcpElicit != nil {
+		a.mcpElicit.restoreFocus()
+		return
+	}
 	if a.questionFormOpen && a.questionForm != nil {
 		a.questionForm.restoreFocus()
 		return

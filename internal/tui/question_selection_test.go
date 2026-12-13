@@ -84,6 +84,22 @@ func qsCopied(t *testing.T, a *App, captured *[]string, want string) {
 	}
 }
 
+func qsAssertWrappedLabelCopies(t *testing.T, prompt, label string) {
+	t.Helper()
+	a, o, captured := qsOpen(t, QuestionSpec{ID: "q", Prompt: prompt, Options: []string{label}}, 34, 30)
+	first, last := o.starts[0], o.lastLineOf(0)
+	if last <= first {
+		t.Fatalf("label rendered on %d row(s); the wrapped case is not covered", last-first+1)
+	}
+	x1, y1 := qsAt(o, first, 0)
+	x2, y2 := qsRowEnd(o, last)
+	qsDrag(a, x1, y1, x2, y2)
+	qsCopied(t, a, captured, label)
+	if strings.Contains(a.input.lastCopied, "\n") {
+		t.Fatalf("copied %q, want no wrap-inserted newline", a.input.lastCopied)
+	}
+}
+
 // wrappedTagLabel is tag-shaped, longer than any narrow row, and unbreakable inside the
 // brackets, so a wrap splits the "[" tview.Escape inserts away from its "]". The repeated
 // run after the closing bracket is deliberate: it is what a row offset recovered by
@@ -116,18 +132,7 @@ func TestQuestionSelection_DragCopiesSourceTextNotDrawnRows(t *testing.T) {
 
 	t.Run("wrapped label rejoins as one source string", func(t *testing.T) {
 		const label = "Store every session under the shared object store instead"
-		a, o, captured := qsOpen(t, QuestionSpec{ID: "q", Prompt: prompt, Options: []string{label}}, 34, 30)
-		first, last := o.starts[0], o.lastLineOf(0)
-		if last <= first {
-			t.Fatalf("label rendered on %d row(s); the wrapped case is not covered", last-first+1)
-		}
-		x1, y1 := qsAt(o, first, 0)
-		x2, y2 := qsRowEnd(o, last)
-		qsDrag(a, x1, y1, x2, y2)
-		qsCopied(t, a, captured, label)
-		if strings.Contains(a.input.lastCopied, "\n") {
-			t.Fatalf("copied %q, want no wrap-inserted newline", a.input.lastCopied)
-		}
+		qsAssertWrappedLabelCopies(t, prompt, label)
 	})
 
 	t.Run("tag-shaped label copies byte for byte", func(t *testing.T) {
@@ -581,18 +586,7 @@ func TestQuestionSelection_MultibyteAndWideTextStaysOnByteBoundaries(t *testing.
 
 	t.Run("wrapped wide label copies byte for byte", func(t *testing.T) {
 		const label = "保存された すべての セッション を naïve café に置く"
-		a, o, captured := qsOpen(t, QuestionSpec{ID: "q", Prompt: widePrompt, Options: []string{label}}, 34, 30)
-		first, last := o.starts[0], o.lastLineOf(0)
-		if last <= first {
-			t.Fatalf("label rendered on %d row(s); the wrapped case is not covered", last-first+1)
-		}
-		x1, y1 := qsAt(o, first, 0)
-		x2, y2 := qsRowEnd(o, last)
-		qsDrag(a, x1, y1, x2, y2)
-		qsCopied(t, a, captured, label)
-		if strings.Contains(a.input.lastCopied, "\n") {
-			t.Fatalf("copied %q, want no wrap-inserted newline", a.input.lastCopied)
-		}
+		qsAssertWrappedLabelCopies(t, widePrompt, label)
 	})
 
 	t.Run("cross owner drag with multibyte on both sides", func(t *testing.T) {

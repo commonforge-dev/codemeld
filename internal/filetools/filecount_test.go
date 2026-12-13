@@ -451,24 +451,9 @@ func TestFileCountTool_ContainmentRejections(t *testing.T) {
 // TestFileCountTool_DirectorySymlinkPathRejected pins that, as a recursive tool, file_count refuses a
 // directory-symlink `path` fail-closed before any walk so a count cannot be redirected through it.
 func TestFileCountTool_DirectorySymlinkPathRejected(t *testing.T) {
-	root := t.TempDir()
-	mkdirAll(t, filepath.Join(root, "realdir"))
-	writeFile(t, filepath.Join(root, "realdir", "a.go"), "package realdir\n")
-	if err := os.Symlink(filepath.Join(root, "realdir"), filepath.Join(root, "linkdir")); err != nil {
-		t.Fatalf("Symlink: %v", err)
-	}
-	tool := newFileCountToolIn(t, root)
-
-	res, err := invokeFileCount(t, tool, map[string]any{"path": "linkdir"})
-	if err != nil {
-		t.Fatalf("Invoke error = %v, want nil (in-band rejection)", err)
-	}
-	if res.ExitCode == 0 {
-		t.Fatalf("ExitCode = 0, want a fail-closed rejection of a directory-symlink path (stdout=%q)", res.Stdout)
-	}
-	if !strings.Contains(string(res.Stderr), "symlink") {
-		t.Fatalf("Stderr = %q, want it to name the symlink rejection", res.Stderr)
-	}
+	assertDirectorySymlinkPathRejected(t, func(root string, args map[string]any) (tools.Result, error) {
+		return invokeFileCount(t, newFileCountToolIn(t, root), args)
+	})
 }
 
 // TestFileCountTool_StandaloneExternalReadRefused pins that the standalone (non-dispatch) path refuses an

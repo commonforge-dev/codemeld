@@ -61,7 +61,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.5.0"
+var codemeldVersion = "Beta 0.5.1"
 
 const discoveryLaunchDirOnly = "launch-dir-only"
 
@@ -252,6 +252,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	dispatcher.mcp = mcpManager
 	dispatcher.setWebFetch(cache.WebResearch())
 	dispatcher.setAskUser(app.AskQuestions)
+	dispatcher.setElicit(app.AskMCPElicitation)
 	turnCtl.setToolDispatcher(dispatcher)
 	app.SetStreamCanceller(turnCtl)
 	// Arm the development-only suggest_followup trace when CODEMELD_DEV_DEBUG=1. The
@@ -401,6 +402,8 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations))
 	mcpSettingsPage := newMCPPage(result.Home, cache, result.TrustDecision.Trusted, mcpManager)
 	mcpSettingsPage.unsaved = mcpApprovals.unsaved
+	mcpSettingsPage.grants = authorizer.grants.LayeredPermissions
+	mcpSettingsPage.revokeGrant = authorizer.RevokeRow
 	settingsDeps.MCP = mcpSettingsPage.deps()
 	app.SetMCPServerNames(connectedMCPServerNames(settingsDeps.MCP.View))
 	app.SetMCPRegisteredServerNames(registeredMCPServerNames(mcpManager))

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -95,13 +94,17 @@ func enterMCPAddLine(a *App, text string) {
 	mcpAddKey(a, tcell.KeyEnter)
 }
 
-func enterMCPAddCommand(a *App, command, args, env string) {
+func fillMCPAddForm(a *App, name string, local bool, target, env string) {
 	fl := a.settingsPicker.mcp.add
-	fl.command.SetText(command)
-	fl.args.SetText(args, false)
-	fl.env.SetText(env, false)
-	a.app.SetFocus(fl.next)
-	mcpAddKey(a, tcell.KeyEnter)
+	fl.name.SetText(name)
+	if local {
+		fl.kind.SetCurrentOption(1)
+		fl.command.SetText(target)
+		fl.env.SetText(env, false)
+		return
+	}
+	fl.kind.SetCurrentOption(0)
+	fl.url.SetText(target)
 }
 
 func pressMCPAddNext(a *App) {
@@ -109,42 +112,85 @@ func pressMCPAddNext(a *App) {
 	mcpAddKey(a, tcell.KeyEnter)
 }
 
-func TestMCPAdd_RemoteQuestionOrder(t *testing.T) {
+func mcpAddLabels(a *App) []string {
+	form := a.settingsPicker.mcp.add.form
+	var labels []string
+	for i := range form.GetFormItemCount() {
+		if label := form.GetFormItem(i).GetLabel(); label != "" {
+			labels = append(labels, label)
+		}
+	}
+	return labels
+}
+
+func mcpDraftEqual(a, b MCPServerDraft) bool {
+	return a.Local == b.Local && a.Name == b.Name && a.URL == b.URL && a.Command == b.Command &&
+		slices.Equal(a.Args, b.Args) && slices.Equal(a.EnvLines, b.EnvLines) && slices.Equal(a.Modes, b.Modes) &&
+		a.Token == b.Token && a.TokenEnv == b.TokenEnv && a.BrowserSignIn == b.BrowserSignIn
+}
+
+func TestMCPAdd_OneFormNameFirst(t *testing.T) {
 	a, f := openMCPAddPage(t, mcpAddView())
-	var steps []string
-	record := func() { steps = append(steps, mcpAddStep(a)) }
 	mcpAddRune(a, 'a')
-	record()
-	pickMCPAddChoice(a, 0)
-	record()
-	enterMCPAddLine(a, "https://mcp.example.com/mcp")
-	record()
-	if got := a.settingsPicker.mcp.add.field.GetText(); got != "mcp-example-com" {
-		t.Fatalf("name step pre-fill = %q", got)
+	fl := a.settingsPicker.mcp.add
+	if mcpAddStep(a) != "form" || !fl.name.HasFocus() {
+		t.Fatalf("step %q, name focused %v; want the form with the name field focused", mcpAddStep(a), fl.name.HasFocus())
 	}
-	enterMCPAddLine(a, "docs2")
-	record()
-	pickMCPAddChoice(a, 0)
-	record()
+	if got, want := mcpAddLabels(a), []string{"name", "type", "URL", "modes", "save to"}; !slices.Equal(got, want) {
+		t.Fatalf("remote form labels = %q, want %q", got, want)
+	}
+	fl.kind.SetCurrentOption(1)
+	if got, want := mcpAddLabels(a), []string{"name", "type", "command line", "modes", "save to"}; !slices.Equal(got, want) {
+		t.Fatalf("local form labels = %q, want %q", got, want)
+	}
+	s := drawPrimitive(t, a.pages, 120, 40)
+	cells, width, _ := s.GetContents()
+	prev := -1
+	for _, label := range []string{"name", "type", "command line", "environment, NAME=value per line", "modes", "save to"} {
+		r, _ := findCell(t, s, label)
+		if r <= prev {
+			t.Fatalf("label %q on row %d, not below the previous label (row %d):\n%s", label, r, prev, overlayText(s))
+		}
+		prev = r
+	}
+	if r, _ := findCell(t, s, "save to"); !strings.Contains(rowText(cells, width, r), "just you (settings.local.yaml)") {
+		t.Fatalf("save to row = %q, want just you selected", rowText(cells, width, r))
+	}
+	fillMCPAddForm(a, "everything", true, "npx -y @modelcontextprotocol/server-everything", "")
 	pressMCPAddNext(a)
-	record()
-	pickMCPAddChoice(a, 0)
-	record()
-	want := []string{"kind", "url", "name", "credential", "modes", "file", "summary"}
-	if !slices.Equal(steps, want) {
-		t.Fatalf("steps = %q, want %q", steps, want)
+	if mcpAddStep(a) != "summary" {
+		t.Fatalf("step after Next = %q, want summary", mcpAddStep(a))
 	}
-	wantChecks := []mcpCheckCall{{step: "url", withName: false}, {step: "name", withName: true}}
-	if len(f.checks) != 2 || f.checks[0].step != wantChecks[0].step || f.checks[0].withName || f.checks[1].step != wantChecks[1].step || !f.checks[1].withName {
-		t.Fatalf("Check calls = %+v, want %+v", f.checks, wantChecks)
-	}
-	if d := f.checks[0].draft; d.URL != "https://mcp.example.com/mcp" || d.Name != "mcp-example-com" {
-		t.Fatalf("URL-step draft = %+v, want the URL with the pre-filled name", d)
+	if len(f.checks) != 1 || f.checks[0].step != "form" || !f.checks[0].withName {
+		t.Fatalf("Check calls = %+v, want one withName check from the form", f.checks)
 	}
 	mcpAddKey(a, tcell.KeyEnter)
-	want0 := MCPServerDraft{Name: "docs2", URL: "https://mcp.example.com/mcp", Modes: []string{"build"}}
-	if len(f.added) != 1 || !mcpDraftEqual(f.added[0], want0) {
-		t.Fatalf("Add calls = %+v, want %+v", f.added, want0)
+	want := MCPServerDraft{Local: true, Name: "everything", Command: "npx", Args: []string{"-y", "@modelcontextprotocol/server-everything"}, Modes: []string{"build"}}
+	if len(f.added) != 1 || !mcpDraftEqual(f.added[0], want) {
+		t.Fatalf("Add calls = %+v, want %+v", f.added, want)
+	}
+}
+
+func TestMCPAdd_RemoteGoesThroughCredential(t *testing.T) {
+	a, f := openMCPAddPage(t, mcpAddView())
+	mcpAddRune(a, 'a')
+	fillMCPAddForm(a, "docs2", false, "https://mcp.example.com/mcp", "")
+	a.settingsPicker.mcp.add.saveTo.SetCurrentOption(1)
+	pressMCPAddNext(a)
+	if mcpAddStep(a) != "credential" {
+		t.Fatalf("step after Next = %q, want credential", mcpAddStep(a))
+	}
+	pickMCPAddChoice(a, 0)
+	if mcpAddStep(a) != "summary" {
+		t.Fatalf("step after the credential = %q, want summary", mcpAddStep(a))
+	}
+	if screen := mcpAddScreen(t, a); !strings.Contains(screen, "file: /p/.codemeld/settings.yaml") {
+		t.Fatalf("summary does not name the team file:\n%s", screen)
+	}
+	mcpAddKey(a, tcell.KeyEnter)
+	want := MCPServerDraft{Name: "docs2", URL: "https://mcp.example.com/mcp", Modes: []string{"build"}}
+	if len(f.added) != 1 || !mcpDraftEqual(f.added[0], want) {
+		t.Fatalf("Add calls = %+v, want %+v", f.added, want)
 	}
 	pg := a.settingsPicker.mcp
 	if pg.add != nil || a.pages.HasPage(settingsMCPAddPage) || a.app.GetFocus() != pg.list {
@@ -156,12 +202,6 @@ func TestMCPAdd_RemoteQuestionOrder(t *testing.T) {
 	if lines := mcpPageLines(a); !strings.HasPrefix(lines[3], "docs2   ") {
 		t.Fatalf("page was not re-read after the add: %q", lines)
 	}
-}
-
-func mcpDraftEqual(a, b MCPServerDraft) bool {
-	return a.Local == b.Local && a.Name == b.Name && a.URL == b.URL && a.Command == b.Command &&
-		slices.Equal(a.Args, b.Args) && slices.Equal(a.EnvLines, b.EnvLines) && slices.Equal(a.Modes, b.Modes) &&
-		a.Token == b.Token && a.TokenEnv == b.TokenEnv && a.BrowserSignIn == b.BrowserSignIn
 }
 
 func TestMCPAdd_BrowserSignInChoices(t *testing.T) {
@@ -216,7 +256,7 @@ func TestMCPAdd_BrowserSignInStartsAfterTheWrites(t *testing.T) {
 				}
 			}
 			mcpAddKey(a, tcell.KeyEnter)
-			want := MCPServerDraft{Name: "docs2", URL: "https://mcp.example.com/mcp", Modes: []string{"build"}, BrowserSignIn: true}
+			want := MCPServerDraft{Local: true, Name: "docs2", URL: "https://mcp.example.com/mcp", Modes: []string{"build"}, BrowserSignIn: true}
 			if len(f.added) != 1 || !mcpDraftEqual(f.added[0], want) {
 				t.Fatalf("Add calls = %+v, want %+v", f.added, want)
 			}
@@ -264,150 +304,344 @@ func TestMCPAdd_BrowserSignInSkippedWhenAlreadyConnected(t *testing.T) {
 	}
 }
 
-func TestMCPAdd_LocalQuestionOrderAndDraft(t *testing.T) {
-	a, f := openMCPAddPage(t, mcpAddView())
-	var steps []string
-	record := func() { steps = append(steps, mcpAddStep(a)) }
-	mcpAddRune(a, 'a')
-	record()
-	pickMCPAddChoice(a, 1)
-	record()
-	enterMCPAddCommand(a, "/usr/bin/git-mcp", "--stdio\n\n  two words \n", "A=b=c\n\nTOKEN=x\n")
-	record()
-	if got := a.settingsPicker.mcp.add.field.GetText(); got != "git-mcp" {
-		t.Fatalf("name step pre-fill = %q", got)
-	}
-	mcpAddKey(a, tcell.KeyEnter)
-	record()
-	mcpAddRune(a, ' ')
-	pressMCPAddNext(a)
-	record()
-	pickMCPAddChoice(a, 1)
-	record()
-	if want := []string{"kind", "command", "name", "modes", "file", "summary"}; !slices.Equal(steps, want) {
-		t.Fatalf("steps = %q, want %q", steps, want)
-	}
-	if len(f.checks) != 2 || f.checks[0].step != "command" || f.checks[0].withName || f.checks[1].step != "name" || !f.checks[1].withName {
-		t.Fatalf("Check calls = %+v, want withName false after the command step and true after the name step", f.checks)
-	}
-	mcpAddKey(a, tcell.KeyEnter)
-	want := MCPServerDraft{Local: true, Name: "git-mcp", Command: "/usr/bin/git-mcp", Args: []string{"--stdio", "  two words "},
-		EnvLines: []string{"A=b=c", "TOKEN=x"}, Modes: []string{"plan", "build"}}
-	if len(f.added) != 1 || !mcpDraftEqual(f.added[0], want) {
-		t.Fatalf("Add calls = %+v, want %+v", f.added, want)
+func TestSplitMCPCommandLine(t *testing.T) {
+	for _, tc := range []struct {
+		line    string
+		want    []string
+		problem string
+	}{
+		{"npx -y @modelcontextprotocol/server-everything", []string{"npx", "-y", "@modelcontextprotocol/server-everything"}, ""},
+		{"  npx \t  -y\t\t@m/s  ", []string{"npx", "-y", "@m/s"}, ""},
+		{`srv "a b" 'a b'`, []string{"srv", "a b", "a b"}, ""},
+		{`srv "say \"hi\""`, []string{"srv", `say "hi"`}, ""},
+		{`srv "a\\b" "a\nb" a\b`, []string{"srv", `a\b`, `a\nb`, `a\b`}, ""},
+		{`srv "" x`, []string{"srv", "", "x"}, ""},
+		{`srv pre"mid dle"post`, []string{"srv", "premid dlepost"}, ""},
+		{`srv "open`, nil, "unmatched quote in the command line"},
+		{`srv 'open`, nil, "unmatched quote in the command line"},
+		{" \t  ", nil, "Enter the program to start."},
+		{"npx -y @m/s\n", []string{"npx", "-y", "@m/s"}, ""},
+		{"npx -y @m/s\r\n", []string{"npx", "-y", "@m/s"}, ""},
+		{"npx -y\n@m/s", nil, "the command line must be one line"},
+		{"npx -y @m/s\rrm x", nil, "the command line must be one line"},
+	} {
+		got, problem := splitMCPCommandLine(tc.line)
+		if !slices.Equal(got, tc.want) || problem != tc.problem {
+			t.Errorf("splitMCPCommandLine(%q) = %q, %q; want %q, %q", tc.line, got, problem, tc.want, tc.problem)
+		}
 	}
 }
 
-func TestMCPAdd_EscAtEachStepWritesNothing(t *testing.T) {
-	steps := []func(a *App){
-		func(a *App) { pickMCPAddChoice(a, 0) },
-		func(a *App) { enterMCPAddLine(a, "https://mcp.example.com/mcp") },
-		func(a *App) { enterMCPAddLine(a, "docs2") },
-		func(a *App) { pickMCPAddChoice(a, 0) },
-		func(a *App) { pressMCPAddNext(a) },
-		func(a *App) { pickMCPAddChoice(a, 0) },
-	}
-	for at := range len(steps) + 1 {
+func TestMCPAdd_UnmatchedQuoteWritesNothing(t *testing.T) {
+	for _, line := range []string{`npx "a b`, `npx 'a b`} {
 		a, f := openMCPAddPage(t, mcpAddView())
 		mcpAddRune(a, 'a')
-		for _, step := range steps[:at] {
-			step(a)
+		fillMCPAddForm(a, "srv", true, line, "")
+		pressMCPAddNext(a)
+		fl := a.settingsPicker.mcp.add
+		if fl.step != "form" || fl.problem.GetText(false) != "unmatched quote in the command line" || len(f.checks) != 0 {
+			t.Fatalf("%q: step %q, problem %q, Check calls %d", line, fl.step, fl.problem.GetText(false), len(f.checks))
 		}
-		stepName, checks := mcpAddStep(a), len(f.checks)
+		if screen := mcpAddScreen(t, a); !strings.Contains(screen, "unmatched quote in the command line") {
+			t.Fatalf("%q: error not on screen:\n%s", line, screen)
+		}
 		a.HandleEsc()
-		pg := a.settingsPicker.mcp
-		if pg == nil || pg.add != nil || a.pages.HasPage(settingsMCPAddPage) || a.app.GetFocus() != pg.list {
-			t.Fatalf("Esc at the %s step did not return to the page", stepName)
-		}
-		mcpAddKey(a, tcell.KeyEnter)
-		a.HandleEsc()
-		if len(f.checks) != checks || len(f.added) != 0 {
-			t.Fatalf("Esc at the %s step: Check calls %d → %d, Add calls %d", stepName, checks, len(f.checks), len(f.added))
-		}
-		mcpAddRune(a, 'a')
-		if fl := a.settingsPicker.mcp.add; fl == nil || !mcpDraftEqual(fl.draft, MCPServerDraft{}) {
-			t.Fatalf("reopening after Esc at the %s step kept the draft", stepName)
+		if len(f.added) != 0 {
+			t.Fatalf("%q: Add calls = %+v", line, f.added)
 		}
 	}
 }
 
-func TestMCPAdd_RefusalStaysOnTheStep(t *testing.T) {
-	a, f := openMCPAddPage(t, mcpAddView())
-	f.refuse = func(d MCPServerDraft, withName bool) string {
-		if d.URL == "http://example.com/mcp" {
-			return "url must start with https://"
-		}
-		if withName && d.Name == "mcp-example-com" {
-			return "`mcp-example-com` is already declared in /p/.codemeld/settings.yaml"
-		}
-		return ""
-	}
+func TestMCPAdd_RunsPreviewFollowsTyping(t *testing.T) {
+	a, _ := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 0)
-	enterMCPAddLine(a, "http://example.com/mcp")
-	if fl := a.settingsPicker.mcp.add; fl.step != "url" || fl.msg.GetText(false) != "url must start with https://" {
-		t.Fatalf("refused URL: step %q, message %q", fl.step, fl.msg.GetText(false))
-	}
-	enterMCPAddLine(a, "https://mcp.example.com/mcp")
 	fl := a.settingsPicker.mcp.add
-	if fl.step != "name" {
-		t.Fatalf("URL step did not move on, step %q", fl.step)
+	fl.kind.SetCurrentOption(1)
+	a.app.SetFocus(fl.command)
+	for _, r := range `npx -y "a b"` {
+		mcpAddRune(a, r)
 	}
-	mcpAddKey(a, tcell.KeyEnter)
-	if fl.step != "name" || fl.field.GetText() != "mcp-example-com" || fl.msg.GetText(false) != "`mcp-example-com` is already declared in /p/.codemeld/settings.yaml" {
-		t.Fatalf("declared name: step %q, field %q, message %q", fl.step, fl.field.GetText(), fl.msg.GetText(false))
+	if screen := mcpAddScreen(t, a); !strings.Contains(screen, "runs: npx [-y] [a b]") {
+		t.Fatalf("preview after typing:\n%s", screen)
 	}
-	enterMCPAddLine(a, "docs2")
-	if fl.step != "credential" {
-		t.Fatalf("edited name did not move on, step %q", fl.step)
+	mcpAddRune(a, ' ')
+	mcpAddRune(a, 'z')
+	if screen := mcpAddScreen(t, a); !strings.Contains(screen, "runs: npx [-y] [a b] [z]") {
+		t.Fatalf("preview after editing:\n%s", screen)
 	}
 }
 
-func TestMCPAdd_EmptyFieldStaysOnTheStepWithoutCheck(t *testing.T) {
+func TestMCPAdd_PastedCommandLineIsOneLine(t *testing.T) {
+	const command = "npx -y @modelcontextprotocol/server-everything"
+	for _, tc := range []struct {
+		name, paste, preview string
+		added                bool
+	}{
+		{"trailing LF", command + "\n", "runs: npx [-y] [@modelcontextprotocol/server-everything]", true},
+		{"trailing CRLF", command + "\r\n", "runs: npx [-y] [@modelcontextprotocol/server-everything]", true},
+		{"several lines", command + "\nrm -rf x\n", "the command line must be one line", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, f := openMCPAddPage(t, mcpAddView())
+			mcpAddRune(a, 'a')
+			fillMCPAddForm(a, "everything", true, "", "")
+			fl := a.settingsPicker.mcp.add
+			fl.command.PasteHandler()(tc.paste, noFocus)
+			if got := fl.runs.GetText(false); got != tc.preview {
+				t.Fatalf("preview = %q, want %q", got, tc.preview)
+			}
+			pressMCPAddNext(a)
+			if !tc.added {
+				if fl.step != "form" || fl.problem.GetText(false) != tc.preview || len(f.checks) != 0 {
+					t.Fatalf("step %q, problem %q, Check calls %d; want the error under the form", fl.step, fl.problem.GetText(false), len(f.checks))
+				}
+				a.HandleEsc()
+				if len(f.added) != 0 {
+					t.Fatalf("Add calls = %+v, want none", f.added)
+				}
+				return
+			}
+			if got := fl.draft; got.Command != "npx" || !slices.Equal(got.Args, []string{"-y", "@modelcontextprotocol/server-everything"}) {
+				t.Fatalf("draft command %q args %q", got.Command, got.Args)
+			}
+			mcpAddKey(a, tcell.KeyEnter)
+			if len(f.added) != 1 || !slices.Equal(f.added[0].Args, []string{"-y", "@modelcontextprotocol/server-everything"}) {
+				t.Fatalf("Add calls = %+v", f.added)
+			}
+		})
+	}
+}
+
+func TestMCPAdd_LongProblemReadableAt40Columns(t *testing.T) {
+	for _, msg := range []string{
+		"This name is not allowed. " + MCPNameRule,
+		"`docs` is already declared in /home/someone/projects/a-long-project-name/.codemeld/settings.local.yaml; pick another name or remove that entry first",
+	} {
+		a, f := openMCPAddPage(t, mcpAddView())
+		f.refuse = func(MCPServerDraft, bool) string { return msg }
+		mcpAddRune(a, 'a')
+		fillMCPAddForm(a, "docs", true, "npx x", "")
+		pressMCPAddNext(a)
+		fl := a.settingsPicker.mcp.add
+		if !fl.form.HasFocus() || fl.name.GetText() != "docs" {
+			t.Fatalf("focus on form %v, name %q; want both kept", fl.form.HasFocus(), fl.name.GetText())
+		}
+		s := drawPrimitive(t, a.pages, 40, 24)
+		findCell(t, s, "Add MCP server")
+		screen := strings.Join(strings.Fields(overlayText(s)), " ")
+		if !strings.Contains(strings.Join(strings.Fields(screen), ""), strings.Join(strings.Fields(msg), "")) {
+			t.Fatalf("problem %q not fully on a 40x24 screen:\n%s", msg, screen)
+		}
+		if !strings.Contains(screen, "Next Cancel") {
+			t.Fatalf("focused Next button not on screen:\n%s", screen)
+		}
+	}
+}
+
+func TestMCPAdd_TypeSwitchKeepsOtherFields(t *testing.T) {
+	a, _ := openMCPAddPage(t, mcpAddView())
+	mcpAddRune(a, 'a')
+	fl := a.settingsPicker.mcp.add
+	fillMCPAddForm(a, "srv", true, "npx -y x", "A=b\n")
+	fl.kind.SetCurrentOption(0)
+	fl.url.SetText("https://x.example.com/mcp")
+	fl.kind.SetCurrentOption(1)
+	screen := mcpAddScreen(t, a)
+	if fl.command.GetText() != "npx -y x" || fl.env.GetText() != "A=b\n" || !strings.Contains(screen, "npx -y x") || !strings.Contains(screen, "A=b") {
+		t.Fatalf("command %q, env %q after Local → Remote → Local:\n%s", fl.command.GetText(), fl.env.GetText(), screen)
+	}
+	fl.kind.SetCurrentOption(0)
+	if fl.url.GetText() != "https://x.example.com/mcp" {
+		t.Fatalf("URL = %q after switching back to Remote", fl.url.GetText())
+	}
+}
+
+func TestMCPAdd_TypeSwitchKeepsTabOrder(t *testing.T) {
+	a, _ := openMCPAddPage(t, mcpAddView())
+	mcpAddRune(a, 'a')
+	fl := a.settingsPicker.mcp.add
+	mcpAddKey(a, tcell.KeyTab)
+	if !fl.kind.HasFocus() {
+		t.Fatal("Tab from the name did not reach the type field")
+	}
+	fl.kind.SetCurrentOption(1)
+	mcpAddKey(a, tcell.KeyTab)
+	if !fl.command.HasFocus() {
+		t.Fatal("Tab from the type field after switching to Local did not reach the command line")
+	}
+}
+
+type mcpAddValues struct {
+	name, url, command, env string
+	kind, saveTo            int
+	modes                   []string
+}
+
+func mcpAddFormValues(fl *mcpAddFlow) mcpAddValues {
+	kind, _ := fl.kind.GetCurrentOption()
+	saveTo, _ := fl.saveTo.GetCurrentOption()
+	return mcpAddValues{fl.name.GetText(), fl.url.GetText(), fl.command.GetText(), fl.env.GetText(), kind, saveTo, fl.modes.Modes()}
+}
+
+func mcpAddValuesEqual(a, b mcpAddValues) bool {
+	return a.name == b.name && a.url == b.url && a.command == b.command && a.env == b.env &&
+		a.kind == b.kind && a.saveTo == b.saveTo && slices.Equal(a.modes, b.modes)
+}
+
+func TestMCPAdd_EscStepsBack(t *testing.T) {
+	setup := func(t *testing.T, local bool) (*App, *fakeMCPAdd, mcpAddValues) {
+		a, f := openMCPAddPage(t, mcpAddView())
+		mcpAddRune(a, 'a')
+		fl := a.settingsPicker.mcp.add
+		fl.name.SetText("docs2")
+		fl.url.SetText("https://mcp.example.com/mcp")
+		fl.command.SetText("npx -y x")
+		fl.env.SetText("A=b", false)
+		if local {
+			fl.kind.SetCurrentOption(1)
+		}
+		fl.saveTo.SetCurrentOption(1)
+		fl.modes.setModes([]string{"plan", "build"})
+		return a, f, mcpAddFormValues(fl)
+	}
+	back := func(t *testing.T, a *App, wantStep string) {
+		t.Helper()
+		a.HandleEsc()
+		if got := mcpAddStep(a); got != wantStep {
+			t.Fatalf("Esc went to %q, want %q", got, wantStep)
+		}
+	}
+	t.Run("local summary", func(t *testing.T) {
+		a, f, before := setup(t, true)
+		pressMCPAddNext(a)
+		back(t, a, "form")
+		if got := mcpAddFormValues(a.settingsPicker.mcp.add); !mcpAddValuesEqual(got, before) {
+			t.Fatalf("values after Esc = %+v, want %+v", got, before)
+		}
+		if screen := mcpAddScreen(t, a); !strings.Contains(screen, "Add MCP server") || !strings.Contains(screen, "docs2") {
+			t.Fatalf("form not shown after Esc:\n%s", screen)
+		}
+		a.HandleEsc()
+		if pg := a.settingsPicker.mcp; pg.add != nil || a.pages.HasPage(settingsMCPAddPage) || a.app.GetFocus() != pg.list || len(f.added) != 0 {
+			t.Fatalf("Esc on the form: flow %v, Add calls %d; want closed with nothing added", pg.add != nil, len(f.added))
+		}
+	})
+	t.Run("remote summary and credential", func(t *testing.T) {
+		a, f, before := setup(t, false)
+		pressMCPAddNext(a)
+		pickMCPAddChoice(a, 2)
+		back(t, a, "credential")
+		if a.settingsPicker.mcp.add.choices == nil || !a.settingsPicker.mcp.add.choices.HasFocus() {
+			t.Fatal("Esc on the token value did not return to the credential choices")
+		}
+		pickMCPAddChoice(a, 0)
+		back(t, a, "credential")
+		back(t, a, "form")
+		if got := mcpAddFormValues(a.settingsPicker.mcp.add); !mcpAddValuesEqual(got, before) {
+			t.Fatalf("values after Esc = %+v, want %+v", got, before)
+		}
+		pressMCPAddNext(a)
+		if mcpAddStep(a) != "credential" {
+			t.Fatalf("Next after stepping back went to %q", mcpAddStep(a))
+		}
+		pickMCPAddChoice(a, 0)
+		mcpAddKey(a, tcell.KeyEnter)
+		want := MCPServerDraft{Name: "docs2", URL: "https://mcp.example.com/mcp", Modes: []string{"plan", "build"}}
+		if len(f.added) != 1 || !mcpDraftEqual(f.added[0], want) {
+			t.Fatalf("Add calls = %+v, want %+v", f.added, want)
+		}
+	})
+	t.Run("focused dropdown", func(t *testing.T) {
+		a, f, _ := setup(t, true)
+		a.app.SetFocus(a.settingsPicker.mcp.add.saveTo)
+		a.HandleEsc()
+		if a.settingsPicker.mcp.add != nil || a.pages.HasPage(settingsMCPAddPage) || len(f.added) != 0 {
+			t.Fatal("Esc on a focused drop-down did not close the dialog with nothing added")
+		}
+	})
+	t.Run("cancel button", func(t *testing.T) {
+		a, f, _ := setup(t, true)
+		fl := a.settingsPicker.mcp.add
+		a.app.SetFocus(fl.form.GetButton(1))
+		mcpAddKey(a, tcell.KeyEnter)
+		if a.settingsPicker.mcp.add != nil || a.pages.HasPage(settingsMCPAddPage) || len(f.added) != 0 || len(f.checks) != 0 {
+			t.Fatal("Cancel did not close the dialog without checking or writing")
+		}
+	})
+}
+
+func TestMCPAdd_RefusalShownUnderForm(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		local bool
+		value string
+		env   string
+		msg   string
+	}{
+		{"bad name", false, "https://mcp.example.com/mcp", "", "Use lowercase letters"},
+		{"declared name", false, "https://mcp.example.com/mcp", "", "`docs` is already declared in /p/.codemeld/settings.yaml"},
+		{"bad URL", false, "http://example.com/mcp", "", "url must start with https://"},
+		{"bad environment", true, "npx x", "NOEQUALS", "environment line NOEQUALS needs NAME=value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, f := openMCPAddPage(t, mcpAddView())
+			f.refuse = func(MCPServerDraft, bool) string { return tc.msg }
+			mcpAddRune(a, 'a')
+			fillMCPAddForm(a, "docs", tc.local, tc.value, tc.env)
+			fl := a.settingsPicker.mcp.add
+			before := mcpAddFormValues(fl)
+			pressMCPAddNext(a)
+			if fl.step != "form" || fl.problem.GetText(false) != tc.msg {
+				t.Fatalf("step %q, problem %q; want %q under the form", fl.step, fl.problem.GetText(false), tc.msg)
+			}
+			if !fl.form.HasFocus() {
+				t.Fatal("focus left the form")
+			}
+			if got := mcpAddFormValues(fl); !mcpAddValuesEqual(got, before) {
+				t.Fatalf("values after refusal = %+v, want %+v", got, before)
+			}
+			if screen := strings.Join(strings.Fields(mcpAddScreen(t, a)), " "); !strings.Contains(screen, tc.msg) {
+				t.Fatalf("problem not on screen:\n%s", screen)
+			}
+			if len(f.added) != 0 {
+				t.Fatalf("refused draft reached Add: %+v", f.added)
+			}
+		})
+	}
+}
+
+func TestMCPAdd_EmptyTargetStaysWithoutCheck(t *testing.T) {
 	a, f := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 0)
-	enterMCPAddLine(a, "  ")
-	if fl := a.settingsPicker.mcp.add; fl.step != "url" || fl.msg.GetText(false) != "Use a URL starting with https:// (http:// only for localhost, 127.0.0.1 or [::1])." || len(f.checks) != 0 {
-		t.Fatalf("empty URL: step %q, message %q, Check calls %d", fl.step, fl.msg.GetText(false), len(f.checks))
+	fillMCPAddForm(a, "n", false, "  ", "")
+	pressMCPAddNext(a)
+	if fl := a.settingsPicker.mcp.add; fl.step != "form" || fl.problem.GetText(false) != "Use a URL starting with https:// (http:// only for localhost, 127.0.0.1 or [::1])." || len(f.checks) != 0 {
+		t.Fatalf("empty URL: step %q, problem %q, Check calls %d", fl.step, fl.problem.GetText(false), len(f.checks))
 	}
-
-	a, f = openMCPAddPage(t, mcpAddView())
-	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 1)
-	enterMCPAddCommand(a, "   ", "", "")
-	if fl := a.settingsPicker.mcp.add; fl.step != "command" || fl.msg.GetText(false) != "Enter the program to start." || len(f.checks) != 0 {
-		t.Fatalf("all-space command: step %q, message %q, Check calls %d", fl.step, fl.msg.GetText(false), len(f.checks))
+	fillMCPAddForm(a, "n", true, "   ", "")
+	pressMCPAddNext(a)
+	if fl := a.settingsPicker.mcp.add; fl.step != "form" || fl.problem.GetText(false) != "Enter the program to start." || len(f.checks) != 0 {
+		t.Fatalf("all-space command: step %q, problem %q, Check calls %d", fl.step, fl.problem.GetText(false), len(f.checks))
 	}
 }
 
-func TestMCPAdd_PlanWarningFileTextAndSummary(t *testing.T) {
+func TestMCPAdd_PlanWarningAndSummary(t *testing.T) {
 	const warning = "its tools can run in Plan mode; Plan mode cannot check what they do"
 	a, _ := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 1)
-	enterMCPAddCommand(a, "srv[red]", "x[red]y", "K[red]=v[red]w")
-	enterMCPAddLine(a, "n1")
+	fillMCPAddForm(a, "n1", true, `srv[red] x[red]y "two words"`, "K[red]=v[red]w\n\nTOKEN=x\n")
 	fl := a.settingsPicker.mcp.add
 	if text := strings.Join(fl.modes.lines(200), "\n"); strings.Contains(text, warning) {
-		t.Fatalf("modes step without Plan warns:\n%s", text)
+		t.Fatalf("modes without Plan warn:\n%s", text)
 	}
+	a.app.SetFocus(fl.modes)
 	mcpAddRune(a, ' ')
 	if text := strings.Join(fl.modes.lines(200), "\n"); !strings.Contains(text, warning) {
-		t.Fatalf("modes step with Plan ticked:\n%s", text)
+		t.Fatalf("modes with Plan ticked:\n%s", text)
 	}
 	pressMCPAddNext(a)
-	var choices []string
-	for i := range fl.choices.GetItemCount() {
-		main, _ := fl.choices.GetItemText(i)
-		choices = append(choices, main)
-	}
-	if len(choices) != 2 || !strings.Contains(choices[0], "everyone who pulls it is asked to approve this server") || !strings.HasPrefix(choices[0], "settings.yaml") || !strings.HasPrefix(choices[1], "settings.local.yaml") {
-		t.Fatalf("file step choices = %q", choices)
-	}
-	pickMCPAddChoice(a, 1)
 	screen := overlayText(drawPrimitive(t, a.pages, 240, 50))
-	for _, want := range []string{"name: n1", "command: srv[red]", "args:", "x[red]y", "env:", "K[red]=v[red]w", "modes: Plan, Build", "file: /p/.codemeld/settings.local.yaml", warning} {
+	for _, want := range []string{"name: n1", "command: srv[red]", "args:", "x[red]y", "two words", "env:", "K[red]=v[red]w", "TOKEN=x", "modes: Plan, Build", "file: /p/.codemeld/settings.local.yaml", warning} {
 		if !strings.Contains(screen, want) {
 			t.Fatalf("summary missing %q:\n%s", want, screen)
 		}
@@ -437,72 +671,46 @@ func TestMCPAdd_UntrustedOffersNoAdd(t *testing.T) {
 	}
 }
 
-func TestMCPAdd_NamePrefill(t *testing.T) {
-	pattern := regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
-	for _, tc := range []struct {
-		source string
-		remote bool
-		want   string
-	}{
-		{"https://mcp.cloudflare.com/mcp", true, "mcp-cloudflare-com"},
-		{"http://[::1]:8080/mcp", true, "1"},
-		{"markdown-navigator-mcp", false, "markdown-navigator-mcp"},
-		{"/usr/local/bin/My_Server.v2", false, "my-server-v2"},
-		{"averyveryverylongprogramname-bin", false, "averyveryverylongprogram"},
-		{"___", false, "server"},
-	} {
-		got := mcpNamePrefill(tc.source, tc.remote)
-		if got != tc.want || !pattern.MatchString(got) {
-			t.Errorf("mcpNamePrefill(%q) = %q, want %q matching the name pattern", tc.source, got, tc.want)
-		}
-	}
-}
-
-func openMCPAddNameStep(t *testing.T) (*App, *fakeMCPAdd) {
-	t.Helper()
-	a, f := openMCPAddPage(t, mcpAddView())
+func TestMCPAdd_NameRuleUnderName(t *testing.T) {
+	a, _ := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 0)
-	enterMCPAddLine(a, "https://mcp.example.com/mcp")
-	if step := mcpAddStep(a); step != "name" {
-		t.Fatalf("step = %q, want name", step)
-	}
-	return a, f
-}
-
-func TestMCPAdd_NameStepShowsRule(t *testing.T) {
-	a, _ := openMCPAddNameStep(t)
-	want := "Use lowercase letters, digits and dashes, up to 24 characters, starting with a letter or digit."
-	if got := a.settingsPicker.mcp.add.msg.GetText(false); got != want {
-		t.Fatalf("name step message = %q, want %q", got, want)
+	s := drawPrimitive(t, a.pages, 200, 40)
+	nameRow, _ := findCell(t, s, "name")
+	ruleRow, _ := findCell(t, s, "Use lowercase letters, digits and dashes")
+	typeRow, _ := findCell(t, s, "type")
+	if ruleRow <= nameRow || ruleRow >= typeRow {
+		t.Fatalf("rule on row %d, want between name (%d) and type (%d):\n%s", ruleRow, nameRow, typeRow, overlayText(s))
 	}
 }
 
 func TestMCPAdd_TypedNameIsLowercased(t *testing.T) {
-	a, f := openMCPAddNameStep(t)
+	a, f := openMCPAddPage(t, mcpAddView())
+	mcpAddRune(a, 'a')
 	fl := a.settingsPicker.mcp.add
-	fl.field.SetText("")
 	for _, r := range "Cloudflare" {
 		mcpAddRune(a, r)
 	}
-	if got := fl.field.GetText(); got != "cloudflare" {
+	if got := fl.name.GetText(); got != "cloudflare" {
 		t.Fatalf("name field = %q, want cloudflare", got)
 	}
-	mcpAddKey(a, tcell.KeyEnter)
+	fl.url.SetText("https://mcp.example.com/mcp")
+	pressMCPAddNext(a)
 	if last := f.checks[len(f.checks)-1]; !last.withName || last.draft.Name != "cloudflare" {
 		t.Fatalf("name check = %+v, want withName and Name cloudflare", last)
 	}
 }
 
 func TestMCPAdd_PastedNameIsLowercased(t *testing.T) {
-	a, f := openMCPAddNameStep(t)
+	a, f := openMCPAddPage(t, mcpAddView())
 	f.refuse = func(MCPServerDraft, bool) string { return "refused" }
+	mcpAddRune(a, 'a')
+	fillMCPAddForm(a, "Cloudflare", false, "https://mcp.example.com/mcp", "")
+	pressMCPAddNext(a)
 	fl := a.settingsPicker.mcp.add
-	enterMCPAddLine(a, "Cloudflare")
 	if last := f.checks[len(f.checks)-1]; !last.withName || last.draft.Name != "cloudflare" {
 		t.Fatalf("name check = %+v, want withName and Name cloudflare", last)
 	}
-	if got := fl.field.GetText(); got != "cloudflare" {
+	if got := fl.name.GetText(); got != "cloudflare" {
 		t.Fatalf("name field = %q, want cloudflare", got)
 	}
 }
@@ -510,64 +718,81 @@ func TestMCPAdd_PastedNameIsLowercased(t *testing.T) {
 func TestMCPAdd_URLKeepsCapitals(t *testing.T) {
 	a, _ := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 0)
+	fl := a.settingsPicker.mcp.add
+	a.app.SetFocus(fl.url)
 	for _, r := range "HTTPS://Mcp.Example.com/MCP" {
 		mcpAddRune(a, r)
 	}
-	if got := a.settingsPicker.mcp.add.field.GetText(); got != "HTTPS://Mcp.Example.com/MCP" {
+	if got := fl.url.GetText(); got != "HTTPS://Mcp.Example.com/MCP" {
 		t.Fatalf("URL field = %q, want the capitals kept", got)
 	}
 }
 
 func TestMCPAdd_LabelsUseTerminalForeground(t *testing.T) {
-	check := func(s tcell.SimulationScreen, labels map[string][2]int) {
-		t.Helper()
-		cells, width, height := s.GetContents()
-		for label, at := range labels {
-			if fg, _, _ := cells[at[0]*width+at[1]].Style.Decompose(); fg != tcell.ColorDefault {
-				t.Errorf("label %q foreground = %v, want tcell.ColorDefault", label, fg)
-			}
-		}
-		for i, cell := range cells[:width*height] {
-			if len(cell.Runes) == 0 || cell.Runes[0] == ' ' {
-				continue
-			}
-			if fg, _, _ := cell.Style.Decompose(); isYellow(fg) {
-				t.Errorf("cell (%d,%d) %q uses fixed yellow", i/width, i%width, string(cell.Runes))
-			}
-		}
-	}
 	a, _ := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 1)
+	a.settingsPicker.mcp.add.kind.SetCurrentOption(1)
 	s := drawPrimitive(t, a.pages, 120, 40)
-	labels := map[string][2]int{}
-	for _, label := range []string{"command", "arguments, one per line", "environment, NAME=value per line"} {
-		r, c := findCell(t, s, label)
-		labels[label] = [2]int{r, c}
-	}
-	check(s, labels)
-
-	enterMCPAddCommand(a, "/usr/bin/git-mcp", "", "")
-	s = drawPrimitive(t, a.pages, 120, 40)
 	cells, width, height := s.GetContents()
-	r, c := -1, -1
-	for row := range height {
-		if text := rowText(cells, width, row); strings.Contains(text, "name git-mcp") {
-			r, c = row, strings.Index(text, "name git-mcp")
-			break
+	for _, label := range []string{"name", "type", "command line", "environment, NAME=value per line", "modes", "save to"} {
+		r, c := findCell(t, s, label)
+		if fg, _, _ := cells[r*width+c].Style.Decompose(); fg != tcell.ColorDefault {
+			t.Errorf("label %q foreground = %v, want tcell.ColorDefault", label, fg)
 		}
 	}
-	if r < 0 {
-		t.Fatalf("no row holds the name label and the pre-filled git-mcp:\n%s", overlayText(s))
+	for i, cell := range cells[:width*height] {
+		if len(cell.Runes) == 0 || cell.Runes[0] == ' ' {
+			continue
+		}
+		if fg, _, _ := cell.Style.Decompose(); isYellow(fg) {
+			t.Errorf("cell (%d,%d) %q uses fixed yellow", i/width, i%width, string(cell.Runes))
+		}
 	}
-	check(s, map[string][2]int{"name ": {r, c}})
+}
+
+func mcpAddFieldUnderlined(t *testing.T, s tcell.SimulationScreen, label string, rowOffset int) {
+	t.Helper()
+	all, width, _ := s.GetContents()
+	r, idx := findCell(t, s, label+" ")
+	r += rowOffset
+	from := utf8.RuneCountInString(rowText(all, width, r)[:idx]) + utf8.RuneCountInString(label)
+	start := -1
+	for c := from; c < width && start < 0; c++ {
+		if _, _, attrs := all[r*width+c].Style.Decompose(); attrs&tcell.AttrUnderline != 0 {
+			start = c
+		}
+	}
+	if start < 0 {
+		t.Fatalf("%s field row %d has no underlined cells:\n%s", label, rowOffset, rowText(all, width, r))
+	}
+	for c := start; c < start+10; c++ {
+		fg, bg, attrs := all[r*width+c].Style.Decompose()
+		if attrs&tcell.AttrUnderline == 0 || fg != tcell.ColorDefault || bg != tcell.ColorDefault {
+			t.Fatalf("%s field cell %d style fg %v bg %v attrs %v, want underlined in terminal default colors", label, c, fg, bg, attrs)
+		}
+	}
+}
+
+func TestMCPAdd_EmptyFieldsUnderlined(t *testing.T) {
+	a, _ := openMCPAddPage(t, mcpAddView())
+	mcpAddRune(a, 'a')
+	mcpAddFieldUnderlined(t, drawPrimitive(t, a.pages, 160, 40), "URL", 0)
+	a.settingsPicker.mcp.add.kind.SetCurrentOption(1)
+	s := drawPrimitive(t, a.pages, 160, 40)
+	for _, label := range []string{"name", "command line"} {
+		mcpAddFieldUnderlined(t, s, label, 0)
+	}
+	mcpAddFieldUnderlined(t, s, "environment, NAME=value per line", 1)
+	mcpAddFieldUnderlined(t, s, "environment, NAME=value per line", 3)
+
+	b, _ := openMCPCredentialStep(t, "https://mcp.example.com/mcp", nil)
+	pickMCPAddChoice(b, 3)
+	mcpAddFieldUnderlined(t, drawPrimitive(t, b.pages, 160, 40), "variable name", 0)
 }
 
 func TestMCPAdd_NextButtonFocusReversed(t *testing.T) {
 	a, _ := openMCPAddPage(t, mcpAddView())
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 1)
 	fl := a.settingsPicker.mcp.add
 	nextReversed := func(p tview.Primitive, w, h int) []bool {
 		s := drawPrimitive(t, p, w, h)
@@ -589,7 +814,7 @@ func TestMCPAdd_NextButtonFocusReversed(t *testing.T) {
 	if got := nextReversed(a.pages, 120, 40); slices.Contains(got, false) {
 		t.Fatalf("focused Next cells reversed = %v, want all true", got)
 	}
-	a.app.SetFocus(fl.command)
+	a.app.SetFocus(fl.name)
 	if got := nextReversed(fl.next, 8, 1); slices.Contains(got, true) {
 		t.Fatalf("unfocused Next cells reversed = %v, want all false", got)
 	}

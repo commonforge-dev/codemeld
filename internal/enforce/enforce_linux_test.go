@@ -24,6 +24,7 @@ import (
 	"unsafe"
 
 	"codemeld.dev/codemeld/internal/runner"
+	"codemeld.dev/codemeld/internal/testsupport"
 	seccomp "github.com/elastic/go-seccomp-bpf"
 	"github.com/elastic/go-seccomp-bpf/arch"
 	"golang.org/x/sys/unix"
@@ -548,6 +549,7 @@ var (
 
 func mxBinary(t *testing.T) string {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	mxBinOnce.Do(func() { mxBinBytes, mxBinErr = mxBuildBinary() })
 	if mxBinErr != nil {
 		t.Fatalf("helper test binary: %v", mxBinErr)
@@ -601,6 +603,7 @@ type mxFx struct {
 
 func mxSetup(t *testing.T) mxFx {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	base, err := os.MkdirTemp("/var/tmp", "codemeld-matrix-")
 	if err != nil {
 		t.Fatal(err)

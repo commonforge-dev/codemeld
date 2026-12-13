@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
@@ -35,6 +36,8 @@ import (
 const (
 	lpModeEnv = "CODEMELD_MCPHOST_TEST_PROGRAM"
 	lpLogEnv  = "CODEMELD_MCPHOST_TEST_LOG"
+	lpHoldEnv = "CODEMELD_MCPHOST_TEST_HOLD"
+	lpRunsEnv = "CODEMELD_MCPHOST_TEST_RUNS"
 	lpSecret  = "lp-secret-0123456789"
 )
 
@@ -66,6 +69,11 @@ func lpProgram(mode string) {
 	switch mode {
 	case "serve":
 		_ = server.ServeStdio(lpServer())
+	case "slow-start":
+		time.Sleep(500 * time.Millisecond)
+		_ = server.ServeStdio(lpServer())
+	case "elicit":
+		_ = server.ServeStdio(lpServer(server.WithLegacyServerInitiatedRequests())) //nolint:staticcheck // the fixture must send a 2025-11-25 server-initiated request
 	case "linger":
 		signal.Ignore(syscall.SIGTERM)
 		fd, _ := syscall.Dup(0)
@@ -85,6 +93,8 @@ func lpProgram(mode string) {
 		_ = server.ServeStdio(lpServer(server.WithHooks(hooks)))
 	case "stuck-cursor", "stuck-after-list":
 		lpStuckCursor(mode == "stuck-cursor")
+	case "runs":
+		lpRuns()
 	case "ignore-term":
 		signal.Ignore(syscall.SIGTERM)
 		_, _ = os.Stdout.WriteString("ready\n")
@@ -155,6 +165,54 @@ func lpStuckCursor(cursor bool) {
 	}
 }
 
+const lpLateStart = 2500 * time.Millisecond
+
+func lpRuns() {
+	data, _ := os.ReadFile(os.Getenv(lpLogEnv))
+	n := strings.Count(string(data), "start ")
+	runs := strings.Split(os.Getenv(lpRunsEnv), ",")
+	run := runs[min(n, len(runs))-1]
+	switch run {
+	case "exit":
+		os.Exit(n)
+	case "late":
+		time.Sleep(lpLateStart)
+	}
+	modern := run == "late" || run == "modern"
+	in := bufio.NewReader(os.Stdin)
+	for {
+		line, err := in.ReadBytes('\n')
+		if err != nil {
+			os.Exit(n)
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(line, &req)
+		if run == "silent" || len(req.ID) == 0 || req.Method == "server/discover" && run == "ignore" {
+			continue
+		}
+		reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+		switch {
+		case req.Method == "server/discover" && modern:
+			reply["result"] = map[string]any{"supportedVersions": []string{"2026-07-28"}, "capabilities": map[string]any{"tools": map[string]any{}}}
+		case req.Method == "initialize" && !modern:
+			reply["result"] = map[string]any{"protocolVersion": req.Params.ProtocolVersion, "capabilities": map[string]any{"tools": map[string]any{}},
+				"serverInfo": map[string]any{"name": "lp", "version": "1.0"}}
+		case req.Method == "tools/list":
+			reply["result"] = map[string]any{"tools": []any{map[string]any{"name": "probe", "inputSchema": map[string]any{"type": "object"}}}}
+		default:
+			reply["error"] = map[string]any{"code": -32601, "message": "method not found"}
+		}
+		raw, _ := json.Marshal(reply)
+		_, _ = os.Stdout.Write(append(raw, '\n'))
+	}
+}
+
 type lpReport struct {
 	Cwd  string
 	Pid  int
@@ -167,7 +225,18 @@ func lpServer(opts ...server.ServerOption) *server.MCPServer {
 	s.AddTool(mcp.NewTool("probe", mcp.WithString("action"), mcp.WithNumber("n")),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			lpLog("call")
+			if c, ok := strings.CutPrefix(req.GetString("action", ""), "raw:"); ok {
+				return requestRawElicitation(ctx, rawElicitCases[c]), nil
+			}
 			switch req.GetString("action", "") {
+			case "hold":
+				go requestRawElicitation(ctx, elicitNameForm())
+				for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					if _, err := os.Stat(os.Getenv(lpHoldEnv)); err == nil {
+						break
+					}
+				}
+				return mcp.NewToolResultText("done"), nil
 			case "hang":
 				<-ctx.Done()
 				return nil, ctx.Err()
@@ -177,6 +246,22 @@ func lpServer(opts ...server.ServerOption) *server.MCPServer {
 				return nil, ctx.Err()
 			case "pid":
 				return mcp.NewToolResultText(strconv.Itoa(os.Getpid())), nil
+			case "caps":
+				var caps mcp.ClientCapabilities
+				if info := server.RequestProtocolInfoFromContext(ctx); info != nil && info.ClientCapabilities != nil {
+					caps = *info.ClientCapabilities
+				} else if cs, ok := server.ClientSessionFromContext(ctx).(server.SessionWithClientInfo); ok {
+					caps = cs.GetClientCapabilities()
+				}
+				raw, _ := json.Marshal(caps)
+				return mcp.NewToolResultText(string(raw)), nil
+			case "elicit":
+				res, err := s.RequestElicitation(ctx, mcp.ElicitationRequest{Params: elicitNameForm()})
+				if err != nil {
+					return mcp.NewToolResultError("elicitation failed: " + err.Error()), nil
+				}
+				raw, _ := json.Marshal(res.ElicitationResponse)
+				return mcp.NewToolResultText(string(raw)), nil
 			case "secret":
 				return mcp.NewToolResultText("key=" + lpSecret), nil
 			case "flood-exit":
@@ -365,6 +450,53 @@ func TestLocalServerStartsConnectsAndCalls(t *testing.T) {
 	if r.Pgid != r.Pid || r.Pgid == syscall.Getpgrp() {
 		t.Fatalf("child pgid %d, pid %d, test pgid %d: want its own group", r.Pgid, r.Pid, syscall.Getpgrp())
 	}
+}
+
+func TestLocalServerElicitation(t *testing.T) {
+	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "elicit"}})
+	mgrAwaitState(t, m, "lp", StateConnected)
+	if got := string(lpCall(t, reg, map[string]any{"action": "caps"}).Stdout); got != `{"elicitation":{"form":{},"url":{}}}` {
+		t.Fatalf("declared capabilities = %s", got)
+	}
+	got := lpCall(t, reg, map[string]any{"action": "elicit"})
+	want := "codemeld: server lp asked for input (form); declined: prompts are not available in this run\n" + `{"action":"decline"}`
+	if got.ExitCode != 0 || string(got.Stdout) != want {
+		t.Fatalf("elicit = exit %d, stdout %q, stderr %q; want stdout %q", got.ExitCode, got.Stdout, got.Stderr, want)
+	}
+}
+
+func TestLocalServerRawElicitation(t *testing.T) {
+	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}})
+	mgrAwaitState(t, m, "lp", StateConnected)
+	tool, ok := reg.Lookup("mcp__lp__probe")
+	if !ok {
+		t.Fatalf("mcp__lp__probe not registered: %v", mgrToolNames(reg))
+	}
+	for name := range rawElicitCases {
+		t.Run(name, func(t *testing.T) {
+			assertRawElicitation(t, "lp", name, func(ctx context.Context) (tools.Result, error) {
+				return tool.Invoke(ctx, map[string]any{"action": "raw:" + name})
+			})
+		})
+	}
+}
+
+func TestLocalServerElicitationOpenWhenCallEnds(t *testing.T) {
+	hold := filepath.Join(t.TempDir(), "open")
+	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve", lpHoldEnv: hold}})
+	mgrAwaitState(t, m, "lp", StateConnected)
+	tool, ok := reg.Lookup("mcp__lp__probe")
+	if !ok {
+		t.Fatalf("mcp__lp__probe not registered: %v", mgrToolNames(reg))
+	}
+	opened := func() {
+		if err := os.WriteFile(hold, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	assertCancelledWhenCallEnds(t, "lp", opened, func(ctx context.Context) (tools.Result, error) {
+		return tool.Invoke(ctx, map[string]any{"action": "hold"})
+	})
 }
 
 func TestLocalServerEnvironment(t *testing.T) {
@@ -674,9 +806,9 @@ func TestLocalServerDisconnectDoesNotWaitForPendingCall(t *testing.T) {
 }
 
 func TestLocalServerBlockedHandshakeWriteStops(t *testing.T) {
-	oldTerm, oldKill, oldHandshake := stopTermAfter, stopKillAfter, handshakeTimeout
+	oldTerm, oldKill, oldHandshake := stopTermAfter, stopKillAfter, localHandshakeTimeout
 	stopTermAfter, stopKillAfter = 200*time.Millisecond, time.Second
-	t.Cleanup(func() { stopTermAfter, stopKillAfter, handshakeTimeout = oldTerm, oldKill, oldHandshake })
+	t.Cleanup(func() { stopTermAfter, stopKillAfter, localHandshakeTimeout = oldTerm, oldKill, oldHandshake })
 
 	closeWithin := func(t *testing.T, m *Manager) {
 		t.Helper()
@@ -711,7 +843,7 @@ func TestLocalServerBlockedHandshakeWriteStops(t *testing.T) {
 		{"close", 15 * time.Second, closeWithin},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			handshakeTimeout = tc.timeout
+			localHandshakeTimeout = tc.timeout
 			logPath, store := filepath.Join(t.TempDir(), "log"), evStore(t)
 			m, _ := lpStart(t, "", config.MCPServer{Name: "lp", Command: lpExe(t),
 				Env: map[string]string{lpModeEnv: "stuck-cursor", lpLogEnv: logPath}}, store)
@@ -728,7 +860,7 @@ func TestLocalServerBlockedHandshakeWriteStops(t *testing.T) {
 			} else {
 				mgrAwaitState(t, m, "lp", StateFailed)
 				if got, want := lpLastEvent(t, store), (events.MCPServerState{Server: "lp", Transport: "local", State: "failed",
-					Reason: "timed out after 15 seconds"}); got != want {
+					Reason: "timed out after 0.5 seconds"}); got != want {
 					t.Fatalf("last event = %+v, want %+v", got, want)
 				}
 			}
@@ -742,6 +874,15 @@ func TestLocalServerBlockedHandshakeWriteStops(t *testing.T) {
 			closeWithin(t, m)
 		})
 	}
+}
+
+func TestLocalServerSlowStartGetsTheLocalLimit(t *testing.T) {
+	oldRemote, oldLocal := handshakeTimeout, localHandshakeTimeout
+	handshakeTimeout, localHandshakeTimeout = 100*time.Millisecond, 10*time.Second
+	t.Cleanup(func() { handshakeTimeout, localHandshakeTimeout = oldRemote, oldLocal })
+
+	m, _ := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "slow-start"}})
+	mgrAwaitState(t, m, "lp", StateConnected)
 }
 
 func TestLocalServerBlockedCallWriteFailsTheServer(t *testing.T) {
@@ -882,5 +1023,132 @@ func TestLocalServerOversizeThenExitKeepsTheLimitReason(t *testing.T) {
 	}
 	if got := logs.String(); got != "" {
 		t.Fatalf("slog.Default received %q", got)
+	}
+}
+
+func lpConnectRuns(t *testing.T, runs string, limit time.Duration) (*Conn, int, time.Duration, error) {
+	t.Helper()
+	oldLimit, oldProbe, oldTerm, oldKill := localHandshakeTimeout, localProbeTimeout, stopTermAfter, stopKillAfter
+	localHandshakeTimeout, localProbeTimeout, stopTermAfter, stopKillAfter = limit, time.Second, 200*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() {
+		localHandshakeTimeout, localProbeTimeout, stopTermAfter, stopKillAfter = oldLimit, oldProbe, oldTerm, oldKill
+	})
+	logPath := filepath.Join(t.TempDir(), "log")
+	s := config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "runs", lpRunsEnv: runs, lpLogEnv: logPath}}
+	start := time.Now()
+	conn, _, err := connectLocal(context.Background(), s, t.TempDir(), 1<<20)
+	elapsed := time.Since(start)
+	if conn != nil {
+		t.Cleanup(conn.Close)
+	}
+	starts := 0
+	for _, l := range lpLogLines(t, logPath) {
+		if strings.HasPrefix(l, "start ") {
+			starts++
+		}
+	}
+	return conn, starts, elapsed, err
+}
+
+func TestLocalServerLateProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, runs, version string
+		starts              int
+	}{
+		{"2026-07-28 server late on first start connects on the restart", "late,modern", "2026-07-28", 2},
+		{"legacy server answering the probe with MethodNotFound", "notfound", "2025-11-25", 1},
+		{"legacy server ignoring the probe", "ignore", "2025-11-25", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, starts, _, err := lpConnectRuns(t, tc.runs, 10*time.Second)
+			if err != nil {
+				t.Fatalf("connectLocal: %v", err)
+			}
+			if conn.ProtocolVersion() != tc.version || starts != tc.starts {
+				t.Fatalf("version %q, starts %d; want %q, %d", conn.ProtocolVersion(), starts, tc.version, tc.starts)
+			}
+		})
+	}
+	t.Run("restarts at most once with the last attempt's reason", func(t *testing.T) {
+		_, starts, _, err := lpConnectRuns(t, "late", 10*time.Second)
+		if err == nil || err.Error() != "program exited: exit status 2" || starts != 2 {
+			t.Fatalf("err %v, starts %d; want program exited: exit status 2, 2", err, starts)
+		}
+	})
+	for _, tc := range []struct {
+		name, runs, reason string
+		limit              time.Duration
+		starts             int
+	}{
+		{"silent from the start is not restarted after the deadline", "silent", "timed out after 2 seconds", 2 * time.Second, 1},
+		{"restart shares the first attempt's deadline", "late,silent", "timed out after 4 seconds", 4 * time.Second, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, starts, elapsed, err := lpConnectRuns(t, tc.runs, tc.limit)
+			if err == nil || err.Error() != tc.reason || starts != tc.starts {
+				t.Fatalf("err %v, starts %d; want %s, %d", err, starts, tc.reason, tc.starts)
+			}
+			if bound := tc.limit + 500*time.Millisecond + 500*time.Millisecond; elapsed > bound {
+				t.Fatalf("returned after %s, want at most %s", elapsed, bound)
+			}
+		})
+	}
+	t.Run("program exiting at once is not restarted", func(t *testing.T) {
+		_, starts, _, err := lpConnectRuns(t, "exit", 10*time.Second)
+		if err == nil || err.Error() != "program exited: exit status 1" || starts != 1 {
+			t.Fatalf("err %v, starts %d; want program exited: exit status 1, 1", err, starts)
+		}
+	})
+}
+
+func TestLocalServerMissingProgramIsNotRestarted(t *testing.T) {
+	old := startProc
+	t.Cleanup(func() { startProc = old })
+	attempts := 0
+	startProc = func(s config.MCPServer, root string, limit int64) (*localProc, error) {
+		attempts++
+		return old(s, root, limit)
+	}
+	s := config.MCPServer{Name: "lp", Command: "no-such-mcp-program", Env: map[string]string{"PATH": t.TempDir()}}
+	_, _, err := connectLocal(context.Background(), s, t.TempDir(), 1<<20)
+	if err == nil || err.Error() != "no-such-mcp-program not found in PATH" || attempts != 1 {
+		t.Fatalf("err %v, attempts %d; want not found, 1", err, attempts)
+	}
+}
+
+func TestGuardedIOProbeDeadlineClosesBlockedWrite(t *testing.T) {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeAll(inR, inW, outR, outW) })
+	p := &localProc{stdin: inW, broken: make(chan struct{}), ended: make(chan struct{}), unsent: map[string]struct{}{}}
+	g := guardedIO{transport.NewIO(outR, inputWriter{p}, nil), p, &callSet{}}
+	if err := g.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req := transport.JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(1)), Method: "server/discover",
+		Params: map[string]any{"pad": strings.Repeat("x", 1<<20)}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := g.SendRequest(ctx, req)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("SendRequest succeeded, want an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked write not released by the probe deadline")
+	}
+	if !p.probeLate.Load() || !p.stalled.Load() {
+		t.Fatalf("probeLate %v, stalled %v; want both", p.probeLate.Load(), p.stalled.Load())
 	}
 }

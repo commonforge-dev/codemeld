@@ -18,6 +18,7 @@ import (
 	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/tui"
@@ -29,6 +30,7 @@ type mcpManageFixture struct {
 	registry      *tools.Registry
 	manager       *mcphost.Manager
 	page          mcpPage
+	auth          *productionAuthorizer
 }
 
 func newMCPManageFixture(t *testing.T) *mcpManageFixture {
@@ -58,6 +60,13 @@ func (f *mcpManageFixture) begin(t *testing.T) {
 	var cache *config.Cache
 	f.manager, cache = f.start(t, f.registry)
 	f.page = newMCPPage(f.home, cache, true, f.manager)
+	auth, _, _, _ := revokeAuthorizer(t, f.root, f.home)
+	for _, row := range loadedGrantRows(t, f.home, f.root) {
+		auth.grants.addRow(row)
+	}
+	f.auth = auth
+	f.page.grants = auth.grants.LayeredPermissions
+	f.page.revokeGrant = auth.RevokeRow
 }
 
 func (f *mcpManageFixture) start(t *testing.T, registry *tools.Registry) (*mcphost.Manager, *config.Cache) {
@@ -261,10 +270,10 @@ func TestMCPManage_RemoveASharedServer(t *testing.T) {
 	f.write(t, SettingsPath(f.home), "# global\npermissions:\n  - {kind: tool, subject: \"mcp__docs__echo\", grant_kind: global}\n")
 	f.approve(t, "docs", docs.url(), "build")
 	f.begin(t)
-	local, global := readFileString(t, f.local), readFileString(t, SettingsPath(f.home))
+	global := readFileString(t, SettingsPath(f.home))
 
 	notice := f.page.remove("docs")
-	if want := "docs removed from " + f.shared; notice != want {
+	if want := "docs removed from " + f.shared + "; 1 saved tool permission deleted"; notice != want {
 		t.Fatalf("notice = %q, want %q", notice, want)
 	}
 	if got := readMCPServers(t, f.shared); !reflect.DeepEqual(got, []map[string]any{{"name": "keep", "url": "https://keep.example.com/mcp"}}) {
@@ -273,8 +282,8 @@ func TestMCPManage_RemoveASharedServer(t *testing.T) {
 	if _, ok := readMCPStore(t, f.home)["docs"]; ok {
 		t.Fatal("the store still holds the docs approval")
 	}
-	if readFileString(t, f.local) != local || readFileString(t, SettingsPath(f.home)) != global {
-		t.Fatal("removing the server changed the grant files")
+	if strings.Contains(readFileString(t, f.local), "mcp__docs__") || readFileString(t, SettingsPath(f.home)) != global {
+		t.Fatalf("settings.local.yaml = %q, want no docs grant; global file changed: %v", readFileString(t, f.local), readFileString(t, SettingsPath(f.home)) != global)
 	}
 	if slices.ContainsFunc(f.manager.Snapshot(), func(s mcphost.ServerStatus) bool { return s.Name == "docs" }) {
 		t.Fatal("docs is still listed")
@@ -323,6 +332,90 @@ func TestMCPManage_RemoveALocalEntryBringsBackTheSharedOne(t *testing.T) {
 	}
 }
 
+func fooGrantProject(t *testing.T, url string) *mcpManageFixture {
+	t.Helper()
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: foo\n    url: "+url+"\n")
+	writeGrantSettings(t, f.local, "mcp__foo__search", "mcp__foo__*", "mcp__foo-bar__search")
+	f.write(t, f.local, readFileString(t, f.local)+`  - {kind: tool, subject: "read_file", path_scope: "`+f.root+`", grant_kind: folder}`+"\n")
+	f.approve(t, "foo", url, "build")
+	return f
+}
+
+func TestMCPManage_RemoveDeletesTheServersToolPermissions(t *testing.T) {
+	foo := newMCPTestServer(t, mcpTestOptions{})
+	f := fooGrantProject(t, foo.url())
+	f.begin(t)
+	f.auth.grants.AppendPermission(permissions.PermissionEntry{Kind: "tool", Subject: "mcp__foo__fetch", GrantKind: "session"})
+
+	notice := f.page.remove("foo")
+	if want := "foo removed from " + f.shared + "; 3 saved tool permissions deleted"; notice != want {
+		t.Fatalf("notice = %q, want %q", notice, want)
+	}
+	local := readFileString(t, f.local)
+	for _, gone := range []string{`"mcp__foo__search"`, `"mcp__foo__*"`} {
+		if strings.Contains(local, gone) {
+			t.Fatalf("settings.local.yaml still holds %s:\n%s", gone, local)
+		}
+	}
+	for _, kept := range []string{`"mcp__foo-bar__search"`, `"read_file"`} {
+		if !strings.Contains(local, kept) {
+			t.Fatalf("settings.local.yaml lost %s:\n%s", kept, local)
+		}
+	}
+	for _, row := range f.auth.grants.LayeredPermissions() {
+		if strings.HasPrefix(row.Entry.Subject, "mcp__foo__") {
+			t.Fatalf("live rows still hold %+v", row)
+		}
+	}
+}
+
+func TestMCPManage_RemoveWithoutGrantsKeepsTheNotice(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, docsSettings(docs.url()))
+	f.approve(t, "docs", docs.url(), "build")
+	f.begin(t)
+
+	if notice, want := f.page.remove("docs"), "docs removed from "+f.shared; notice != want {
+		t.Fatalf("notice = %q, want %q", notice, want)
+	}
+}
+
+func TestMCPManage_RemoveReportsAFailedPermissionDelete(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, docsSettings(docs.url()))
+	writeGrantSettings(t, f.local, "mcp__docs__search")
+	f.approve(t, "docs", docs.url(), "build")
+	f.begin(t)
+	dir := filepath.Dir(f.local)
+	beforeRevokeRowPersist = func() {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { beforeRevokeRowPersist = nil; _ = os.Chmod(dir, 0o755) })
+
+	notice := f.page.remove("docs")
+	want := "docs removed from " + f.shared + "; 1 saved tool permission deleted; revoke failed — could not remove the grant from " + f.local + ": "
+	if !strings.HasPrefix(notice, want) || len(notice) == len(want) {
+		t.Fatalf("notice = %q, want prefix %q and a reason", notice, want)
+	}
+	if got := readMCPServers(t, f.shared); len(got) != 0 {
+		t.Fatalf("settings.yaml servers = %v, want none", got)
+	}
+	if !strings.Contains(readFileString(t, f.local), `"mcp__docs__search"`) {
+		t.Fatal("the saved grant was deleted from disk")
+	}
+	if !slices.ContainsFunc(f.auth.grants.LayeredPermissions(), func(r tui.PermissionRow) bool { return r.Entry.Subject == "mcp__docs__search" }) {
+		t.Fatal("the live grant was dropped")
+	}
+}
+
 func TestMCPManage_RemoveWithAReadOnlyFolderChangesNothing(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
@@ -330,8 +423,11 @@ func TestMCPManage_RemoveWithAReadOnlyFolderChangesNothing(t *testing.T) {
 	docs := newMCPTestServer(t, mcpTestOptions{})
 	f := newMCPManageFixture(t)
 	f.write(t, f.shared, docsSettings(docs.url()))
+	writeGrantSettings(t, f.local, "mcp__docs__search", "mcp__docs__*")
 	f.approve(t, "docs", docs.url(), "build")
 	f.begin(t)
+	local := readFileString(t, f.local)
+	f.page.revokeGrant = func(row tui.PermissionRow, _ tui.NoticeRenderer) { t.Errorf("revoked %+v after the settings write failed", row) }
 	dir := filepath.Dir(f.shared)
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
@@ -344,6 +440,9 @@ func TestMCPManage_RemoveWithAReadOnlyFolderChangesNothing(t *testing.T) {
 	}
 	if _, ok := readMCPStore(t, f.home)["docs"]; !ok {
 		t.Fatal("the store approval was deleted")
+	}
+	if got := readFileString(t, f.local); got != local {
+		t.Fatalf("settings.local.yaml = %q, want unchanged %q", got, local)
 	}
 	if s := mcpManageStatus(t, f.manager, "docs"); s.State != mcphost.StateConnected {
 		t.Fatalf("docs = %+v, want still connected", s)

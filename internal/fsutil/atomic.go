@@ -385,12 +385,7 @@ func reserveRecoveryAt(dirfd int, targetName string) (recoverySlot, error) {
 // platform.
 func publishReplace(dirfd int, staged string, stagedInfo os.FileInfo, targetName string, planned os.FileInfo) (AtomicWriteStep, fserrors.Category, error) {
 	if planned == nil {
-		if renameErr := unix.Renameat(dirfd, staged, dirfd, targetName); renameErr != nil {
-			removeIfSame(dirfd, staged, infoID(stagedInfo))
-			e := &os.LinkError{Op: "renameat", Old: staged, New: targetName, Err: renameErr}
-			return RenameStep, fserrors.CategorizeErrno(e), e
-		}
-		return "", "", nil
+		return publishReplaceOver(dirfd, staged, stagedInfo, targetName)
 	}
 
 	recovery, nameErr := reserveRecoveryAt(dirfd, targetName)
@@ -440,8 +435,7 @@ func publishReplaceDisplacing(dirfd int, staged string, stagedInfo os.FileInfo, 
 	asideID, _ := entryIDAt(dirfd, aside)
 
 	unreconciled := func(retained string) (AtomicWriteStep, fserrors.Category, error) {
-		e := &os.LinkError{Op: "linkat", Old: retained, New: targetName, Err: ErrPublishUnreconciled}
-		return RenameStep, fserrors.CategorizeErrno(e), e
+		return unreconciledAt(retained, targetName)
 	}
 
 	// Putting the displaced entry back has to use the same no-replace link as the publish: a rename
@@ -473,6 +467,10 @@ func publishReplaceDisplacing(dirfd int, staged string, stagedInfo os.FileInfo, 
 	if linkErr := unix.Linkat(dirfd, staged, dirfd, targetName, 0); linkErr != nil {
 		return restore()
 	}
+	if !sameEntryAt(dirfd, targetName, infoID(stagedInfo)) {
+		dropSubstituteAt(dirfd, staged, targetName)
+		return restore()
+	}
 
 	// The bytes are visible at the target name, so this publish has succeeded and must not report
 	// otherwise. A scratch name another writer took in the meantime is left alone; the leftover is
@@ -481,6 +479,87 @@ func publishReplaceDisplacing(dirfd int, staged string, stagedInfo os.FileInfo, 
 	removeIfSame(dirfd, staged, infoID(stagedInfo))
 	removeIfSame(dirfd, aside, asideID)
 	return "", "", nil
+}
+
+// publishReplaceOver renames the staged entry over the target, keeping the target reachable throughout.
+// The staged name is an ordinary sibling another writer can substitute before the rename resolves it,
+// so the rename is confirmed afterwards, and the target is first given a second name so a substitute
+// that was published can be undone without losing the original.
+func publishReplaceOver(dirfd int, staged string, stagedInfo os.FileInfo, targetName string) (AtomicWriteStep, fserrors.Category, error) {
+	stagedID := infoID(stagedInfo)
+	backup, backupID, backupErr := linkBackupAt(dirfd, targetName)
+	if backupErr != nil {
+		removeIfSame(dirfd, staged, stagedID)
+		return RenameStep, fserrors.CategorizeErrno(backupErr), backupErr
+	}
+	if renameErr := unix.Renameat(dirfd, staged, dirfd, targetName); renameErr != nil {
+		removeIfSame(dirfd, staged, stagedID)
+		if backup != "" {
+			removeIfSame(dirfd, backup, backupID)
+		}
+		e := &os.LinkError{Op: "renameat", Old: staged, New: targetName, Err: renameErr}
+		return RenameStep, fserrors.CategorizeErrno(e), e
+	}
+	if sameEntryAt(dirfd, targetName, stagedID) {
+		if backup != "" {
+			removeIfSame(dirfd, backup, backupID)
+		}
+		return "", "", nil
+	}
+
+	// The rename moved the substitute off its own name; linking it back there first is what keeps
+	// putting the original back from unlinking the substitute's last name.
+	substitute, statErr := entryIDAt(dirfd, targetName)
+	if statErr != nil || unix.Linkat(dirfd, targetName, dirfd, staged, 0) != nil || !sameEntryAt(dirfd, staged, substitute) {
+		if backup != "" {
+			return unreconciledAt(backup, targetName)
+		}
+		return unreconciledAt(targetName, targetName)
+	}
+	if backup == "" {
+		removeIfSame(dirfd, targetName, substitute)
+		return unreconciledAt(staged, targetName)
+	}
+	if !sameEntryAt(dirfd, targetName, substitute) || unix.Renameat(dirfd, backup, dirfd, targetName) != nil {
+		return unreconciledAt(backup, targetName)
+	}
+	return unreconciledAt(staged, targetName)
+}
+
+func linkBackupAt(dirfd int, targetName string) (string, fileID, error) {
+	var lastErr error
+	for range recoveryReserveAttempts {
+		name, nameErr := recoveryName(targetName)
+		if nameErr != nil {
+			return "", fileID{}, nameErr
+		}
+		linkErr := unix.Linkat(dirfd, targetName, dirfd, name, 0)
+		if linkErr == nil {
+			id, _ := entryIDAt(dirfd, name)
+			return name, id, nil
+		}
+		if errors.Is(linkErr, unix.ENOENT) {
+			return "", fileID{}, nil
+		}
+		lastErr = &os.LinkError{Op: "linkat", Old: targetName, New: name, Err: linkErr}
+		if !errors.Is(linkErr, unix.EEXIST) {
+			return "", fileID{}, lastErr
+		}
+	}
+	return "", fileID{}, lastErr
+}
+
+// dropSubstituteAt unlinks the name this publish just gave a substituted file at targetName, only
+// while that file still answers to the staged name too, so the unlink never removes its last name.
+func dropSubstituteAt(dirfd int, staged, targetName string) {
+	if id, err := entryIDAt(dirfd, targetName); err == nil && sameEntryAt(dirfd, staged, id) {
+		_ = unix.Unlinkat(dirfd, targetName, 0)
+	}
+}
+
+func unreconciledAt(retained, targetName string) (AtomicWriteStep, fserrors.Category, error) {
+	e := &os.LinkError{Op: "linkat", Old: retained, New: targetName, Err: ErrPublishUnreconciled}
+	return RenameStep, fserrors.CategorizeErrno(e), e
 }
 
 // fileID identifies a directory entry by the device and inode numbers of the inode behind it. The zero

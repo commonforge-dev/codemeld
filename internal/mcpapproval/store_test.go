@@ -2,9 +2,11 @@ package mcpapproval
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -14,7 +16,9 @@ import (
 
 	"github.com/goccy/go-yaml"
 
+	"codemeld.dev/codemeld/internal/fsutil"
 	"codemeld.dev/codemeld/internal/locks"
+	"golang.org/x/sys/unix"
 )
 
 func storeIn(t *testing.T) string {
@@ -611,5 +615,225 @@ func TestPrevious_ReturnsTheEntryForProjectAndName(t *testing.T) {
 	}
 	if got, ok, err := Previous(path, "/p", "docs"); err == nil || ok || !reflect.DeepEqual(got, Entry{}) {
 		t.Fatalf("Previous on a broken store = (%+v, %v, %v), want an error", got, ok, err)
+	}
+}
+
+func TestRemoveUndeclared_DeletesOnlyThisProjectsUndeclaredEntries(t *testing.T) {
+	path := storeIn(t)
+	for _, e := range []Entry{
+		{ProjectRoot: "/p", Name: "gone", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", Name: "kept", Decision: "declined", URL: "https://b.example/mcp"},
+		{ProjectRoot: "/p", Name: "also-gone", Decision: "declined", URL: "https://c.example/mcp"},
+		{ProjectRoot: "/q", Name: "gone", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"},
+	} {
+		mustRecord(t, path, e)
+	}
+	removed, err := RemoveUndeclared(path, "/p", []string{"kept"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"also-gone", "gone"}; !slices.Equal(removed, want) {
+		t.Fatalf("removed = %v, want %v", removed, want)
+	}
+	after := decodeRaw(t, readFile(t, path))
+	if n := len(after["servers"].([]any)); n != 2 {
+		t.Fatalf("servers = %d, want 2", n)
+	}
+	for _, k := range [][2]string{{"/p", "kept"}, {"/q", "gone"}} {
+		if rawServer(t, after, k[0], k[1]) == nil {
+			t.Fatalf("entry %s %s was deleted", k[0], k[1])
+		}
+	}
+}
+
+func seedCleanupStore(t *testing.T, path string) {
+	t.Helper()
+	for _, e := range []Entry{
+		{ProjectRoot: "/p", Name: "gone", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", Name: "kept", Decision: "declined", URL: "https://b.example/mcp"},
+		{ProjectRoot: "/q", Name: "gone", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"},
+	} {
+		mustRecord(t, path, e)
+	}
+}
+
+func TestRemoveUndeclared_RejectsABadSidecarPromptly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T, lock, referent string)
+	}{
+		{"fifo", func(t *testing.T, lock, _ string) {
+			if err := unix.Mkfifo(lock, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink to an existing file", func(t *testing.T, lock, referent string) {
+			if err := os.WriteFile(referent, []byte("data"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(referent, lock); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink to a missing file", func(t *testing.T, lock, referent string) {
+			if err := os.Symlink(referent, lock); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := storeIn(t)
+			seedCleanupStore(t, path)
+			if err := os.Remove(path + ".lock"); err != nil {
+				t.Fatal(err)
+			}
+			referent := filepath.Join(t.TempDir(), "referent")
+			tc.make(t, path+".lock", referent)
+			before := readFile(t, path)
+			referentBefore, referentErr := os.ReadFile(referent)
+
+			start := time.Now()
+			removed, err := RemoveUndeclared(path, "/p", []string{"gone", "kept"})
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("RemoveUndeclared took %v", elapsed)
+			}
+			if err == nil || removed != nil {
+				t.Fatalf("RemoveUndeclared = (%v, %v), want an error and no names", removed, err)
+			}
+			if !bytes.Equal(readFile(t, path), before) {
+				t.Fatal("store changed")
+			}
+			after, afterErr := os.ReadFile(referent)
+			if !bytes.Equal(after, referentBefore) || (afterErr == nil) != (referentErr == nil) {
+				t.Fatalf("referent changed: %q (%v), was %q (%v)", after, afterErr, referentBefore, referentErr)
+			}
+		})
+	}
+}
+
+func TestRemoveUndeclared_PublishesMode0600UnderARestrictiveUmask(t *testing.T) {
+	if path := os.Getenv("MCPAPPROVAL_UMASK_STORE"); path != "" {
+		unix.Umask(0o200)
+		if _, err := RemoveUndeclared(path, "/p", []string{"kept"}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	path := storeIn(t)
+	seedCleanupStore(t, path)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRemoveUndeclared_PublishesMode0600UnderARestrictiveUmask$")
+	cmd.Env = append(os.Environ(), "MCPAPPROVAL_UMASK_STORE="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != storePerm {
+		t.Fatalf("store mode = %v (%v), want %v", info.Mode().Perm(), err, storePerm)
+	}
+	s, err := loadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range s.Servers {
+		got = append(got, e.ProjectRoot+" "+e.Name)
+	}
+	if want := []string{"/p kept", "/q gone"}; !slices.Equal(got, want) {
+		t.Fatalf("entries = %v, want %v", got, want)
+	}
+}
+
+func withStorePrePublish(t *testing.T, hook func(t *testing.T)) {
+	t.Helper()
+	storePrePublish = func(string, []byte, os.FileMode) error {
+		storePrePublish = nil
+		hook(t)
+		return nil
+	}
+	t.Cleanup(func() { storePrePublish = nil })
+}
+
+func TestRemoveUndeclared_NeverOverwritesAReplacedStore(t *testing.T) {
+	path := storeIn(t)
+	seedCleanupStore(t, path)
+	foreign := filepath.Join(filepath.Dir(path), "foreign")
+	writeStoreText(t, foreign, "version: 1\nservers:\n  - {project_root: /r, name: new, decision: declined, url: \"https://n.example/mcp\"}\n", 0o600)
+	want := readFile(t, foreign)
+	withStorePrePublish(t, func(t *testing.T) {
+		if err := os.Rename(foreign, path); err != nil {
+			t.Error(err)
+		}
+	})
+
+	removed, err := RemoveUndeclared(path, "/p", []string{"kept"})
+	if !errors.Is(err, fsutil.ErrTargetIdentityChanged) || removed != nil {
+		t.Fatalf("RemoveUndeclared = (%v, %v), want an identity error and no names", removed, err)
+	}
+	if !bytes.Equal(readFile(t, path), want) {
+		t.Fatalf("store = %q, want the replacement kept", readFile(t, path))
+	}
+}
+
+func TestRemoveUndeclared_WritesIntoTheDirectoryItRead(t *testing.T) {
+	path := storeIn(t)
+	seedCleanupStore(t, path)
+	dir := filepath.Dir(path)
+	moved := dir + "-moved"
+	var swapped []byte
+	withStorePrePublish(t, func(t *testing.T) {
+		if err := os.Rename(dir, moved); err != nil {
+			t.Error(err)
+		}
+		seedCleanupStore(t, path)
+		swapped = readFile(t, path)
+	})
+
+	removed, err := RemoveUndeclared(path, "/p", []string{"kept"})
+	if err != nil || !slices.Equal(removed, []string{"gone"}) {
+		t.Fatalf("RemoveUndeclared = (%v, %v), want [gone]", removed, err)
+	}
+	if !bytes.Equal(readFile(t, path), swapped) {
+		t.Fatal("the store in the directory swapped in was written")
+	}
+	if rawServer(t, decodeRaw(t, readFile(t, filepath.Join(moved, filepath.Base(path)))), "/p", "gone") != nil {
+		t.Fatal("the store that was read still holds the removed entry")
+	}
+}
+
+func TestRemoveUndeclared_LeavesASubstitutedTempEntry(t *testing.T) {
+	path := storeIn(t)
+	seedCleanupStore(t, path)
+	var temp string
+	withStorePrePublish(t, func(t *testing.T) {
+		names, err := filepath.Glob(path + ".tmp-*")
+		if err != nil || len(names) != 1 {
+			t.Errorf("temp entries = %v (%v), want one", names, err)
+			return
+		}
+		temp = names[0]
+		if err := os.Remove(temp); err != nil {
+			t.Error(err)
+		}
+		writeStoreText(t, temp, "foreign", 0o600)
+	})
+
+	original := readFile(t, path)
+
+	removed, err := RemoveUndeclared(path, "/p", []string{"kept"})
+	if !errors.Is(err, fsutil.ErrPublishUnreconciled) || removed != nil {
+		t.Fatalf("RemoveUndeclared = (%v, %v), want an unreconciled error and no names", removed, err)
+	}
+	if !bytes.Equal(readFile(t, path), original) {
+		t.Fatalf("store = %q, want the original kept", readFile(t, path))
+	}
+	after := decodeRaw(t, readFile(t, path))
+	for _, k := range [][2]string{{"/p", "gone"}, {"/p", "kept"}, {"/q", "gone"}} {
+		if rawServer(t, after, k[0], k[1]) == nil {
+			t.Fatalf("entry %s %s was deleted", k[0], k[1])
+		}
+	}
+	if got := readFile(t, temp); string(got) != "foreign" {
+		t.Fatalf("substituted temp entry = %q, want it kept", got)
 	}
 }

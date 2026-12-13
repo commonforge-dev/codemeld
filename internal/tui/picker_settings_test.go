@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -2003,7 +2004,7 @@ func TestSettingsPicker_ModelDialogLayout(t *testing.T) {
 		"  Quantizations to try, first to last; codemeld moves on when no provider serves one. Blank: any.",
 		"  Total providers per level: fp4 4, fp8 16, mxfp4 2, unknown 17",
 		"",
-		"Quantization mode    Preferred",
+		"Quantization mode    ‹ Preferred ›",
 		"  If no provider serves selected levels: Preferred accepts any quantization, Required stops with an",
 		"  error.",
 		"",
@@ -2235,7 +2236,7 @@ func TestSettingsPicker_ModelDialogModeValueReversedOnlyWhileFocused(t *testing.
 		screen := drawPrimitive(t, a.pages, 100, 30)
 		cells, sw, _ := screen.GetContents()
 		x, y, _, _ := ed.mode.GetRect()
-		cell := cells[y*sw+x+len("Quantization mode    ")]
+		cell := cells[y*sw+x+utf8.RuneCountInString("Quantization mode    ‹ ")]
 		if string(cell.Runes) != "P" {
 			t.Fatalf("mode value cell = %q, want the first letter of Preferred", string(cell.Runes))
 		}

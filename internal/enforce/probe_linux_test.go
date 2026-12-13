@@ -22,6 +22,7 @@ import (
 
 	"codemeld.dev/codemeld/internal/ids"
 	"codemeld.dev/codemeld/internal/runner"
+	"codemeld.dev/codemeld/internal/testsupport"
 	"golang.org/x/sys/unix"
 )
 
@@ -230,6 +231,7 @@ func TestTargetFdProbeCountsOnlyEPERM(t *testing.T) {
 }
 
 func TestSliceProbesUnrestricted(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -337,6 +339,7 @@ func TestRunProbeRejectsWrongArgumentCounts(t *testing.T) {
 }
 
 func TestFullModeProbesUnrestricted(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	dir := t.TempDir()
 	run := func(args ...string) int {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -391,7 +394,7 @@ func TestFullModeProbesUnrestricted(t *testing.T) {
 }
 
 func TestUnixConnectProbesReachAListeningSocket(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.sock")
+	path := filepath.Join(brkRealDir(t), "s.sock")
 	ln := unixDestListen(t, path)
 	for _, p := range []string{"unix-connect-main", "unix-connect-thread"} {
 		if err := ln.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
@@ -494,6 +497,7 @@ func mqExists(t *testing.T, name string) bool {
 }
 
 func TestDeputyProbesSucceedUnrestricted(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	if _, err := os.Stat("/proc/sys/fs/mqueue"); err != nil {
 		t.Skipf("POSIX message queues unavailable: %v", err)
 	}
@@ -537,6 +541,7 @@ func TestDeputyProbesSucceedUnrestricted(t *testing.T) {
 }
 
 func TestIoUringSetupProbe(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	want := probeAllowed
 	switch disabled := sysctl("/proc/sys/kernel/io_uring_disabled"); disabled {
 	case "", "0":
@@ -609,6 +614,7 @@ func mounted(t *testing.T, dir string) bool {
 }
 
 func TestPrivilegedProbesInDisposableChild(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -632,6 +638,7 @@ func TestPrivilegedProbesInDisposableChild(t *testing.T) {
 }
 
 func TestPtraceProbeDetachesTestOwnedTarget(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	target := exec.Command(os.Args[0])
 	target.Env = append(os.Environ(), ptraceTargetEnv+"=1")
 	stdin, err := target.StdinPipe()

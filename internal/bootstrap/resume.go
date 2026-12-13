@@ -106,7 +106,8 @@ type ResumeSteps struct {
 	// recovery must never block a launch.
 	RecoverJournals func(home, projectRoot string, global map[string]any, decision trust.Decision)
 	// ComposeConfig composes the config layers (step 3), mirroring the fresh path.
-	ComposeConfig func(global map[string]any, projectRoot string) (composition ConfigComposition, err error)
+	ComposeConfig              func(global map[string]any, projectRoot string) (composition ConfigComposition, err error)
+	ForgetUndeclaredMCPServers func(home, projectRoot string, composition ConfigComposition) (recompose bool)
 	// LoadVCSTemplates loads built-in and project VCS templates (step 4), mirroring the fresh
 	// path: projectLayer is step 3's verified project settings map (nil when none was
 	// composed) and approved is the launch's trust outcome.
@@ -358,6 +359,11 @@ func runResumeSubsequence(ctx context.Context, home, cwd, id string, global map[
 	if err != nil {
 		return nil, err
 	}
+	if vcsTemplatesApproved(res.TrustDecision) && steps.ForgetUndeclaredMCPServers != nil && steps.ForgetUndeclaredMCPServers(home, root, composition) {
+		if composition, err = steps.ComposeConfig(global, composeRoot); err != nil {
+			return nil, err
+		}
+	}
 	composed := composition.Config
 	res.Config = composed
 	res.SettingsLayers = settingsLayerSnapshots(home, root, global, res.TrustDecision.Trusted, composition)
@@ -494,7 +500,10 @@ func DefaultResumeSteps(stdin io.Reader, stdout, stderr io.Writer) ResumeSteps {
 		RecoverJournals: func(home, projectRoot string, global map[string]any, decision trust.Decision) {
 			recoverChildJournals(home, projectRoot, global, decision, stdin, stderr, stdinIsTerminal(stdin))
 		},
-		ComposeConfig:    defaultComposeConfig,
+		ComposeConfig: defaultComposeConfig,
+		ForgetUndeclaredMCPServers: func(home, projectRoot string, composition ConfigComposition) bool {
+			return forgetUndeclaredMCPServers(home, projectRoot, composition.Config, composition.LocalLayer, notices.Notice)
+		},
 		LoadVCSTemplates: loadVCSTemplates,
 		ValidateForceVCS: validateForceVCS,
 		DetectVCS: func(cwd string, composed map[string]any, templates any) (any, error) {

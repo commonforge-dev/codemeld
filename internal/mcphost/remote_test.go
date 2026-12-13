@@ -361,20 +361,346 @@ func TestConnectRemoteRefusesUnsupportedVersions(t *testing.T) {
 	}
 }
 
-func TestConnectRemoteDeclaresNoCapabilities(t *testing.T) {
+func TestConnectRemoteDeclaresElicitation(t *testing.T) {
+	const want = `{"elicitation":{"form":{},"url":{}}}`
 	rec := &rpcRecorder{}
 	mustDialRemote(t, serveRemote(t, legacy2025Handler(newRemoteToolServer(), rec)).URL)
-	var msg struct {
+	var legacy struct {
 		Params struct {
-			Capabilities map[string]json.RawMessage `json:"capabilities"`
+			Capabilities json.RawMessage `json:"capabilities"`
 		} `json:"params"`
 	}
-	if err := json.Unmarshal(rec.body("initialize"), &msg); err != nil {
+	if err := json.Unmarshal(rec.body("initialize"), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if msg.Params.Capabilities == nil || len(msg.Params.Capabilities) != 0 {
-		t.Fatalf("initialize capabilities = %v, want an empty object", msg.Params.Capabilities)
+	if string(legacy.Params.Capabilities) != want {
+		t.Fatalf("initialize capabilities = %s, want %s", legacy.Params.Capabilities, want)
 	}
+
+	rec = &rpcRecorder{}
+	conn := mustDialRemote(t, serveRemote(t, interceptRPC(modern2026Handler(newRemoteToolServer()), rec, nil)).URL)
+	if res, err := NewTool("docs", true, "https://mcp.example.com", mcp.NewTool("echo"), conn, nil).Invoke(context.Background(), nil); err != nil || res.ExitCode != 0 {
+		t.Fatalf("Invoke = %+v, %v", res, err)
+	}
+	var modern struct {
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(rec.body("tools/call"), &modern); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(modern.Params.Meta["io.modelcontextprotocol/clientCapabilities"]); got != want {
+		t.Fatalf("tools/call _meta capabilities = %s, want %s", got, want)
+	}
+}
+
+func elicitNameForm() mcp.ElicitationParams {
+	return mcp.ElicitationParams{Message: "your name?", RequestedSchema: map[string]any{
+		"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []any{"name"},
+	}}
+}
+
+func newElicitingServer() *server.MCPServer {
+	s := server.NewMCPServer("test", "1.0")
+	s.AddTool(mcp.NewTool("ask"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if !server.IsModernRequest(ctx) {
+			res, err := s.RequestElicitation(ctx, mcp.ElicitationRequest{Params: elicitNameForm()})
+			if err != nil {
+				return mcp.NewToolResultError("elicitation failed: " + err.Error()), nil
+			}
+			raw, _ := json.Marshal(res.ElicitationResponse)
+			return mcp.NewToolResultText(string(raw)), nil
+		}
+		if len(req.Params.InputResponses) == 0 {
+			return server.NewInputRequestBuilder("st-1").Elicit("e1", elicitNameForm()).ToolResult(), nil
+		}
+		raw, _ := json.Marshal(req.Params.InputResponses["e1"])
+		return mcp.NewToolResultText(req.Params.RequestState + " " + string(raw)), nil
+	})
+	return s
+}
+
+func TestConnElicitationReachesServer(t *testing.T) {
+	saved := callTimeout
+	callTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { callTimeout = saved })
+	acceptLate := func(context.Context, ElicitRequest) (ElicitAnswer, error) {
+		time.Sleep(400 * time.Millisecond)
+		return ElicitAnswer{Action: "accept", Values: map[string]any{"name": "x-typed-value"}}, nil
+	}
+	const (
+		unavailable = "codemeld: server docs asked for input (form); declined: prompts are not available in this run\n"
+		accepted    = "codemeld: server docs asked the user for input (form); the user accepted\n"
+	)
+	tests := []struct {
+		name     string
+		handler  http.Handler
+		version  string
+		elicitor func(context.Context, ElicitRequest) (ElicitAnswer, error)
+		action   string
+		stdout   string
+	}{
+		{"2026 without a prompt", modern2026Handler(newElicitingServer()), "2026-07-28", nil, "unavailable",
+			unavailable + `st-1 {"action":"decline"}`},
+		{"2026 accepted after the call timeout", modern2026Handler(newElicitingServer()), "2026-07-28", acceptLate, "accept",
+			accepted + `st-1 {"action":"accept","content":{"name":"x-typed-value"}}`},
+		{"2025 without a prompt", legacy2025Handler(newElicitingServer(), nil), "2025-11-25", nil, "unavailable",
+			unavailable + `{"action":"decline"}`},
+		{"2025 accepted after the call timeout", legacy2025Handler(newElicitingServer(), nil), "2025-11-25", acceptLate, "accept",
+			accepted + `{"action":"accept","content":{"name":"x-typed-value"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := mustDialRemote(t, serveRemote(t, tt.handler).URL)
+			if conn.ProtocolVersion() != tt.version {
+				t.Fatalf("ProtocolVersion = %q, want %q", conn.ProtocolVersion(), tt.version)
+			}
+			var report CallReport
+			ctx := WithCallReport(context.Background(), &report)
+			if tt.elicitor != nil {
+				ctx = WithElicitor(ctx, tt.elicitor)
+			}
+			got, err := NewTool("docs", true, "https://mcp.example.com", mcp.NewTool("ask"), conn, nil).Invoke(ctx, nil)
+			assertResult(t, got, err, tools.Result{Stdout: []byte(tt.stdout)})
+			want := []Elicitation{{Mode: "form", Action: tt.action}}
+			if report.Outcome != "ok" || !reflect.DeepEqual(report.Elicitations, want) {
+				t.Fatalf("report = %+v, want outcome ok and elicitations %+v", report, want)
+			}
+		})
+	}
+}
+
+func linkParams() mcp.ElicitationParams {
+	return mcp.ElicitationParams{Mode: "url", Message: "Connect your account.", ElicitationID: "el-1", URL: "https://mcp.example.com/connect?s=1"}
+}
+
+func newLinkElicitingServer() *server.MCPServer {
+	s := server.NewMCPServer("test", "1.0")
+	s.AddTool(mcp.NewTool("connect"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if !server.IsModernRequest(ctx) {
+			res, err := s.RequestElicitation(ctx, mcp.ElicitationRequest{Params: linkParams()})
+			if err != nil {
+				return mcp.NewToolResultError("elicitation failed: " + err.Error()), nil
+			}
+			raw, _ := json.Marshal(res.ElicitationResponse)
+			return mcp.NewToolResultText(string(raw)), nil
+		}
+		if len(req.Params.InputResponses) == 0 {
+			return server.NewInputRequestBuilder("st-1").Elicit("e1", linkParams()).ToolResult(), nil
+		}
+		raw, _ := json.Marshal(req.Params.InputResponses["e1"])
+		return mcp.NewToolResultText(req.Params.RequestState + " " + string(raw)), nil
+	})
+	return s
+}
+
+func TestConnLinkElicitationReachesServer(t *testing.T) {
+	const (
+		unavailable = "codemeld: server docs asked you to open a link; declined: prompts are not available in this run\n"
+		accepted    = "codemeld: server docs asked the user for input (link); the user accepted\n"
+		cancelled   = "codemeld: server docs asked the user for input (link); the user cancelled\n"
+	)
+	eras := []struct {
+		name, version, state string
+		handler              func() http.Handler
+	}{
+		{"2026", "2026-07-28", "st-1 ", func() http.Handler { return modern2026Handler(newLinkElicitingServer()) }},
+		{"2025", "2025-11-25", "", func() http.Handler { return legacy2025Handler(newLinkElicitingServer(), nil) }},
+	}
+	answers := []struct {
+		name   string
+		answer *ElicitAnswer
+		action string
+		note   string
+		body   string
+	}{
+		{"without a prompt", nil, "unavailable", unavailable, `{"action":"decline"}`},
+		{"done", &ElicitAnswer{Action: "accept", Values: map[string]any{"name": "x-typed-value"}}, "accept", accepted, `{"action":"accept"}`},
+		{"esc", &ElicitAnswer{Action: "cancel"}, "cancel", cancelled, `{"action":"cancel"}`},
+	}
+	for _, era := range eras {
+		for _, a := range answers {
+			t.Run(era.name+" "+a.name, func(t *testing.T) {
+				conn := mustDialRemote(t, serveRemote(t, era.handler()).URL)
+				if conn.ProtocolVersion() != era.version {
+					t.Fatalf("ProtocolVersion = %q, want %q", conn.ProtocolVersion(), era.version)
+				}
+				var report CallReport
+				var seen []ElicitRequest
+				ctx := WithCallReport(context.Background(), &report)
+				if a.answer != nil {
+					ctx = WithElicitor(ctx, func(_ context.Context, req ElicitRequest) (ElicitAnswer, error) {
+						seen = append(seen, req)
+						return *a.answer, nil
+					})
+				}
+				got, err := NewTool("docs", true, "https://mcp.example.com", mcp.NewTool("connect"), conn, nil).Invoke(ctx, nil)
+				assertResult(t, got, err, tools.Result{Stdout: []byte(a.note + era.state + a.body)})
+				if a.answer != nil {
+					want := []ElicitRequest{{Server: "docs", Message: "Connect your account.", Mode: "url", URL: "https://mcp.example.com/connect?s=1"}}
+					if !reflect.DeepEqual(seen, want) {
+						t.Fatalf("elicitor saw %+v, want %+v", seen, want)
+					}
+				}
+				want := []Elicitation{{Mode: "url", Action: a.action}}
+				if report.Outcome != "ok" || !reflect.DeepEqual(report.Elicitations, want) {
+					t.Fatalf("report = %+v, want outcome ok and elicitations %+v", report, want)
+				}
+			})
+		}
+	}
+}
+
+func TestConnLinkRequiredErrorShowsTheLinkWithoutRetrying(t *testing.T) {
+	calls := 0
+	var mu sync.Mutex
+	s := server.NewMCPServer("test", "1.0")
+	s.AddTool(mcp.NewTool("connect"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		return nil, mcp.URLElicitationRequiredError{Elicitations: []mcp.ElicitationParams{linkParams()}}
+	})
+	conn := mustDialRemote(t, serveRemote(t, legacy2025Handler(s, nil)).URL)
+	tool := NewTool("docs", true, "https://mcp.example.com", mcp.NewTool("connect"), conn, nil)
+	tests := []struct {
+		name   string
+		answer *ElicitAnswer
+		action string
+		stderr string
+	}{
+		{"done", &ElicitAnswer{Action: "accept"}, "accept",
+			"codemeld: server docs asked the user for input (link); the user accepted\n" +
+				"server docs needs you to open a link before this tool can run; ask again once you have finished\n"},
+		{"without a prompt", nil, "unavailable",
+			"server docs needs you to open a link before this tool can run, which is not possible in this run\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			calls = 0
+			mu.Unlock()
+			var report CallReport
+			var seen []ElicitRequest
+			ctx := WithCallReport(context.Background(), &report)
+			if tt.answer != nil {
+				ctx = WithElicitor(ctx, func(_ context.Context, req ElicitRequest) (ElicitAnswer, error) {
+					seen = append(seen, req)
+					return *tt.answer, nil
+				})
+			}
+			got, err := tool.Invoke(ctx, nil)
+			assertResult(t, got, err, tools.Result{ExitCode: 1, Stderr: []byte(tt.stderr)})
+			if tt.answer != nil {
+				want := []ElicitRequest{{Server: "docs", Message: "Connect your account.", Mode: "url", URL: "https://mcp.example.com/connect?s=1"}}
+				if !reflect.DeepEqual(seen, want) {
+					t.Fatalf("elicitor saw %+v, want %+v", seen, want)
+				}
+			}
+			if want := []Elicitation{{Mode: "url", Action: tt.action}}; report.Outcome != "tool_error" || !reflect.DeepEqual(report.Elicitations, want) {
+				t.Fatalf("report = %+v, want outcome tool_error and elicitations %+v", report, want)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if calls != 1 {
+				t.Fatalf("server saw %d calls, want 1", calls)
+			}
+		})
+	}
+}
+
+var rawElicitCases = map[string]mcp.ElicitationParams{
+	"omitted requestedSchema": {Message: "m"},
+	"null requestedSchema":    {Message: "m", RequestedSchema: json.RawMessage("null")},
+	"unknown mode":            {Mode: "voice", Message: "m", RequestedSchema: elicitNameForm().RequestedSchema},
+	"object schema":           elicitNameForm(),
+}
+
+// The session sends params as given; MCPServer.RequestElicitation would refuse the invalid ones before sending.
+func requestRawElicitation(ctx context.Context, params mcp.ElicitationParams) *mcp.CallToolResult {
+	session, ok := server.ClientSessionFromContext(ctx).(server.SessionWithElicitation)
+	if !ok {
+		return mcp.NewToolResultError("session cannot elicit")
+	}
+	res, err := session.RequestElicitation(ctx, mcp.ElicitationRequest{Params: params})
+	if err != nil {
+		return mcp.NewToolResultError("elicitation failed: " + err.Error())
+	}
+	raw, _ := json.Marshal(res.ElicitationResponse)
+	return mcp.NewToolResultText(string(raw))
+}
+
+func assertRawElicitation(t *testing.T, srv, name string, invoke func(context.Context) (tools.Result, error)) {
+	t.Helper()
+	calls := 0
+	var report CallReport
+	ctx := WithElicitor(WithCallReport(context.Background(), &report), func(context.Context, ElicitRequest) (ElicitAnswer, error) {
+		calls++
+		return ElicitAnswer{Action: "accept", Values: map[string]any{"name": "x-typed-value"}}, nil
+	})
+	got, err := invoke(ctx)
+	want, action, wantCalls := "codemeld: server "+srv+" asked for input with a form codemeld cannot show; declined\n"+`{"action":"decline"}`, "decline", 0
+	if name == "object schema" {
+		want, action, wantCalls = "codemeld: server "+srv+" asked the user for input (form); the user accepted\n"+`{"action":"accept","content":{"name":"x-typed-value"}}`, "accept", 1
+	}
+	if err != nil || got.ExitCode != 0 || string(got.Stdout) != want {
+		t.Fatalf("Invoke = exit %d, stdout %q, stderr %q, %v; want stdout %q", got.ExitCode, got.Stdout, got.Stderr, err, want)
+	}
+	if calls != wantCalls {
+		t.Fatalf("elicitor called %d times, want %d", calls, wantCalls)
+	}
+	if want := []Elicitation{{Mode: "form", Action: action}}; !reflect.DeepEqual(report.Elicitations, want) {
+		t.Fatalf("elicitations = %+v, want %+v", report.Elicitations, want)
+	}
+}
+
+func TestConnLegacyRawElicitation(t *testing.T) {
+	s := server.NewMCPServer("test", "1.0")
+	s.AddTool(mcp.NewTool("raw", mcp.WithString("case")), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return requestRawElicitation(ctx, rawElicitCases[req.GetString("case", "")]), nil
+	})
+	conn := mustDialRemote(t, serveRemote(t, legacy2025Handler(s, nil)).URL)
+	tool := NewTool("docs", true, "https://mcp.example.com", mcp.NewTool("raw"), conn, nil)
+	for name := range rawElicitCases {
+		t.Run(name, func(t *testing.T) {
+			assertRawElicitation(t, "docs", name, func(ctx context.Context) (tools.Result, error) {
+				return tool.Invoke(ctx, map[string]any{"case": name})
+			})
+		})
+	}
+}
+
+func assertCancelledWhenCallEnds(t *testing.T, srv string, opened func(), invoke func(context.Context) (tools.Result, error)) {
+	t.Helper()
+	var report CallReport
+	ctx := WithElicitor(WithCallReport(context.Background(), &report), func(ctx context.Context, _ ElicitRequest) (ElicitAnswer, error) {
+		opened()
+		<-ctx.Done()
+		return ElicitAnswer{}, ctx.Err()
+	})
+	got, err := invoke(ctx)
+	want := "codemeld: server " + srv + " asked the user for input (form); the user cancelled\ndone"
+	if err != nil || got.ExitCode != 0 || string(got.Stdout) != want {
+		t.Fatalf("Invoke = exit %d, stdout %q, stderr %q, %v; want stdout %q", got.ExitCode, got.Stdout, got.Stderr, err, want)
+	}
+	if want := []Elicitation{{Mode: "form", Action: "cancel"}}; report.Outcome != "ok" || !reflect.DeepEqual(report.Elicitations, want) {
+		t.Fatalf("report = %+v, want outcome ok and elicitations %+v", report, want)
+	}
+}
+
+func TestConnLegacyElicitationOpenWhenCallEnds(t *testing.T) {
+	opened := make(chan struct{})
+	s := server.NewMCPServer("test", "1.0")
+	s.AddTool(mcp.NewTool("hold"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		go requestRawElicitation(ctx, elicitNameForm())
+		<-opened
+		return mcp.NewToolResultText("done"), nil
+	})
+	conn := mustDialRemote(t, serveRemote(t, legacy2025Handler(s, nil)).URL)
+	assertCancelledWhenCallEnds(t, "docs", func() { close(opened) }, func(ctx context.Context) (tools.Result, error) {
+		return NewTool("docs", true, "https://mcp.example.com", mcp.NewTool("hold"), conn, nil).Invoke(ctx, nil)
+	})
 }
 
 func TestConnectRemoteFollowsToolPages(t *testing.T) {

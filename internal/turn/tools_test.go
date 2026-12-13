@@ -5288,3 +5288,67 @@ func TestToolLoop_CancelRacingCompletionRecordsOneModelResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestToolLoop_CallsCarryTheTextWrittenSinceTheUsersLastMessage(t *testing.T) {
+	store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+	store.Append(textMsg("user", "do the thing"))
+
+	client := &scriptedClient{rounds: [][][]byte{
+		{toolCallsChunk(toolFrag(0, "z", "do", "{}"))},
+		{contentChunk("  First explanation.\n"), toolCallsChunk(toolFrag(0, "a", "do", "{}"), toolFrag(1, "b", "ask", "{}"))},
+		{toolCallsChunk(toolFrag(0, "c", "ask", "{}"))},
+		{contentChunk("Second."), toolCallsChunk(toolFrag(0, "d", "ask", "{}"))},
+		finalAnswer("all done"),
+	}}
+	var mu sync.Mutex
+	got := map[string]string{}
+	var loop *ToolLoop
+	disp := &fakeDispatcher{resultFn: func(call AssembledToolCall) (ToolResult, error) {
+		mu.Lock()
+		got[call.ID] = call.AssistantText
+		mu.Unlock()
+		if call.ID == "c" && !loop.AddUserMessage("one more thing", nil) {
+			t.Error("AddUserMessage during the turn = false, want true")
+		}
+		return ToolResult{Content: "out:" + call.ID}, nil
+	}}
+	loop = NewToolLoop(Deps{
+		Active: selectedState("openai", "gpt-x", model.EffortDefault),
+		Store:  store,
+		Client: client,
+	}, disp, 3)
+
+	if err := loop.Run(context.Background()); err != nil {
+		t.Fatalf("loop.Run() error = %v, want nil", err)
+	}
+
+	want := map[string]string{
+		"z": "",
+		"a": "First explanation.",
+		"b": "First explanation.",
+		"c": "First explanation.",
+		"d": "Second.",
+	}
+	for id, text := range want {
+		if got[id] != text {
+			t.Errorf("call %s AssistantText = %q, want %q", id, got[id], text)
+		}
+	}
+	asst := assistantToolCallMessages(store.Records())
+	if len(asst) != 4 {
+		t.Fatalf("assistant tool-call messages = %d, want 4", len(asst))
+	}
+	if text := asst[1].Content.Text(); text != "  First explanation.\n" {
+		t.Errorf("persisted assistant text = %q, want the streamed text unchanged", text)
+	}
+	if text := asst[2].Content.Text(); text != "" {
+		t.Errorf("persisted text of the text-free round = %q, want empty", text)
+	}
+	for _, m := range asst {
+		for _, tc := range m.ToolCalls {
+			if strings.Contains(string(tc.Raw), "explanation") || strings.Contains(string(tc.Raw), "Second") {
+				t.Errorf("tool call wire JSON %s carries the assistant text", tc.Raw)
+			}
+		}
+	}
+}

@@ -116,6 +116,49 @@ func Remove(path, projectRoot, name string) error {
 	return update(path, projectRoot, name, nil)
 }
 
+func RemoveUndeclared(path, projectRoot string, declared []string) ([]string, error) {
+	dirFd, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mcpapproval: open store directory: %w", &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err})
+	}
+	dir := os.NewFile(uintptr(dirFd), filepath.Dir(path))
+	defer func() { _ = dir.Close() }()
+	name := filepath.Base(path)
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirFd, name, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	release, reason, lockErr := locks.AcquireAt(dir, name+".lock", lockTimeout)
+	if reason != locks.ReasonNone {
+		return nil, fmt.Errorf("mcpapproval: lock store: %w", lockErr)
+	}
+	defer release()
+
+	s, source, err := loadStoreAt(dir, name)
+	if err != nil {
+		return nil, fmt.Errorf("mcpapproval: read store: %w", err)
+	}
+	var removed []string
+	s.Servers = slices.DeleteFunc(s.Servers, func(e Entry) bool {
+		gone := e.ProjectRoot == projectRoot && !slices.Contains(declared, e.Name)
+		if gone {
+			removed = append(removed, e.Name)
+		}
+		return gone
+	})
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	if step, err := writeStoreAt(dir, name, s, source); err != nil {
+		return nil, fmt.Errorf("mcpapproval: write store (%s): %w", step, err)
+	}
+	slices.Sort(removed)
+	return removed, nil
+}
+
 func update(path, projectRoot, name string, edit func(*Entry) error) error {
 	if err := validKey(projectRoot, name); err != nil {
 		return fmt.Errorf("mcpapproval: %w", err)
@@ -272,15 +315,27 @@ func (s store) valid() error {
 	return nil
 }
 
+const storeOpenFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+
 func loadStore(path string) (store, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(path, storeOpenFlags, 0)
+	s, _, err := readStore(fd, err, path)
+	return s, err
+}
+
+func loadStoreAt(dir *os.File, name string) (store, os.FileInfo, error) {
+	fd, err := unix.Openat(int(dir.Fd()), name, storeOpenFlags, 0)
+	return readStore(fd, err, filepath.Join(dir.Name(), name))
+}
+
+func readStore(fd int, err error, path string) (store, os.FileInfo, error) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return store{Version: storeVersion}, nil
+		return store{Version: storeVersion}, nil, nil
 	case errors.Is(err, unix.ELOOP):
-		return store{}, errors.New("it is a symlink")
+		return store{}, nil, errors.New("it is a symlink")
 	case err != nil:
-		return store{}, &os.PathError{Op: "open", Path: path, Err: err}
+		return store{}, nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }()
@@ -288,17 +343,18 @@ func loadStore(path string) (store, error) {
 	info, err := f.Stat()
 	switch {
 	case err != nil:
-		return store{}, err
+		return store{}, nil, err
 	case !info.Mode().IsRegular():
-		return store{}, errors.New("not a regular file")
+		return store{}, nil, errors.New("not a regular file")
 	case info.Mode().Perm() != storePerm:
-		return store{}, fmt.Errorf("mode %#o, want %#o", info.Mode().Perm(), storePerm)
+		return store{}, nil, fmt.Errorf("mode %#o, want %#o", info.Mode().Perm(), storePerm)
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return store{}, err
+		return store{}, nil, err
 	}
-	return decodeStore(data)
+	s, err := decodeStore(data)
+	return s, info, err
 }
 
 func decodeStore(data []byte) (store, error) {
@@ -401,6 +457,17 @@ func isStringMap(n ast.Node) bool {
 }
 
 func writeStore(path string, s store) (fsutil.AtomicWriteStep, error) {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fsutil.ParentSyncStep, err
+	}
+	defer func() { _ = dir.Close() }()
+	return writeStoreAt(dir, filepath.Base(path), s, nil)
+}
+
+var storePrePublish fsutil.PrePublish
+
+func writeStoreAt(dir *os.File, name string, s store, planned os.FileInfo) (fsutil.AtomicWriteStep, error) {
 	s.Version = storeVersion
 	data, err := yaml.Marshal(s)
 	if err != nil {
@@ -410,6 +477,6 @@ func writeStore(path string, s store) (fsutil.AtomicWriteStep, error) {
 	if err != nil || !slices.EqualFunc(got.Servers, s.Servers, sameEntry) {
 		return fsutil.LoadStep, errors.New("encoded store does not read back as the store to write")
 	}
-	step, _, werr := fsutil.WriteAtomic(path, data, storePerm)
+	step, _, _, werr := fsutil.WriteAtomicReplaceAt(dir, name, data, storePerm, planned, storePrePublish)
 	return step, werr
 }

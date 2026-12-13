@@ -29,7 +29,7 @@ func (a *App) handleGlobalKey(ev *tcell.EventKey) *tcell.EventKey {
 	// Clear this one-shot hint on the next non-CTRL-R keystroke.
 	a.clearReverseSearchHint()
 	// Repair modal focus before routing the key when terminal focus events were lost.
-	if a.promptOpen || a.questionFormOpen {
+	if a.promptOpen || a.questionFormOpen || a.mcpElicitOpen {
 		a.restoreModalFocusOnTerminalFocus()
 	}
 	switch ev.Key() {
@@ -91,7 +91,7 @@ func (a *App) handleGlobalKey(ev *tcell.EventKey) *tcell.EventKey {
 		// Consume CTRL-Y so tview's TextArea redo cannot mutate the prompt.
 		return nil
 	case tcell.KeyBacktab:
-		if a.mcpApprovalOpen {
+		if a.mcpApprovalOpen || a.mcpElicitOpen {
 			return ev
 		}
 		a.cycleMode()

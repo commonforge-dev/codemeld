@@ -357,7 +357,12 @@ func TestScopeChooser_HostileControlsInThePathBoundary(t *testing.T) {
 			if strings.ContainsRune(hv.value, 0) {
 				t.Skip("unrepresentable: U+0000 cannot occur in a filename, so no real boundary can carry it")
 			}
-			root, err := filepath.EvalSymlinks(t.TempDir())
+			base, err := os.MkdirTemp("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(base) })
+			root, err := filepath.EvalSymlinks(base)
 			if err != nil {
 				t.Fatalf("resolve temp root: %v", err)
 			}

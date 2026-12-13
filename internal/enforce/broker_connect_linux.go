@@ -48,7 +48,10 @@ func (b *Broker) connectUnix(id uint64, tid uint32, sock int, addr []byte) (secc
 	if step == "" {
 		return refuse(path, dest, reason)
 	}
-	resp, ok := b.connect(id, sock, append(binary.NativeEndian.AppendUint16(nil, unix.AF_UNIX), sa.Name...))
+	resp, failed, ok := b.connect(id, sock, append(binary.NativeEndian.AppendUint16(nil, unix.AF_UNIX), sa.Name...), false)
+	if failed != "" {
+		return resp, &Refusal{Path: path, Reason: failed}, &ConnectDecision{Destination: dest, Reason: failed}, ok
+	}
 	return resp, nil, &ConnectDecision{Destination: dest, Allowed: true, Step: step}, ok
 }
 
@@ -239,24 +242,24 @@ func tcpDestination(sock int, addr []byte) (netip.AddrPort, bool) {
 	return netip.AddrPort{}, false
 }
 
-func (b *Broker) connect(id uint64, sock int, addr []byte) (seccompNotificationResponse, bool) {
+func (b *Broker) connect(id uint64, sock int, addr []byte, register bool) (seccompNotificationResponse, string, bool) {
 	deny := denial(id)
-	cookie, err := unix.GetsockoptUint64(sock, unix.SOL_SOCKET, unix.SO_COOKIE)
+	cookie, err := socketCookie(sock)
 	if err != nil {
-		return deny, true
+		return deny, refusedOpaque, true
 	}
 	rec := b.holdSocket(cookie)
 	defer b.releaseSocket(cookie, rec)
 	rec.turn <- struct{}{}
 	defer func() { <-rec.turn }()
 	if err := notificationIDValid(b.fd, id); err != nil {
-		return deny, err != unix.ENOENT
+		return deny, refusedExpired, err != unix.ENOENT
 	}
 	b.mu.Lock()
 	select {
 	case <-b.stopping:
 		b.mu.Unlock()
-		return deny, true
+		return deny, refusedStopping, true
 	default:
 	}
 	b.connecting[sock] = struct{}{}
@@ -267,18 +270,18 @@ func (b *Broker) connect(id uint64, sock int, addr []byte) (seccompNotificationR
 	again := b.registered[cookie]
 	stopped := b.stopped()
 	b.mu.Unlock()
-	if b.register != nil && binary.NativeEndian.Uint16(addr) != unix.AF_UNIX && (e == 0 || e == unix.EINPROGRESS) && !again {
+	if register && b.register != nil && (e == 0 || e == unix.EINPROGRESS) && !again {
 		if stopped {
-			return deny, true
+			return deny, refusedStopping, true
 		}
-		if b.publish(sock) != nil {
-			return deny, true
+		if err := b.publish(sock); err != nil {
+			return deny, refusedUnregistered + err.Error(), true
 		}
 		b.mu.Lock()
 		b.registered[cookie] = true
 		b.mu.Unlock()
 	}
-	return seccompNotificationResponse{ID: id, Error: -int32(e)}, true
+	return seccompNotificationResponse{ID: id, Error: -int32(e)}, "", true
 }
 
 func (b *Broker) bindOrListen(n seccompNotification, sock int, addr []byte, confined func() (unix.Errno, *Refusal)) (seccompNotificationResponse, *Refusal, bool) {

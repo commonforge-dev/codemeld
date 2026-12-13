@@ -1508,3 +1508,65 @@ func TestWriteAtomicCreateAt_ReportsThePublishedIdentityOnEveryVisibleOutcome(t 
 		}
 	})
 }
+
+func TestWriteAtomicReplaceAt_RefusesASubstitutedStagedEntry(t *testing.T) {
+	const foreign = "ANOTHER WRITER'S FILE"
+	for _, tc := range []struct {
+		name    string
+		seed    bool
+		planned bool
+	}{
+		{name: "unplanned over a target", seed: true},
+		{name: "unplanned with no target"},
+		{name: "planned", seed: true, planned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			target := filepath.Join(root, "out.txt")
+			var planned os.FileInfo
+			if tc.seed {
+				if err := os.WriteFile(target, []byte("ORIGINAL"), 0o600); err != nil {
+					t.Fatalf("seed target: %v", err)
+				}
+				if tc.planned {
+					var err error
+					if planned, err = os.Stat(target); err != nil {
+						t.Fatalf("stat target: %v", err)
+					}
+				}
+			}
+			parent := openTestDir(t, root)
+			var staged string
+			hook := func(string, []byte, os.FileMode) error {
+				names := tempEntries(t, root)
+				if len(names) != 1 {
+					t.Fatalf("temp entries = %v, want the staged one", names)
+				}
+				staged = names[0]
+				replaceEntry(t, root, staged, []byte(foreign))
+				return nil
+			}
+
+			_, _, published, err := WriteAtomicReplaceAt(parent, "out.txt", []byte("REPLACEMENT"), 0o600, planned, hook)
+			if !errors.Is(err, ErrPublishUnreconciled) || !strings.Contains(err.Error(), staged) {
+				t.Fatalf("err = %v, want ErrPublishUnreconciled naming %q", err, staged)
+			}
+			if published != nil {
+				t.Fatalf("published = %v, want nil", published)
+			}
+			if tc.seed {
+				if got := readBack(t, target); string(got) != "ORIGINAL" {
+					t.Fatalf("target = %q, want the original", got)
+				}
+			} else if _, serr := os.Lstat(target); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("target stat = %v, want it still absent", serr)
+			}
+			if got := readBack(t, filepath.Join(root, staged)); string(got) != foreign {
+				t.Fatalf("substituted entry = %q, want %q", got, foreign)
+			}
+			if names := tempEntries(t, root); len(names) != 1 || names[0] != staged {
+				t.Fatalf("temp entries = %v, want only the substituted %q", names, staged)
+			}
+		})
+	}
+}

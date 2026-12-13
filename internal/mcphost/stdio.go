@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,6 +29,10 @@ var (
 	stopTermAfter = 2 * time.Second
 	stopKillAfter = 5 * time.Second
 	exitSettle    = 500 * time.Millisecond
+
+	localHandshakeTimeout = 60 * time.Second
+	localProbeTimeout     = 5 * time.Second
+	startProc             = startLocal
 )
 
 const stderrTailBytes = 2048
@@ -44,6 +49,7 @@ type localProc struct {
 	ended     chan struct{}
 	signaled  atomic.Bool
 	stalled   atomic.Bool
+	probeLate atomic.Bool
 	stopOnce  sync.Once
 	breakOnce sync.Once
 
@@ -116,18 +122,35 @@ func closeAll(files ...*os.File) {
 }
 
 func connectLocal(ctx context.Context, s config.MCPServer, root string, limit int64) (*Conn, *localProc, error) {
-	p, err := startLocal(s, root, limit)
+	hctx, cancel := context.WithTimeout(ctx, localHandshakeTimeout)
+	defer cancel()
+	conn, p, err := attemptLocal(ctx, hctx, s, root, limit)
+	// A program still starting when the discover probe gives up is sent initialize, which a 2026-07-28-only server rejects.
+	if err != nil && p != nil && p.probeLate.Load() && hctx.Err() == nil {
+		conn, p, err = attemptLocal(ctx, hctx, s, root, limit)
+	}
+	return conn, p, err
+}
+
+func attemptLocal(ctx, hctx context.Context, s config.MCPServer, root string, limit int64) (*Conn, *localProc, error) {
+	p, err := startProc(s, root, limit)
 	if err != nil {
 		return nil, nil, err
 	}
 	excluded := 0
-	c := client.NewClient(guardedIO{transport.NewIO(p.out, inputWriter{p}, nil), p}, client.WithManualInputRoundTrips(),
+	calls := &callSet{}
+	c := client.NewClient(guardedIO{transport.NewIO(p.out, inputWriter{p}, nil), p, calls}, client.WithManualInputRoundTrips(),
+		client.WithElicitationHandler(calls), client.WithClientCapabilities(elicitationCapabilities()),
+		client.WithDiscoverTimeout(localProbeTimeout),
 		client.WithInvalidToolHandler(func(context.Context, mcp.Tool, error) { excluded++ }))
-	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
 	// mcp-go checks the context only around a stdin write, so a program that stops reading would block the handshake forever.
 	stopOnCancel := context.AfterFunc(hctx, p.stop)
-	tools, err := handshake(hctx, c, true)
+	// The transport answers every later server request with the context its first Start received.
+	err = c.Start(context.WithoutCancel(ctx))
+	var tools []mcp.Tool
+	if err == nil {
+		tools, err = handshake(hctx, c, true)
+	}
 	if err == nil && !stopOnCancel() {
 		err = hctx.Err()
 	}
@@ -135,7 +158,7 @@ func connectLocal(ctx context.Context, s config.MCPServer, root string, limit in
 		_ = c.Close()
 		return nil, p, p.failure(hctx, err)
 	}
-	conn := &Conn{client: c, version: c.ProtocolVersion(), Tools: tools, Excluded: excluded, state: StateConnected, proc: p}
+	conn := &Conn{client: c, version: c.ProtocolVersion(), Tools: tools, Excluded: excluded, state: StateConnected, proc: p, calls: calls}
 	go p.watch(conn)
 	return conn, p, nil
 }
@@ -147,7 +170,9 @@ func (p *localProc) failure(ctx context.Context, err error) error {
 	switch {
 	case p.out.cause() != "":
 		return errors.New(p.out.cause())
-	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.As(err, &mismatch), errors.As(err, &unsupported):
+	case errors.As(err, &mismatch), errors.As(err, &unsupported):
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return errors.New("timed out after " + strconv.FormatFloat(localHandshakeTimeout.Seconds(), 'f', -1, 64) + " seconds")
 	case !p.signaled.Load():
 		return p.exitError()
 	}
@@ -225,7 +250,12 @@ func (w inputWriter) Write(b []byte) (int, error) {
 // mcp-go checks a request's context only around its stdin write, so a context that ends before that write returns must close stdin.
 type guardedIO struct {
 	*transport.Stdio
-	p *localProc
+	p     *localProc
+	calls *callSet
+}
+
+func (g guardedIO) SetRequestHandler(h transport.RequestHandler) {
+	g.Stdio.SetRequestHandler(g.calls.handleRequests(h))
 }
 
 func (g guardedIO) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
@@ -237,7 +267,11 @@ func (g guardedIO) SendRequest(ctx context.Context, req transport.JSONRPCRequest
 		return nil, err
 	}
 	defer g.p.stallUnlessSent(ctx, string(id))()
-	return g.Stdio.SendRequest(ctx, req)
+	resp, err := g.Stdio.SendRequest(ctx, req)
+	if err != nil && req.Method == string(mcp.MethodServerDiscover) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		g.p.probeLate.Store(true)
+	}
+	return resp, err
 }
 
 func (g guardedIO) SendNotification(ctx context.Context, n mcp.JSONRPCNotification) error {

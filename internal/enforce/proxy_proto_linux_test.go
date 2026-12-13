@@ -42,6 +42,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"codemeld.dev/codemeld/internal/runner"
+	"codemeld.dev/codemeld/internal/testsupport"
 )
 
 const (
@@ -720,6 +721,7 @@ type proxyRun struct {
 // blocked whole and the child's folders and the fixture CA live outside it.
 func proxyTempDir(t *testing.T) string {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	dir, err := os.MkdirTemp("/var/tmp", "codemeld-proxy-")
 	if err != nil {
 		t.Fatal(err)

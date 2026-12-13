@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/mcpapproval"
 	"codemeld.dev/codemeld/internal/mcphost"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/tui"
 )
@@ -88,7 +90,7 @@ func TestMCPAdd_RemoteServerCreatesSettingsApprovesAndConnects(t *testing.T) {
 	docs := newMCPTestServer(t, mcpTestOptions{})
 	notice := f.page.add(tui.MCPServerDraft{Name: "docs", URL: docs.url(), Modes: []string{"plan", "build"}})
 
-	want := "docs added to " + f.shared + " and approved\ncreated " + f.shared
+	want := "docs added to " + f.shared + " and approved\ncreated " + permissions.BoundPromptFact(f.shared)
 	if !strings.HasPrefix(notice, want) {
 		t.Fatalf("notice = %q, want prefix %q", notice, want)
 	}
@@ -208,6 +210,7 @@ func TestMCPAdd_RefusalsWriteNothing(t *testing.T) {
 		{"declared in settings.local.yaml, adding shared", tui.MCPServerDraft{Name: "local-one", URL: okURL, Modes: modes}, false, "`local-one` is already declared in LOCAL"},
 		{"empty command", tui.MCPServerDraft{Name: "srv", Modes: modes}, false, noSource},
 		{"all-space command", tui.MCPServerDraft{Name: "srv", Command: "   ", Modes: modes}, false, noSource},
+		{"all-space url", tui.MCPServerDraft{Name: "srv", URL: " \t ", Modes: modes}, false, noSource},
 		{"env without =", tui.MCPServerDraft{Name: "srv", Command: "srv", EnvLines: []string{"NOEQUALS"}, Modes: modes}, false, "environment line 1 has no ="},
 		{"env without a name", tui.MCPServerDraft{Name: "srv", Command: "srv", EnvLines: []string{"=value"}, Modes: modes}, false, "environment line 1 has no name before ="},
 		{"env name twice", tui.MCPServerDraft{Name: "srv", Command: "srv", EnvLines: []string{"A=1", "A=1"}, Modes: modes}, false, "environment variable A is given twice"},
@@ -221,6 +224,12 @@ func TestMCPAdd_RefusalsWriteNothing(t *testing.T) {
 	badNames := []string{"Docs", "-docs", "docs_1", strings.Repeat("a", 25), "dócs", "docs\n", ""}
 	for _, name := range badNames {
 		cases = append(cases, tc{"name " + name, tui.MCPServerDraft{Name: name, URL: okURL, Modes: modes}, false, "This name is not allowed. Use lowercase letters, digits and dashes, up to 24 characters, starting with a letter or digit."})
+	}
+	for _, cmd := range []string{"/opt/mcp/server ", " /opt/mcp/server", "/opt/mcp/server\t", "/opt/mcp/server\u00a0"} {
+		cases = append(cases, tc{"program " + strconv.Quote(cmd), tui.MCPServerDraft{Name: "srv", Command: cmd, Args: []string{"a"}, Modes: modes}, false, "The program starts or ends with a space; remove it."})
+	}
+	for _, u := range []string{" " + okURL, okURL + " ", okURL + "\t"} {
+		cases = append(cases, tc{"url " + strconv.Quote(u), tui.MCPServerDraft{Name: "srv", URL: u, Modes: modes}, false, "The URL starts or ends with a space; remove it."})
 	}
 	for _, u := range []string{"http://example.com/mcp", "http://localhost.evil.com/mcp", "http://127.0.0.2/mcp", "ftp://example.com/mcp", "https:///mcp", "example.com/mcp"} {
 		cases = append(cases, tc{"url " + u, tui.MCPServerDraft{Name: "srv", URL: u, Modes: modes}, false, schemeRule})
@@ -279,6 +288,23 @@ func TestMCPAdd_RefusalsWriteNothing(t *testing.T) {
 			t.Errorf("check(%q) = %q, want accepted", u, problem)
 		}
 	}
+}
+
+func TestMCPAdd_ProgramAndURLSavedAsGiven(t *testing.T) {
+	f := newMCPAddFixture(t, true)
+	args := []string{"--root", " two  words ", "x\u00a0"}
+	f.page.add(tui.MCPServerDraft{Local: true, Name: "spaced", Command: "/opt/my server/run", Args: args, Modes: []string{"build"}})
+	if got, want := readMCPServers(t, f.local), []map[string]any{{"name": "spaced", "command": "/opt/my server/run", "args": []any{"--root", " two  words ", "x\u00a0"}}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("local mcp_servers = %q, want %q", got, want)
+	}
+
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	u := docs.url()
+	f.page.add(tui.MCPServerDraft{Name: "docs", URL: u, Modes: []string{"build"}})
+	if got, want := readMCPServers(t, f.shared), []map[string]any{{"name": "docs", "url": u}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("shared mcp_servers = %q, want %q", got, want)
+	}
+	f.manager.Wait()
 }
 
 func TestMCPAdd_PrefilledDeclaredNameIsRefusedOnlyWithName(t *testing.T) {

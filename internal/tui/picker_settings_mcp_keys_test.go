@@ -202,7 +202,7 @@ func TestMCPKeys_FooterFollowsTheRow(t *testing.T) {
 }
 
 func TestMCPKeys_RemoveConfirmations(t *testing.T) {
-	const kept = "Your approval is deleted and the server is disconnected; its saved tool grants and any credential stay in place."
+	const kept = "Your approval is deleted and the server is disconnected; its saved tool permissions are deleted; any credential stays in place."
 	for _, tc := range []struct {
 		name         string
 		want, absent []string

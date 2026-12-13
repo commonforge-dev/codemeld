@@ -3,7 +3,7 @@
 ## Future work
 ### 2027
 - Mac - currently compiles, but not tested
-- FreeBSD confinement
+- FreeBSD using Jails or some other means of confinement
 
 ### 2026
 - FreeBSD with prompts and no sandbox
@@ -14,6 +14,8 @@
   - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
 
 ## Ongoing
+
+## Completed
 - **0.5.1 Beta — December 2026:**
   - Agent questions show what the agent wrote just before asking, so its explanation is never hidden behind the question screen
   - Fix: sandboxed commands no longer fail at random to connect to their own local servers in long runs
@@ -22,8 +24,6 @@
     - Fix: a local server that is slow to start the first time (while its package downloads) connects instead of failing
     - Fixes for the v0.5.0 known issues with the security and MCP documentation
     - Servers can ask you questions during a tool call; you answer in a form, open a link they give you, or decline
-
-## Completed
 - **0.5.0 Beta — December 2026:**
   MCP support
   - A server's tools are offered to the model only after you mention the server in the conversation

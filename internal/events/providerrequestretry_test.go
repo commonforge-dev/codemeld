@@ -38,6 +38,29 @@ func assertAppendBeforeFlush(t *testing.T, why string, emit func(*sessions.Store
 	}
 }
 
+func assertInvalidPayloadSkipsFlush(t *testing.T, emit func(*sessions.Store) error) {
+	t.Helper()
+	var flushed bool
+	restoreFlush := flushStore
+	flushStore = func(ctx context.Context, s *sessions.Store) (fserrors.Category, sessions.WriteReason, error) {
+		flushed = true
+		return s.Flush(ctx)
+	}
+	t.Cleanup(func() { flushStore = restoreFlush })
+
+	store := sessions.New(filepath.Join(t.TempDir(), "session.json"), newSession())
+	err := emit(store)
+	if err == nil {
+		t.Fatal("accepted partial_chars_discarded on a non-stream_drop phase")
+	}
+	if flushed {
+		t.Error("flush ran after a rejected append")
+	}
+	if got := len(store.Records()); got != 0 {
+		t.Errorf("invalid payload appended %d record(s), want 0", got)
+	}
+}
+
 func TestEmitProviderRequestRetry_AppendBeforeFlush(t *testing.T) {
 	assertAppendBeforeFlush(t, "durable before the backoff wait", func(store *sessions.Store) error {
 		return EmitProviderRequestRetry(context.Background(), store, "openai", "gpt-4o",
@@ -48,26 +71,10 @@ func TestEmitProviderRequestRetry_AppendBeforeFlush(t *testing.T) {
 // An invalid payload (partial_chars_discarded on a non-stream_drop phase) is
 // rejected at append, before any flush, so a malformed retry never reaches disk.
 func TestEmitProviderRequestRetry_InvalidPayloadSkipsFlush(t *testing.T) {
-	var flushed bool
-	restoreFlush := flushStore
-	flushStore = func(ctx context.Context, s *sessions.Store) (fserrors.Category, sessions.WriteReason, error) {
-		flushed = true
-		return s.Flush(ctx)
-	}
-	t.Cleanup(func() { flushStore = restoreFlush })
-
-	store := sessions.New(filepath.Join(t.TempDir(), "session.json"), newSession())
-	err := EmitProviderRequestRetry(context.Background(), store, "openai", "gpt-4o",
-		"dial", "dns_error", 1, 500, 7, failOnWriteFailure(t))
-	if err == nil {
-		t.Fatal("accepted partial_chars_discarded on a non-stream_drop phase")
-	}
-	if flushed {
-		t.Error("flush ran after a rejected append")
-	}
-	if got := len(store.Records()); got != 0 {
-		t.Errorf("invalid payload appended %d record(s), want 0", got)
-	}
+	assertInvalidPayloadSkipsFlush(t, func(store *sessions.Store) error {
+		return EmitProviderRequestRetry(context.Background(), store, "openai", "gpt-4o",
+			"dial", "dns_error", 1, 500, 7, failOnWriteFailure(t))
+	})
 }
 
 // attempt < 1 is rejected: the failed-attempt number is always 1-based.

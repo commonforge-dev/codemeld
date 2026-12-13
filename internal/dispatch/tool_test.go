@@ -20,6 +20,7 @@ import (
 	cmdrunner "codemeld.dev/codemeld/internal/runner"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/subagenttool"
+	"codemeld.dev/codemeld/internal/testsupport"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/vcs"
 	"codemeld.dev/codemeld/internal/vcs/builtin"
@@ -1659,32 +1660,6 @@ func TestDispatchTool_MoveScopeThatCannotBeCapturedFailsBeforeAuthorization(t *t
 	}
 }
 
-func dispatchTreeSnapshot(t *testing.T, roots ...string) map[string]string {
-	t.Helper()
-	out := map[string]string{}
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			switch {
-			case d.Type()&os.ModeSymlink != 0:
-				target, _ := os.Readlink(path)
-				out[path] = "link:" + target
-			case d.IsDir():
-				out[path] = "dir"
-			default:
-				out[path] = readTarget(t, path)
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("WalkDir: %v", err)
-		}
-	}
-	return out
-}
-
 func TestDispatchPreparedTool_MoveRefusesAParentSwappedDuringApproval(t *testing.T) {
 	moveAside := func(t *testing.T, dir string) {
 		t.Helper()
@@ -1752,7 +1727,7 @@ func TestDispatchPreparedTool_MoveRefusesAParentSwappedDuringApproval(t *testing
 				t.Fatalf("PrepareTool: %v", err)
 			}
 			tc.swap(t, project, outside)
-			before := dispatchTreeSnapshot(t, project, outside)
+			before := testsupport.SnapshotTrees(t, project, outside)
 			auth := &fakeAuthorizer{bySubject: map[string]authBehavior{filetools.MoveToolName: {decision: grantDecision()}}}
 
 			res, err := DispatchPreparedTool(context.Background(), prepared, auth)
@@ -1762,7 +1737,7 @@ func TestDispatchPreparedTool_MoveRefusesAParentSwappedDuringApproval(t *testing
 			if got := string(res.Stderr); res.ExitCode == 0 || !strings.Contains(got, "authorized directory was replaced while the request was pending") {
 				t.Fatalf("result = %+v, want the authorized-directory-replaced refusal", res)
 			}
-			if after := dispatchTreeSnapshot(t, project, outside); !maps.Equal(after, before) {
+			if after := testsupport.SnapshotTrees(t, project, outside); !maps.Equal(after, before) {
 				t.Fatalf("trees changed:\nbefore %v\nafter  %v", before, after)
 			}
 		})

@@ -139,25 +139,7 @@ func TestModel_BareOpensPickerAndRecordsNoEvent(t *testing.T) {
 	applier := &modelApplierFake{}
 	deps := ModelDeps{Model: selectedCatalog(), Applier: applier, OpenPicker: func() { opened++ }}
 	host, res := dispatchModel(t, deps, "/model")
-
-	if res.Status != StatusHandled || res.Canonical != "model" || res.Err != nil {
-		t.Fatalf("dispatch /model = %+v, want Handled/model/nil-err", res)
-	}
-	if res.RetainInput {
-		t.Error("RetainInput = true on the bare picker-open path, want false (input clears)")
-	}
-	if opened != 1 {
-		t.Errorf("OpenPicker called %d times, want 1", opened)
-	}
-	if applier.calls != 0 {
-		t.Errorf("Apply called %d times on the bare path, want 0", applier.calls)
-	}
-	if evs := host.events(); len(evs) != 0 {
-		t.Errorf("bare /model appended %d slash_command events, want 0 (matches CTRL-M)", len(evs))
-	}
-	if len(host.notices) != 0 {
-		t.Errorf("notices = %v, want none on the bare path", host.notices)
-	}
+	assertBarePickerOpened(t, host, res, "model", "CTRL-M", opened, applier.calls)
 }
 
 func TestModel_BareNilOpenerIsInert(t *testing.T) {
@@ -316,26 +298,7 @@ func TestModel_NoSelectionRefuses(t *testing.T) {
 	cat := &modelCatalogFake{selected: false}
 	applier := &modelApplierFake{}
 	host, res := dispatchModel(t, ModelDeps{Model: cat, Applier: applier}, "/model gpt-5-mini")
-
-	if res.Status != StatusHandled || res.Err != nil {
-		t.Fatalf("dispatch = %+v, want Handled/nil-err", res)
-	}
-	if !res.RetainInput {
-		t.Error("RetainInput = false, want true so the user can edit and retry")
-	}
-	if applier.calls != 0 {
-		t.Errorf("Apply called %d times on the no-selection path, want 0", applier.calls)
-	}
-	if len(host.notices) != 1 || host.notices[0] != noModelSelectedNotice {
-		t.Errorf("notices = %v, want exactly [%q]", host.notices, noModelSelectedNotice)
-	}
-	evs := host.events()
-	if len(evs) != 1 {
-		t.Fatalf("appended %d slash_command events, want 1 (req 570: the handler was reached)", len(evs))
-	}
-	if p := decodeSlash(t, evs[0]); p.Outcome != "error" || p.ErrorDetail != noModelSelectedNotice {
-		t.Errorf("event = %+v, want outcome=error error_detail=%q", p, noModelSelectedNotice)
-	}
+	assertNoSelectionRefused(t, host, res, applier.calls)
 }
 
 func TestModel_UnsupportedIDRejected(t *testing.T) {

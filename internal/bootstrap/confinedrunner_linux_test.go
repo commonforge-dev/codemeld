@@ -43,6 +43,7 @@ import (
 	"codemeld.dev/codemeld/internal/runner"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/testsupport"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/tui"
 	"codemeld.dev/codemeld/internal/vcs"
@@ -1580,6 +1581,7 @@ func brokerConfinement(t *testing.T) (conf *confinement, project, writable, bin 
 
 func unstartedBrokerConfinement(t *testing.T) (conf *confinement, project, writable, bin string) {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	home, project, bin := realConfinementHost(t)
 	if _, err := runner.ResolveOnPath("sh", runner.FixedPATH); err != nil {
 		t.Fatalf("sh absent from %s: %v", runner.FixedPATH, err)
@@ -3122,6 +3124,7 @@ func TestConfinedRunner_SandboxedNetworkCommandTakesTheProxyRouteThroughTheRealH
 			return conf, project, bin
 		},
 		"plan": func(t *testing.T) (*confinement, string, string) {
+			testsupport.SkipIfConfined(t)
 			home, project, bin := realConfinementHost(t)
 			cache, err := config.NewCache(map[string]any{"confinement": map[string]any{"program_lookup": "strict"}}, project, nil)
 			if err != nil {
@@ -3636,6 +3639,7 @@ func TestConfinedShell_FileRefusalsThroughTheRealHelper(t *testing.T) {
 			return conf, project, bin
 		},
 		"plan": func(t *testing.T) (*confinement, string, string) {
+			testsupport.SkipIfConfined(t)
 			home, project, bin := realConfinementHost(t)
 			cache, err := config.NewCache(map[string]any{"confinement": map[string]any{"program_lookup": "strict"}}, project, nil)
 			if err != nil {

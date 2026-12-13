@@ -187,7 +187,7 @@ func mcpCanSignIn(row MCPServerRow) bool {
 func renderMCPRow(row MCPServerRow, width int) string {
 	c := fserrors.CollapseControls
 	name := c(row.Name)
-	text := name + strings.Repeat(" ", width-len(name)) + "   " + c(row.State)
+	text := name + strings.Repeat(" ", width-len(name)) + "   " + c(mcpStateText(row))
 	if len(row.Warnings) > 0 {
 		text += " (warnings)"
 	}
@@ -291,7 +291,7 @@ func mcpRemoveText(row MCPServerRow, name string) string {
 			text += "\n\nThe " + name + " entry in the project's .codemeld/settings.yaml comes back, not approved until you approve it."
 		}
 	}
-	return text + "\n\nYour approval is deleted and the server is disconnected; its saved tool grants and any credential stay in place."
+	return text + "\n\nYour approval is deleted and the server is disconnected; its saved tool permissions are deleted; any credential stays in place."
 }
 
 func (a *App) openMCPModes(row MCPServerRow) {
@@ -440,7 +440,7 @@ func (a *App) dismissMCPLayer() bool {
 		return true
 	}
 	if pg.add != nil {
-		a.endMCPAdd()
+		a.mcpAddEsc()
 		return true
 	}
 	if pg.modes != nil {

@@ -92,11 +92,6 @@ func TestEffort_ValidLevelApplies(t *testing.T) {
 	}
 }
 
-// The /effort tests below intentionally mirror the /model tests in cmd_model_test.go
-// (BareOpensPicker, NoSelectionRefuses, ApplyErrorSurfaces). The
-// duplication is deliberate: it pins the two slash commands in lockstep so a reviewer
-// sees both sides change together. Do NOT fold these into a shared helper — that would
-// hide the parity the duplication documents (dupl groups 3, 4, 13, 19, 51).
 func TestEffort_BareOpensPickerAndRecordsNoEvent(t *testing.T) {
 	// Bare /effort routes to the picker opener and records no slash_command,
 	// matching the CTRL-E key path. The input is not retained, so the
@@ -105,9 +100,13 @@ func TestEffort_BareOpensPickerAndRecordsNoEvent(t *testing.T) {
 	applier := &effortApplierFake{}
 	deps := EffortDeps{Model: selectedModel(), Applier: applier, OpenPicker: func() { opened++ }}
 	host, res := dispatchEffort(t, deps, "/effort")
+	assertBarePickerOpened(t, host, res, "effort", "CTRL-E", opened, applier.calls)
+}
 
-	if res.Status != StatusHandled || res.Canonical != "effort" || res.Err != nil {
-		t.Fatalf("dispatch /effort = %+v, want Handled/effort/nil-err", res)
+func assertBarePickerOpened(t *testing.T, host *fakeHost, res DispatchResult, canonical, key string, opened, applyCalls int) {
+	t.Helper()
+	if res.Status != StatusHandled || res.Canonical != canonical || res.Err != nil {
+		t.Fatalf("dispatch /%s = %+v, want Handled/%s/nil-err", canonical, res, canonical)
 	}
 	if res.RetainInput {
 		t.Error("RetainInput = true on the bare picker-open path, want false (input clears)")
@@ -115,14 +114,14 @@ func TestEffort_BareOpensPickerAndRecordsNoEvent(t *testing.T) {
 	if opened != 1 {
 		t.Errorf("OpenPicker called %d times, want 1", opened)
 	}
-	if applier.calls != 0 {
-		t.Errorf("Apply called %d times on the bare path, want 0", applier.calls)
+	if applyCalls != 0 {
+		t.Errorf("Apply called %d times on the bare path, want 0", applyCalls)
 	}
 	if evs := host.events(); len(evs) != 0 {
-		t.Errorf("bare /effort appended %d slash_command events, want 0 (matches CTRL-E)", len(evs))
+		t.Errorf("bare /%s appended %d slash_command events, want 0 (matches %s)", canonical, len(evs), key)
 	}
 	if len(host.notices) != 0 {
-		t.Errorf("notices = %v, want none (the opener owns any notice)", host.notices)
+		t.Errorf("notices = %v, want none on the bare path", host.notices)
 	}
 }
 
@@ -262,15 +261,19 @@ func TestEffort_NoSelectionRefuses(t *testing.T) {
 	model := &effortModelFake{selected: false}
 	applier := &effortApplierFake{}
 	host, res := dispatchEffort(t, EffortDeps{Model: model, Applier: applier}, "/effort high")
+	assertNoSelectionRefused(t, host, res, applier.calls)
+}
 
+func assertNoSelectionRefused(t *testing.T, host *fakeHost, res DispatchResult, applyCalls int) {
+	t.Helper()
 	if res.Status != StatusHandled || res.Err != nil {
 		t.Fatalf("dispatch = %+v, want Handled/nil-err", res)
 	}
 	if !res.RetainInput {
 		t.Error("RetainInput = false, want true so the user can edit and retry")
 	}
-	if applier.calls != 0 {
-		t.Errorf("Apply called %d times on the no-selection path, want 0", applier.calls)
+	if applyCalls != 0 {
+		t.Errorf("Apply called %d times on the no-selection path, want 0", applyCalls)
 	}
 	if len(host.notices) != 1 || host.notices[0] != noModelSelectedNotice {
 		t.Errorf("notices = %v, want exactly [%q]", host.notices, noModelSelectedNotice)

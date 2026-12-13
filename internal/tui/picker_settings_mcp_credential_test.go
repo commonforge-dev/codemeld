@@ -19,9 +19,8 @@ func openMCPCredentialStep(t *testing.T, url string, existing func(string) (stri
 		t.Fatal("MCP page did not open")
 	}
 	mcpAddRune(a, 'a')
-	pickMCPAddChoice(a, 0)
-	enterMCPAddLine(a, url)
-	enterMCPAddLine(a, "docs2")
+	fillMCPAddForm(a, "docs2", false, url, "")
+	pressMCPAddNext(a)
 	if step := mcpAddStep(a); step != "credential" {
 		t.Fatalf("step after the name = %q, want credential", step)
 	}
@@ -45,11 +44,9 @@ func mcpAddScreen(t *testing.T, a *App) string {
 
 func finishMCPAddToSummary(t *testing.T, a *App) string {
 	t.Helper()
-	if step := mcpAddStep(a); step != "modes" {
-		t.Fatalf("step = %q, want modes", step)
+	if step := mcpAddStep(a); step != "summary" {
+		t.Fatalf("step = %q, want summary", step)
 	}
-	pressMCPAddNext(a)
-	pickMCPAddChoice(a, 0)
 	return mcpAddScreen(t, a)
 }
 
@@ -83,17 +80,129 @@ func TestMCPCredential_TokenNeverOnScreen(t *testing.T) {
 	}
 }
 
-func TestMCPCredential_EscDropsTypedToken(t *testing.T) {
-	const token = "Zq9-secret-TOKEN"
+func mcpAddCurrentChoice(a *App) int { return a.settingsPicker.mcp.add.choices.GetCurrentItem() }
+
+func TestMCPCredential_BackKeepsValues(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		choice int
+		value  string
+		draft  MCPServerDraft
+	}{
+		{"token", 2, "Zq9-secret-TOKEN", MCPServerDraft{Token: "Zq9-secret-TOKEN"}},
+		{"variable", 3, "MCP_TOKEN", MCPServerDraft{TokenEnv: "MCP_TOKEN"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, f := openMCPCredentialStep(t, "https://mcp.example.com/mcp", nil)
+			pickMCPAddChoice(a, tc.choice)
+			a.app.SetFocus(a.settingsPicker.mcp.add.field)
+			for _, r := range tc.value[:4] {
+				mcpAddRune(a, r)
+			}
+			a.HandleEsc()
+			if mcpAddCurrentChoice(a) != tc.choice {
+				t.Fatalf("value → choices: cursor %d, want %d", mcpAddCurrentChoice(a), tc.choice)
+			}
+			pickMCPAddChoice(a, tc.choice)
+			if got := a.settingsPicker.mcp.add.field.GetText(); got != tc.value[:4] {
+				t.Fatalf("value → choices → value: field %q, want the partly typed %q", got, tc.value[:4])
+			}
+			enterMCPAddLine(a, tc.value)
+			finishMCPAddToSummary(t, a)
+			a.HandleEsc()
+			pickMCPAddChoice(a, mcpAddCurrentChoice(a))
+			if got := a.settingsPicker.mcp.add.field.GetText(); got != tc.value {
+				t.Fatalf("summary → choices → value: field %q, want %q", got, tc.value)
+			}
+			if tc.choice == 2 && strings.Contains(mcpAddScreen(t, a), tc.value) {
+				t.Fatal("restored token shown unmasked")
+			}
+			a.HandleEsc()
+			a.HandleEsc()
+			pressMCPAddNext(a)
+			if mcpAddCurrentChoice(a) != tc.choice {
+				t.Fatalf("form → choices: cursor %d, want %d", mcpAddCurrentChoice(a), tc.choice)
+			}
+			pickMCPAddChoice(a, tc.choice)
+			mcpAddKey(a, tcell.KeyEnter)
+			finishMCPAddToSummary(t, a)
+			mcpAddKey(a, tcell.KeyEnter)
+			if len(f.added) != 1 || f.added[0].Token != tc.draft.Token || f.added[0].TokenEnv != tc.draft.TokenEnv {
+				t.Fatalf("Add calls = %+v, want credential %+v", f.added, tc.draft)
+			}
+		})
+	}
+}
+
+func TestMCPCredential_BackKeepsBrowserSignIn(t *testing.T) {
+	a, f := openMCPCredentialStep(t, "https://mcp.example.com/mcp", nil)
+	pickMCPAddChoice(a, 1)
+	finishMCPAddToSummary(t, a)
+	a.HandleEsc()
+	if mcpAddCurrentChoice(a) != 1 {
+		t.Fatalf("summary → choices: cursor %d, want browser sign-in", mcpAddCurrentChoice(a))
+	}
+	a.HandleEsc()
+	pressMCPAddNext(a)
+	if mcpAddCurrentChoice(a) != 1 {
+		t.Fatalf("form → choices: cursor %d, want browser sign-in", mcpAddCurrentChoice(a))
+	}
+	mcpAddKey(a, tcell.KeyEnter)
+	if screen := finishMCPAddToSummary(t, a); !strings.Contains(screen, "sign-in: browser") {
+		t.Fatalf("summary:\n%s", screen)
+	}
+	mcpAddKey(a, tcell.KeyEnter)
+	if len(f.added) != 1 || !f.added[0].BrowserSignIn {
+		t.Fatalf("Add calls = %+v, want browser sign-in", f.added)
+	}
+}
+
+func TestMCPCredential_BackKeepsReplacement(t *testing.T) {
+	existing := func(string) (string, string, bool) { return "https://a.example.com", "", true }
+	a, f := openMCPCredentialStep(t, "https://a.example.com/mcp", existing)
+	pickMCPAddChoice(a, 1)
+	pickMCPAddChoice(a, 0)
+	enterMCPAddLine(a, "new-value")
+	finishMCPAddToSummary(t, a)
+	a.HandleEsc()
+	if mcpAddCurrentChoice(a) != 1 {
+		t.Fatalf("summary → keep/replace: cursor %d, want replace", mcpAddCurrentChoice(a))
+	}
+	pickMCPAddChoice(a, 1)
+	if mcpAddCurrentChoice(a) != 0 {
+		t.Fatalf("replace choices: cursor %d, want token", mcpAddCurrentChoice(a))
+	}
+	pickMCPAddChoice(a, 0)
+	if got := a.settingsPicker.mcp.add.field.GetText(); got != "new-value" {
+		t.Fatalf("replacement token = %q, want new-value", got)
+	}
+	mcpAddKey(a, tcell.KeyEnter)
+	mcpAddKey(a, tcell.KeyEnter)
+	if len(f.added) != 1 || f.added[0].Token != "new-value" {
+		t.Fatalf("Add calls = %+v, want the replacement token", f.added)
+	}
+}
+
+func TestMCPCredential_NewOriginStartsEmpty(t *testing.T) {
 	a, f := openMCPCredentialStep(t, "https://mcp.example.com/mcp", nil)
 	pickMCPAddChoice(a, 2)
-	a.settingsPicker.mcp.add.field.SetText(token)
+	enterMCPAddLine(a, "first-origin-token")
 	a.HandleEsc()
-	if a.settingsPicker.mcp.add != nil || len(f.added) != 0 {
-		t.Fatal("Esc at the token field kept the flow or added the server")
+	a.HandleEsc()
+	a.settingsPicker.mcp.add.url.SetText("https://other.example.com/mcp")
+	pressMCPAddNext(a)
+	if mcpAddCurrentChoice(a) != 0 {
+		t.Fatalf("new origin: cursor %d, want the first choice", mcpAddCurrentChoice(a))
 	}
-	if screen := mcpAddScreen(t, a); strings.Contains(screen, token) {
-		t.Fatalf("after Esc the screen shows the token:\n%s", screen)
+	pickMCPAddChoice(a, 2)
+	if got := a.settingsPicker.mcp.add.field.GetText(); got != "" {
+		t.Fatalf("new origin: token field %q, want empty", got)
+	}
+	a.HandleEsc()
+	pickMCPAddChoice(a, 0)
+	mcpAddKey(a, tcell.KeyEnter)
+	if len(f.added) != 1 || f.added[0].Token != "" || f.added[0].URL != "https://other.example.com/mcp" {
+		t.Fatalf("Add calls = %+v, want no token for the new origin", f.added)
 	}
 }
 

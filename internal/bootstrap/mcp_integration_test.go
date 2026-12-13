@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type mcpTestOptions struct {
 	entered   chan<- struct{}
 	release   <-chan struct{}
 	text      func(args map[string]any) string
+	handler   server.ToolHandlerFunc
 	onDelete  func()
 }
 
@@ -60,14 +62,16 @@ func newMCPTestServer(t *testing.T, o mcpTestOptions) *mcpTestServer {
 	if o.tool == "" {
 		o.tool = "echo"
 	}
-	s.AddTool(mcp.NewTool(o.tool, mcp.WithDescription("echoes"), mcp.WithString("text")),
-		func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if o.handler == nil {
+		o.handler = func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			args := req.GetArguments()
 			if o.text != nil {
 				return mcp.NewToolResultText(o.text(args)), nil
 			}
 			return mcp.NewToolResultText(fmt.Sprintf("echo: %v", args["text"])), nil
-		})
+		}
+	}
+	s.AddTool(mcp.NewTool(o.tool, mcp.WithDescription("echoes"), mcp.WithString("text")), o.handler)
 	if o.extraTool != "" {
 		s.AddTool(mcp.NewTool(o.extraTool, mcp.WithDescription("extra")),
 			func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -247,10 +251,15 @@ func runMCPHeadlessIn(t *testing.T, dir, home string, global map[string]any, ans
 
 func runMCPHeadlessPrompt(t *testing.T, prompt, dir, home string, global map[string]any, answer string, m mode.Mode, tool, args string) mcpHeadlessRun {
 	t.Helper()
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f1", dir)
+	return runMCPHeadlessOn(t, store, prompt, dir, home, global, answer, m, tool, args)
+}
+
+func runMCPHeadlessOn(t *testing.T, store *sessions.Store, prompt, dir, home string, global map[string]any, answer string, m mode.Mode, tool, args string) mcpHeadlessRun {
+	t.Helper()
 	if global == nil {
 		global = headlessProviderConfig()
 	}
-	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f1", dir)
 	var run mcpHeadlessRun
 	client := toolThenContentClient(&run.rounds, tool, args, "done")
 	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
@@ -303,6 +312,32 @@ func TestRunHeadless_MCPServerWithoutAnAtMentionIsNeitherOfferedNorCalled(t *tes
 	approveMCPServer(t, home, dir, "docs", docs.url())
 
 	run := runMCPHeadlessPrompt(t, "use docs", dir, home, nil, "1\n", mode.Build, "mcp__docs__echo", `{"text":"hi"}`)
+
+	if len(run.rounds) == 0 || slices.Contains(run.rounds[0], "mcp__docs__echo") {
+		t.Fatalf("first provider request tools = %v, want no mcp__docs__echo", run.rounds)
+	}
+	if want := []string{"tool mcp__docs__echo is not available"}; !slices.Equal(run.texts, want) {
+		t.Fatalf("session tool messages on disk = %q, want %q", run.texts, want)
+	}
+	if got := docs.calls(); len(got) != 0 {
+		t.Fatalf("server tools/call arguments = %v, want none", got)
+	}
+}
+
+func TestRunHeadless_ResumedSessionMentionDoesNotCountForTheNewPrompt(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
+	approveMCPServer(t, home, dir, "docs", docs.url())
+	earlier := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f2", dir)
+	appendMessage(earlier, "user", sessions.TextContent("use @docs"))
+	appendMessage(earlier, "assistant", sessions.TextContent("done"))
+	if _, _, err := earlier.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	resumed := sessions.New(earlier.Path(), readSessionFile(t, earlier.Path()))
+
+	run := runMCPHeadlessOn(t, resumed, "and once more", dir, home, nil, "1\n", mode.Build, "mcp__docs__echo", `{"text":"hi"}`)
 
 	if len(run.rounds) == 0 || slices.Contains(run.rounds[0], "mcp__docs__echo") {
 		t.Fatalf("first provider request tools = %v, want no mcp__docs__echo", run.rounds)
@@ -584,8 +619,8 @@ func TestStartTUI_MCPToolsReachTheModelOnlyAfterAnAtMention(t *testing.T) {
 		if !offered(a, "now use @docs") {
 			t.Error("the mentioning message did not offer mcp__docs__echo")
 		}
-		if !offered(a, "and once more") {
-			t.Error("a later message in the session lost mcp__docs__echo")
+		if offered(a, "and once more") {
+			t.Error("a later message without @docs offered mcp__docs__echo")
 		}
 		if !a.SubmitInput("/clear") {
 			t.Fatal("/clear rejected")
@@ -597,5 +632,209 @@ func TestStartTUI_MCPToolsReachTheModelOnlyAfterAnAtMention(t *testing.T) {
 	}))
 	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
 		t.Fatalf("StartTUI: %v", err)
+	}
+}
+
+type elicitAnswerSeen struct {
+	Action  string         `json:"action"`
+	Content map[string]any `json:"content"`
+}
+
+func elicitingTool(form mcp.ElicitationParams, seen func(elicitAnswerSeen)) server.ToolHandlerFunc {
+	return func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if len(req.Params.InputResponses) == 0 {
+			return server.NewInputRequestBuilder("st-1").Elicit("e1", form).ToolResult(), nil
+		}
+		raw, _ := json.Marshal(req.Params.InputResponses["e1"])
+		var ans elicitAnswerSeen
+		_ = json.Unmarshal(raw, &ans)
+		seen(ans)
+		return mcp.NewToolResultText("settings saved"), nil
+	}
+}
+
+func deployForm() mcp.ElicitationParams {
+	return mcp.ElicitationParams{Message: "Deploy settings", RequestedSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"api_token":     map[string]any{"type": "string"},
+			"replica_count": map[string]any{"type": "integer"},
+		},
+		"required": []any{"api_token", "replica_count"},
+	}}
+}
+
+var (
+	elicitAnswerToken  = regexp.MustCompile(`(^|[^0-9A-Za-z])42([^0-9A-Za-z]|$)`)
+	sessionMetadataKey = regexp.MustCompile(`^(id|timestamp|count|attempt|bytes)$|_(id|ms|bytes|tokens|chars|len|at)$`)
+)
+
+func elicitAnswerLeak(rec sessions.Record) string {
+	switch rec := rec.(type) {
+	case sessions.Event:
+		var v any
+		if err := json.Unmarshal(rec.Payload, &v); err != nil {
+			return fmt.Sprintf("%s payload does not decode: %v", rec.Kind, err)
+		}
+		return elicitAnswerIn(v, rec.Kind)
+	case sessions.Message:
+		if text := rec.Content.Text(); elicitAnswerToken.MatchString(text) || strings.Contains(text, "api_token") || strings.Contains(text, "replica_count") {
+			return fmt.Sprintf("%s message %q", rec.Role, text)
+		}
+	}
+	return ""
+}
+
+func elicitAnswerIn(v any, path string) string {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, x := range v {
+			if k == "api_token" || k == "replica_count" {
+				return path + "." + k
+			}
+			if sessionMetadataKey.MatchString(k) {
+				continue
+			}
+			if p := elicitAnswerIn(x, path+"."+k); p != "" {
+				return p
+			}
+		}
+	case []any:
+		for _, x := range v {
+			if p := elicitAnswerIn(x, path+"[]"); p != "" {
+				return p
+			}
+		}
+	case float64:
+		if v == 42 {
+			return path
+		}
+	case string:
+		if elicitAnswerToken.MatchString(v) {
+			return path
+		}
+	}
+	return ""
+}
+
+func TestElicitAnswerLeak_RejectsAnswerValuesButNotMetadata(t *testing.T) {
+	event := func(payload string) sessions.Record {
+		return sessions.Event{Kind: "mcp_tool_call", Payload: json.RawMessage(payload)}
+	}
+	message := func(text string) sessions.Record {
+		return sessions.Message{ID: "msg-42", Role: "tool", ToolCallID: "42", Content: sessions.TextContent(text)}
+	}
+	for _, rec := range []sessions.Record{
+		event(`{"elicitations":[{"mode":"form","action":"accept","content":{"value":42}}]}`),
+		event(`{"elicitations":[{"mode":"form","action":"accept"}],"answer":[42]}`),
+		event(`{"text":"saved replicas 42"}`),
+		event(`{"content":{"api_token":"x"}}`),
+		message("settings saved with 42 replicas"),
+		message(`{"value":42}`),
+	} {
+		if elicitAnswerLeak(rec) == "" {
+			t.Errorf("checker accepted %+v", rec)
+		}
+	}
+	for _, rec := range []sessions.Record{
+		event(`{"server":"docs","tool_call_id":"call_42","duration_ms":42,"result_bytes":42,"timestamp":"2026-12-08T10:42:42Z","elicitations":[{"mode":"form","action":"accept"}]}`),
+		event(`{"turn_id":"42","input_tokens":42,"count":42,"attempt":42}`),
+		message("settings saved"),
+	} {
+		if got := elicitAnswerLeak(rec); got != "" {
+			t.Errorf("checker rejected metadata in %+v at %s", rec, got)
+		}
+	}
+}
+
+func TestInteractiveMCPElicitation_ValuesReachOnlyTheServer(t *testing.T) {
+	var mu sync.Mutex
+	var got []elicitAnswerSeen
+	f := newMCPModesFixture(t, mcpTestOptions{handler: elicitingTool(deployForm(), func(a elicitAnswerSeen) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, a)
+	})}, "approved", "build")
+	app, screen := startLiveTUI(t)
+	d := f.dispatcher(&recordingAuthorizer{decision: allow()}, "build")
+	d.setElicit(app.AskMCPElicitation)
+
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	var round int32
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		if atomic.AddInt32(&round, 1) == 1 {
+			return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_elicit", "mcp__docs__search", "{}")))}, nil
+		}
+		return provider.Response{Stream: newStream(contentChunk("done"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	ctl := newTurnController(context.Background(), &recordingSurface{}, providerCache(t, t.TempDir()),
+		turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
+	ctl.setToolDispatcher(d)
+	if err := ctl.dispatch(f.session, time.Time{}); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+
+	if !app.AwaitMCPElicitForTest(10 * time.Second) {
+		t.Fatal("the elicitation dialog never opened")
+	}
+	waitScreen(t, app, screen, "Server docs asks:", true)
+	if !app.SetMCPElicitFieldForTest("api_token", "s3cr3t-value") || !app.SetMCPElicitFieldForTest("replica_count", "42") || !app.PressMCPElicitButtonForTest("Accept") {
+		t.Fatal("could not fill and accept the dialog")
+	}
+	finished := make(chan struct{})
+	go func() { turns.Wait(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn did not finish after Accept")
+	}
+
+	mu.Lock()
+	want := []elicitAnswerSeen{{Action: "accept", Content: map[string]any{"api_token": "s3cr3t-value", "replica_count": 42.0}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("server received %+v, want %+v", got, want)
+	}
+	mu.Unlock()
+
+	if _, _, err := f.session.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	raw, err := os.ReadFile(f.session.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("s3cr3t-value")) {
+		t.Fatal("the session file contains the submitted text value")
+	}
+	sess, _, err := sessions.OpenSession(f.session.Path())
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	var calls []string
+	var result *sessions.Message
+	for _, rec := range sess.Records {
+		switch rec := rec.(type) {
+		case sessions.Event:
+			if rec.Kind == "mcp_tool_call" {
+				calls = append(calls, string(rec.Payload))
+			}
+		case sessions.Message:
+			if rec.Role == "tool" && rec.ToolCallID == "call_elicit" {
+				result = &rec
+			}
+		}
+	}
+	if result == nil || !strings.Contains(result.Content.Text(), "settings saved") {
+		t.Fatalf("session on disk has tool result %+v, want the server text for call_elicit", result)
+	}
+	if len(calls) != 1 || !strings.Contains(calls[0], `"elicitations":[{"mode":"form","action":"accept"}]`) {
+		t.Fatalf("mcp_tool_call payloads = %q, want one with the form/accept elicitation", calls)
+	}
+	for _, rec := range sess.Records {
+		if leak := elicitAnswerLeak(rec); leak != "" {
+			t.Errorf("session on disk carries an answer value at %s", leak)
+		}
 	}
 }

@@ -48,21 +48,24 @@ and a notice says why.
 
 A headless run (`codemeld run`) never asks. It starts only servers you already approved, and prints
 one line naming the servers that are not approved (`noticeUnapprovedMCPServers`). It waits for the
-approved servers to connect before its one turn, and prints `MCP server <name>: <state>: <reason>`
-for an approved server that did not connect (`(*HeadlessDriver).Run` in
-`internal/bootstrap/headless.go`).
+approved servers to connect before its one turn, and prints `MCP server <name>: <state>` for an
+approved server that did not connect, followed by `: <reason>` when there is one
+(`(*HeadlessDriver).Run` in `internal/bootstrap/headless.go`).
 
 ## Connecting
 
 Approved servers connect in the background, in parallel, so the first prompt is not delayed
 (`(*Manager).Start` in `internal/mcphost/manager.go`). A server that connects after your first
-request has its tools offered from your next request on. A server that fails or times out (after 15
-seconds) is marked failed with a reason, and the session goes on without its tools. Connections are
+request has its tools offered from your next request on. A server that fails or times out is marked
+failed with a reason, and the session goes on without its tools. A remote server times out after 15
+seconds and a local program after 60 seconds, so a package runner such as `npx` or `uvx` can download
+the package on its first start (`connectLocal` in `internal/mcphost/stdio.go`). Connections are
 closed when the session ends.
 
 Each server's tool list is read once per connection and kept in memory only. Codemeld admits tools
 under fixed limits on names, schema size, description size, tool count per server and total size
-across servers; tools beyond a limit are skipped (`Admit` in `internal/mcphost/tools.go`).
+across servers; a description over its limit is cut short, and tools beyond any other limit are
+skipped (`Admit` in `internal/mcphost/tools.go`).
 
 ## Local programs
 
@@ -86,8 +89,9 @@ Codemeld starts the program directly, with no shell, in the project folder (`sta
 holds only `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL` and `TMPDIR` (those that are set) plus the
 entry's `env`, an `env` value replacing an inherited one (`childEnv`). Both markdown-navigator-mcp
 and `ctags` must be on that `PATH`, or give the server by absolute path. A command without `/` is
-looked up in that `PATH` (an `env.PATH` wins); a command with `/` is used as written, relative to the
-project folder (`ResolveCommand` in `internal/mcpapproval/store.go`).
+looked up in the absolute folders of that `PATH`, skipping relative ones (an `env.PATH` wins); a
+command with `/` is used as written, relative to the project folder (`ResolveCommand` in
+`internal/mcpapproval/store.go`).
 
 Approving a local server lets an unconfined program run under your account, with your file access;
 codemeld does not sandbox it. Codemeld stops it at session end, when it fails, and when you pause,
@@ -95,8 +99,11 @@ revoke or remove it: it closes the program's input, sends SIGTERM to its process
 seconds and SIGKILL after 5 (`(*localProc).stop`); processes that left the group are not tracked. A
 program that exits shows `failed: program exited: <status>` and is not restarted
 (`(*localProc).watch`). An output line longer than twice `sessions.max_tool_output_bytes` fails the
-server (`boundedReader`). The server's details on the MCP page show the last 2 KiB the program wrote
-to its error output, with secrets hidden (`(*Manager).Snapshot` in `internal/mcphost/manager.go`).
+server (`boundedReader`). When the server has failed, its details on the MCP page show the last 2 KiB
+the program wrote to its error output (`(*Manager).Snapshot` in `internal/mcphost/manager.go`), with
+the MCP credentials codemeld knows hidden: `mcp_credentials` tokens and the sign-in tokens and
+client secrets it stores. It does not look for other secrets in that text (`Redactor` in
+`internal/mcphost/redact.go`).
 
 ## Tokens
 
@@ -120,8 +127,10 @@ that origin: the same scheme, host and port, whatever the path (`chooseCredentia
 - `https://mcp.example.com:8443/mcp` (same host, other port) gets nothing;
 - `https://docs.mcp.example.com/mcp` (a subdomain) gets nothing.
 
-The settings are read again at every connect, so a token saved during the session applies the next
-time a server connects (`(*Manager).connectLocked` in `internal/mcphost/manager.go`).
+A token added from the MCP page applies the next time a server connects; a token added to the
+settings file by hand applies only in a new session, because connects read the settings loaded at
+session start (`(*Manager).connectLocked` in `internal/mcphost/manager.go`, `(*Cache).MCPCredentials`
+in `internal/config/cache.go`).
 
 If the `token_env` variable is unset or empty, the server is not connected: it shows
 `failed: token variable <NAME> not set` and the same warning. Codemeld does not try the server
@@ -135,16 +144,17 @@ Every token is replaced with `[redacted]` in the tool descriptions and results a
 (`Redactor` in `internal/mcphost/redact.go`), and a tool whose name contains a token is skipped
 (`(*Manager).admitLocked`).
 
-Project files cannot name a token: a server entry accepts only the fields listed under Declaring
-servers (`schemas/settings.schema.json`), so a project can only declare a URL, and a token goes only
-to the origin you bound it to.
+Project files cannot give a remote server a token: a `url` entry accepts only `name` and `url`, and a
+`command` entry only `name`, `command`, `args` and `env` (`schemas/settings.schema.json`), so a
+project declares a remote server's address but not its credential, and a token goes only to the
+origin you bound it to.
 
 ## Mentioning a server
 
-A server's tools reach the model only after you write `@<name>` (for example `@cloudflare`) in one
-of your messages in the session. Until then its tools are not offered, and a call to one is refused
-with `tool <name> is not available` (`(*Manager).Offered`, `(*Manager).Availability` and
-`(*Manager).Mentioned` in `internal/mcphost/manager.go`). Writing the server's name without `@`
+A server's tools reach the model only in a turn whose message mentions `@<name>` (for example
+`@cloudflare`). In any other turn its tools are not offered, and a call to one is refused with
+`tool <name> is not available` (`(*Manager).Offered`, `(*Manager).Availability` and
+`(*Manager).Mentioned` in `internal/mcphost/manager_gate.go`). Writing the server's name without `@`
 does not count.
 
 `@<name>` counts at the start of a message or after a space, tab or line break, and only when the next
@@ -152,8 +162,10 @@ character is not a lower-case letter, a digit or `-`: `@cloudflare-docs` does no
 `cloudflare`, and `me@cloudflare` mentions nothing. Only your own messages count, not the
 model's replies or tool results (`noteMentions` in `internal/bootstrap/turndeps.go`).
 
-A mention lasts for the rest of the session, including after you resume it; `/clear` and a new
-session start with none. A message you send while the model is working counts from its next request.
+A mention counts only for the turn of the message that contains it: a follow-up message needs
+`@<name>` again, and so does a new turn after you resume a session. A message you send while the
+model is working counts from its next request within that turn (`lastUserMessageIndex` and
+`dispatch` in `internal/bootstrap/turndeps.go`).
 
 Typing `@` opens the reference picker, which lists the connected servers first, marked
 `(MCP server)`, then project files. Choosing a server inserts `@<name>` (`openFilePicker` in
@@ -164,6 +176,41 @@ Typing `@` opens the reference picker, which lists the connected servers first, 
 Every MCP tool call asks for permission or uses a grant you saved, in every mode, because each call
 sends data to the server (`isNetworkEgressTool` in `internal/dispatch/tool.go`). The prompt shows
 the server, its address, the tool and the arguments.
+
+### Questions from a server during a call
+
+A server can ask you to fill in a form while one of its tools runs. codemeld shows a dialog that
+names the server, shows its message and its fields, and offers Accept, Decline and Cancel. The
+values you enter go only to the server: codemeld does not add them to the tool result the model
+sees, and the session records only whether the server asked for a form or a link and what happened
+(accept, decline, cancel, or unavailable). If the server repeats your values in its own reply, that
+reply reaches the model like any other tool result.
+
+The time the dialog stays open does not count against the 120-second limit on a call. A remote
+server on protocol `2025-11-25` gives you at most 30 seconds to answer, a limit set by the MCP
+library codemeld uses. When it runs out, the dialog closes and the tool result says the server's
+time limit was reached.
+
+A server can also ask you to open a link, for example to sign in to a third-party service. The
+dialog names the server, shows its message, the link's site on a line of its own (`Site:
+mcp.example.com`) and the full link, which you can click or copy with `c`. codemeld never opens the
+link itself. Choose Done once you have finished in the browser, which tells the server you are done.
+Decline sends the server a decline, and Cancel or Esc a cancel.
+
+A server on protocol `2025-11-25` can instead refuse a tool call until you have opened a link. codemeld
+shows each link in the same dialog, and the tool result asks for the tool to be run again once you
+have finished; codemeld does not run it again by itself. In a run with no dialog, the tool result says
+opening the link is not possible in this run.
+
+codemeld declines the request, and the tool result says so, when:
+
+- the run has no dialog to show it in: headless runs (`codemeld run`) and child agents;
+- the form has a field codemeld cannot show: a nested object, a list, a multi-select choice, or a
+  text format other than email, URI, date or date-time;
+- the link is not an address with a site (host) codemeld can show.
+
+A local program on protocol `2025-11-25` sends its question without saying which call it belongs
+to. If more than one call to that program is running at that moment, codemeld declines the request.
 
 ## Modes
 
@@ -178,8 +225,10 @@ any permission prompt (`(*Manager).Offered` and `(*Manager).Availability` in
 The choice is yours alone: it is saved with your approval in
 `~/.codemeld/global/approved-mcp-servers.yaml`, never in a project file.
 
-Plan mode normally offers only tools codemeld can prove read-only. If you tick Plan for a server,
-its tools can run in Plan mode; Plan mode cannot check what they do. A saved grant lets such a tool
+Plan mode normally offers only tools codemeld can prove read-only, plus `bash` and read-only child
+agents (`general_agent`), whose calls Plan mode checks one at a time (`advertisedTools` in
+`internal/bootstrap/starttui.go`, `planPosture` in `internal/permissions/orchestrate.go`). If you
+tick Plan for a server, its tools can run in Plan mode; Plan mode cannot check what they do. A saved grant lets such a tool
 run in Plan without asking.
 
 MCP tools are never offered to child agents (`general_agent`).
@@ -190,14 +239,15 @@ The settings tab of `/settings` has a row `MCP servers   <n> configured ›`; En
 page. `/mcp` opens the same page directly. Esc on a page opened from the row goes back to the row;
 Esc on a page opened with `/mcp` closes it.
 
-The page lists every declared server, one row each, with:
+The page lists every declared server, one row each, with its name, its state and `(warnings)` when
+it has any (`renderMCPRow`). Enter on a row opens its details (`renderMCPDetail`), with:
 
 - its name;
-- the file it comes from (`settings.yaml` or `settings.local.yaml`);
-- the remote origin or the local command;
-- the modes you picked (Plan, Build, Auto edits);
 - its state, one of: `connected`, `connecting`, `failed: <reason>`, `not approved`, `declined`,
   `paused`, `sign-in required`;
+- the file it comes from (`settings.yaml` or `settings.local.yaml`);
+- the remote URL or the local command;
+- the modes you picked (Plan, Build, Auto edits);
 - its warnings, any of: `token variable <NAME> not set`, `sign-in not saved: <reason>`,
   `approval not saved: <reason>`;
 - the number of tools offered and the number skipped.
@@ -205,10 +255,11 @@ The page lists every declared server, one row each, with:
 When a server has Plan ticked, the top line says its tools can run in Plan mode; Plan mode cannot
 check what they do.
 
-The page shows the state when it opens; close it and open it again to see a server that has since
-connected. Enter on a row opens its details: its tools, the last failure reason, the last lines a
-local program wrote to its error output (with secrets hidden), the path of
-`approved-mcp-servers.yaml`, and the settings file that declares the server.
+The page picks up state changes whenever the screen is redrawn, for example when you press a key,
+without being reopened. The details also show its tools, the last failure reason, for a failed local
+program the last lines it wrote to its error output (with `mcp_credentials` tokens and the sign-in
+tokens and client secrets codemeld stores hidden), the path of `approved-mcp-servers.yaml`, and the settings file that declares the
+server.
 
 In a project you have not trusted, the page says project settings are not loaded and lists no
 servers.
@@ -218,17 +269,20 @@ it is drawn in `internal/tui/picker_settings_mcp.go`.
 
 ## Signing in
 
-A remote server with no matching `mcp_credentials` token can be signed in to from the MCP page: the
-footer offers `sign in s` on its row (`mcpCanSignIn` in `internal/tui/picker_settings_mcp.go`).
-Sign-in is available only in the terminal app; `codemeld run` uses a saved login and otherwise
-shows `sign-in required`.
+A remote server with no matching `mcp_credentials` token can be signed in to from the MCP page when
+its state is `connecting` or `sign-in required`, or it has a saved login: the footer then offers
+`sign in s` on its row (`mcpCanSignIn` in `internal/tui/picker_settings_mcp.go`). Sign-in is
+available only in the terminal app; `codemeld run` connects with a matching token, a saved login or
+no credential, and shows `sign-in required` when a server reached without a token asks for a sign-in
+(`(*Manager).connectLocked` in `internal/mcphost/manager.go`, `failureReason` in
+`internal/mcphost/remote.go`).
 
 The key opens a screen with the authorization server's origin and the full sign-in URL as plain
 text, which you open in a browser yourself: codemeld opens no browser (`renderMCPSignIn` in
 `internal/tui/mcp_signin.go`). The browser must reach `127.0.0.1:<port>` on this machine, where
 codemeld waits for one callback (`listenCallback` in `internal/mcphost/oauth.go`). It waits up to 5
-minutes; after that, or when you press Esc, the sign-in ends and nothing is saved (`SignIn` in
-`internal/mcphost/oauth.go`).
+minutes for that callback; after that, or when you press Esc, the sign-in ends and nothing is saved
+(`SignIn` in `internal/mcphost/oauth.go`).
 
 Over SSH (`SSH_CONNECTION` or `SSH_CLIENT` set), the screen also shows a line such as
 `ssh -L <port>:127.0.0.1:<port> <host>`. Run it on the machine with the browser before opening the
@@ -248,7 +302,9 @@ used; otherwise no credential is sent, and a `401` shows `sign-in required`.
 ## Network traffic
 
 Codemeld connects only to the URLs of servers you approved (`(*Manager).Start` and
-`(*Manager).Connect` in `internal/mcphost/manager.go`). A redirect to another origin is refused
+`(*Manager).Connect` in `internal/mcphost/manager.go`) and, when you sign in to a server or its saved
+login is used, to that server's authorization service (`SignIn` in `internal/mcphost/oauth.go`,
+`checkAuthServer` in `internal/mcphost/oauthstore.go`). A redirect to another origin is refused
 (`sameOriginRedirect` in `internal/mcphost/remote.go`), and each message is limited to twice
 `sessions.max_tool_output_bytes` (`applyLocked` in `manager.go`). A server without a matching token or saved login that
 answers `401` shows `sign-in required` (see Signing in).

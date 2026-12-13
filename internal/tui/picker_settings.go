@@ -449,12 +449,15 @@ func (a *App) showMaxPriceEditor(model string) {
 	}
 	current, _ := a.maxPrice(model)
 	quant, hasQuant := a.quantization(model)
+	mode := 0
+	if hasQuant && quant.Mode == "required" {
+		mode = 1
+	}
 	ed := &maxPriceEditor{
 		model:      model,
 		prompt:     newMaxPriceField("Input per million  $ ", priceText(current.Prompt, current.HasPrompt)),
 		completion: newMaxPriceField("Output per million $ ", priceText(current.Completion, current.HasCompletion)),
 		levels:     newMaxPriceField("Quantization levels  ", strings.Join(quant.Levels, " ")),
-		mode:       tview.NewDropDown(),
 		levelsHelp: newEditorHelp(),
 		offered:    newEditorHelp(),
 		underCaps:  newEditorHelp(),
@@ -462,20 +465,20 @@ func (a *App) showMaxPriceEditor(model string) {
 		modeHelp:   newEditorHelp(),
 		errView:    tview.NewTextView(),
 	}
-	ed.mode.SetLabel("Quantization mode    ")
-	ed.mode.SetLabelStyle(tcell.StyleDefault.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault))
-	ed.mode.SetOptions(quantizationModes, nil)
-	ed.mode.SetFocusedStyle(tcell.StyleDefault.Reverse(true))
-	ed.mode.SetCurrentOption(0)
-	if hasQuant && quant.Mode == "required" {
-		ed.mode.SetCurrentOption(1)
-	}
+	var move func(from tview.Primitive, step int)
+	ed.mode = newDropDown(a.app, "Quantization mode    ", quantizationModes, mode, map[tcell.Key]func(){
+		tcell.KeyEnter: func() { a.submitMaxPrice(ed) },
+		tcell.KeyTab:   func() { move(ed.mode, 1) },
+		tcell.KeyDown:  func() { move(ed.mode, 1) },
+		tcell.KeyUp:    func() { move(ed.mode, -1) },
+	})
+	ed.mode.SetSelectedFunc(func(string, int) { ed.renderUnderCaps() })
 	ed.errView.SetWordWrap(true)
 	pp.maxPrice = ed
 	a.loadHostOffers(pp, ed)
 
 	order := []tview.Primitive{ed.prompt, ed.completion, ed.levels, ed.mode}
-	move := func(from tview.Primitive, step int) {
+	move = func(from tview.Primitive, step int) {
 		i := slices.Index(order, from)
 		a.app.SetFocus(order[(i+step+len(order))%len(order)])
 	}
@@ -500,31 +503,6 @@ func (a *App) showMaxPriceEditor(model string) {
 			return ev
 		})
 	}
-	ed.mode.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
-		switch ev.Key() {
-		case tcell.KeyEnter:
-			a.submitMaxPrice(ed)
-		case tcell.KeyTab, tcell.KeyDown:
-			move(ed.mode, 1)
-		case tcell.KeyUp:
-			move(ed.mode, -1)
-		case tcell.KeyLeft, tcell.KeyRight:
-			i, _ := ed.mode.GetCurrentOption()
-			ed.mode.SetCurrentOption(1 - i)
-			ed.renderUnderCaps()
-		case tcell.KeyRune:
-			if ev.Rune() != ' ' {
-				return ev
-			}
-			i, _ := ed.mode.GetCurrentOption()
-			ed.mode.SetCurrentOption(1 - i)
-			ed.renderUnderCaps()
-		default:
-			return ev
-		}
-		return nil
-	})
-
 	footer := tview.NewTextView().SetText(openRouterEditFooter)
 	ed.form = tview.NewFlex().
 		SetDirection(tview.FlexRow).

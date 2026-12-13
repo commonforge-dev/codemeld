@@ -136,7 +136,7 @@ func TestMCPPage_RowsShowOnlyNameAndStatus(t *testing.T) {
 		"",
 		"alpha          connected",
 		"b              connecting",
-		"c              failed",
+		"c              failed: exit status 1",
 		"d              not approved",
 		"e              declined",
 		"f              paused (warnings)",
@@ -290,7 +290,7 @@ func TestMCPPage_HostileTextRendersLiterally(t *testing.T) {
 	a := New(nil)
 	openSettingsForMCP(t, a, mcpTestDeps(a, fixedMCPView(view), false))
 	a.OpenMCPRowForTest()
-	wantRow := collapsed + "   failed (warnings)"
+	wantRow := collapsed + "   failed: " + collapsed + " (warnings)"
 	if got := mcpPageLines(a)[1]; got != wantRow {
 		t.Fatalf("row = %q, want %q", got, wantRow)
 	}
@@ -410,5 +410,51 @@ func TestMCPPage_TallRowScrollsToItsTailAndKeepsNavigation(t *testing.T) {
 	list.InputHandler()(tcell.NewEventKey(tcell.KeyDown, 0, tcell.ModNone), func(tview.Primitive) {})
 	if got := drawnMCPPage(t, a, width, height); list.GetCurrentItem() != 1 || !strings.Contains(got, "next connected") {
 		t.Fatalf("Down selected row %d and drew %q, want the next row", list.GetCurrentItem(), got)
+	}
+}
+
+func TestMCPPage_RowShowsTheFailureReason(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		row  MCPServerRow
+		want string
+	}{
+		{"failed with reason", MCPServerRow{Name: "srv", State: "failed", Reason: "timed out after 15 seconds"}, "srv   failed: timed out after 15 seconds"},
+		{"failed without reason", MCPServerRow{Name: "srv", State: "failed"}, "srv   failed: "},
+		{"failed with warnings", MCPServerRow{Name: "srv", State: "failed", Reason: "program exited: exit status 1", Warnings: []string{"w"}}, "srv   failed: program exited: exit status 1 (warnings)"},
+		{"control characters", MCPServerRow{Name: "srv", State: "failed", Reason: "a\nb\r\rc\t\td  e\x1bf"}, "srv   failed: a b c d e\x1bf"},
+		{"connected", MCPServerRow{Name: "srv", State: "connected", Reason: "ignored"}, "srv   connected"},
+		{"paused", MCPServerRow{Name: "srv", State: "paused"}, "srv   paused"},
+		{"sign-in required", MCPServerRow{Name: "srv", State: "sign-in required"}, "srv   sign-in required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renderMCPRow(tc.row, 3); got != tc.want {
+				t.Fatalf("row = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMCPPage_LongFailureReasonWrapsWithinItsRow(t *testing.T) {
+	const reason = "handshake refused by the remote peer after protocol negotiation ended badly"
+	view := MCPPageView{Rows: []MCPServerRow{{Name: "svc", Source: "settings.yaml", Target: "svc", Modes: []string{"build"}, State: "failed", Reason: reason}}}
+	a := New(nil)
+	openSettingsForMCP(t, a, mcpTestDeps(a, fixedMCPView(view), false))
+	a.OpenMCPRowForTest()
+	screen := drawPrimitive(t, a.pages, 40, 24)
+	if got := strings.Join(strings.Fields(overlayText(screen)), " "); !strings.Contains(got, "svc failed: "+reason) {
+		t.Fatalf("page drew %q, want the whole reason", got)
+	}
+	first, last := -1, -1
+	for i, row := range screenRows(screen) {
+		if first < 0 && strings.Contains(row, "svc") {
+			first = i
+		}
+		if strings.Contains(row, "badly") {
+			last = i
+		}
+	}
+	if first < 0 || last <= first {
+		t.Fatalf("name on line %d, reason end on line %d, want the reason end on a later line", first, last)
 	}
 }

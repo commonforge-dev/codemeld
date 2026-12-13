@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"codemeld.dev/codemeld/internal/testsupport"
 	"github.com/landlock-lsm/go-landlock/landlock"
 	llsys "github.com/landlock-lsm/go-landlock/landlock/syscall"
 	"golang.org/x/sys/unix"
@@ -23,6 +24,7 @@ type refusalFx struct {
 
 func newRefusalFx(t *testing.T) refusalFx {
 	t.Helper()
+	testsupport.SkipIfConfined(t)
 	base, err := os.MkdirTemp("/var/tmp", "codemeld-refusal-")
 	if err != nil {
 		t.Fatal(err)

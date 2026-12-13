@@ -75,6 +75,7 @@ type Conn struct {
 	Tools    []mcp.Tool
 	Excluded int
 	proc     *localProc
+	calls    *callSet
 
 	mu              sync.Mutex
 	client          *client.Client
@@ -86,27 +87,6 @@ type Conn struct {
 	reconnecting    chan struct{}
 	cancelReconnect context.CancelFunc
 	changed         func(State, string)
-}
-
-func (c *Conn) CallTool(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	cl, err := c.ready(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ctx = c.withParamHeaders(withRejected(ctx), req)
-	markSent(ctx)
-	res, err := cl.CallTool(ctx, req)
-	if err != nil && c.cfg.refreshAfter401(ctx, err) {
-		res, err = cl.CallTool(ctx, req)
-	}
-	if oauthErr := (*transport.OAuthAuthorizationRequiredError)(nil); c.cfg.OAuth != nil && errors.As(err, &oauthErr) {
-		err = signInError{err: err}
-	}
-	if authErr := (*transport.AuthorizationRequiredError)(nil); c.cfg.Header.Get("Authorization") != "" && errors.As(err, &authErr) {
-		err = tokenRejectedError{err: authErr}
-	}
-	c.record(ctx, cl, err)
-	return res, err
 }
 
 func (c *Conn) ready(ctx context.Context) (*client.Client, error) {
@@ -144,10 +124,10 @@ func (c *Conn) ready(ctx context.Context) (*client.Client, error) {
 		close(done)
 	}()
 
-	fresh, _, err := dial(dctx, c.cfg, false, client.WithProtocolVersion(c.version))
+	fresh, _, err := dial(dctx, c.cfg, c.calls, false, client.WithProtocolVersion(c.version))
 	c.mu.Lock()
 	closed, terminal := c.closed, c.state
-	if closed || terminal != StateConnected || errors.Is(ctx.Err(), context.Canceled) {
+	if closed || terminal != StateConnected || errors.Is(context.Cause(ctx), context.Canceled) {
 		c.mu.Unlock()
 		if fresh != nil {
 			_ = fresh.Close()
@@ -178,7 +158,7 @@ func (c *Conn) ready(ctx context.Context) (*client.Client, error) {
 }
 
 func (c *Conn) record(ctx context.Context, used *client.Client, err error) {
-	if c.proc != nil || errors.Is(ctx.Err(), context.Canceled) {
+	if c.proc != nil || errors.Is(context.Cause(ctx), context.Canceled) {
 		return
 	}
 	c.mu.Lock()
@@ -228,20 +208,21 @@ func ConnectRemote(ctx context.Context, cfg RemoteConfig) (*Conn, error) {
 		return nil, errors.New("message size bound must be positive")
 	}
 	excluded := 0
-	c, tools, err := dial(ctx, cfg, true,
+	calls := &callSet{}
+	c, tools, err := dial(ctx, cfg, calls, true,
 		client.WithInvalidToolHandler(func(context.Context, mcp.Tool, error) { excluded++ }))
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{cfg: cfg, client: c, version: c.ProtocolVersion(), Tools: tools, Excluded: excluded, state: StateConnected}, nil
+	return &Conn{cfg: cfg, client: c, version: c.ProtocolVersion(), Tools: tools, Excluded: excluded, state: StateConnected, calls: calls}, nil
 }
 
-func dial(ctx context.Context, cfg RemoteConfig, listTools bool, opts ...client.ClientOption) (*client.Client, []mcp.Tool, error) {
+func dial(ctx context.Context, cfg RemoteConfig, calls *callSet, listTools bool, opts ...client.ClientOption) (*client.Client, []mcp.Tool, error) {
 	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	c, tools, err := dialOnce(ctx, cfg, listTools, true, opts...)
+	c, tools, err := dialOnce(ctx, cfg, calls, listTools, true, opts...)
 	if errors.Is(err, errRefreshed) {
-		return dialOnce(ctx, cfg, listTools, false, opts...)
+		return dialOnce(ctx, cfg, calls, listTools, false, opts...)
 	}
 	return c, tools, err
 }
@@ -257,7 +238,7 @@ func newStatusClient(serverURL string, max int64, oauth bool) (*http.Client, *st
 	return &http.Client{Transport: rt, CheckRedirect: sameOriginRedirect}, rt
 }
 
-func dialOnce(ctx context.Context, cfg RemoteConfig, listTools, refresh bool, opts ...client.ClientOption) (*client.Client, []mcp.Tool, error) {
+func dialOnce(ctx context.Context, cfg RemoteConfig, calls *callSet, listTools, refresh bool, opts ...client.ClientOption) (*client.Client, []mcp.Tool, error) {
 	ctx = withRejected(ctx)
 	httpClient, rt := newStatusClient(cfg.URL, cfg.MaxMessageBytes, cfg.OAuth != nil)
 	headers := map[string]string{}
@@ -286,8 +267,9 @@ func dialOnce(ctx context.Context, cfg RemoteConfig, listTools, refresh bool, op
 			return nil, nil, err
 		}
 	}
-	dt := &discoverTransport{StreamableHTTP: t}
-	c := client.NewClient(dt, append([]client.ClientOption{client.WithManualInputRoundTrips()}, opts...)...)
+	dt := &discoverTransport{StreamableHTTP: t, calls: calls}
+	c := client.NewClient(dt, append([]client.ClientOption{client.WithManualInputRoundTrips(),
+		client.WithElicitationHandler(calls), client.WithClientCapabilities(elicitationCapabilities())}, opts...)...)
 
 	tools, err := handshake(hctx, c, listTools)
 	if err != nil {
@@ -464,8 +446,13 @@ func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 
 type discoverTransport struct {
 	*transport.StreamableHTTP
+	calls      *callSet
 	discovered atomic.Bool
 	last       atomic.Pointer[callStatus]
+}
+
+func (t *discoverTransport) SetRequestHandler(h transport.RequestHandler) {
+	t.StreamableHTTP.SetRequestHandler(t.calls.handleRequests(h))
 }
 
 func (t *discoverTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {

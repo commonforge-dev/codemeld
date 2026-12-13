@@ -82,6 +82,13 @@ func (a *App) openMCPSignIn(name string) {
 	a.app.SetFocus(s.text)
 	signIn := pp.deps.MCP.SignIn
 	go func() {
+		select {
+		case <-a.Done():
+			s.tryCancel()
+		case <-ctx.Done():
+		}
+	}()
+	go func() {
 		err := signIn(ctx, name, func(p MCPSignInPrompt) {
 			_ = a.onEventLoop(ctx, func() {
 				if pg.signIn == s {
@@ -89,7 +96,12 @@ func (a *App) openMCPSignIn(name string) {
 					s.text.SetText(renderMCPSignIn(name, p))
 				}
 			})
-		}, s.commit)
+		}, func() bool {
+			ok := false
+			a.WhileRunning(func() { ok = s.commit() })
+			return ok
+		})
+		cancel()
 		_ = a.onEventLoop(context.Background(), func() { a.finishMCPSignIn(s, err) })
 	}()
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gdamore/tcell/v2"
 
@@ -416,6 +417,90 @@ func TestMCPSignInCopyKey(t *testing.T) {
 			h.runDraw(func() { pressRune(h.a, 'c') })
 			if got := emitted(); len(got) != 1 {
 				t.Fatalf("c on the %s screen copied again: %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestMCPSignInShutdownCancelsPendingSignIn(t *testing.T) {
+	ended := make(chan error, 1)
+	h := signInScreen(t, 120, func(ctx context.Context, _ string, onReady func(MCPSignInPrompt), _ func() bool) error {
+		onReady(MCPSignInPrompt{AuthorizationURL: signInURL, AuthServerOrigin: "https://auth.example.com", Port: signInPort})
+		<-ctx.Done()
+		ended <- ctx.Err()
+		return ctx.Err()
+	})
+	awaitSignInText(t, h, "Waiting for the browser")
+	h.a.BeginShutdown()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("sign-in context ended with %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown left the sign-in listener open")
+	}
+}
+
+func TestMCPSignInCommitAfterShutdownIsRefused(t *testing.T) {
+	shutdown, committed := make(chan func()), make(chan bool, 1)
+	h := signInScreen(t, 120, func(_ context.Context, _ string, onReady func(MCPSignInPrompt), commit func() bool) error {
+		onReady(MCPSignInPrompt{AuthorizationURL: signInURL, AuthServerOrigin: "https://auth.example.com", Port: signInPort})
+		(<-shutdown)()
+		ok := commit()
+		committed <- ok
+		if ok {
+			return nil
+		}
+		return context.Canceled
+	})
+	awaitSignInText(t, h, "Waiting for the browser")
+	shutdown <- h.a.BeginShutdown
+	if <-committed {
+		t.Fatal("commit succeeded after shutdown began, so the login would be saved")
+	}
+}
+
+func TestMCPSignInShutdownAfterCommitKeepsSignIn(t *testing.T) {
+	committed, release, undone := make(chan bool, 1), make(chan struct{}), make(chan bool, 1)
+	h := signInScreen(t, 120, func(ctx context.Context, _ string, onReady func(MCPSignInPrompt), commit func() bool) error {
+		onReady(MCPSignInPrompt{AuthorizationURL: signInURL, AuthServerOrigin: "https://auth.example.com", Port: signInPort})
+		committed <- commit()
+		<-release
+		undone <- ctx.Err() != nil
+		return nil
+	})
+	awaitSignInText(t, h, "Waiting for the browser")
+	if !<-committed {
+		t.Fatal("commit refused before shutdown")
+	}
+	h.a.BeginShutdown()
+	h.runDraw(func() {})
+	close(release)
+	if <-undone {
+		t.Fatal("shutdown cancelled a sign-in that had already committed")
+	}
+}
+
+func TestMCPSignInFinishEndsShutdownWatcher(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{ErrMCPSignInTimedOut, "Sign-in timed out"},
+		{errors.New("token exchange refused"), "Sign-in failed"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			ctxs := make(chan context.Context, 1)
+			h := signInScreen(t, 120, func(ctx context.Context, _ string, _ func(MCPSignInPrompt), _ func() bool) error {
+				ctxs <- ctx
+				return tc.err
+			})
+			awaitSignInText(t, h, tc.want)
+			select {
+			case <-(<-ctxs).Done():
+			default:
+				t.Fatal("the sign-in context outlived the finished sign-in, so its shutdown watcher is still running")
 			}
 		})
 	}

@@ -33,11 +33,13 @@ import (
 // per-chunk tool-call fragments the stream loop collects in ToolCallHandoff.ToolCallDeltas.
 // ID identifies the call for tool_call_id correlation; Name is the
 // function name; Arguments is the raw JSON-encoded arguments string exactly as
-// the model produced it.
+// the model produced it. AssistantText is the text the model wrote since the user's last
+// message, for tools that show it; it is never sent to the provider or saved.
 type AssembledToolCall struct {
-	ID        string
-	Name      string
-	Arguments string
+	ID            string
+	Name          string
+	Arguments     string
+	AssistantText string
 }
 
 // ToolResult is the outcome of dispatching one tool call. Content is the
@@ -199,6 +201,7 @@ type ToolLoop struct {
 	finalRound bool
 
 	acct        turnAccounting
+	replyText   string
 	lastCalls   []AssembledToolCall
 	lastAttempt int
 	repeats     int
@@ -447,6 +450,9 @@ func (l *ToolLoop) commitUserMessages(ctx context.Context, lead []sessions.Recor
 		return err
 	}
 	l.lastCalls, l.repeats = nil, 0
+	if len(batch) > 0 {
+		l.replyText = ""
+	}
 	if l.deps.OnUserMessageAdded != nil {
 		for _, m := range batch {
 			l.deps.OnUserMessageAdded(m.Text, m.Parts)
@@ -685,6 +691,16 @@ func (l *ToolLoop) onToolCalls(ctx context.Context, h ToolCallHandoff) error {
 		return nil
 	}
 	l.routeSuggestFollowups(suggestions)
+
+	if text := strings.TrimSpace(h.AssistantText); text != "" {
+		if l.replyText != "" {
+			l.replyText += "\n\n"
+		}
+		l.replyText += text
+	}
+	for i := range realCalls {
+		realCalls[i].AssistantText = l.replyText
+	}
 
 	plan := l.dispatcher.Plan(realCalls, l.maxConcurrency)
 	if err := validateToolPlan(plan, realCalls); err != nil {

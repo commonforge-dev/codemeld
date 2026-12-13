@@ -504,7 +504,7 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 	}
 	persister := sessionturn.New(session, turnNoticeRenderer{surface: surface})
 	runErr := persister.PersistUserInputThenIssue(ctx, d.prompt, nil, func(submitStart time.Time) error {
-		noteMentions(mcpManager, session)
+		noteMentions(mcpManager, session, lastUserMessageIndex(session))
 		return runHeadlessTurn(ctx, session, cache, active, surface, toolDispatcher, assemblePrompt, assembleTools, result.Home, submitStart, devDebug, string(modeKey), generalAgentParent)
 	})
 	stopDelivery()

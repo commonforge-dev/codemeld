@@ -7,6 +7,8 @@ const maxMCPReasonBytes = 512
 var (
 	mcpCallOutcomes = set("ok", "tool_error", "transport_error", "timeout", "unavailable", "mode_refused")
 	mcpTransports   = set("remote", "local")
+	mcpElicitModes  = set("form", "url")
+	mcpElicitActs   = set("accept", "decline", "cancel", "unavailable")
 	mcpServerStates = set("connected", "connecting", "failed", "not approved", "declined", "paused", "sign-in required")
 )
 
@@ -17,6 +19,13 @@ type MCPToolCall struct {
 	DurationMs  int64  `json:"duration_ms"`
 	Outcome     string `json:"outcome"`
 	ResultBytes int64  `json:"result_bytes"`
+
+	Elicitations []MCPElicitation `json:"elicitations,omitempty"`
+}
+
+type MCPElicitation struct {
+	Mode   string `json:"mode"`
+	Action string `json:"action"`
 }
 
 func (MCPToolCall) Kind() string { return KindMCPToolCall }
@@ -36,6 +45,14 @@ func (p MCPToolCall) validate() error {
 	}
 	if err := nonNegative(k, "result_bytes", p.ResultBytes); err != nil {
 		return err
+	}
+	for _, e := range p.Elicitations {
+		if err := enum(k, "elicitations.mode", e.Mode, mcpElicitModes); err != nil {
+			return err
+		}
+		if err := enum(k, "elicitations.action", e.Action, mcpElicitActs); err != nil {
+			return err
+		}
 	}
 	return enum(k, "outcome", p.Outcome, mcpCallOutcomes)
 }

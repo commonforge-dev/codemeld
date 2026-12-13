@@ -101,16 +101,19 @@ func TestMCPAddWithBrowserSignInSignsInAfterTheFirstConnect(t *testing.T) {
 	awaitOnApp(t, app, "the MCP page", func() bool { return strings.Contains(app.MCPPageTextForTest(), "add a") })
 	key := func(k tcell.Key, r rune) { screen.InjectKey(k, r, tcell.ModNone) }
 	key(tcell.KeyRune, 'a')
-	key(tcell.KeyEnter, 0)
+	for _, r := range "127-0-0-1" {
+		key(tcell.KeyRune, r)
+	}
+	key(tcell.KeyTab, 0)
+	key(tcell.KeyTab, 0)
 	for _, r := range docsURL {
 		key(tcell.KeyRune, r)
 	}
-	key(tcell.KeyEnter, 0)
+	for range 3 {
+		key(tcell.KeyTab, 0)
+	}
 	key(tcell.KeyEnter, 0)
 	key(tcell.KeyDown, 0)
-	key(tcell.KeyEnter, 0)
-	key(tcell.KeyTab, 0)
-	key(tcell.KeyEnter, 0)
 	key(tcell.KeyEnter, 0)
 	key(tcell.KeyEnter, 0)
 
@@ -219,16 +222,19 @@ func TestMCPAddWithBrowserSignInToServerThatNeedsNoSignIn(t *testing.T) {
 	awaitOnApp(t, app, "the MCP page", func() bool { return strings.Contains(app.MCPPageTextForTest(), "add a") })
 	key := func(k tcell.Key, r rune) { screen.InjectKey(k, r, tcell.ModNone) }
 	key(tcell.KeyRune, 'a')
-	key(tcell.KeyEnter, 0)
+	for _, r := range "127-0-0-1" {
+		key(tcell.KeyRune, r)
+	}
+	key(tcell.KeyTab, 0)
+	key(tcell.KeyTab, 0)
 	for _, r := range front.URL + "/mcp" {
 		key(tcell.KeyRune, r)
 	}
-	key(tcell.KeyEnter, 0)
+	for range 3 {
+		key(tcell.KeyTab, 0)
+	}
 	key(tcell.KeyEnter, 0)
 	key(tcell.KeyDown, 0)
-	key(tcell.KeyEnter, 0)
-	key(tcell.KeyTab, 0)
-	key(tcell.KeyEnter, 0)
 	key(tcell.KeyEnter, 0)
 	key(tcell.KeyEnter, 0)
 

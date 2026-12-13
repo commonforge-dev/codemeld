@@ -50,6 +50,12 @@ func (f *questionForm) build() (tview.Primitive, tview.Primitive) {
 	f.hint.SetText("↑↓ move · enter choose · tab or → next · ← prev · pgup/pgdn scroll · wheel scroll · ctrl-s submit · esc cancel")
 
 	f.body = tview.NewFlex().SetDirection(tview.FlexRow)
+	f.gap = tview.NewBox()
+	if text := replyParagraphs(f.req.ReplyText); text != "" {
+		f.reply = f.buildContext()
+		f.reply.SetText(text)
+		f.replyRow = tview.NewFlex().AddItem(nil, 1, 0, false).AddItem(f.reply, 0, 1, false)
+	}
 	for _, b := range f.blocks {
 		if b.spec.Context != "" {
 			f.context = f.buildContext()
@@ -69,8 +75,16 @@ func (f *questionForm) build() (tview.Primitive, tview.Primitive) {
 // section has to sit above the stage when it is shown and be out of the flex when it is not.
 func (f *questionForm) fillBody() {
 	f.body.Clear()
+	f.contextWidth, f.contextHeight = 0, 0
+	if f.reply != nil {
+		f.body.AddItem(f.replyRow, 1, 0, false)
+	}
 	if f.contextShown {
 		f.body.AddItem(f.contextRow, 1, 0, false)
+	}
+	if f.reply != nil {
+		f.body.AddItem(f.gap, 1, 0, false)
+	} else if f.contextShown {
 		f.body.AddItem(nil, 1, 0, false)
 	}
 	clarifyHeight := 0
@@ -96,7 +110,6 @@ func (f *questionForm) showContext() {
 	f.contextShown = f.contextText != ""
 	f.context.SetText(f.contextText)
 	f.context.ScrollToBeginning()
-	f.contextWidth, f.contextHeight = 0, 0
 	f.fillBody()
 	if f.contextShown {
 		return
@@ -107,6 +120,31 @@ func (f *questionForm) showContext() {
 	if f.app.app.GetFocus() == tview.Primitive(f.context) {
 		f.focus(f.focused.options)
 	}
+}
+
+// replyParagraphs keeps every line of the model's reply, dropping only the characters the form
+// cannot draw: unlike a question's context, the reply never passed the request decoder.
+func replyParagraphs(text string) string {
+	lines := strings.Split(text, "\n")
+	shown := false
+	for i, line := range lines {
+		var b strings.Builder
+		for _, r := range line {
+			switch {
+			case r == '\t':
+				b.WriteRune(' ')
+			// The leading x is the visible character the rule requires, so only r is judged.
+			case provider.AskUserTextRenderable("x" + string(r)):
+				b.WriteRune(r)
+			}
+		}
+		lines[i] = strings.TrimRight(b.String(), " ")
+		shown = shown || provider.AskUserTextRenderable(lines[i])
+	}
+	if !shown {
+		return ""
+	}
+	return strings.Trim(strings.Join(lines, "\n"), "\n")
 }
 
 func contextParagraphs(context string) string {
@@ -147,6 +185,10 @@ func (f *questionForm) buildContext() *tview.TextView {
 // The third-of-the-form cap leaves the question and its options on screen; the section
 // scrolls whatever does not fit.
 func (f *questionForm) sizeContext(width, height int) {
+	if f.reply != nil {
+		f.sizeSections(width, height)
+		return
+	}
 	if !f.contextShown || width <= 0 || (width == f.contextWidth && height == f.contextHeight) {
 		return
 	}
@@ -161,6 +203,56 @@ func (f *questionForm) sizeContext(width, height int) {
 	}
 	f.contextRow.ResizeItem(f.context, viewWidth, 0)
 	f.body.ResizeItem(f.contextRow, rows, 0)
+}
+
+// questionFormFixedRows is every row besides the reply and context sections: Ask clarification,
+// Submit/Cancel, the hint, the position counter, Prev/Next, and the two question rows
+// questionStage.availableHeight never goes below.
+const questionFormFixedRows = 7
+
+// sizeSections shares what the fixed rows leave, at most half the form, between the reply and
+// the question's context. The reply keeps a row even when nothing is left, the context comes
+// next, and the blank row under them is the first thing given up.
+func (f *questionForm) sizeSections(width, height int) {
+	if width <= 0 || (width == f.contextWidth && height == f.contextHeight) {
+		return
+	}
+	f.contextWidth, f.contextHeight = width, height
+	viewWidth := max(min(width-1, 100), 1)
+	fixed := questionFormFixedRows
+	if f.clarifyOn {
+		fixed++
+	}
+	avail := max(min(height-fixed, height/2), 1)
+	replyWant := len(tview.WordWrap(f.reply.GetText(false), viewWidth))
+	contextWant := 0
+	if f.contextShown {
+		contextWant = len(tview.WordWrap(f.contextText, viewWidth))
+	}
+	replyRows, contextRows := 1, 0
+	avail--
+	if contextWant > 0 && avail > 0 {
+		contextRows = 1
+		avail--
+	}
+	for avail > 0 && (replyRows < replyWant || contextRows < contextWant) {
+		if replyRows < replyWant {
+			replyRows++
+			avail--
+		}
+		if avail > 0 && contextRows < contextWant {
+			contextRows++
+			avail--
+		}
+	}
+	gapRows := min(avail, 1)
+	f.replyRow.ResizeItem(f.reply, viewWidth, 0)
+	f.body.ResizeItem(f.replyRow, replyRows, 0)
+	if f.contextShown {
+		f.contextRow.ResizeItem(f.context, viewWidth, 0)
+		f.body.ResizeItem(f.contextRow, contextRows, 0)
+	}
+	f.body.ResizeItem(f.gap, gapRows, 0)
 }
 
 func (f *questionForm) buildClarifyField() *tview.InputField {
@@ -202,6 +294,7 @@ func (f *questionForm) toggleClarify() {
 		f.clarifyField.SetText("")
 	}
 	f.body.ResizeItem(f.clarifyField, height, 0)
+	f.contextWidth, f.contextHeight = 0, 0
 	if f.clarifyOn {
 		f.focus(f.clarifyField)
 	}
@@ -292,7 +385,10 @@ func (f *questionForm) button(label string, activate func()) *tview.Button {
 }
 
 func (f *questionForm) focusRing() []tview.Primitive {
-	ring := make([]tview.Primitive, 0, 2*len(f.blocks)+5)
+	ring := make([]tview.Primitive, 0, 2*len(f.blocks)+6)
+	if f.reply != nil {
+		ring = append(ring, f.reply)
+	}
 	if f.contextShown {
 		ring = append(ring, f.context)
 	}
@@ -378,6 +474,9 @@ func (f *questionForm) owns(p tview.Primitive) bool {
 		}
 	}
 	if f.contextShown && p == tview.Primitive(f.context) {
+		return true
+	}
+	if f.reply != nil && p == tview.Primitive(f.reply) {
 		return true
 	}
 	return p == tview.Primitive(f.prev) || p == tview.Primitive(f.next) ||

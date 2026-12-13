@@ -4980,11 +4980,11 @@ func TestTurnController_MCPToolsReachTheModelOnlyAfterAnAtMentionInAUserMessage(
 	}{
 		{"bare name", func(s *sessions.Store) { appendMessage(s, "user", sessions.TextContent("use docs")) }, false},
 		{"mention in the turn's own message", func(s *sessions.Store) { appendMessage(s, "user", sessions.TextContent("use @docs")) }, true},
-		{"mention in an earlier user message", func(s *sessions.Store) {
+		{"mention only in an earlier user message", func(s *sessions.Store) {
 			appendMessage(s, "user", sessions.TextContent("@docs is the server"))
 			appendMessage(s, "assistant", sessions.TextContent("ok"))
 			appendMessage(s, "user", sessions.TextContent("now look it up"))
-		}, true},
+		}, false},
 		{"mention in a text part next to an image", func(s *sessions.Store) {
 			appendMessage(s, "user", sessions.PartsContent([]sessions.ContentPart{textPart("what is this?\n@docs"), image}))
 		}, true},
@@ -5014,31 +5014,91 @@ func TestTurnController_MCPToolsReachTheModelOnlyAfterAnAtMentionInAUserMessage(
 	}
 }
 
-func TestTurnController_MCPMentionLastsForTheSessionAndResumeButNotANewSession(t *testing.T) {
+func TestTurnController_MCPMentionCountsOnlyInTheTurnOfItsMessage(t *testing.T) {
+	registry, mgr := refreshMCPManager(t, map[string][]string{"docs": {"build"}})
+	mgr.SetMentioned(nil)
+	store := mkStore(t)
+	disp := newProductionToolDispatcher(registry, &fakeDispatchRunner{}, &recordingAuthorizer{decision: allow()}, t.TempDir(), t.TempDir(), func() *sessions.Store { return store }, 65536, securitystate.Policy{})
+	disp.mcp = mgr
+	disp.confinement = &confinement{mode: func() string { return "build" }}
+	ctl := refreshTurnController(t, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault),
+		mode.NewActiveState(mode.Build, mode.SourceDefault), registry, mgr, disp)
+	ctl.setMCPManager(mgr)
+
+	appendMessage(store, "user", sessions.TextContent("use @docs"))
+	if names := runMentionTurn(t, ctl, store); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("mentioning turn advertised %v, want mcp__docs__echo", names)
+	}
+
+	appendMessage(store, "user", sessions.TextContent("and once more"))
+	var turns sync.WaitGroup
+	restoreGo := swapGoTurn(waitableGoTurn(&turns))
+	var rounds [][]string
+	restoreClient := swapTurnProviderClient(func(provider.ClientConfig) provider.Client {
+		return toolThenContentClient(&rounds, "mcp__docs__echo", `{"text":"hi"}`, "done")
+	})
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	turns.Wait()
+	restoreClient()
+	restoreGo()
+	if len(rounds) == 0 || slices.Contains(rounds[0], "mcp__docs__echo") {
+		t.Fatalf("later turn advertised %v, want no mcp__docs__echo", rounds)
+	}
+	toolMsgs := messagesByRole(store, "tool")
+	if len(toolMsgs) != 1 || toolMsgs[0].Content.Text() != "tool mcp__docs__echo is not available" {
+		t.Fatalf("tool messages = %+v, want one refusal %q", toolMsgs, "tool mcp__docs__echo is not available")
+	}
+
+	appendMessage(store, "user", sessions.TextContent("@docs again"))
+	if names := runMentionTurn(t, ctl, store); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("re-mentioning turn advertised %v, want mcp__docs__echo", names)
+	}
+}
+
+func TestTurnController_MCPMentionBeforeAResumeDoesNotCountForANewTurn(t *testing.T) {
 	ctl, _ := mentionGateController(t, nil)
 	store := mkStore(t)
 	appendMessage(store, "user", sessions.TextContent("use @docs"))
 	if names := runMentionTurn(t, ctl, store); !slices.Contains(names, "mcp__docs__echo") {
 		t.Fatalf("mentioning turn advertised %v, want mcp__docs__echo", names)
 	}
-	appendMessage(store, "user", sessions.TextContent("and once more"))
-	if names := runMentionTurn(t, ctl, store); !slices.Contains(names, "mcp__docs__echo") {
-		t.Fatalf("later turn advertised %v, want mcp__docs__echo", names)
-	}
-	fresh := mkStore(t)
-	appendMessage(fresh, "user", sessions.TextContent("and once more"))
-	if names := runMentionTurn(t, ctl, fresh); slices.Contains(names, "mcp__docs__echo") {
-		t.Fatalf("new session advertised %v, want no mcp__docs__echo", names)
-	}
-
 	if _, _, err := store.Flush(context.Background()); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 	resumed := sessions.New(store.Path(), readSessionFile(t, store.Path()))
 	appendMessage(resumed, "user", sessions.TextContent("continue"))
-	later, _ := mentionGateController(t, nil)
-	if names := runMentionTurn(t, later, resumed); !slices.Contains(names, "mcp__docs__echo") {
-		t.Fatalf("resumed session advertised %v, want mcp__docs__echo", names)
+	later, mgr := mentionGateController(t, nil)
+	if names := runMentionTurn(t, later, resumed); slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("resumed session advertised %v, want no mcp__docs__echo", names)
+	}
+	if ok, refusal := mgr.Availability("mcp__docs__echo", "build"); ok || refusal != "tool mcp__docs__echo is not available" {
+		t.Fatalf("Availability = %v, %q; want the not-available refusal", ok, refusal)
+	}
+}
+
+func TestTurnController_TurnMentionStillCountsAfterAQueuedMessageWithoutOne(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &roundsClient{toolRounds: 1}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	disp := newSteppedToolDispatcher()
+	ctl, _ := mentionGateController(t, disp)
+	store := mkStore(t)
+	appendMessage(store, "user", sessions.TextContent("use @docs"))
+
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	disp.awaitCall(t)
+	if !ctl.addUserMessage("and keep going", nil) {
+		t.Fatal("addUserMessage refused the queued message")
+	}
+	disp.release <- struct{}{}
+	turns.Wait()
+	if names := client.request(t, 1); !slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("request 2 advertised %v, want mcp__docs__echo from the turn's own mention", names)
 	}
 }
 
@@ -5066,5 +5126,10 @@ func TestTurnController_QueuedMCPMentionCountsFromTheNextRound(t *testing.T) {
 	turns.Wait()
 	if names := client.request(t, 1); !slices.Contains(names, "mcp__docs__echo") {
 		t.Fatalf("request 2 advertised %v, want mcp__docs__echo after the queued mention", names)
+	}
+
+	appendMessage(store, "user", sessions.TextContent("next"))
+	if names := runMentionTurn(t, ctl, store); slices.Contains(names, "mcp__docs__echo") {
+		t.Fatalf("following turn advertised %v, want no mcp__docs__echo", names)
 	}
 }

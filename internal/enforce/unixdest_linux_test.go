@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"codemeld.dev/codemeld/internal/testsupport"
 	"golang.org/x/sys/unix"
 )
 
@@ -69,6 +70,7 @@ func unixDestAccepted(t *testing.T, ln *net.UnixListener, wait time.Duration) bo
 }
 
 func TestResolveUnixDestRelativeToCallerCwd(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	dir := t.TempDir()
 	ln := unixDestListen(t, filepath.Join(dir, "s.sock"))
 	tid := unixDestCaller(t, dir)
@@ -129,6 +131,7 @@ func TestResolveUnixDestRefusals(t *testing.T) {
 }
 
 func TestResolveUnixDestConnectsTheCheckedSocket(t *testing.T) {
+	testsupport.SkipIfConfined(t)
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "s.sock")
 	checked := unixDestListen(t, sock)

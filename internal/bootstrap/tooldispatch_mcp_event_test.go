@@ -3,12 +3,16 @@ package bootstrap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"codemeld.dev/codemeld/internal/events"
+	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/securitystate"
@@ -71,7 +75,7 @@ func TestProductionDispatcher_AllowedMCPCallWritesOneOKEvent(t *testing.T) {
 	}
 	got := onlyMCPCall(t, f.session)
 	want := events.MCPToolCall{Server: "docs", Tool: "search", ToolCallID: "call_ok_7", DurationMs: got.DurationMs, Outcome: "ok", ResultBytes: int64(len("found 3 pages"))}
-	if got != want || got.DurationMs < 0 {
+	if !reflect.DeepEqual(got, want) || got.DurationMs < 0 {
 		t.Fatalf("mcp_tool_call = %+v, want %+v with duration_ms >= 0", got, want)
 	}
 }
@@ -129,7 +133,7 @@ func TestProductionDispatcher_RefusedMCPCallsWriteTheirOutcome(t *testing.T) {
 				t.Fatalf("Dispatch = %q, %v; want a not-available refusal", res.Content, err)
 			}
 			want := events.MCPToolCall{Server: tc.server, Tool: tc.tool, ToolCallID: "call_r1", DurationMs: 0, Outcome: tc.outcome, ResultBytes: int64(len(res.Content))}
-			if got := onlyMCPCall(t, f.session); got != want {
+			if got := onlyMCPCall(t, f.session); !reflect.DeepEqual(got, want) {
 				t.Fatalf("mcp_tool_call = %+v, want %+v", got, want)
 			}
 		})
@@ -154,7 +158,7 @@ func TestProductionDispatcher_MCPCallToAServerThatFailedMidSessionWritesUnavaila
 		t.Fatalf("mcp_tool_call events = %+v, want one per call", calls)
 	}
 	want := events.MCPToolCall{Server: "docs", Tool: "search", ToolCallID: "call_failed", DurationMs: 0, Outcome: "unavailable", ResultBytes: int64(len(res.Content))}
-	if got := calls[3]; got != want {
+	if got := calls[3]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("last mcp_tool_call = %+v, want %+v", got, want)
 	}
 	for _, c := range calls[:3] {
@@ -212,5 +216,71 @@ func TestSessionWithoutMCPEventsLoadsUnchanged(t *testing.T) {
 	disk := readDiskMCPRecords(t, store)
 	if !slices.Equal(disk.kinds, []string{"turn_latency"}) || len(disk.calls) != 0 {
 		t.Fatalf("loaded kinds = %v, calls = %v; want only turn_latency", disk.kinds, disk.calls)
+	}
+}
+
+func TestProductionDispatcher_ElicitorReceivesTheRequestUnchanged(t *testing.T) {
+	one, nine, three := 1.0, 9.0, 3
+	var got []tui.MCPElicitRequest
+	d := &productionToolDispatcher{}
+	d.setElicit(func(_ context.Context, req tui.MCPElicitRequest) (tui.MCPElicitAnswer, error) {
+		got = append(got, req)
+		return tui.MCPElicitAnswer{Action: "accept", Values: map[string]any{"region": "eu"}}, nil
+	})
+	ans, err := d.askElicitation(context.Background(), mcphost.ElicitRequest{
+		Server: "docs", Message: "Sign in to continue", Mode: "url", URL: "https://auth.example.test/consent?id=7",
+		Fields: []mcphost.ElicitField{
+			{Name: "region", Title: "Region", Description: "where", Kind: "enum", Default: "eu", Required: true,
+				Options: []mcphost.ElicitOption{{Value: "eu", Title: "Europe"}, {Value: "us", Title: "US"}}},
+			{Name: "count", Kind: "integer", Min: &one, Max: &nine, MinLength: &three, MaxLength: &three},
+		},
+	})
+	want := []tui.MCPElicitRequest{{
+		Server: "docs", Message: "Sign in to continue", Mode: "url", URL: "https://auth.example.test/consent?id=7",
+		Fields: []tui.MCPElicitField{
+			{Name: "region", Title: "Region", Description: "where", Kind: "enum", Default: "eu", Required: true,
+				Options: []tui.MCPElicitOption{{Value: "eu", Title: "Europe"}, {Value: "us", Title: "US"}}},
+			{Name: "count", Kind: "integer", Min: &one, Max: &nine, MinLength: &three, MaxLength: &three},
+		},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("elicitor got %+v, want %+v", got, want)
+	}
+	if err != nil || !reflect.DeepEqual(ans, mcphost.ElicitAnswer{Action: "accept", Values: map[string]any{"region": "eu"}}) {
+		t.Fatalf("answer = %+v, %v; want the dialog's answer", ans, err)
+	}
+}
+
+func TestProductionDispatcher_BusyDialogMapsToTheMCPBusyError(t *testing.T) {
+	d := &productionToolDispatcher{}
+	d.setElicit(func(context.Context, tui.MCPElicitRequest) (tui.MCPElicitAnswer, error) {
+		return tui.MCPElicitAnswer{}, tui.ErrMCPElicitBusy
+	})
+	if _, err := d.askElicitation(context.Background(), mcphost.ElicitRequest{Server: "docs", Mode: "form"}); !errors.Is(err, mcphost.ErrElicitBusy) {
+		t.Fatalf("err = %v, want mcphost.ErrElicitBusy", err)
+	}
+}
+
+func TestProductionDispatcher_MCPElicitationWithoutAPromptRecordsUnavailable(t *testing.T) {
+	var mu sync.Mutex
+	var got []elicitAnswerSeen
+	f := newMCPModesFixture(t, mcpTestOptions{handler: elicitingTool(deployForm(), func(a elicitAnswerSeen) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, a)
+	})}, "approved", "build")
+	res, err := f.dispatcher(&recordingAuthorizer{decision: allow()}, "build").Dispatch(context.Background(), mcpCall("mcp__docs__search"))
+	const note = "codemeld: server docs asked for input (form); declined: prompts are not available in this run\n"
+	if err != nil || !strings.HasPrefix(res.Content, note) {
+		t.Fatalf("Dispatch = %q, %v; want it to start with %q", res.Content, err, note)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(got, []elicitAnswerSeen{{Action: "decline"}}) {
+		t.Fatalf("server received %+v, want one decline", got)
+	}
+	call := onlyMCPCall(t, f.session)
+	if want := []events.MCPElicitation{{Mode: "form", Action: "unavailable"}}; !reflect.DeepEqual(call.Elicitations, want) || call.Outcome != "ok" {
+		t.Fatalf("mcp_tool_call = %+v, want outcome ok with elicitations %+v", call, want)
 	}
 }

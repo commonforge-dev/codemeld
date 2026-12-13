@@ -283,6 +283,49 @@ func mcpReapprovalNote(home, projectRoot, server string, rows []tui.PermissionRo
 	return ""
 }
 
+var persistSettings = config.Persist
+
+func forgetUndeclaredMCPServers(home, projectRoot string, composed, localLayer map[string]any, notice func(string)) bool {
+	var declared []string
+	list, _ := composed["mcp_servers"].([]any)
+	for _, item := range list {
+		m, _ := item.(map[string]any)
+		if name, ok := m["name"].(string); ok {
+			declared = append(declared, name)
+		}
+	}
+	entries, err := config.LayerPermissions(localLayer, permissions.LayerLocal)
+	if err != nil {
+		notice(fmt.Sprintf("couldn't read saved permissions of undeclared MCP servers: %v", err))
+		return false
+	}
+	forgotten := map[string]bool{}
+	attempted := false
+	for _, e := range entries {
+		server := permissions.MCPServerOf(e.Subject)
+		if e.Kind != "tool" || e.GrantKind != "project" || server == "" || slices.Contains(declared, server) {
+			continue
+		}
+		attempted = true
+		if _, _, err := persistSettings(config.LocalSettingsPath(projectRoot), config.KeyPermissions, config.PermissionDelete(e.DedupKey())); err != nil {
+			notice(fmt.Sprintf("couldn't delete saved permissions of undeclared MCP server %s: %v", server, err))
+			continue
+		}
+		forgotten[server] = true
+	}
+	removed, err := mcpapproval.RemoveUndeclared(mcpapproval.StorePath(home), projectRoot, declared)
+	if err != nil {
+		notice(fmt.Sprintf("couldn't delete approvals of undeclared MCP servers: %v", err))
+	}
+	for _, name := range removed {
+		forgotten[name] = true
+	}
+	if len(forgotten) > 0 {
+		notice("MCP servers no longer declared, their saved permissions and approvals deleted: " + strings.Join(slices.Sorted(maps.Keys(forgotten)), ", "))
+	}
+	return attempted
+}
+
 func noticeUnapprovedMCPServers(notice func(string), servers []config.MCPServer, projectRoot, home string) {
 	path := mcpapproval.StorePath(home)
 	var unapproved []string

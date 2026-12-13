@@ -400,12 +400,22 @@ func (c *turnController) setModeToolAdvertiser(toolsForMode func(mode.Mode) []pr
 
 func (c *turnController) setMCPManager(mgr *mcphost.Manager) { c.mcp = mgr }
 
-func noteMentions(mgr *mcphost.Manager, store *sessions.Store) {
+func lastUserMessageIndex(store *sessions.Store) int {
+	records := store.Records()
+	for i := len(records) - 1; i >= 0; i-- {
+		if m, ok := records[i].(sessions.Message); ok && m.Role == "user" {
+			return i
+		}
+	}
+	return len(records)
+}
+
+func noteMentions(mgr *mcphost.Manager, store *sessions.Store, from int) {
 	if mgr == nil {
 		return
 	}
 	var texts []string
-	for _, r := range store.Records() {
+	for _, r := range store.Records()[from:] {
 		m, ok := r.(sessions.Message)
 		if !ok || m.Role != "user" {
 			continue
@@ -671,8 +681,9 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 	if c.toolsForMode != nil {
 		turnMode := mode.Mode(modeName)
 		supportsTools := c.cache.SelectableCatalog().SupportsTools(sel.Provider, sel.ID)
+		turnStart := lastUserMessageIndex(store)
 		refreshTools = func() []provider.ToolDefinition {
-			noteMentions(c.mcp, store)
+			noteMentions(c.mcp, store, turnStart)
 			if !supportsTools {
 				return nil
 			}
