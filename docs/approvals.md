@@ -131,7 +131,14 @@ are combined, so one file cannot remove another file's entries. `~/.codemeld` is
 with one exception for sandboxed commands: they may read and run files in `~/.codemeld/skills`, under
 the conditions in [Skills](skills.md#global-skills-and-the-sandbox). Those files stay unwritable, and
 codemeld's file tools still refuse them. A read-only shell command that names a blocked path, or runs inside one, is refused; one that names a
-folder containing a blocked path asks instead of running automatically. Outside the sandbox, a
+folder containing a blocked path asks instead of running automatically. A read-only shell command
+with an argument the shell would rewrite before running (`$VAR`, a wildcard, braces, `~user`) also
+asks, because codemeld cannot see which files it names (`refuseReadOnlyLiteral`,
+`internal/dispatch/shell.go`; `LiteralRewriteAsks`, `internal/permissions/shellpaths.go`). In Build
+with the sandbox on there is one exception: a filename wildcard in an argument that does not begin
+with a wildcard or `-`, such as `ls logs/*.txt 2>/dev/null` or `cat logs/run-*/out.txt 2>/dev/null`,
+runs without asking, because the sandbox refuses blocked files whatever the wildcard matches
+(`modePosture`, `internal/permissions/orchestrate.go`). Outside the sandbox, a
 command you approve is not checked against blocked paths.
 
 ## Writing outside the project
@@ -686,8 +693,9 @@ answer. An initial HTTP URL on its standard port follows host/tool approval rule
 attempt first.
 Enabling the tools or adding an Exa key is not an approval. A search reaches only `mcp.exa.ai`
 and never opens the pages it lists; reading one is a separate `web_fetch` the model must ask for.
-`web_fetch` checks every redirect hop on its own host, and refuses loopback, private-network and
-cloud-metadata addresses even for an approved host.
+`web_fetch` checks every redirect hop on its own host, and refuses loopback, private-network,
+cloud-metadata and this machine's own addresses even for an approved host. When it cannot read this
+machine's own addresses, it refuses every address.
 
 ## MCP tool calls
 
@@ -703,9 +711,14 @@ command (`Local:`), the tool and the call's arguments as JSON, cut after 8,192 b
 - **deny**: refuses the call, and an identical call in the same turn is refused without asking.
 - **allow for this session**: kept in memory until codemeld exits.
 - **allow this tool in this project**: saved as `kind: tool`, `grant_kind: project`,
-  `subject: mcp__<server>__<tool>` in `.codemeld/settings.local.yaml`.
+  `subject: mcp__<id>__<tool>` in `.codemeld/settings.local.yaml`, where `<id>` is the `id` of the
+  server's entry.
 - **allow every tool from `<server>` in this project**: saved the same way with
-  `subject: mcp__<server>__*`, which covers every tool that server offers now or later.
+  `subject: mcp__<id>__*`, which covers every tool that server offers now or later.
+
+The prompt shows the server's name, but saved and session approvals are matched by its id
+(`Tool.PermissionSubject` in `internal/mcphost/call.go`), so a server whose name changes keeps its
+approvals, and a new server given an old server's name does not get them.
 
 There is no folder or global choice for an MCP tool (`checkGrantLifetime` in
 `internal/permissions/orchestrate.go`), and the two project choices are not offered in an untrusted
@@ -724,10 +737,15 @@ codemeld from starting, with an error that names the file, the entry's position 
 (`rejectGlobalMCPGrants` in `internal/config/load.go`).
 
 Removing a server on the [MCP page](mcp.md#the-mcp-page) deletes its saved and session tool
-permissions with it (`mcpPage.remove` in `internal/bootstrap/mcpdeps.go`). A server that is no
-longer declared in either project settings file when codemeld starts, for example because a pulled
-change removed it from `.codemeld/settings.yaml`, loses its saved tool permissions and its approval
-the same way (`forgetUndeclaredMCPServers` in `internal/bootstrap/mcpapproval.go`).
+permissions and its approval with it (`mcpPage.remove` in `internal/bootstrap/mcpdeps.go`). In a
+project you approved, a server that is no longer declared in either project settings file when
+codemeld starts, for example because a pulled change removed it from `.codemeld/settings.yaml`,
+loses its saved tool permissions and its approval the same way (`forgetUndeclaredMCPServers` in
+`internal/bootstrap/mcpapproval.go`, run only when `vcsTemplatesApproved` holds in
+`internal/bootstrap/orchestrate.go`). In both places, a deletion that fails is reported in a
+notice. A failure before the file is replaced leaves the permission or approval saved; a failure
+after it, while syncing the folder, means the file may already have changed and the permission or
+approval may no longer be saved (`WriteAtomicReplaceAt` in `internal/fsutil/atomic.go`).
 
 ## Headless runs: `codemeld run`
 

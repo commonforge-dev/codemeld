@@ -43,9 +43,9 @@ type responsesResult struct {
 }
 
 type responsesUsage struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	TotalTokens  int64 `json:"total_tokens"`
+	InputTokens  *int64 `json:"input_tokens"`
+	OutputTokens *int64 `json:"output_tokens"`
+	TotalTokens  int64  `json:"total_tokens"`
 	// Pointer so an omitted detail stays distinct from a reported zero.
 	InputTokensDetails struct {
 		CachedTokens *int64 `json:"cached_tokens"`
@@ -282,13 +282,11 @@ type chunkToolCallFunc struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
-// chunkUsage mirrors openai.CompletionUsage's stream fields; the three counts are
-// always emitted (no omitempty) so model.normalizeUsage sees them as present-and-valid
-// rather than usage_missing. PromptTokensDetails takes the opposite default: emitting
-// it for a response that carried no cached count would synthesize a false reported zero.
+// chunkUsage omits a count or detail the response did not report, so
+// model.normalizeUsage reads it as missing rather than as a reported zero.
 type chunkUsage struct {
-	PromptTokens        int64                     `json:"prompt_tokens"`
-	CompletionTokens    int64                     `json:"completion_tokens"`
+	PromptTokens        *int64                    `json:"prompt_tokens,omitempty"`
+	CompletionTokens    *int64                    `json:"completion_tokens,omitempty"`
 	TotalTokens         int64                     `json:"total_tokens"`
 	PromptTokensDetails *chunkPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 }

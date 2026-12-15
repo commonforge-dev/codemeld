@@ -47,7 +47,7 @@ func loadedGrantRows(t *testing.T, home, root string) []tui.PermissionRow {
 func changedServerProject(t *testing.T, server string) (home, root string) {
 	t.Helper()
 	home, root = t.TempDir(), t.TempDir()
-	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: server, Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example.com/mcp"})
+	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, ID: server, Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example.com/mcp"})
 	return home, root
 }
 
@@ -67,10 +67,18 @@ func TestMCPReapprovalNote_CountsSavedLocalToolGrants(t *testing.T) {
 			home, root := changedServerProject(t, "docs")
 			writeGrantSettings(t, config.LocalSettingsPath(root), tc.subjects...)
 			rows := loadedGrantRows(t, home, root)
-			if got := mcpReapprovalNote(home, root, "docs", rows); got != tc.want {
+			if got := mcpReapprovalNote(home, root, "docs", "docs", rows); got != tc.want {
 				t.Fatalf("note = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMCPReapprovalNote_CountsGrantsByIDAndNamesTheServer(t *testing.T) {
+	home, root := changedServerProject(t, "srv")
+	writeGrantSettings(t, config.LocalSettingsPath(root), "mcp__srv__search", "mcp__srv__fetch", "mcp__docs__search", "mcp__docs__*")
+	if got, want := mcpReapprovalNote(home, root, "srv", "docs", loadedGrantRows(t, home, root)), "2 saved tool grants for `docs` will apply to this server"; got != want {
+		t.Fatalf("note = %q, want %q", got, want)
 	}
 }
 
@@ -78,7 +86,7 @@ func TestMCPReapprovalNote_IgnoresGrantsThatDoNotCarryOver(t *testing.T) {
 	t.Run("settings.yaml only", func(t *testing.T) {
 		home, root := changedServerProject(t, "docs")
 		writeGrantSettings(t, projectSettingsPath(root), "mcp__docs__search", "mcp__docs__fetch")
-		if got := mcpReapprovalNote(home, root, "docs", loadedGrantRows(t, home, root)); got != "" {
+		if got := mcpReapprovalNote(home, root, "docs", "docs", loadedGrantRows(t, home, root)); got != "" {
 			t.Fatalf("note = %q, want empty", got)
 		}
 	})
@@ -94,7 +102,7 @@ func TestMCPReapprovalNote_IgnoresGrantsThatDoNotCarryOver(t *testing.T) {
 			if len(rows) != 1 {
 				t.Fatalf("rows = %+v, want the one loaded grant", rows)
 			}
-			if got := mcpReapprovalNote(home, root, tc.server, rows); got != "" {
+			if got := mcpReapprovalNote(home, root, tc.server, tc.server, rows); got != "" {
 				t.Fatalf("note = %q, want empty", got)
 			}
 		})
@@ -116,7 +124,7 @@ func TestMCPReapprovalNote_IgnoresGrantsThatDoNotCarryOver(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, root := changedServerProject(t, "docs")
-			if got := mcpReapprovalNote(home, root, "docs", []tui.PermissionRow{tc.row}); got != "" {
+			if got := mcpReapprovalNote(home, root, "docs", "docs", []tui.PermissionRow{tc.row}); got != "" {
 				t.Fatalf("note = %q, want empty", got)
 			}
 		})
@@ -129,7 +137,7 @@ func TestMCPReapprovalNote_OnlyForAStoppedMatchingApproval(t *testing.T) {
 		seed []mcpapproval.Entry
 	}{
 		{"first-time server", nil},
-		{"declined server", []mcpapproval.Entry{{Name: "docs", Decision: "declined", Modes: []string{"build"}, URL: "https://a.example.com/mcp"}}},
+		{"declined server", []mcpapproval.Entry{{ID: "docs", Decision: "declined", Modes: []string{"build"}, URL: "https://a.example.com/mcp"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, root := t.TempDir(), t.TempDir()
@@ -142,7 +150,7 @@ func TestMCPReapprovalNote_OnlyForAStoppedMatchingApproval(t *testing.T) {
 			if len(rows) != 2 {
 				t.Fatalf("rows = %+v, want both loaded grants", rows)
 			}
-			if got := mcpReapprovalNote(home, root, "docs", rows); got != "" {
+			if got := mcpReapprovalNote(home, root, "docs", "docs", rows); got != "" {
 				t.Fatalf("note = %q, want empty", got)
 			}
 		})
@@ -156,8 +164,8 @@ func TestStartMCPApprovals_RequestCarriesTheGrantsNote(t *testing.T) {
 	f := &fakeMCPAsk{}
 	notices := &noticeLog{}
 	stop := startMCPApprovals(t.Context(), f.ask, notices.notice, newMCPSessionApprovals(), alwaysPendingMCP, []config.MCPServer{
-		{Name: "docs", URL: "https://b.example.com/mcp"},
-		{Name: "fresh", URL: "https://fresh.example.com/mcp"},
+		{Name: "docs", ID: "docs", URL: "https://b.example.com/mcp"},
+		{Name: "fresh", ID: "fresh", URL: "https://fresh.example.com/mcp"},
 	}, root, home, rows)
 	stop()
 
@@ -165,7 +173,7 @@ func TestStartMCPApprovals_RequestCarriesTheGrantsNote(t *testing.T) {
 		t.Fatalf("requests = %+v, want docs and fresh", f.requests)
 	}
 	want := "2 saved tool grants for `docs` will apply to this server"
-	if got := f.requests[0].GrantsNote; got != want || got != mcpReapprovalNote(home, root, "docs", rows) {
+	if got := f.requests[0].GrantsNote; got != want || got != mcpReapprovalNote(home, root, "docs", "docs", rows) {
 		t.Errorf("docs GrantsNote = %q, want %q", got, want)
 	}
 	if got := f.requests[1].GrantsNote; got != "" {

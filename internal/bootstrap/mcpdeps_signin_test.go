@@ -346,7 +346,7 @@ func newSignInFixture(t *testing.T, global string, servers map[string]string, or
 	f := &signInFixture{home: t.TempDir(), root: t.TempDir(), global: global, registry: tools.NewRegistry()}
 	list := make([]any, 0, len(order))
 	for _, name := range order {
-		list = append(list, map[string]any{"name": name, "url": servers[name]})
+		list = append(list, map[string]any{"name": name, "id": name, "url": servers[name]})
 	}
 	composed, err := config.Compose(map[string]any{}, map[string]any{"mcp_servers": list})
 	if err != nil {
@@ -369,7 +369,7 @@ func (f *signInFixture) start() {
 
 func (f *signInFixture) approve(t *testing.T, name, url string, paused bool) {
 	t.Helper()
-	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: url, Paused: paused})
+	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: name, Decision: "approved", Modes: []string{"build"}, URL: url, Paused: paused})
 }
 
 func (f *signInFixture) signIn(t *testing.T, name string) error {

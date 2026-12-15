@@ -718,3 +718,186 @@ func TestMCPElicit_LinkCopyKeyAndDone(t *testing.T) {
 	}
 	elicitClosed(t, h)
 }
+
+func multiSelectRequest() MCPElicitRequest {
+	one, three := 1, 3
+	return MCPElicitRequest{Server: "docs", Message: "Pick some.", Fields: []MCPElicitField{
+		{Name: "untitledMultipleSelectEnum", Title: "Instruments", Kind: "multiselect", Default: []any{"Guitar"}, MinItems: &one, MaxItems: &three,
+			Options: []MCPElicitOption{{Value: "Guitar"}, {Value: "Piano"}, {Value: "Violin"}, {Value: "Drums"}, {Value: "Bass"}}},
+		{Name: "titledMultipleSelectEnum", Title: "Fish", Kind: "multiselect", Default: []any{"fish-1"}, MinItems: &one, MaxItems: &three,
+			Options: []MCPElicitOption{{Value: "fish-1", Title: "Tuna"}, {Value: "fish-2", Title: "Salmon"}, {Value: "fish-3", Title: "Trout"}}},
+	}}
+}
+
+func pressElicit(a *App, s tcell.SimulationScreen, ev *tcell.EventKey) []string {
+	a.pages.InputHandler()(ev, func(p tview.Primitive) { a.app.SetFocus(p) })
+	a.pages.Draw(s)
+	s.Show()
+	return mcpRows(s)
+}
+
+func TestMCPElicit_MultiSelectDrawsEveryOptionWithItsDefault(t *testing.T) {
+	for _, width := range []int{80, 30} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			a := New(nil)
+			a.openMCPElicitForm(multiSelectRequest(), func(MCPElicitAnswer) {})
+			s := drawPrimitive(t, a.pages, width, 24)
+			rows := mcpRows(s)
+			text := strings.Join(rows, "\n")
+			for _, want := range []string{"[x] Guitar", "[ ] Piano", "[ ] Violin", "[ ] Drums", "[ ] Bass", "[x] Tuna", "[ ] Salmon", "[ ] Trout"} {
+				if slices.Index(rows, want) < 0 {
+					t.Errorf("row %q missing:\n%s", want, text)
+				}
+			}
+			for _, label := range []string{"Accept", "Decline", "Cancel"} {
+				if !strings.Contains(text, label) {
+					t.Errorf("button %q missing:\n%s", label, text)
+				}
+			}
+			cells, _, _ := s.GetContents()
+			for i, c := range cells {
+				if fg, bg, _ := c.Style.Decompose(); isYellow(fg) || isYellow(bg) {
+					t.Fatalf("cell %d is drawn in yellow", i)
+				}
+			}
+		})
+	}
+}
+
+func TestMCPElicit_MultiSelectKeysAndAnswer(t *testing.T) {
+	a := New(nil)
+	var got *MCPElicitAnswer
+	f := a.openMCPElicitForm(multiSelectRequest(), func(ans MCPElicitAnswer) { got = &ans })
+	s := drawPrimitive(t, a.pages, 80, 24)
+	key := func(k tcell.Key) []string { return pressElicit(a, s, tcell.NewEventKey(k, 0, tcell.ModNone)) }
+	space := func() []string { return pressElicit(a, s, tcell.NewEventKey(tcell.KeyRune, ' ', tcell.ModNone)) }
+	if a.app.GetFocus() != f.widgets[0] {
+		t.Fatal("the first field does not start focused")
+	}
+	for range 4 {
+		key(tcell.KeyDown)
+	}
+	if a.app.GetFocus() != f.widgets[0] {
+		t.Fatal("Down left the field before its last option")
+	}
+	key(tcell.KeyDown)
+	if a.app.GetFocus() != f.widgets[1] {
+		t.Fatal("Down on the last option did not focus the next field")
+	}
+	key(tcell.KeyUp)
+	if a.app.GetFocus() != f.widgets[0] {
+		t.Fatal("Up on the first option did not return to the previous field")
+	}
+	key(tcell.KeyUp)
+	if rows := space(); slices.Index(rows, "[x] Drums") < 0 {
+		t.Fatalf("Space did not tick Drums:\n%s", strings.Join(rows, "\n"))
+	}
+	key(tcell.KeyUp)
+	key(tcell.KeyUp)
+	space()
+	key(tcell.KeyDown)
+	key(tcell.KeyDown)
+	key(tcell.KeyDown)
+	space()
+	f.accept()
+	if got != nil || f.errLine.GetText(true) != "Instruments must have at most 3 chosen" {
+		t.Fatalf("four ticked: answer %+v, error %q", got, f.errLine.GetText(true))
+	}
+	space()
+	f.accept()
+	want := map[string]any{"untitledMultipleSelectEnum": []string{"Guitar", "Piano", "Drums"}, "titledMultipleSelectEnum": []string{"fish-1"}}
+	if got == nil || got.Action != "accept" || !reflect.DeepEqual(got.Values, want) {
+		t.Fatalf("answer = %+v, want accept %v", got, want)
+	}
+}
+
+func TestMCPElicit_MultiSelectCountsAndDefaults(t *testing.T) {
+	two := 2
+	opts := []MCPElicitOption{{Value: "a", Title: "A"}, {Value: "b", Title: "B"}, {Value: "c", Title: "C"}}
+	field := func(def any, required bool, minItems *int) MCPElicitField {
+		return MCPElicitField{Name: "pick", Title: "Pick", Kind: "multiselect", Options: opts, Default: def, Required: required, MinItems: minItems}
+	}
+	if got, errText, _ := acceptElicitStatic(t, field([]any{"b"}, false, &two), ""); got != nil || errText != "Pick must have at least 2 chosen" {
+		t.Errorf("one ticked with MinItems 2: answer %+v, error %q", got, errText)
+	}
+	if got, errText, _ := acceptElicitStatic(t, field(nil, true, nil), ""); got != nil || errText != "Pick is required" {
+		t.Errorf("required with nothing ticked: answer %+v, error %q", got, errText)
+	}
+	if got, errText, _ := acceptElicitStatic(t, field(nil, false, &two), ""); got == nil || errText != "" || len(got.Values) != 0 {
+		t.Errorf("optional with nothing ticked: answer %+v, error %q; want accept without the field", got, errText)
+	}
+	if got, _, _ := acceptElicitStatic(t, field("b", false, nil), ""); got == nil || len(got.Values) != 0 {
+		t.Errorf("a default that is not a list: answer %+v; want nothing ticked", got)
+	}
+	got, errText, _ := acceptElicitStatic(t, field([]any{"z", 3, "c"}, false, nil), "")
+	if got == nil || !reflect.DeepEqual(got.Values, map[string]any{"pick": []string{"c"}}) {
+		t.Errorf("defaults that are not options: answer %+v, error %q; want only c", got, errText)
+	}
+}
+
+func TestMCPElicit_MultiSelectLongListShowsAWindow(t *testing.T) {
+	var opts []MCPElicitOption
+	for i := 1; i <= 9; i++ {
+		opts = append(opts, MCPElicitOption{Value: fmt.Sprint(i), Title: fmt.Sprintf("Option%d", i)})
+	}
+	a := New(nil)
+	a.openMCPElicitForm(MCPElicitRequest{Server: "docs", Message: "Pick.", Fields: []MCPElicitField{
+		{Name: "pick", Title: "Pick", Kind: "multiselect", Options: opts},
+	}}, func(MCPElicitAnswer) {})
+	s := drawPrimitive(t, a.pages, 60, 14)
+	rows := mcpRows(s)
+	shown := slices.DeleteFunc(slices.Clone(rows), func(r string) bool { return !strings.HasPrefix(r, "[ ] Option") })
+	if !slices.Equal(shown, []string{"[ ] Option1", "[ ] Option2", "[ ] Option3", "[ ] Option4", "[ ] Option5"}) || slices.Index(rows, "    1 of 9") < 0 {
+		t.Fatalf("want Option1-5 and 1 of 9:\n%s", strings.Join(rows, "\n"))
+	}
+	for range 8 {
+		rows = pressElicit(a, s, tcell.NewEventKey(tcell.KeyDown, 0, tcell.ModNone))
+	}
+	if slices.Index(rows, "[ ] Option9") < 0 || slices.Index(rows, "    9 of 9") < 0 {
+		t.Fatalf("after Down 8 times, want Option9 and 9 of 9:\n%s", strings.Join(rows, "\n"))
+	}
+	cells, width, height := s.GetContents()
+	if bottom := []rune(rowText(cells, width, height-1)); strings.Trim(string(bottom[1:width-1]), "─═") != "" {
+		t.Fatalf("the bottom border row is broken: %q", string(bottom))
+	}
+}
+
+func TestMCPElicit_MultiSelectStaysInsideTheScrolledForm(t *testing.T) {
+	a := New(nil)
+	f := a.openMCPElicitForm(multiSelectRequest(), func(MCPElicitAnswer) {})
+	s := drawPrimitive(t, a.pages, 60, 14)
+	_, formTop, _, _ := f.form.GetRect()
+	cells, width, _ := s.GetContents()
+	var above []string
+	for r := range formTop {
+		above = append(above, rowText(cells, width, r))
+	}
+	instruments := f.widgets[0].(*mcpElicitMulti)
+	for a.app.GetFocus() != f.buttons[2] {
+		pressElicit(a, s, tcell.NewEventKey(tcell.KeyTab, 0, tcell.ModNone))
+		cells, _, _ = s.GetContents()
+		for r, want := range above {
+			if got := rowText(cells, width, r); got != want {
+				t.Fatalf("row %d above the form changed from %q to %q:\n%s", r, want, got, strings.Join(mcpRows(s), "\n"))
+			}
+		}
+	}
+	_, itemTop, _, _ := instruments.GetRect()
+	if itemTop >= formTop || itemTop+instruments.GetFieldHeight() <= formTop {
+		t.Fatalf("setup: Instruments at row %d is not cut by the form top %d", itemTop, formTop)
+	}
+	click := func(y int) {
+		a.pages.MouseHandler()(tview.MouseLeftClick, tcell.NewEventMouse(2, y, tcell.Button1, 0), func(p tview.Primitive) { a.app.SetFocus(p) })
+	}
+	before := slices.Clone(instruments.ticked)
+	for y := itemTop; y < formTop; y++ {
+		click(y)
+	}
+	if !slices.Equal(instruments.ticked, before) {
+		t.Fatalf("a click above the form toggled %v to %v", before, instruments.ticked)
+	}
+	click(formTop)
+	if row := formTop - itemTop; instruments.ticked[row] == before[row] {
+		t.Fatalf("a click on the first visible row did not toggle option %d", row)
+	}
+}

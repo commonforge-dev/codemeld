@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -51,8 +52,8 @@ func fixedMCPView(v MCPPageView) func() MCPPageView {
 
 func twoMCPRows() MCPPageView {
 	return MCPPageView{ApprovalStore: "/home/u/.codemeld/approved-mcp-servers.yaml", Rows: []MCPServerRow{
-		{Name: "docs", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "connected", ToolCount: 2},
-		{Name: "git", Source: "settings.local.yaml", Target: "git-mcp --stdio", Modes: []string{"build"}, State: "paused"},
+		{Name: "docs", ID: "d1", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "connected", ToolCount: 2},
+		{Name: "git", ID: "g1", Source: "settings.local.yaml", Target: "git-mcp --stdio", Modes: []string{"build"}, State: "paused"},
 	}}
 }
 
@@ -201,7 +202,7 @@ func TestMCPPage_PlanDisclosure(t *testing.T) {
 func TestMCPPage_DetailsAndEscKeepTheRow(t *testing.T) {
 	view := MCPPageView{ApprovalStore: "/home/u/.codemeld/approved-mcp-servers.yaml", Rows: []MCPServerRow{
 		{Name: "remote", Source: "settings.yaml", Target: "https://r.example.com/v1/mcp", Remote: true, State: "failed", Reason: "401", StderrTail: "should not show", Files: []string{"/p/.codemeld/settings.yaml"}},
-		{Name: "local", Source: "settings.local.yaml", Target: "srv --stdio", Modes: []string{"build"}, State: "failed", Reason: "exit status 2", ToolCount: 2, Skipped: 1,
+		{Name: "local", ID: "l1", Source: "settings.local.yaml", Target: "srv --stdio", Modes: []string{"build"}, State: "failed", Reason: "exit status 2", ToolCount: 2, Skipped: 1,
 			Warnings: []string{"token variable L_TOKEN not set"},
 			Tools: []string{"search", "fetch"}, StderrTail: "boom\nmore\n", Files: []string{"/p/.codemeld/settings.yaml", "/p/.codemeld/settings.local.yaml"}},
 	}}
@@ -212,6 +213,7 @@ func TestMCPPage_DetailsAndEscKeepTheRow(t *testing.T) {
 
 	want := strings.Join([]string{
 		"local",
+		"id: l1",
 		"status: failed: exit status 2",
 		"declared in: settings.local.yaml",
 		"command: srv --stdio",
@@ -260,8 +262,17 @@ func TestMCPPage_EnterOpensDetails(t *testing.T) {
 	a.OpenMCPRowForTest()
 	a.settingsPicker.mcp.list.SetCurrentItem(1)
 	sendFocusedKey(a, tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone))
-	if pg := a.settingsPicker.mcp; pg.detail == nil || !strings.HasPrefix(pg.detail.GetText(false), "git\nstatus: paused\n") {
+	if pg := a.settingsPicker.mcp; pg.detail == nil || !strings.HasPrefix(pg.detail.GetText(false), "git\nid: g1\nstatus: paused\n") {
 		t.Fatal("Enter on row 1 did not open its details")
+	}
+}
+
+func TestMCPPage_DetailsShowTheID(t *testing.T) {
+	a := New(nil)
+	openSettingsForMCP(t, a, mcpTestDeps(a, fixedMCPView(twoMCPRows()), false))
+	a.OpenMCPRowForTest()
+	if got := a.MCPRowDetailForTest(0); !strings.HasPrefix(got, "docs\nid: d1\nstatus: connected\n") {
+		t.Fatalf("docs details:\n%s\nwant id: d1 under the name", got)
 	}
 }
 
@@ -456,5 +467,74 @@ func TestMCPPage_LongFailureReasonWrapsWithinItsRow(t *testing.T) {
 	}
 	if first < 0 || last <= first {
 		t.Fatalf("name on line %d, reason end on line %d, want the reason end on a later line", first, last)
+	}
+}
+
+func TestMCPPage_EscFromDetailsKeepsTheServerAfterAReorder(t *testing.T) {
+	view := twoMCPRows()
+	a := New(nil)
+	deps := mcpTestDeps(a, func() MCPPageView { return view }, false)
+	deps.MCP.Pause = func(string) string { return "" }
+	deps.MCP.Resume = func(string) string { return "" }
+	openSettingsForMCP(t, a, deps)
+	a.OpenMCPRowForTest()
+	a.MCPRowDetailForTest(1)
+	view.Rows = []MCPServerRow{view.Rows[1], view.Rows[0]}
+	a.HandleEsc()
+	pg := a.settingsPicker.mcp
+	if got := pg.highlightedName(); got != "g1" {
+		t.Fatalf("Esc from g1's details highlighted %q, want g1", got)
+	}
+	if got, want := mcpPageLines(a)[3], "resume p   details enter   esc back"; got != want {
+		t.Fatalf("footer = %q, want g1's %q", got, want)
+	}
+}
+
+func TestMCPPage_DrawKeepsTheServerAfterAReorder(t *testing.T) {
+	view := twoMCPRows()
+	a := New(nil)
+	openSettingsForMCP(t, a, mcpTestDeps(a, func() MCPPageView { return view }, false))
+	a.OpenMCPRowForTest()
+	view.Rows = []MCPServerRow{view.Rows[1], view.Rows[0]}
+	drawnMCPPage(t, a, 80, 24)
+	if pg := a.settingsPicker.mcp; pg.highlightedName() != "d1" || pg.list.GetCurrentItem() != 1 {
+		t.Fatalf("after the reorder row %d (%q) is highlighted, want d1 at row 1", pg.list.GetCurrentItem(), pg.highlightedName())
+	}
+}
+
+func TestMCPPage_DrawAfterTheServerIsGone(t *testing.T) {
+	rows := map[string]MCPServerRow{}
+	for _, id := range []string{"a1", "b1", "c1", "d1", "e1"} {
+		rows[id] = MCPServerRow{Name: id[:1], ID: id, Source: "settings.yaml", Target: "t", State: "connected"}
+	}
+	pick := func(ids ...string) MCPPageView {
+		v := MCPPageView{}
+		for _, id := range ids {
+			v.Rows = append(v.Rows, rows[id])
+		}
+		return v
+	}
+	for _, tc := range []struct {
+		name, highlight string
+		after           []string
+		want            string
+	}{
+		{"the server that followed it", "b1", []string{"a1", "e1", "d1"}, "d1"},
+		{"last row: the nearest earlier server", "e1", []string{"c1", "b1", "a1"}, "c1"},
+		{"no server left: the placeholder", "c1", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := pick("a1", "b1", "c1", "d1", "e1")
+			a := New(nil)
+			openSettingsForMCP(t, a, mcpTestDeps(a, func() MCPPageView { return view }, false))
+			a.OpenMCPRowForTest()
+			pg := a.settingsPicker.mcp
+			pg.list.SetCurrentItem(slices.IndexFunc(view.Rows, func(r MCPServerRow) bool { return r.ID == tc.highlight }))
+			view = pick(tc.after...)
+			drawnMCPPage(t, a, 80, 24)
+			if got := pg.highlightedName(); got != tc.want || (tc.want == "" && pg.list.GetCurrentItem() != 0) {
+				t.Fatalf("row %d (%q) is highlighted, want %q", pg.list.GetCurrentItem(), got, tc.want)
+			}
+		})
 	}
 }

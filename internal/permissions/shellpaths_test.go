@@ -273,7 +273,7 @@ func TestLiteralRewriteAsks_OptionGlob(t *testing.T) {
 		t.Fatal("want a backtick, and only the backtick, to make the option glob ask")
 	}
 	for _, input := range []string{
-		"ls reviews" + "/*.md 2>/dev/null",
+		"ls logs" + "/*.md 2>/dev/null",
 		"cat batch-b0*/log.md 2>/dev/null",
 		"grep x -- -*.md 2>/dev/null",
 		`grep x "--" -*.md 2>/dev/null`,
@@ -285,7 +285,7 @@ func TestLiteralRewriteAsks_OptionGlob(t *testing.T) {
 		"grep -r x . --include=!*.md 2>/dev/null",
 		`grep -r x . --include=*\ .md 2>/dev/null`,
 		`grep -r x . "--include="*.md 2>/dev/null`,
-		`cat "reviews"/*.md 2>/dev/null`,
+		`cat "logs"/*.md 2>/dev/null`,
 		"gr*p -r x . 2>/dev/null",
 		"-gr*p -r x . 2>/dev/null",
 	} {
@@ -294,5 +294,82 @@ func TestLiteralRewriteAsks_OptionGlob(t *testing.T) {
 				t.Fatalf("%q did not ask", input)
 			}
 		})
+	}
+}
+
+func TestLiteralRewriteAsksSandboxed(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "-xa"), nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	asks := func(t *testing.T, input string, check func(StageNormalization, string) bool) bool {
+		t.Helper()
+		canonical, err := CanonicalLiteralForm(input)
+		if err != nil {
+			t.Fatalf("CanonicalLiteralForm(%q): %v", input, err)
+		}
+		stages := LiteralStages(canonical)
+		if len(stages) == 0 {
+			t.Fatalf("%q has no literal stages", input)
+		}
+		for _, stage := range stages {
+			if check(stage, runDir) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, input := range []string{
+		"ls /d/.hg/*.lock 2>/dev/null",
+		"grep -rn x /d/*.sh /d/*.md 2>/dev/null",
+		"ls logs/*.md 2>/dev/null",
+		"cat /d/a?.md 2>/dev/null",
+		"cat /d/[ab].md 2>/dev/null",
+		"cat ~/x/*.md 2>/dev/null",
+		"cat $HOME/x/*.md 2>/dev/null",
+		"cat x* 2>/dev/null",
+		"cat /d/batch-b0*/log.md 2>/dev/null",
+		"cat batch-b0*/log.md 2>/dev/null",
+		"ls /d/*/x.md 2>/dev/null",
+		"ls /d/**/x.md 2>/dev/null",
+	} {
+		t.Run("qualifies "+input, func(t *testing.T) {
+			if !asks(t, input, LiteralRewriteAsks) {
+				t.Fatalf("LiteralRewriteAsks(%q) = false, want true", input)
+			}
+			if asks(t, input, LiteralRewriteAsksSandboxed) {
+				t.Fatalf("LiteralRewriteAsksSandboxed(%q) = true, want false", input)
+			}
+		})
+	}
+	for _, input := range []string{
+		"gr*p x /d/a.md 2>/dev/null",
+		"cat $VAR 2>/dev/null",
+		"cat /d/${X}/*.md 2>/dev/null",
+		"cat ~user/*.md 2>/dev/null",
+		"cat /d/{a,b}*.md 2>/dev/null",
+		"cat *.md 2>/dev/null",
+		"cat ?x 2>/dev/null",
+		"cat [ab].md 2>/dev/null",
+		"grep -x* y /d/a.md 2>/dev/null",
+		"grep --include=src/*.go x . 2>/dev/null",
+		`cat "logs"/*.md 2>/dev/null`,
+		`cat /d/\*x*.md 2>/dev/null`,
+		"cat /d/[!a].md 2>/dev/null",
+		"cat /d/a] 2>/dev/null",
+		"cat /d/*.md $X 2>/dev/null",
+	} {
+		t.Run("asks "+input, func(t *testing.T) {
+			if !asks(t, input, LiteralRewriteAsks) {
+				t.Fatalf("LiteralRewriteAsks(%q) = false, want true", input)
+			}
+			if !asks(t, input, LiteralRewriteAsksSandboxed) {
+				t.Fatalf("LiteralRewriteAsksSandboxed(%q) = false, want true", input)
+			}
+		})
+	}
+	backtick := StageNormalization{Source: "cat /d/`x`*.md", Tokens: make([]string, 2)}
+	if !LiteralRewriteAsks(backtick, runDir) || !LiteralRewriteAsksSandboxed(backtick, runDir) {
+		t.Fatal("want a backquote in a wildcard argument to ask, sandboxed or not")
 	}
 }

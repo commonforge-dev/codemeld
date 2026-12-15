@@ -34,7 +34,7 @@ var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
 
 type Entry struct {
 	ProjectRoot string            `yaml:"project_root"`
-	Name        string            `yaml:"name"`
+	ID          string            `yaml:"id"`
 	Decision    string            `yaml:"decision"`
 	Modes       []string          `yaml:"modes,omitempty"`
 	Paused      bool              `yaml:"paused,omitempty"`
@@ -54,7 +54,7 @@ func StorePath(home string) string {
 }
 
 func Lookup(path string, key Entry) (Entry, bool, string, error) {
-	if err := validKey(key.ProjectRoot, key.Name); err != nil {
+	if err := validKey(key.ProjectRoot, key.ID); err != nil {
 		return Entry{}, false, "", err
 	}
 	s, err := loadStore(path)
@@ -86,7 +86,7 @@ func Record(path string, e Entry) error {
 	if err != nil {
 		return fmt.Errorf("mcpapproval: read store: %w", err)
 	}
-	i := slices.IndexFunc(s.Servers, func(old Entry) bool { return old.ProjectRoot == e.ProjectRoot && old.Name == e.Name })
+	i := slices.IndexFunc(s.Servers, func(old Entry) bool { return old.ProjectRoot == e.ProjectRoot && old.ID == e.ID })
 	if i >= 0 {
 		s.Servers[i] = e
 	} else {
@@ -98,22 +98,22 @@ func Record(path string, e Entry) error {
 	return nil
 }
 
-func SetModes(path, projectRoot, name string, modes []string) error {
-	return update(path, projectRoot, name, func(e *Entry) error {
+func SetModes(path, projectRoot, id string, modes []string) error {
+	return update(path, projectRoot, id, func(e *Entry) error {
 		e.Modes = modes
 		return e.validate()
 	})
 }
 
-func SetPaused(path, projectRoot, name string, paused bool) error {
-	return update(path, projectRoot, name, func(e *Entry) error {
+func SetPaused(path, projectRoot, id string, paused bool) error {
+	return update(path, projectRoot, id, func(e *Entry) error {
 		e.Paused = paused
 		return nil
 	})
 }
 
-func Remove(path, projectRoot, name string) error {
-	return update(path, projectRoot, name, nil)
+func Remove(path, projectRoot, id string) error {
+	return update(path, projectRoot, id, nil)
 }
 
 func RemoveUndeclared(path, projectRoot string, declared []string) ([]string, error) {
@@ -143,9 +143,9 @@ func RemoveUndeclared(path, projectRoot string, declared []string) ([]string, er
 	}
 	var removed []string
 	s.Servers = slices.DeleteFunc(s.Servers, func(e Entry) bool {
-		gone := e.ProjectRoot == projectRoot && !slices.Contains(declared, e.Name)
+		gone := e.ProjectRoot == projectRoot && !slices.Contains(declared, e.ID)
 		if gone {
-			removed = append(removed, e.Name)
+			removed = append(removed, e.ID)
 		}
 		return gone
 	})
@@ -159,8 +159,8 @@ func RemoveUndeclared(path, projectRoot string, declared []string) ([]string, er
 	return removed, nil
 }
 
-func update(path, projectRoot, name string, edit func(*Entry) error) error {
-	if err := validKey(projectRoot, name); err != nil {
+func update(path, projectRoot, id string, edit func(*Entry) error) error {
+	if err := validKey(projectRoot, id); err != nil {
 		return fmt.Errorf("mcpapproval: %w", err)
 	}
 	if _, _, err := fsutil.EnsureDir(filepath.Dir(path)); err != nil {
@@ -176,12 +176,12 @@ func update(path, projectRoot, name string, edit func(*Entry) error) error {
 	if err != nil {
 		return fmt.Errorf("mcpapproval: read store: %w", err)
 	}
-	i := slices.IndexFunc(s.Servers, func(e Entry) bool { return e.ProjectRoot == projectRoot && e.Name == name })
+	i := slices.IndexFunc(s.Servers, func(e Entry) bool { return e.ProjectRoot == projectRoot && e.ID == id })
 	switch {
 	case i < 0 && edit == nil:
 		return nil
 	case i < 0:
-		return fmt.Errorf("mcpapproval: no approval for server %q in %s", name, projectRoot)
+		return fmt.Errorf("mcpapproval: no approval for server id %q in %s", id, projectRoot)
 	case edit == nil:
 		s.Servers = slices.Delete(s.Servers, i, i+1)
 	default:
@@ -195,8 +195,8 @@ func update(path, projectRoot, name string, edit func(*Entry) error) error {
 	return nil
 }
 
-func Previous(path, projectRoot, name string) (Entry, bool, error) {
-	if err := validKey(projectRoot, name); err != nil {
+func Previous(path, projectRoot, id string) (Entry, bool, error) {
+	if err := validKey(projectRoot, id); err != nil {
 		return Entry{}, false, err
 	}
 	s, err := loadStore(path)
@@ -204,20 +204,20 @@ func Previous(path, projectRoot, name string) (Entry, bool, error) {
 		return Entry{}, false, err
 	}
 	for _, e := range s.Servers {
-		if e.ProjectRoot == projectRoot && e.Name == name {
+		if e.ProjectRoot == projectRoot && e.ID == id {
 			return e, true, nil
 		}
 	}
 	return Entry{}, false, nil
 }
 
-func LastModes(path, projectRoot, name string) []string {
+func LastModes(path, projectRoot, id string) []string {
 	s, err := loadStore(path)
 	if err != nil {
 		return nil
 	}
 	for _, e := range s.Servers {
-		if e.ProjectRoot == projectRoot && e.Name == name {
+		if e.ProjectRoot == projectRoot && e.ID == id {
 			return e.Modes
 		}
 	}
@@ -245,7 +245,7 @@ func ResolveCommand(command string, env map[string]string) (string, error) {
 }
 
 func sameServer(a, b Entry) bool {
-	return a.ProjectRoot == b.ProjectRoot && a.Name == b.Name && a.URL == b.URL && a.Command == b.Command &&
+	return a.ProjectRoot == b.ProjectRoot && a.ID == b.ID && a.URL == b.URL && a.Command == b.Command &&
 		slices.Equal(a.Args, b.Args) && maps.Equal(a.Env, b.Env)
 }
 
@@ -257,41 +257,41 @@ func ValidName(name string) bool {
 	return namePattern.MatchString(name)
 }
 
-func validKey(projectRoot, name string) error {
+func validKey(projectRoot, id string) error {
 	if !filepath.IsAbs(projectRoot) || filepath.Clean(projectRoot) != projectRoot {
 		return fmt.Errorf("project root %q is not an absolute clean path", projectRoot)
 	}
-	if !ValidName(name) {
-		return fmt.Errorf("server name %q is not valid", name)
+	if !ValidName(id) {
+		return fmt.Errorf("server id %q is not valid", id)
 	}
 	return nil
 }
 
 func (e Entry) validate() error {
-	if err := validKey(e.ProjectRoot, e.Name); err != nil {
+	if err := validKey(e.ProjectRoot, e.ID); err != nil {
 		return err
 	}
 	if e.Decision != "approved" && e.Decision != "declined" {
-		return fmt.Errorf("server %q: decision %q is not approved or declined", e.Name, e.Decision)
+		return fmt.Errorf("server id %q: decision %q is not approved or declined", e.ID, e.Decision)
 	}
 	if e.Decision == "approved" && len(e.Modes) == 0 {
-		return fmt.Errorf("server %q: an approval needs at least one mode", e.Name)
+		return fmt.Errorf("server id %q: an approval needs at least one mode", e.ID)
 	}
 	seen := map[string]bool{}
 	for _, m := range e.Modes {
 		if m != "plan" && m != "build" && m != "auto_edits" {
-			return fmt.Errorf("server %q: unknown mode %q", e.Name, m)
+			return fmt.Errorf("server id %q: unknown mode %q", e.ID, m)
 		}
 		if seen[m] {
-			return fmt.Errorf("server %q: mode %q listed twice", e.Name, m)
+			return fmt.Errorf("server id %q: mode %q listed twice", e.ID, m)
 		}
 		seen[m] = true
 	}
 	if (e.URL == "") == (e.Command == "") {
-		return fmt.Errorf("server %q: needs exactly one of url or command", e.Name)
+		return fmt.Errorf("server id %q: needs exactly one of url or command", e.ID)
 	}
 	if e.Command == "" && (len(e.Args) > 0 || len(e.Env) > 0) {
-		return fmt.Errorf("server %q: args and env need a command", e.Name)
+		return fmt.Errorf("server id %q: args and env need a command", e.ID)
 	}
 	return nil
 }
@@ -300,15 +300,15 @@ func (s store) valid() error {
 	if s.Version != storeVersion {
 		return fmt.Errorf("version %d, want %d", s.Version, storeVersion)
 	}
-	type key struct{ root, name string }
+	type key struct{ root, id string }
 	seen := map[key]bool{}
 	for _, e := range s.Servers {
 		if err := e.validate(); err != nil {
 			return err
 		}
-		k := key{e.ProjectRoot, e.Name}
+		k := key{e.ProjectRoot, e.ID}
 		if seen[k] {
-			return fmt.Errorf("server %q listed twice for %s", e.Name, e.ProjectRoot)
+			return fmt.Errorf("server id %q listed twice for %s", e.ID, e.ProjectRoot)
 		}
 		seen[k] = true
 	}

@@ -186,6 +186,34 @@ func TestFetchText_RefusesUnsafeLiteralBeforeTheAuthorizer(t *testing.T) {
 	}
 }
 
+func TestFetchText_RefusesOwnLiteralBeforeTheAuthorizer(t *testing.T) {
+	refused := func(t *testing.T, raw string) {
+		t.Helper()
+		tr := &trace{}
+		got := FetchText(context.Background(), tr.client(nil), raw, tr.authorizer(nil), 4096)
+		if got.Outcome != OutcomeRequestFailed || got.Content != "" || got.FinalURL != "" {
+			t.Fatalf("FetchText(%q) = %+v, want only the %q outcome", raw, got, OutcomeRequestFailed)
+		}
+		if len(tr.events) != 0 {
+			t.Fatalf("FetchText(%q) recorded %v, want nothing authorized and nothing dialed", raw, tr.events)
+		}
+	}
+	t.Run("own address", func(t *testing.T) {
+		fakeOwnAddrs(t, "9.9.9.10", "2606:4700::10")
+		for _, raw := range []string{
+			"https://9.9.9.10/probe",
+			"https://[2606:4700::10]:8443/probe",
+			"https://[::ffff:9.9.9.10]/probe",
+		} {
+			refused(t, raw)
+		}
+	})
+	t.Run("own addresses unknown", func(t *testing.T) {
+		failingOwnAddrs(t)
+		refused(t, "https://93.184.216.34/probe")
+	})
+}
+
 func TestFetchText_RefusesAGrantedHostThatResolvesToALoopbackAddress(t *testing.T) {
 	var served atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -248,6 +276,7 @@ func TestFetch_NonstandardNumericHostsStayHostnameShaped(t *testing.T) {
 }
 
 func TestFetch_AuthorizesCanonicalHostBeforeTheFirstRequest(t *testing.T) {
+	fakeOwnAddrs(t)
 	cases := []struct {
 		name string
 		raw  string

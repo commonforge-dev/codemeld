@@ -306,9 +306,76 @@ func TestRemoveStaleSessionTempDirs_ARecordWhoseFolderIsGoneIsDropped(t *testing
 	requireGone(t, record)
 }
 
+func TestRemoveStaleSessionTempDirs_ARecordWhoseParentIsNoLongerAFolderIsDropped(t *testing.T) {
+	skipUnlessLinuxTempDirs(t)
+	moveAway := func(t *testing.T, dir string) string {
+		if err := os.Rename(dir, dir+".moved"); err != nil {
+			t.Fatal(err)
+		}
+		return dir + ".moved"
+	}
+	for caseName, replace := range map[string]func(t *testing.T, root, tmp string) (moved string, unchanged func(*testing.T)){
+		"regular file": func(t *testing.T, _, tmp string) (string, func(*testing.T)) {
+			moved := moveAway(t, tmp)
+			mustWrite(t, tmp, "replacement")
+			return moved, func(t *testing.T) { requireFileContent(t, tmp, "replacement") }
+		},
+		"symlink to a regular file": func(t *testing.T, root, tmp string) (string, func(*testing.T)) {
+			target := filepath.Join(root, "target")
+			mustWrite(t, target, "target")
+			moved := moveAway(t, tmp)
+			if err := os.Symlink(target, tmp); err != nil {
+				t.Fatal(err)
+			}
+			return moved, func(t *testing.T) {
+				requireLink(t, tmp, target)
+				requireFileContent(t, target, "target")
+			}
+		},
+		"symlink loop": func(t *testing.T, _, tmp string) (string, func(*testing.T)) {
+			moved := moveAway(t, tmp)
+			if err := os.Symlink(tmp, tmp); err != nil {
+				t.Fatal(err)
+			}
+			return moved, func(t *testing.T) { requireLink(t, tmp, tmp) }
+		},
+		"regular file above the parent": func(t *testing.T, root, _ string) (string, func(*testing.T)) {
+			above := filepath.Join(root, "parent")
+			moved := filepath.Join(moveAway(t, above), "tmp")
+			mustWrite(t, above, "replacement")
+			return moved, func(t *testing.T) { requireFileContent(t, above, "replacement") }
+		},
+	} {
+		t.Run(caseName, func(t *testing.T) {
+			root := canonicalTempDir(t)
+			tmp := filepath.Join(root, "parent", "tmp")
+			mkdirMode(t, tmp, 0o700)
+			t.Setenv("TMPDIR", tmp)
+			t.Setenv("HOME", t.TempDir())
+			name := fmt.Sprintf("codemeld-confine-%d-x", finishedProcessPID(t))
+			_, record := recordedTempDir(t, name)
+			moved, requireReplacementUnchanged := replace(t, root, tmp)
+
+			if err := removeStaleSessionTempDirs(); err != nil {
+				t.Fatalf("removeStaleSessionTempDirs: %v", err)
+			}
+			requireGone(t, record)
+			requireReplacementUnchanged(t)
+			requirePresent(t, filepath.Join(moved, name))
+		})
+	}
+}
+
+func requireLink(t *testing.T, link, want string) {
+	t.Helper()
+	if got, err := os.Readlink(link); err != nil || got != want {
+		t.Fatalf("readlink %s = %q, %v; want %q", link, got, err, want)
+	}
+}
+
 func TestRemoveStaleSessionTempDirs_ADifferentEntryAtARecordedPathIsKeptAndReported(t *testing.T) {
 	skipUnlessLinuxTempDirs(t)
-	for _, replacement := range []string{"directory", "symlink"} {
+	for _, replacement := range []string{"directory", "symlink", "file"} {
 		t.Run(replacement, func(t *testing.T) {
 			t.Setenv("TMPDIR", t.TempDir())
 			t.Setenv("HOME", t.TempDir())
@@ -317,13 +384,18 @@ func TestRemoveStaleSessionTempDirs_ADifferentEntryAtARecordedPathIsKeptAndRepor
 				t.Fatal(err)
 			}
 			kept := newKeptTarget(t, filepath.Join(t.TempDir(), "other"))
-			if replacement == "directory" {
+			switch replacement {
+			case "directory":
 				if err := os.Rename(kept.dir, path); err != nil {
 					t.Fatal(err)
 				}
 				kept.dir, kept.file = path, filepath.Join(path, "keep")
-			} else if err := os.Symlink(kept.dir, path); err != nil {
-				t.Fatal(err)
+			case "symlink":
+				if err := os.Symlink(kept.dir, path); err != nil {
+					t.Fatal(err)
+				}
+			case "file":
+				mustWrite(t, path, "replacement")
 			}
 
 			err := removeStaleSessionTempDirs()
@@ -331,9 +403,38 @@ func TestRemoveStaleSessionTempDirs_ADifferentEntryAtARecordedPathIsKeptAndRepor
 				t.Fatalf("removeStaleSessionTempDirs = %v, want an error naming %s", err, path)
 			}
 			kept.requireUnchanged(t)
+			if replacement == "file" {
+				if data, err := os.ReadFile(path); err != nil || string(data) != "replacement" {
+					t.Fatalf("%s = %q, %v; want the replacement file unchanged", path, data, err)
+				}
+			}
 			requireGone(t, record)
 		})
 	}
+}
+
+func TestRemoveStaleSessionTempDirs_AnOlderRecordWithADifferentDeviceIsRemoved(t *testing.T) {
+	skipUnlessLinuxTempDirs(t)
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	path, record := recordedTempDir(t, fmt.Sprintf("codemeld-confine-%d-x", finishedProcessPID(t)))
+	mustWrite(t, filepath.Join(path, "leftover"), "x")
+	fields := readRecordFields(t, record)
+	if _, ok := fields["btime_ns"]; !ok {
+		t.Skip("the temp filesystem reports no birth time")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields["dev"] = info.Sys().(*syscall.Stat_t).Dev + 1
+	writeRecordFields(t, record, fields)
+
+	if err := removeStaleSessionTempDirs(); err != nil {
+		t.Fatalf("removeStaleSessionTempDirs: %v", err)
+	}
+	requireGone(t, path)
+	requireGone(t, record)
 }
 
 func TestRemoveStaleSessionTempDirs_AReusedInodeWithADifferentBirthTimeIsKept(t *testing.T) {
@@ -378,51 +479,142 @@ func TestRemoveStaleSessionTempDirs_ARecordWithoutABirthTimeKeepsTheFolderAndIsD
 	requireGone(t, record)
 }
 
-func TestRemoveStaleSessionTempDirs_AMalformedRecordKeepsTheFolderAndRecord(t *testing.T) {
+func requireFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	if data, err := os.ReadFile(path); err != nil || string(data) != want {
+		t.Fatalf("%s = %q, %v; want %q", path, data, err, want)
+	}
+}
+
+func TestRemoveStaleSessionTempDirs_AMalformedRecordIsDroppedOnceAndTheFolderKept(t *testing.T) {
 	skipUnlessLinuxTempDirs(t)
 	pid := finishedProcessPID(t)
-	without := func(field string) func(string, map[string]any) string {
-		return func(_ string, f map[string]any) string {
-			delete(f, field)
-			b, _ := json.Marshal(f)
-			return string(b)
-		}
-	}
-	null := func(field string) func(string, map[string]any) string {
-		return func(_ string, f map[string]any) string {
-			f[field] = nil
-			b, _ := json.Marshal(f)
-			return string(b)
-		}
-	}
-	for name, content := range map[string]func(valid string, fields map[string]any) string{
-		"truncated":         func(string, map[string]any) string { return "{" },
-		"trailing bytes":    func(v string, _ map[string]any) string { return v + "\n{" },
-		"trailing brace":    func(v string, _ map[string]any) string { return v + "}" },
-		"second JSON value": func(v string, _ map[string]any) string { return v + "\n" + v },
-		"missing dev":       without("dev"),
-		"missing ino":       without("ino"),
-		"missing path":      without("path"),
-		"null dev":          null("dev"),
-		"null ino":          null("ino"),
-		"null path":         null("path"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv("TMPDIR", t.TempDir())
-			t.Setenv("HOME", t.TempDir())
-			path, record := recordedTempDir(t, fmt.Sprintf("codemeld-confine-%d-x", pid))
-			sentinel := filepath.Join(path, "sentinel")
-			mustWrite(t, sentinel, "x")
+	name := fmt.Sprintf("codemeld-confine-%d-x", pid)
+	type setup func(t *testing.T, record string) (reported string, after func(*testing.T))
+	content := func(edit func(valid string, fields map[string]any) string) setup {
+		return func(t *testing.T, record string) (string, func(*testing.T)) {
 			valid, err := os.ReadFile(record)
 			if err != nil {
 				t.Fatal(err)
 			}
-			mustWrite(t, record, content(string(valid), readRecordFields(t, record)))
-
-			if err := removeStaleSessionTempDirs(); err == nil {
-				t.Fatal("removeStaleSessionTempDirs = nil, want the malformed record reported")
+			mustWrite(t, record, edit(string(valid), readRecordFields(t, record)))
+			return record, nil
+		}
+	}
+	marshal := func(f map[string]any) string {
+		b, _ := json.Marshal(f)
+		return string(b)
+	}
+	without := func(field string) setup {
+		return content(func(_ string, f map[string]any) string {
+			delete(f, field)
+			return marshal(f)
+		})
+	}
+	null := func(field string) setup {
+		return content(func(_ string, f map[string]any) string {
+			f[field] = nil
+			return marshal(f)
+		})
+	}
+	withPath := func(edit func(string) string) setup {
+		return content(func(_ string, f map[string]any) string {
+			f["path"] = edit(f["path"].(string))
+			return marshal(f)
+		})
+	}
+	nonEmptyDir := func(t *testing.T, record string) {
+		if err := os.Remove(record); err != nil {
+			t.Fatal(err)
+		}
+		mkdirMode(t, record, 0o700)
+		mustWrite(t, filepath.Join(record, "keep"), "keep")
+	}
+	for caseName, prepare := range map[string]setup{
+		"truncated":         content(func(string, map[string]any) string { return "{" }),
+		"trailing bytes":    content(func(v string, _ map[string]any) string { return v + "\n{" }),
+		"trailing brace":    content(func(v string, _ map[string]any) string { return v + "}" }),
+		"second JSON value": content(func(v string, _ map[string]any) string { return v + "\n" + v }),
+		"missing ino":       without("ino"),
+		"missing path":      without("path"),
+		"null ino":          null("ino"),
+		"null path":         null("path"),
+		"path not named for the record": withPath(func(p string) string {
+			return filepath.Join(filepath.Dir(p), fmt.Sprintf("codemeld-confine-%d-other", pid))
+		}),
+		"relative path": withPath(filepath.Base),
+		"symlink record": func(t *testing.T, record string) (string, func(*testing.T)) {
+			target := filepath.Join(t.TempDir(), "target")
+			valid, err := os.ReadFile(record)
+			if err != nil {
+				t.Fatal(err)
 			}
-			requirePresent(t, path, record, sentinel)
+			mustWrite(t, target, string(valid))
+			if err := os.Remove(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, record); err != nil {
+				t.Fatal(err)
+			}
+			return record, func(t *testing.T) { requireFileContent(t, target, string(valid)) }
+		},
+		"leftover temp record file": func(t *testing.T, record string) (string, func(*testing.T)) {
+			leftover := record + ".tmp-0123456789abcdef"
+			if err := os.Rename(record, leftover); err != nil {
+				t.Fatal(err)
+			}
+			return leftover, nil
+		},
+		"empty directory": func(t *testing.T, record string) (string, func(*testing.T)) {
+			if err := os.Remove(record); err != nil {
+				t.Fatal(err)
+			}
+			mkdirMode(t, record, 0o700)
+			return record, func(t *testing.T) { requireGone(t, filepath.Join(sessionTempRecords(), "untrusted-"+name)) }
+		},
+		"non-empty directory": func(t *testing.T, record string) (string, func(*testing.T)) {
+			nonEmptyDir(t, record)
+			return record, func(t *testing.T) {
+				requireFileContent(t, filepath.Join(sessionTempRecords(), "untrusted-"+name, "keep"), "keep")
+			}
+		},
+		"non-empty directory with the untrusted name taken": func(t *testing.T, record string) (string, func(*testing.T)) {
+			nonEmptyDir(t, record)
+			taken := filepath.Join(sessionTempRecords(), "untrusted-"+name)
+			mkdirMode(t, taken, 0o700)
+			mustWrite(t, filepath.Join(taken, "own"), "own")
+			return record, func(t *testing.T) {
+				requireFileContent(t, filepath.Join(taken, "own"), "own")
+				moved, err := filepath.Glob(filepath.Join(sessionTempRecords(), "untrusted-"+name+"-*"))
+				if err != nil || len(moved) != 1 {
+					t.Fatalf("renamed directories = %v, %v; want exactly one", moved, err)
+				}
+				if suffix := strings.TrimPrefix(filepath.Base(moved[0]), "untrusted-"+name+"-"); len(suffix) != 16 {
+					t.Fatalf("renamed directory %s, want a 16-digit hex suffix", moved[0])
+				}
+				requireFileContent(t, filepath.Join(moved[0], "keep"), "keep")
+			}
+		},
+	} {
+		t.Run(caseName, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			path, record := recordedTempDir(t, name)
+			sentinel := filepath.Join(path, "sentinel")
+			mustWrite(t, sentinel, "x")
+			reported, after := prepare(t, record)
+
+			if err := removeStaleSessionTempDirs(); err == nil || !strings.Contains(err.Error(), reported) {
+				t.Fatalf("removeStaleSessionTempDirs = %v, want an error naming %s", err, reported)
+			}
+			requireGone(t, reported)
+			requirePresent(t, path, sentinel)
+			if after != nil {
+				after(t)
+			}
+			if err := removeStaleSessionTempDirs(); err != nil {
+				t.Fatalf("second removeStaleSessionTempDirs: %v", err)
+			}
 		})
 	}
 	t.Run("trailing whitespace is accepted", func(t *testing.T) {
@@ -441,6 +633,52 @@ func TestRemoveStaleSessionTempDirs_AMalformedRecordKeepsTheFolderAndRecord(t *t
 		requireGone(t, path)
 		requireGone(t, record)
 	})
+}
+
+func TestRemoveStaleSessionTempDirs_ALongNamedDirectoryRecordIsMovedOutOfTheScan(t *testing.T) {
+	skipUnlessLinuxTempDirs(t)
+	prefix := fmt.Sprintf("codemeld-confine-%d-", finishedProcessPID(t))
+	for caseName, tc := range map[string]struct {
+		length int
+		taken  bool
+	}{
+		"255-byte name": {length: 255},
+		"245-byte name with the first name taken": {length: 245, taken: true},
+	} {
+		t.Run(caseName, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			records := sessionTempRecords()
+			mkdirMode(t, records, 0o700)
+			name := prefix + strings.Repeat("x", tc.length-len(prefix))
+			mkdirMode(t, filepath.Join(records, name), 0o700)
+			mustWrite(t, filepath.Join(records, name, "keep"), "keep")
+			taken := filepath.Join(records, "untrusted-"+name)
+			if tc.taken {
+				mkdirMode(t, taken, 0o700)
+				mustWrite(t, filepath.Join(taken, "own"), "own")
+			}
+
+			if err := removeStaleSessionTempDirs(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("removeStaleSessionTempDirs = %v, want an error naming %s", err, name)
+			}
+			requireGone(t, filepath.Join(records, name))
+			if tc.taken {
+				requireFileContent(t, filepath.Join(taken, "own"), "own")
+			}
+			moved, err := filepath.Glob(filepath.Join(records, "untrusted-*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			moved = slices.DeleteFunc(moved, func(p string) bool { return p == taken && tc.taken })
+			if len(moved) != 1 {
+				t.Fatalf("moved directories = %v, want exactly one", moved)
+			}
+			requireFileContent(t, filepath.Join(moved[0], "keep"), "keep")
+			if err := removeStaleSessionTempDirs(); err != nil {
+				t.Fatalf("second removeStaleSessionTempDirs: %v", err)
+			}
+		})
+	}
 }
 
 func TestRemoveStaleSessionTempDirs_AnotherCleanerRemovingTheFolderFirstIsNotAnError(t *testing.T) {
@@ -501,7 +739,11 @@ func TestRemoveStaleSessionTempDirs_AFIFORecordIsReportedWithoutBlocking(t *test
 		}
 		t.Fatal("removeStaleSessionTempDirs blocked opening a FIFO record")
 	}
-	requirePresent(t, path, record, sentinel)
+	requireGone(t, record)
+	requirePresent(t, path, sentinel)
+	if err := removeStaleSessionTempDirs(); err != nil {
+		t.Fatalf("second removeStaleSessionTempDirs: %v", err)
+	}
 }
 
 func TestRemoveStaleSessionTempDirs_ARecordAnotherCleanerRemovedAfterTheScanIsNotAnError(t *testing.T) {
@@ -638,8 +880,11 @@ func TestNewSessionTempDir_RecordsTheFolderBeforeReturning(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := info.Sys().(*syscall.Stat_t)
-	if fields["path"] != dir.path || fields["dev"] != json.Number(fmt.Sprint(st.Dev)) || fields["ino"] != json.Number(fmt.Sprint(st.Ino)) {
-		t.Fatalf("record = %v, want path %s, dev %d, ino %d", fields, dir.path, st.Dev, st.Ino)
+	if fields["path"] != dir.path || fields["ino"] != json.Number(fmt.Sprint(st.Ino)) {
+		t.Fatalf("record = %v, want path %s, ino %d", fields, dir.path, st.Ino)
+	}
+	if _, ok := fields["dev"]; ok {
+		t.Fatalf("record = %v, want no dev field", fields)
 	}
 }
 

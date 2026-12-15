@@ -67,8 +67,8 @@ func pauseHasDelete(srv mgrServer) bool {
 func TestManagerPausedAtStartIsNotConnectedOrOffered(t *testing.T) {
 	root, store := t.TempDir(), pauseStore(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: allModes, Paused: true, URL: srv.url()})
-	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: allModes, Paused: true, URL: srv.url()})
+	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	m.Wait()
 
 	if s := mgrStatus(t, m, "docs"); s.State != StatePaused {
@@ -93,10 +93,10 @@ func TestManagerPauseOrRevokeFinishesRunningCallThenDisconnects(t *testing.T) {
 			})
 			inner, legacy := mgrSessionHandler(s)
 			srv := mgrServe(t, inner, legacy)
-			approved := mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"plan", "build"}, URL: srv.url()}
+			approved := mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"plan", "build"}, URL: srv.url()}
 			mgrRecord(t, store, approved)
 			registry := tools.NewRegistry()
-			m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", URL: srv.url()})
+			m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 			releaseOnce := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(releaseOnce)
 			m.Wait()
@@ -180,8 +180,8 @@ func TestManagerResumeReconnectsAndPauseSurvivesRestart(t *testing.T) {
 		}
 		return legacy(w, r, method, id)
 	})
-	declared := config.MCPServer{Name: "docs", URL: srv.url()}
-	approved := mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
+	declared := config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()}
+	approved := mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
 	mgrRecord(t, store, approved)
 	registry := tools.NewRegistry()
 	m := pauseManager(t, root, store, registry, declared)
@@ -250,8 +250,8 @@ func TestManagerFailedResumeKeepsToolsLeftOut(t *testing.T) {
 		}
 		return legacy(w, r, method, id)
 	})
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: allModes, URL: srv.url()})
-	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: allModes, URL: srv.url()})
+	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	m.Wait()
 	if err := m.Pause("docs"); err != nil {
 		t.Fatalf("Pause = %v", err)
@@ -279,8 +279,8 @@ func TestManagerPauseCancelsPendingConnect(t *testing.T) {
 		close(cancelled)
 		return true
 	})
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
-	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	mgrReceive(t, entered, "the handshake")
 
 	if err := m.Pause("docs"); err != nil {
@@ -299,9 +299,9 @@ func TestManagerPauseSaveFailureStillPausesWithWarning(t *testing.T) {
 	}
 	root, store := t.TempDir(), pauseStore(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	approved := mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
+	approved := mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
 	mgrRecord(t, store, approved)
-	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", URL: srv.url()})
+	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	m.Wait()
 
 	dir := filepath.Dir(store)
@@ -327,8 +327,8 @@ func TestManagerPauseSaveFailureStillPausesWithWarning(t *testing.T) {
 func TestManagerChangedPausedServerIsNotApproved(t *testing.T) {
 	root, store := t.TempDir(), pauseStore(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: "http://127.0.0.1:1/mcp"})
-	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: "http://127.0.0.1:1/mcp"})
+	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	m.Wait()
 
 	if s := mgrStatus(t, m, "docs"); s.State != StateNotApproved {
@@ -338,7 +338,7 @@ func TestManagerChangedPausedServerIsNotApproved(t *testing.T) {
 		t.Fatalf("server got %d requests: %v", n, srv.rec.all())
 	}
 
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	raw, err := os.ReadFile(store)
 	if err != nil {
 		t.Fatal(err)
@@ -352,9 +352,9 @@ func TestManagerPauseRefusesUnapprovedServers(t *testing.T) {
 	root, store := t.TempDir(), pauseStore(t)
 	declined := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
 	unknown := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "shut", Decision: "declined", URL: declined.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "shut", Decision: "declined", URL: declined.url()})
 	m := pauseManager(t, root, store, tools.NewRegistry(),
-		config.MCPServer{Name: "shut", URL: declined.url()}, config.MCPServer{Name: "new", URL: unknown.url()})
+		config.MCPServer{Name: "shut", ID: "shut", URL: declined.url()}, config.MCPServer{Name: "new", ID: "new", URL: unknown.url()})
 	m.Wait()
 	before, err := os.ReadFile(store)
 	if err != nil {

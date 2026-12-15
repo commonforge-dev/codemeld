@@ -779,6 +779,51 @@ func TestChatGPTClient_OmittedResponsesCachedTokensSynthesizesNoDetails(t *testi
 	}
 }
 
+func TestChatGPTClient_UsageChunkOmitsUnreportedCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		usage string
+		want  map[string]string
+	}{
+		{"complete", `{"input_tokens":12,"output_tokens":3,"total_tokens":15,"input_tokens_details":{"cached_tokens":4}}`,
+			map[string]string{"prompt_tokens": "12", "completion_tokens": "3", "total_tokens": "15", "prompt_tokens_details": `{"cached_tokens":4}`}},
+		{"missing-input", `{"output_tokens":3,"total_tokens":15}`,
+			map[string]string{"completion_tokens": "3", "total_tokens": "15"}},
+		{"missing-output", `{"input_tokens":12,"total_tokens":15}`,
+			map[string]string{"prompt_tokens": "12", "total_tokens": "15"}},
+		{"null-input", `{"input_tokens":null,"output_tokens":3,"total_tokens":15}`,
+			map[string]string{"completion_tokens": "3", "total_tokens": "15"}},
+		{"null-output", `{"input_tokens":12,"output_tokens":null,"total_tokens":15}`,
+			map[string]string{"prompt_tokens": "12", "total_tokens": "15"}},
+		{"zero-input", `{"input_tokens":0,"output_tokens":3,"total_tokens":3}`,
+			map[string]string{"prompt_tokens": "0", "completion_tokens": "3", "total_tokens": "3"}},
+		{"zero-output", `{"input_tokens":12,"output_tokens":0,"total_tokens":12}`,
+			map[string]string{"prompt_tokens": "12", "completion_tokens": "0", "total_tokens": "12"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sseServer(t, nil, http.StatusOK,
+				`{"type":"response.output_text.delta","delta":"hi"}`,
+				`{"type":"response.completed","response":{"usage":`+tc.usage+`}}`,
+			)
+			d := streamOf(t, testClient(srv, "t", "a"), Request{Model: "gpt-5.5", Stream: true, Messages: []Message{{Role: "user", Content: "hi"}}})
+			if d.err != nil || !d.usageValid {
+				t.Fatalf("stream error = %v, usage valid = %v; want nil, true", d.err, d.usageValid)
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(d.usage.RawJSON()), &raw); err != nil {
+				t.Fatalf("decode usage chunk %s: %v", d.usage.RawJSON(), err)
+			}
+			got := map[string]string{}
+			for k, v := range raw {
+				got[k] = string(v)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("usage chunk = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestChatGPTClient_MapsStreamedFunctionCall(t *testing.T) {
 	srv := sseServer(t, nil, http.StatusOK,
 		`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":""}}`,

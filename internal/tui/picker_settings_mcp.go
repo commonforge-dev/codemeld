@@ -17,6 +17,7 @@ const (
 	settingsMCPPage       = "settings-mcp"
 	settingsMCPDetailPage = "settings-mcp-detail"
 	settingsMCPModesPage  = "settings-mcp-modes"
+	settingsMCPRenamePage = "settings-mcp-rename"
 )
 
 const (
@@ -29,7 +30,8 @@ const (
 )
 
 type MCPServerRow struct {
-	Name, Source, Target string
+	Name, ID, Source     string
+	Target               string
 	Remote               bool
 	StaticToken          bool
 	SignedIn             bool
@@ -40,7 +42,6 @@ type MCPServerRow struct {
 	Tools                []string
 	StderrTail           string
 	Files                []string
-	Shadows              bool
 }
 
 type MCPPageView struct {
@@ -56,15 +57,16 @@ type MCPPageDeps struct {
 	Check              func(d MCPServerDraft, withName bool) string
 	ExistingCredential func(url string) (origin, tokenEnv string, found bool)
 	Add                func(MCPServerDraft) string
-	SetModes           func(name string, modes []string) string
-	ApprovalRequest    func(name string, grants []PermissionRow) (MCPApprovalRequest, string)
-	Answer             func(name string, ans MCPApprovalAnswer) string
-	Revoke             func(name string) string
-	Pause              func(name string) string
-	Resume             func(name string) string
-	Remove             func(name string) string
-	SignIn             func(ctx context.Context, name string, onReady func(MCPSignInPrompt), commit func() bool) error
-	SignOut            func(name string) error
+	SetModes           func(id string, modes []string) string
+	Rename             func(id, name string) string
+	ApprovalRequest    func(id string, grants []PermissionRow) (MCPApprovalRequest, string)
+	Answer             func(id string, ans MCPApprovalAnswer) string
+	Revoke             func(id string) string
+	Pause              func(id string) string
+	Resume             func(id string) string
+	Remove             func(id string) string
+	SignIn             func(ctx context.Context, id string, onReady func(MCPSignInPrompt), commit func() bool) error
+	SignOut            func(id string) error
 }
 
 type mcpPage struct {
@@ -75,6 +77,7 @@ type mcpPage struct {
 	detail *tview.TextView
 	add    *mcpAddFlow
 	modes  *mcpModesField
+	rename *tview.InputField
 	signIn *mcpSignIn
 }
 
@@ -167,6 +170,9 @@ func (pp *settingsPickerSession) renderMCPFooter(current int) {
 		if row.SignedIn && d.SignOut != nil {
 			keys = append(keys, "sign out o   ")
 		}
+		if d.Rename != nil {
+			keys = append(keys, "rename n   ")
+		}
 		if d.Remove != nil {
 			keys = append(keys, "remove r   ")
 		}
@@ -239,7 +245,7 @@ func (a *App) mcpRowKey(key rune) bool {
 	}
 	pp.reselectMCPRow(selected)
 	row, ok := pp.mcp.rowAt(pp.mcp.list.GetCurrentItem())
-	if !ok || row.Name != selected {
+	if !ok || row.ID != selected {
 		return false
 	}
 	d := pp.deps.MCP
@@ -253,30 +259,32 @@ func (a *App) mcpRowKey(key rune) bool {
 		if pp.deps.Rows != nil {
 			grants = pp.deps.Rows()
 		}
-		req, notice := d.ApprovalRequest(row.Name, grants)
+		req, notice := d.ApprovalRequest(row.ID, grants)
 		if notice != "" {
-			a.mcpAfter(row.Name, notice)
+			a.mcpAfter(row.ID, notice)
 			return true
 		}
-		a.openMCPApprovalForm(req, func(ans MCPApprovalAnswer) { a.mcpAfter(row.Name, d.Answer(row.Name, ans)) })
+		a.openMCPApprovalForm(req, func(ans MCPApprovalAnswer) { a.mcpAfter(row.ID, d.Answer(row.ID, ans)) })
 	case key == 'y' && approved && d.Revoke != nil:
 		text := "Revoke approval for " + name + "?\n\nIt is disconnected now, its tools answer \"server " + name +
 			" unavailable: not approved\" for the rest of this session, and you are asked about it again at the next session start."
-		a.showSettingsConfirm(text, "Revoke", func() { a.mcpAfter(row.Name, d.Revoke(row.Name)) })
+		a.showSettingsConfirm(text, "Revoke", func() { a.mcpAfter(row.ID, d.Revoke(row.ID)) })
 	case key == 'p' && row.State == mcpStatePaused && d.Resume != nil:
-		a.mcpAfter(row.Name, d.Resume(row.Name))
+		a.mcpAfter(row.ID, d.Resume(row.ID))
 	case key == 'p' && approved && row.State != mcpStatePaused && d.Pause != nil:
-		a.mcpAfter(row.Name, d.Pause(row.Name))
+		a.mcpAfter(row.ID, d.Pause(row.ID))
 	case key == 's' && mcpCanSignIn(row) && d.SignIn != nil:
-		a.openMCPSignIn(row.Name)
+		a.openMCPSignIn(row.ID, row.Name)
 	case key == 'o' && row.SignedIn && d.SignOut != nil:
 		notice := row.Name + " signed out"
-		if err := d.SignOut(row.Name); err != nil {
+		if err := d.SignOut(row.ID); err != nil {
 			notice = "couldn't sign out of " + row.Name + ": " + fserrors.CollapseControls(err.Error())
 		}
-		a.mcpAfter(row.Name, notice)
+		a.mcpAfter(row.ID, notice)
+	case key == 'n' && d.Rename != nil:
+		a.openMCPRename(row)
 	case key == 'r' && d.Remove != nil:
-		a.showSettingsConfirm(mcpRemoveText(row, name), "Remove", func() { a.mcpAfter(row.Name, d.Remove(row.Name)) })
+		a.showSettingsConfirm(mcpRemoveText(row, name), "Remove", func() { a.mcpAfter(row.ID, d.Remove(row.ID)) })
 	default:
 		return false
 	}
@@ -287,9 +295,6 @@ func mcpRemoveText(row MCPServerRow, name string) string {
 	text := "Remove " + name + " from the project's .codemeld/settings.yaml?\n\nIt is removed for everyone who pulls the change."
 	if row.Source == "settings.local.yaml" {
 		text = "Remove " + name + " from your .codemeld/settings.local.yaml?"
-		if row.Shadows {
-			text += "\n\nThe " + name + " entry in the project's .codemeld/settings.yaml comes back, not approved until you approve it."
-		}
 	}
 	return text + "\n\nYour approval is deleted and the server is disconnected; its saved tool permissions are deleted; any credential stays in place."
 }
@@ -301,7 +306,7 @@ func (a *App) openMCPModes(row MCPServerRow) {
 	save := tview.NewButton("Save").SetSelectedFunc(func() {
 		modes := field.Modes()
 		a.closeMCPModes()
-		a.mcpAfter(row.Name, pp.deps.MCP.SetModes(row.Name, modes))
+		a.mcpAfter(row.ID, pp.deps.MCP.SetModes(row.ID, modes))
 	})
 	save.SetActivatedStyle(tcell.StyleDefault.Reverse(true))
 	tab := func(to tview.Primitive) func(*tcell.EventKey) *tcell.EventKey {
@@ -332,7 +337,34 @@ func (a *App) closeMCPModes() {
 	a.app.SetFocus(pg.list)
 }
 
-func (a *App) mcpAfter(name, notice string) {
+func (a *App) openMCPRename(row MCPServerRow) {
+	pg := a.settingsPicker.mcp
+	field := mcpAddUnderlined(tview.NewInputField().SetLabel("name ").SetText(row.Name))
+	field.SetDoneFunc(func(key tcell.Key) {
+		if key == tcell.KeyEnter {
+			name := field.GetText()
+			a.closeMCPRename()
+			a.mcpAfter(row.ID, a.settingsPicker.deps.MCP.Rename(row.ID, name))
+		}
+	})
+	body := tview.NewFlex().SetDirection(tview.FlexRow).
+		AddItem(field, 1, 0, true).
+		AddItem(tview.NewTextView().SetWordWrap(true).SetText(MCPNameRule), 0, 1, false)
+	body.SetBorder(true)
+	body.SetTitle(" Rename ")
+	pg.rename = field
+	a.pages.AddPage(settingsMCPRenamePage, wrapOverlayPage(body), true, true)
+	a.app.SetFocus(field)
+}
+
+func (a *App) closeMCPRename() {
+	pg := a.settingsPicker.mcp
+	a.pages.RemovePage(settingsMCPRenamePage)
+	pg.rename = nil
+	a.app.SetFocus(pg.list)
+}
+
+func (a *App) mcpAfter(id, notice string) {
 	if notice != "" {
 		a.Notice(notice)
 	}
@@ -340,23 +372,38 @@ func (a *App) mcpAfter(name, notice string) {
 	if pp == nil || pp.mcp == nil {
 		return
 	}
-	pp.reselectMCPRow(name)
+	pp.reselectMCPRow(id)
 	a.app.SetFocus(pp.mcp.list)
 }
 
-func (pp *settingsPickerSession) reselectMCPRow(name string) {
+func (pp *settingsPickerSession) reselectMCPRow(id string) {
 	pg := pp.mcp
-	i := pg.list.GetCurrentItem()
+	prev := pg.view.Rows
 	pp.renderMCPRows()
-	if j := slices.IndexFunc(pg.view.Rows, func(r MCPServerRow) bool { return r.Name == name }); j >= 0 {
-		i = j
+	pg.list.SetCurrentItem(0)
+	if id == "" || pg.view.Untrusted {
+		return
 	}
-	pg.list.SetCurrentItem(min(i, pg.list.GetItemCount()-1))
+	ids := []string{id}
+	if p := slices.IndexFunc(prev, func(r MCPServerRow) bool { return r.ID == id }); p >= 0 {
+		for _, r := range prev[p+1:] {
+			ids = append(ids, r.ID)
+		}
+		for j := p - 1; j >= 0; j-- {
+			ids = append(ids, prev[j].ID)
+		}
+	}
+	for _, want := range ids {
+		if i := slices.IndexFunc(pg.view.Rows, func(r MCPServerRow) bool { return r.ID == want }); i >= 0 {
+			pg.list.SetCurrentItem(i)
+			return
+		}
+	}
 }
 
 func (pg *mcpPage) highlightedName() string {
 	row, _ := pg.rowAt(pg.list.GetCurrentItem())
-	return row.Name
+	return row.ID
 }
 
 func (pg *mcpPage) rowAt(i int) (MCPServerRow, bool) {
@@ -393,6 +440,7 @@ func renderMCPDetail(row MCPServerRow, approvalStore string) string {
 	}
 	lines := []string{
 		c(row.Name),
+		"id: " + c(row.ID),
 		"status: " + c(mcpStateText(row)),
 		"declared in: " + c(row.Source),
 		address + c(row.Target),
@@ -447,12 +495,14 @@ func (a *App) dismissMCPLayer() bool {
 		a.closeMCPModes()
 		return true
 	}
+	if pg.rename != nil {
+		a.closeMCPRename()
+		return true
+	}
 	if pg.detail != nil {
 		a.pages.RemovePage(settingsMCPDetailPage)
 		pg.detail = nil
-		i := pg.list.GetCurrentItem()
-		pp.renderMCPRows()
-		pg.list.SetCurrentItem(min(i, pg.list.GetItemCount()-1))
+		pp.reselectMCPRow(pg.highlightedName())
 		a.app.SetFocus(pg.list)
 		return true
 	}
@@ -462,6 +512,9 @@ func (a *App) dismissMCPLayer() bool {
 	}
 	a.pages.RemovePage(settingsMCPPage)
 	pp.mcp = nil
+	if pp.deps.Rows != nil {
+		pp.global, pp.folders, pp.hosts = splitPermissionGrants(pp.deps.Rows())
+	}
 	a.renderSettingsTab()
 	if tab, i := settingsRowPlace(pp.deps, settingsRowMCP); tab == pp.activeTab {
 		pp.list.SetCurrentItem(i)

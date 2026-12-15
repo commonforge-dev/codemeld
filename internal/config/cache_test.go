@@ -2694,12 +2694,12 @@ func TestCacheConnectGrants_ReturnedSliceIsACopy(t *testing.T) {
 
 func TestNewCache_MCPServers(t *testing.T) {
 	composed := map[string]any{"mcp_servers": []any{
-		map[string]any{"name": "docs", "url": "https://docs.example.com/mcp", "source": "settings.yaml"},
+		map[string]any{"name": "docs", "id": "docs-id", "url": "https://docs.example.com/mcp", "source": "settings.yaml"},
 		map[string]any{"name": "tool", "command": "/usr/bin/tool", "args": []any{"--stdio", "-v"}, "env": map[string]any{"A": "1", "B": ""}, "source": "settings.local.yaml"},
 	}}
 	c := newCacheOrFatal(t, composed, "", nil)
 	want := []MCPServer{
-		{Name: "docs", URL: "https://docs.example.com/mcp", Source: "settings.yaml"},
+		{Name: "docs", ID: "docs-id", URL: "https://docs.example.com/mcp", Source: "settings.yaml"},
 		{Name: "tool", Command: "/usr/bin/tool", Args: []string{"--stdio", "-v"}, Env: map[string]string{"A": "1", "B": ""}, Source: "settings.local.yaml"},
 	}
 	got := c.MCPServers()
@@ -2725,6 +2725,7 @@ func TestNewCache_MCPServersMalformedShapeFails(t *testing.T) {
 		"docs",
 		[]any{"docs"},
 		[]any{map[string]any{"name": 1}},
+		[]any{map[string]any{"name": "docs", "id": 1}},
 		[]any{map[string]any{"name": "docs", "args": "a"}},
 		[]any{map[string]any{"name": "docs", "args": []any{1}}},
 		[]any{map[string]any{"name": "docs", "env": []any{"A"}}},

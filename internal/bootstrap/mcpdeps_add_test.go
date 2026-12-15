@@ -78,7 +78,7 @@ func (f *mcpAddFixture) row(name string) (mcphost.ServerStatus, bool) {
 
 func (f *mcpAddFixture) approval(t *testing.T, name, url, command string, args []string, env map[string]string) (mcpapproval.Entry, bool) {
 	t.Helper()
-	e, found, notice, err := mcpapproval.Lookup(f.store, mcpapproval.Entry{ProjectRoot: f.root, Name: name, URL: url, Command: command, Args: args, Env: env})
+	e, found, notice, err := mcpapproval.Lookup(f.store, mcpapproval.Entry{ProjectRoot: f.root, ID: name, URL: url, Command: command, Args: args, Env: env})
 	if err != nil || notice != "" {
 		t.Fatalf("Lookup: %v %s", err, notice)
 	}
@@ -94,7 +94,7 @@ func TestMCPAdd_RemoteServerCreatesSettingsApprovesAndConnects(t *testing.T) {
 	if !strings.HasPrefix(notice, want) {
 		t.Fatalf("notice = %q, want prefix %q", notice, want)
 	}
-	if got, want := readMCPServers(t, f.shared), []map[string]any{{"name": "docs", "url": docs.url()}}; !reflect.DeepEqual(got, want) {
+	if got, want := readMCPServers(t, f.shared), []map[string]any{{"name": "docs", "id": "docs", "url": docs.url()}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("mcp_servers = %v, want %v", got, want)
 	}
 	data, _ := os.ReadFile(f.shared)
@@ -118,7 +118,7 @@ func TestMCPAdd_LocalServerWritesAsTyped(t *testing.T) {
 	if want := "git added to " + f.local + " and approved\ncreated " + f.local + " and its lock file " + f.local + ".lock"; !strings.HasPrefix(notice, want) {
 		t.Fatalf("notice = %q, want prefix %q", notice, want)
 	}
-	want := []map[string]any{{"name": "git", "command": "git-mcp", "args": []any{"--stdio", " two words"}, "env": map[string]any{"A": "b=c", "EMPTY": ""}}}
+	want := []map[string]any{{"name": "git", "id": "git", "command": "git-mcp", "args": []any{"--stdio", " two words"}, "env": map[string]any{"A": "b=c", "EMPTY": ""}}}
 	if got := readMCPServers(t, f.local); !reflect.DeepEqual(got, want) {
 		t.Fatalf("mcp_servers = %v, want %v", got, want)
 	}
@@ -208,6 +208,8 @@ func TestMCPAdd_RefusalsWriteNothing(t *testing.T) {
 	cases := []tc{
 		{"declared in settings.yaml, adding locally", tui.MCPServerDraft{Local: true, Name: "shared-one", URL: okURL, Modes: modes}, false, "`shared-one` is already declared in SHARED"},
 		{"declared in settings.local.yaml, adding shared", tui.MCPServerDraft{Name: "local-one", URL: okURL, Modes: modes}, false, "`local-one` is already declared in LOCAL"},
+		{"id in settings.yaml, adding locally", tui.MCPServerDraft{Local: true, Name: "shared-id", URL: okURL, Modes: modes}, false, "`shared-id` is already the id of `shared-two` in SHARED"},
+		{"id in settings.local.yaml, adding shared", tui.MCPServerDraft{Name: "local-id", URL: okURL, Modes: modes}, false, "`local-id` is already the id of `local-two` in LOCAL"},
 		{"empty command", tui.MCPServerDraft{Name: "srv", Modes: modes}, false, noSource},
 		{"all-space command", tui.MCPServerDraft{Name: "srv", Command: "   ", Modes: modes}, false, noSource},
 		{"all-space url", tui.MCPServerDraft{Name: "srv", URL: " \t ", Modes: modes}, false, noSource},
@@ -237,9 +239,9 @@ func TestMCPAdd_RefusalsWriteNothing(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newMCPAddFixture(t, !c.untrust)
-			f.write(t, f.shared, "mcp_servers:\n  - name: shared-one\n    url: https://shared.example.com/mcp\n")
-			f.write(t, f.local, "mcp_servers:\n  - name: local-one\n    url: https://local.example.com/mcp\n")
-			seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: "shared-one", Decision: "approved", Modes: modes, URL: "https://shared.example.com/mcp"})
+			f.write(t, f.shared, "mcp_servers:\n  - name: shared-one\n    id: shared-one\n    url: https://shared.example.com/mcp\n  - {name: shared-two, id: shared-id, command: two}\n")
+			f.write(t, f.local, "mcp_servers:\n  - name: local-one\n    id: local-one\n    url: https://local.example.com/mcp\n  - {name: local-two, id: local-id, command: two}\n")
+			seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: "shared-one", Decision: "approved", Modes: modes, URL: "https://shared.example.com/mcp"})
 			before := make([][]byte, 3)
 			for i, p := range []string{f.shared, f.local, f.store} {
 				before[i], _ = os.ReadFile(p)
@@ -260,7 +262,7 @@ func TestMCPAdd_RefusalsWriteNothing(t *testing.T) {
 					t.Fatalf("check = %q, contains %q", problem, raw)
 				}
 			}
-			if !strings.Contains(c.want, "already declared") && strings.Contains(problem, f.root) {
+			if !strings.Contains(c.want, "is already ") && strings.Contains(problem, f.root) {
 				t.Fatalf("check = %q, names the settings file", problem)
 			}
 			for i, p := range []string{f.shared, f.local, f.store} {
@@ -294,14 +296,14 @@ func TestMCPAdd_ProgramAndURLSavedAsGiven(t *testing.T) {
 	f := newMCPAddFixture(t, true)
 	args := []string{"--root", " two  words ", "x\u00a0"}
 	f.page.add(tui.MCPServerDraft{Local: true, Name: "spaced", Command: "/opt/my server/run", Args: args, Modes: []string{"build"}})
-	if got, want := readMCPServers(t, f.local), []map[string]any{{"name": "spaced", "command": "/opt/my server/run", "args": []any{"--root", " two  words ", "x\u00a0"}}}; !reflect.DeepEqual(got, want) {
+	if got, want := readMCPServers(t, f.local), []map[string]any{{"name": "spaced", "id": "spaced", "command": "/opt/my server/run", "args": []any{"--root", " two  words ", "x\u00a0"}}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("local mcp_servers = %q, want %q", got, want)
 	}
 
 	docs := newMCPTestServer(t, mcpTestOptions{})
 	u := docs.url()
 	f.page.add(tui.MCPServerDraft{Name: "docs", URL: u, Modes: []string{"build"}})
-	if got, want := readMCPServers(t, f.shared), []map[string]any{{"name": "docs", "url": u}}; !reflect.DeepEqual(got, want) {
+	if got, want := readMCPServers(t, f.shared), []map[string]any{{"name": "docs", "id": "docs", "url": u}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("shared mcp_servers = %q, want %q", got, want)
 	}
 	f.manager.Wait()
@@ -309,7 +311,7 @@ func TestMCPAdd_ProgramAndURLSavedAsGiven(t *testing.T) {
 
 func TestMCPAdd_PrefilledDeclaredNameIsRefusedOnlyWithName(t *testing.T) {
 	f := newMCPAddFixture(t, true)
-	f.write(t, f.shared, "mcp_servers:\n  - name: mcp-example-com\n    url: https://other.example.com/mcp\n")
+	f.write(t, f.shared, "mcp_servers:\n  - name: mcp-example-com\n    id: mcp-example-com\n    url: https://other.example.com/mcp\n")
 	d := tui.MCPServerDraft{Name: "mcp-example-com", URL: "https://mcp.example.com/mcp"}
 	if problem := f.page.check(d, false); problem != "" {
 		t.Fatalf("check(d, false) = %q, want accepted", problem)

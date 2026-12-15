@@ -453,7 +453,7 @@ func TestExitController_NoFailedMCPSavesPrintsOnlyTheHint(t *testing.T) {
 
 func TestMCPUnsaved_RetryRunsOnce(t *testing.T) {
 	u := newMCPUnsaved()
-	u.failed("/store.yaml", "add", mcpapproval.Entry{Name: "docs"}, errors.New("disk full"))
+	u.failed("/store.yaml", "add", "docs", mcpapproval.Entry{ID: "docs"}, errors.New("disk full"))
 	var buf bytes.Buffer
 	u.retry(&buf)
 	u.retry(&buf)
@@ -556,7 +556,7 @@ func TestExitSignal_NoFailedMCPSavesPrintsNothing(t *testing.T) {
 
 func TestExitSignal_DuringACleanExitRetryDoesNotRetryOrExitAgain(t *testing.T) {
 	u := newMCPUnsaved()
-	u.failed("/store.yaml", "add", mcpapproval.Entry{Name: "docs"}, errors.New("disk full"))
+	u.failed("/store.yaml", "add", "docs", mcpapproval.Entry{ID: "docs"}, errors.New("disk full"))
 	sigs, stderr := swapExitSignals(t), swapExitStderr(t)
 	var codes []int
 	var mu sync.Mutex
@@ -588,7 +588,7 @@ func TestExitSignal_DuringACleanExitRetryDoesNotRetryOrExitAgain(t *testing.T) {
 
 func TestExitSignal_ClaimedBeforeACleanExitOwnsTheOutputAndStatus(t *testing.T) {
 	u := newMCPUnsaved()
-	u.failed("/store.yaml", "add", mcpapproval.Entry{Name: "docs"}, errors.New("disk full"))
+	u.failed("/store.yaml", "add", "docs", mcpapproval.Entry{ID: "docs"}, errors.New("disk full"))
 	sigs, stderr := swapExitSignals(t), swapExitStderr(t)
 	var codes []int
 	var mu sync.Mutex
@@ -618,7 +618,7 @@ func TestExitSignal_WaitsForAPageApprovalChangeInFlight(t *testing.T) {
 	docs := newMCPTestServer(t, mcpTestOptions{})
 	f := newMCPManageFixture(t)
 	f.write(t, f.shared, docsSettings(docs.url()))
-	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
+	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
 	f.begin(t)
 	f.manager.Wait()
 	unlock, _, err := locks.Acquire(mcpStoreFile(f.home)+".lock", time.Second)

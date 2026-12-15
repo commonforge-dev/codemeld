@@ -5965,6 +5965,15 @@ const launchLabelLine = "sandbox: unavailable (test: resolver stubbed)\n"
 
 func TestMain(m *testing.M) {
 	resolveExecutionCapability = func(enforce.ResolveInput) enforce.Resolution { return testExecutionResolution }
+	tmp, err := os.MkdirTemp("", "bootstrap-tmp-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := os.Setenv("TMPDIR", tmp); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	home, err := os.MkdirTemp("", "bootstrap-home-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -5989,6 +5998,7 @@ func TestMain(m *testing.M) {
 	if helperBuild.dir != "" {
 		_ = os.RemoveAll(helperBuild.dir)
 	}
+	_ = os.RemoveAll(tmp)
 	os.Exit(code)
 }
 
@@ -8463,7 +8473,7 @@ func requireConfinedShellRun(t *testing.T, inner *confineInner, command string) 
 }
 
 func TestRunHeadless_ConfinedShellSyntaxRunsThroughTheShell(t *testing.T) {
-	for _, m := range []mode.Mode{mode.Plan, mode.AutoEdits} {
+	for _, m := range []mode.Mode{mode.Plan, mode.AutoEdits, mode.Build} {
 		for _, command := range []string{"grep -n x dir/*.md", "ls && grep -n x dir/*.md"} {
 			t.Run(string(m)+"/"+command, func(t *testing.T) {
 				t.Setenv("TMPDIR", t.TempDir())
@@ -8482,7 +8492,7 @@ func TestRunHeadless_UnconfinedWildcardKeepsItsArgv(t *testing.T) {
 		m          mode.Mode
 		resolution enforce.Resolution
 	}{
-		{mode.Build, constrainedResolution},
+		{mode.Build, noSelfTest},
 		{mode.Plan, noSelfTest},
 		{mode.AutoEdits, noSelfTest},
 	} {
@@ -8491,10 +8501,6 @@ func TestRunHeadless_UnconfinedWildcardKeepsItsArgv(t *testing.T) {
 			swapResolveExecutionCapability(t, tc.resolution)
 			inner := &confineInner{}
 			runHeadlessShell(t, headlessResult(t, t.TempDir(), mode.NewActiveState(tc.m, mode.SourceDefault)), inner, "grep -n x dir/*.md")
-			if tc.m == mode.Build {
-				requireConfinedLiteralWildcard(t, inner)
-				return
-			}
 			if len(inner.bounded) != 0 || len(inner.execs) != 1 || !slices.Equal(inner.execs[0].Argv, []string{"grep", "-n", "x", "dir/*.md"}) {
 				t.Fatalf("bounded = %+v, execs = %+v; want one unconfined run with the literal wildcard argv", inner.bounded, inner.execs)
 			}

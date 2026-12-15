@@ -5650,11 +5650,17 @@ func TestDispatchShell_HereStringBehindABareLineBreakIsDenied(t *testing.T) {
 
 type confinementRunner struct {
 	fakeRunner
-	confined bool
-	err      error
+	confined   bool
+	err        error
+	sandboxed  bool
+	sandboxErr error
 }
 
 func (r *confinementRunner) Confined(context.Context) (bool, error) { return r.confined, r.err }
+
+func (r *confinementRunner) Sandboxed(context.Context) (bool, error) {
+	return r.sandboxed, r.sandboxErr
+}
 
 func TestDispatchShell_ConfinedShellSyntaxRunsThroughTheShell(t *testing.T) {
 	prependFixturePrograms(t, "grep", "ls", "false")
@@ -5769,14 +5775,68 @@ func TestDispatchShell_UnconfinedWildcardKeepsItsArgv(t *testing.T) {
 				}
 			}
 
-			auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
-			if _, err := DispatchShell(context.Background(), "grep -n x dir/*.md 2>/dev/null", home, cwd, auth, newRunner(), guard); err != nil {
-				t.Fatalf("DispatchShell: %v", err)
-			}
-			if len(auth.modeCtxs) != 1 || !auth.modeCtxs[0].ShellPathAsk || auth.requests[0].Kind != "literal" {
-				t.Fatalf("authorized = %+v, want one literal request that asks", auth.modeCtxs)
+			for _, tc := range []struct {
+				input                      string
+				shellPathAsk, wildcardOnly bool
+			}{
+				{"grep -n x dir/*.md 2>/dev/null", true, true},
+				{"grep -n x dir/*.md " + home + " 2>/dev/null", true, false},
+				{"grep -n x dir/*.md $X 2>/dev/null", true, false},
+				{"grep -n x dir/a.md 2>/dev/null", false, false},
+			} {
+				auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+				if _, err := DispatchShell(context.Background(), tc.input, home, cwd, auth, newRunner(), guard); err != nil {
+					t.Fatalf("%s: DispatchShell: %v", tc.input, err)
+				}
+				if len(auth.modeCtxs) != 1 || auth.requests[0].Kind != "literal" ||
+					auth.modeCtxs[0].ShellPathAsk != tc.shellPathAsk || auth.modeCtxs[0].WildcardOnlyAsk != tc.wildcardOnly {
+					t.Fatalf("%s: authorized = %+v, want one literal request with ShellPathAsk %v, WildcardOnlyAsk %v", tc.input, auth.modeCtxs, tc.shellPathAsk, tc.wildcardOnly)
+				}
 			}
 		})
+	}
+}
+
+func TestDispatchShell_SandboxedBuildWildcardRunsThroughTheShell(t *testing.T) {
+	prependFixturePrograms(t, "grep", "ls", "head")
+	home, cwd := t.TempDir(), mustEval(t, t.TempDir())
+	for _, input := range []string{"grep -n x dir/*.md", "ls && grep -n x dir/*.md", "ls dir/*.md | head"} {
+		t.Run(input, func(t *testing.T) {
+			auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+			run := &confinementRunner{sandboxed: true}
+			if _, err := DispatchShell(context.Background(), input, home, cwd, auth, run); err != nil {
+				t.Fatalf("DispatchShell: %v", err)
+			}
+			if len(auth.requests) != 1 || auth.requests[0].Kind != "literal" {
+				t.Fatalf("requests = %+v, want one literal request", auth.requests)
+			}
+			if len(run.calls) != 1 || !slices.Equal(run.calls[0].Argv, []string{"sh", "-c", input}) {
+				t.Fatalf("runner calls = %+v, want one sh -c %q", run.calls, input)
+			}
+		})
+	}
+}
+
+type sandboxedExecRunner struct{ runner.DirectExecRunner }
+
+func (sandboxedExecRunner) Confined(context.Context) (bool, error)  { return false, nil }
+func (sandboxedExecRunner) Sandboxed(context.Context) (bool, error) { return true, nil }
+
+func TestDispatchShell_SandboxedBuildWildcardReachesTheProgramExpanded(t *testing.T) {
+	cwd := mustEval(t, t.TempDir())
+	dir := mkdir(t, filepath.Join(cwd, "dir"))
+	for _, name := range []string{"a.md", "b.md"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+	res, err := DispatchShell(context.Background(), "ls dir/*.md", t.TempDir(), cwd, auth, sandboxedExecRunner{})
+	if err != nil {
+		t.Fatalf("DispatchShell: %v", err)
+	}
+	if res.ExitCode != 0 || !slices.Equal(strings.Fields(string(res.Stdout)), []string{"dir/a.md", "dir/b.md"}) {
+		t.Fatalf("result = exit %d, stdout %q, stderr %q; want dir/a.md and dir/b.md", res.ExitCode, res.Stdout, res.Stderr)
 	}
 }
 
@@ -5789,6 +5849,16 @@ func TestDispatchShell_ConfinementQueryErrorRunsNothing(t *testing.T) {
 			run := &confinementRunner{confined: true, err: boom}
 			if _, err := DispatchShell(context.Background(), input, t.TempDir(), t.TempDir(), auth, run); !errors.Is(err, boom) {
 				t.Fatalf("error = %v, want the confinement error", err)
+			}
+			if len(auth.requests) != 0 || len(run.calls) != 0 {
+				t.Fatalf("authorize calls = %d, runner calls = %d; want 0/0", len(auth.requests), len(run.calls))
+			}
+		})
+		t.Run("sandbox query/"+input, func(t *testing.T) {
+			auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+			run := &confinementRunner{sandboxed: true, sandboxErr: boom}
+			if _, err := DispatchShell(context.Background(), input, t.TempDir(), t.TempDir(), auth, run); !errors.Is(err, boom) {
+				t.Fatalf("error = %v, want the sandbox query error", err)
 			}
 			if len(auth.requests) != 0 || len(run.calls) != 0 {
 				t.Fatalf("authorize calls = %d, runner calls = %d; want 0/0", len(auth.requests), len(run.calls))
@@ -5950,6 +6020,7 @@ func TestDispatchShell_BuildAndUnsandboxedModesStillRefuseUnsplittableCommands(t
 	runners := map[string]func() Runner{
 		"unconfined": func() Runner { return &confinementRunner{} },
 		"no query":   func() Runner { return &fakeRunner{} },
+		"sandboxed":  func() Runner { return &confinementRunner{sandboxed: true} },
 	}
 	cases := []struct{ input, construct, missing string }{
 		{input: "echo $(pwd)", construct: "$()"},
@@ -5958,6 +6029,7 @@ func TestDispatchShell_BuildAndUnsandboxedModesStillRefuseUnsplittableCommands(t
 		{input: "for f in a b; do echo x; done", missing: "for"},
 		{input: "echo start && cd sub && ls", missing: "cd"},
 		{input: "nosuchprog x", missing: "nosuchprog"},
+		{input: "nosuchprog dir/*.md", missing: "nosuchprog"},
 	}
 	for _, mode := range []string{"build", "plan", "auto_edits"} {
 		for name, newRunner := range runners {

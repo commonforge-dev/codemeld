@@ -364,6 +364,7 @@ func TestValidate_Accepts(t *testing.T) {
   timeout_seconds: 120
 `,
 		},
+		{"mcp server id of 24 characters", "mcp_servers:\n  - {name: docs, id: 0" + strings.Repeat("a-", 11) + "b, command: tool}\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1245,6 +1246,13 @@ func TestValidate_Rejects(t *testing.T) {
 `,
 			"confinement",
 		},
+		{"mcp server id uppercase", "mcp_servers:\n  - {name: docs, id: Docs, command: tool}\n", "mcp_servers.0.id"},
+		{"mcp server id underscore", "mcp_servers:\n  - {name: docs, id: my_docs, command: tool}\n", "mcp_servers.0.id"},
+		{"mcp server id leading dash", "mcp_servers:\n  - {name: docs, id: -docs, command: tool}\n", "mcp_servers.0.id"},
+		{"mcp server id of 25 characters", "mcp_servers:\n  - {name: docs, id: " + strings.Repeat("a", 25) + ", command: tool}\n", "mcp_servers.0.id"},
+		{"mcp server id empty", "mcp_servers:\n  - {name: docs, id: \"\", command: tool}\n", "mcp_servers.0.id"},
+		{"mcp server id number", "mcp_servers:\n  - {name: docs, id: 7, command: tool}\n", "mcp_servers.0.id"},
+		{"mcp server without id", "mcp_servers:\n  - {name: docs, command: tool}\n", "missing property 'id'"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

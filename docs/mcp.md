@@ -12,23 +12,28 @@ repository) or `.codemeld/settings.local.yaml` (your own). The global settings f
 ```yaml
 mcp_servers:
   - name: cloudflare
+    id: cloudflare
     url: https://mcp.cloudflare.com/mcp
   - name: mdnav
+    id: mdnav
     command: markdown-navigator-mcp
 ```
 
 | Field | Meaning |
 |---|---|
 | `name` | Lowercase letters, digits and `-`, starting with a letter or digit, up to 24 characters (`schemas/settings.schema.json`). Tools appear to the model as `mcp__<name>__<tool>`. |
+| `id` | Required; an entry without one stops the launch with an error naming the file and the entry's position (`$defs.mcpServer` in `schemas/settings.schema.json`). Same rule as `name` (`schemas/settings.schema.json`). An id may appear only once across both files, and no server's name may equal another server's id (`uniqueMCPServerNames` in `internal/config/mcp_validate.go`); a server's name may equal its own id. |
 | `url` | A remote server. Must be `https://`; `http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. |
 | `command` | A local program to start. |
 | `args` | Arguments for `command`, passed as is, no shell. |
 | `env` | Extra environment variables for `command`. |
 
-Each entry has exactly one of `url` or `command`. An entry in `settings.local.yaml` replaces the
-`settings.yaml` entry with the same name. The checks live in `validateMCPServers` and
-`allowedMCPURL` (`internal/config/load.go`); the two files are combined in `composeMCPServers`
-(`internal/config/compose.go`).
+Each entry has exactly one of `url` or `command`. A name may appear only once across both files: a
+name repeated in one file is refused by `validateMCPServers`, and a name declared in both files
+stops the launch with an error at the `settings.local.yaml` entry (`ValidateMCPServersAcross`).
+These checks and `allowedMCPURL` live in `internal/config/mcp_validate.go`. `composeMCPServers`
+(`internal/config/compose.go`) lists the `settings.yaml` entries first, then the
+`settings.local.yaml` entries.
 
 ## Approving a server
 
@@ -41,9 +46,9 @@ terminal app, codemeld asks about each declared server you have not answered yet
 - **never for this project**: saved; the server is skipped.
 
 Answers are saved in `~/.codemeld/global/approved-mcp-servers.yaml`, keyed by the project folder, the
-server name, and its `url` or `command`, `args` and `env` (`Lookup` in
+server's `id`, and its `url` or `command`, `args` and `env` (`Lookup` in
 `internal/mcpapproval/store.go`). If any of those change, for example a different URL in a pulled
-`settings.yaml`, codemeld asks again. If the answer cannot be saved, it applies to this session only
+`settings.yaml`, codemeld asks again. A change of the server's `name` alone keeps the answer. If the answer cannot be saved, it applies to this session only
 and a notice says why.
 
 A headless run (`codemeld run`) never asks. It starts only servers you already approved, and prints
@@ -75,11 +80,13 @@ in `.codemeld/settings.local.yaml`:
 ```yaml
 mcp_servers:
   - name: mdnav
+    id: mdnav
     command: markdown-navigator-mcp
 ```
 
 Adding the server from the MCP page writes the entry and approves it (`(mcpPage).add` in
-`internal/bootstrap/mcpdeps.go`).
+`internal/bootstrap/mcpdeps.go`). The name you type is saved as both `name` and `id`, and is refused
+when it equals any entry's name or id in either file (`(mcpPage).server`).
 
 markdown-navigator-mcp needs Universal Ctags specifically. The `ctags` that comes with macOS is not
 Universal Ctags; check with `ctags --version`.
@@ -180,11 +187,12 @@ the server, its address, the tool and the arguments.
 ### Questions from a server during a call
 
 A server can ask you to fill in a form while one of its tools runs. codemeld shows a dialog that
-names the server, shows its message and its fields, and offers Accept, Decline and Cancel. The
-values you enter go only to the server: codemeld does not add them to the tool result the model
-sees, and the session records only whether the server asked for a form or a link and what happened
-(accept, decline, cancel, or unavailable). If the server repeats your values in its own reply, that
-reply reaches the model like any other tool result.
+names the server, shows its message and its fields, and offers Accept, Decline and Cancel. A
+multi-select field shows one line per option, and Space ticks or unticks the option under the
+cursor. The values you enter go only to the server: codemeld does not add them to the tool result
+the model sees, and the session records only whether the server asked for a form or a link and
+what happened (accept, decline, cancel, or unavailable). If the server repeats your values in its
+own reply, that reply reaches the model like any other tool result.
 
 The time the dialog stays open does not count against the 120-second limit on a call. A remote
 server on protocol `2025-11-25` gives you at most 30 seconds to answer, a limit set by the MCP
@@ -205,8 +213,8 @@ opening the link is not possible in this run.
 codemeld declines the request, and the tool result says so, when:
 
 - the run has no dialog to show it in: headless runs (`codemeld run`) and child agents;
-- the form has a field codemeld cannot show: a nested object, a list, a multi-select choice, or a
-  text format other than email, URI, date or date-time;
+- the form has a field codemeld cannot show: a nested object, a list other than a multi-select
+  choice, or a text format other than email, URI, date or date-time;
 - the link is not an address with a site (host) codemeld can show.
 
 A local program on protocol `2025-11-25` sends its question without saying which call it belongs
@@ -243,6 +251,8 @@ The page lists every declared server, one row each, with its name, its state and
 it has any (`renderMCPRow`). Enter on a row opens its details (`renderMCPDetail`), with:
 
 - its name;
+- `id: <id>`, the server's `id` from the settings file; every action on the page finds the server by
+  this id;
 - its state, one of: `connected`, `connecting`, `failed: <reason>`, `not approved`, `declined`,
   `paused`, `sign-in required`;
 - the file it comes from (`settings.yaml` or `settings.local.yaml`);
@@ -266,6 +276,24 @@ servers.
 
 The page reads the live state of the running session (`mcpPage` in `internal/bootstrap/mcpdeps.go`);
 it is drawn in `internal/tui/picker_settings_mcp.go`.
+
+## Renaming a server
+
+`n` on any row of the MCP page (`rename n` in the footer) opens one input holding the server's name,
+with the name rule under it. Enter saves the new name, Esc cancels. Only the `name` in the file that
+declares the server changes; its `id`, its other fields and the file's comments stay as they are
+(`MCPServerRename` in `internal/config/rewrite.go`). A name outside the rule, or equal to another
+server's name or id in either file, is refused and nothing is written; the server's own id is
+allowed (`rename` in `internal/bootstrap/mcpdeps.go`).
+
+The running session keeps the server's approval, modes, pause, sign-in and connection, and saved tool
+permissions still apply, because both are kept under the server's id. Its tools are offered as
+`mcp__<new name>__<tool>` and need `@<new name>`; a call to a tool under the old name is refused with
+`tool <name> is not available` (`(*Manager).Rename` in `internal/mcphost/admission.go`). Another
+codemeld session that is already running keeps the old name until it restarts.
+
+If codemeld cannot confirm the write, the notice says so and that the file may have changed; this
+session keeps the old name.
 
 ## Signing in
 

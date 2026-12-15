@@ -125,3 +125,28 @@ func TestTerminalPrompter_MCPUntrustedOffersThreeChoices(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalPrompter_MCPNamesServerFromToolNameAndSavesSubjectServer(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  permissions.PromptOutcome
+	}{
+		{"5\n", permissions.PromptOutcome{Choice: permissions.PromptAllowProject, StoredSubject: "mcp__srv__*"}},
+		{"4\n", permissions.PromptOutcome{Choice: permissions.PromptAllowProject}},
+	} {
+		var out bytes.Buffer
+		p := newTerminalPrompter(strings.NewReader(tc.input), &out)
+		got, err := p.build(permissions.MatchRequest{Kind: matchKindTool, Subject: "mcp__srv__search"}, mcpTestDisplay("Remote: http://127.0.0.1:1"))(context.Background(), permissions.ScopeEscalation{})
+		if err != nil {
+			t.Fatalf("prompt: %v", err)
+		}
+		for _, want := range []string{"  Run MCP tool: mcp__docs__search\n", "allow every tool from docs in this project"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("input %q: stderr lacks %q:\n%s", tc.input, want, out.String())
+			}
+		}
+		if got != tc.want {
+			t.Errorf("input %q: outcome %+v, want %+v", tc.input, got, tc.want)
+		}
+	}
+}

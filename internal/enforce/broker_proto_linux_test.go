@@ -215,13 +215,16 @@ func unixListener(t *testing.T, typ int, path string) int {
 	t.Helper()
 	fd, err := unix.Socket(unix.AF_UNIX, typ|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
+		skipIfOuterSandboxRefused(t, errors.Is(err, unix.EPERM), "the unix socket")
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { closed(t, "Unix listener", unix.Close(fd)) })
 	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
+		skipIfOuterSandboxRefused(t, errors.Is(err, unix.EPERM), "the unix bind on "+path)
 		t.Fatal(err)
 	}
 	if err := unix.Listen(fd, 8); err != nil {
+		skipIfOuterSandboxRefused(t, errors.Is(err, unix.EPERM), "the unix listen on "+path)
 		t.Fatal(err)
 	}
 	return fd

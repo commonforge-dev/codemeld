@@ -106,7 +106,7 @@ func startLocal(s config.MCPServer, root string, limit int64) (*localProc, error
 		return nil, err
 	}
 	p := &localProc{cmd: cmd, stdin: inW, stdout: outR, exited: make(chan struct{}), broken: make(chan struct{}), ended: make(chan struct{}),
-		unsent: map[string]struct{}{}, out: &boundedReader{r: outR, limit: limit, name: s.Name, done: make(chan struct{})}}
+		unsent: map[string]struct{}{}, out: &boundedReader{r: outR, limit: limit, done: make(chan struct{})}}
 	go func() {
 		_ = cmd.Wait()
 		close(p.exited)
@@ -380,7 +380,6 @@ func (p *localProc) stderrTail() string {
 type boundedReader struct {
 	r      io.Reader
 	limit  int64
-	name   string
 	buf    []byte
 	line   []byte
 	ready  []byte
@@ -415,7 +414,7 @@ func (b *boundedReader) fill() {
 		}
 		if int64(len(b.line)+content) > b.limit {
 			b.line, b.eof = nil, true
-			b.reason = fmt.Sprintf("message from %s over %d bytes", b.name, b.limit)
+			b.reason = fmt.Sprintf("message over %d bytes", b.limit)
 			close(b.done)
 			return
 		}

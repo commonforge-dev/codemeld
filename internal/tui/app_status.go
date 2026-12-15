@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
 	"github.com/rivo/uniseg"
 
 	"codemeld.dev/codemeld/internal/sessions"
@@ -122,6 +123,7 @@ func (a *App) resizeTranscript(screenWidth, screenHeight int) {
 	if screenWidth <= 0 || screenHeight <= 0 {
 		return
 	}
+	a.renderStatusLine(screenWidth)
 	avail := screenHeight - a.chromeRows(screenWidth, screenHeight)
 	if avail < 0 {
 		avail = 0
@@ -220,11 +222,23 @@ func (a *App) SetStatusLineState(s StatusState) {
 // event-loop goroutine (the model/effort apply paths and the pre-Run seed), so the text is
 // set directly without marshaling through the event queue.
 func (a *App) RefreshStatusLine() {
+	_, _, width, _ := a.statusBar.GetRect()
+	a.renderStatusLine(width)
+}
+
+func (a *App) renderStatusLine(width int) {
 	if a.statusLineState == nil {
 		a.statusBar.SetText("")
 		return
 	}
-	a.statusBar.SetText(RenderStatusLine(a.statusLineState))
+	line := RenderStatusLine(a.statusLineState)
+	if percent, ok := readFreeContext(a.statusLineState); ok {
+		suffix := " " + freeContextLabel(percent)
+		if tview.TaggedStringWidth(line)+uniseg.StringWidth(suffix) <= width {
+			line += suffix
+		}
+	}
+	a.statusBar.SetText(line)
 }
 
 func (a *App) RefreshStatusLineFromBackground() { a.streamUpdate(a.RefreshStatusLine) }

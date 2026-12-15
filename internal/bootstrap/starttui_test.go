@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5573,6 +5575,52 @@ func TestStartTUI_PermissionsRowsSkipIgnoredLayers(t *testing.T) {
 	}
 }
 
+func TestStartTUI_SettingsShowsMCPGrantAsServerNameAndID(t *testing.T) {
+	root := mustCanonical(t, t.TempDir())
+	home := t.TempDir()
+	path := projectSettingsPath(root)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example.com/mcp\n")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := config.ValidateProjectSettingsBytes(data, path)
+	if err != nil {
+		t.Fatalf("validate settings: %v", err)
+	}
+	composed, err := config.Compose(map[string]any{}, raw)
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	writeGrantSettings(t, config.LocalSettingsPath(root), "mcp__srv__search")
+	result := &BootstrapResult{
+		Home: home, LaunchDir: root, ProjectRoot: root, Session: mkStore(t), Config: composed,
+		ConfigLayerPaths: []string{SettingsPath(home), path},
+		TrustDecision:    trust.Decision{Trusted: true, Reason: trust.ReasonTrusted, Root: root},
+		SettingsLayers: []securitystate.LayerSnapshot{
+			{Kind: securitystate.LayerGlobal, Path: SettingsPath(home), Present: true, Raw: map[string]any{}},
+			loadedLayer(t, securitystate.LayerLocal, config.LocalSettingsPath(root)),
+		},
+	}
+
+	var overlay string
+	t.Cleanup(swapRunApp(func(app *tui.App) error {
+		if !app.SubmitInput("/settings") {
+			t.Fatalf("/settings rejected; notice %q", app.NoticeText())
+		}
+		overlay = app.SettingsOverlayText()
+		return nil
+	}))
+	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+		t.Fatalf("StartTUI: %v", err)
+	}
+	if want := "allow the search tool of docs (srv) — in this project"; !strings.Contains(overlay, want) {
+		t.Fatalf("settings overlay = %q, want it to contain %q", overlay, want)
+	}
+}
+
 func TestStartTUI_SettingsDepsBindLiveRowsRevokeAndShare(t *testing.T) {
 	root := mustCanonical(t, t.TempDir())
 	home := t.TempDir()
@@ -7163,153 +7211,525 @@ func noticeOnEventLoop(t *testing.T, app *tui.App) string {
 	return notice
 }
 
-func TestContextWindowNotice_OncePerSessionID(t *testing.T) {
-	cache := windowCache(t, map[string]any{"gpt-5.5": 1000, "gpt-small": 1000})
-	app := tui.New(nil)
-	observe := newContextWindowNotice(app, cache)
-	near := func(modelID string) events.ModelResponse {
-		return events.ModelResponse{Provider: "openai", ModelID: modelID, InputTokens: 950}
-	}
-	want := func(modelID string) string {
-		return "openai/" + modelID + ": 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900. This is not one request's size. If individual requests approach the limit, check the server/model limit and match `context_windows`; the declaration does not raise capacity. For Ollama, check `OLLAMA_CONTEXT_LENGTH` or model `num_ctx`."
-	}
-	session := func(id string) *sessions.Store {
-		store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), id, "/proj")
-		app.SetActiveStore(store)
-		app.ClearNotice()
-		return store
-	}
-	steps := []struct {
-		name    string
-		id      string
-		modelID string
-		want    string
-	}{
-		{"first warning", "01890000-0000-7000-8000-00000000a001", "gpt-5.5", want("gpt-5.5")},
-		{"repeat turn", "01890000-0000-7000-8000-00000000a001", "gpt-5.5", ""},
-		{"model switch", "01890000-0000-7000-8000-00000000a001", "gpt-small", ""},
-		{"fork ID", "01890000-0000-7000-8000-00000000a002", "gpt-5.5", want("gpt-5.5")},
-		{"another session", "01890000-0000-7000-8000-00000000a003", "gpt-small", want("gpt-small")},
-		{"return to a warned session", "01890000-0000-7000-8000-00000000a001", "gpt-5.5", ""},
-	}
-	for _, st := range steps {
-		store := session(st.id)
-		observe(store.SessionID(), near(st.modelID))
-		if got := app.NoticeText(); got != st.want {
-			t.Fatalf("%s: notice = %q, want %q", st.name, got, st.want)
-		}
+type contextRound func(ctx context.Context) (provider.Response, error)
+
+func contextReply(used int64) contextRound {
+	return func(context.Context) (provider.Response, error) {
+		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"), usageChunk(used, 0))}, nil
 	}
 }
 
-func TestStartTUI_ContextWindowNoticeIsTransientAndOncePerSession(t *testing.T) {
-	var turns sync.WaitGroup
-	defer swapGoTurn(waitableGoTurn(&turns))()
-	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return usageReply(950, 1) })()
-
-	store := titledStore(t)
-	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900. This is not one request's size. If individual requests approach the limit, check the server/model limit and match `context_windows`; the declaration does not raise capacity. For Ollama, check `OLLAMA_CONTEXT_LENGTH` or model `num_ctx`."
-	var first, afterSubmit, repeat, afterClear string
-	var cleared *sessions.Store
-	var transcript string
-	turn := func(app *tui.App, prompt string) string {
-		if !submitOnEventLoop(t, app, prompt) {
-			t.Fatalf("prompt %q rejected", prompt)
-		}
-		turns.Wait()
-		waitTitleBackgroundDone(t)
-		return noticeOnEventLoop(t, app)
-	}
-	defer runLiveApp(t, tcell.NewSimulationScreen("UTF-8"), func(app *tui.App) {
-		first = turn(app, "first")
-		onEventLoop(t, app, func() {
-			app.SubmitInput("second")
-			afterSubmit = app.NoticeText()
-			transcript = app.TranscriptText()
-		})
-		turns.Wait()
-		waitTitleBackgroundDone(t)
-		repeat = noticeOnEventLoop(t, app)
-		if !submitOnEventLoop(t, app, "/clear") {
-			t.Fatal("/clear rejected")
-		}
-		cleared = app.ActiveStore()
-		afterClear = turn(app, "after clear")
-	})()
-	if err := StartTUI(context.Background(), windowResult(t, store), io.Discard); err != nil {
-		t.Fatalf("StartTUI error: %v", err)
-	}
-
-	if first != want {
-		t.Fatalf("first-turn notice = %q, want %q", first, want)
-	}
-	if afterSubmit != "" {
-		t.Fatalf("notice after the next submission = %q, want it cleared", afterSubmit)
-	}
-	if strings.Contains(transcript, "recorded input tokens") {
-		t.Fatalf("transcript = %q, want the warning kept out of committed history", transcript)
-	}
-	if repeat != "" {
-		t.Fatalf("repeat-turn notice = %q, want none for an already-warned session", repeat)
-	}
-	if cleared == store || cleared.SessionID() == store.SessionID() {
-		t.Fatal("/clear did not switch to a new session ID")
-	}
-	if afterClear != want {
-		t.Fatalf("notice after /clear = %q, want %q", afterClear, want)
+func contextToolRound(used int64) contextRound {
+	return func(context.Context) (provider.Response, error) {
+		return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_1", "no_such_tool", `{}`)), usageChunk(used, 0))}, nil
 	}
 }
 
-func TestStartTUI_ContextWindowNoticeDroppedWhenClearSwapsBeforeDelivery(t *testing.T) {
+func contextFailure(context.Context) (provider.Response, error) {
+	return provider.Response{}, &provider.HTTPError{Status: 400, Body: "boom", Surface: "provider openai returned HTTP 400"}
+}
+
+func TestStartTUI_ContextNoticeThresholdsOncePerSession(t *testing.T) {
 	var turns sync.WaitGroup
 	defer swapGoTurn(waitableGoTurn(&turns))()
-	ready := make(chan struct{})
-	var calls atomic.Int32
-	client := &stubTurnClient{fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
-		if calls.Add(1) == 1 {
-			return provider.Response{Stream: blockingStream(ctx, usageChunk(950, 1), ready)}, nil
-		}
-		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"), usageChunk(950, 1))}, nil
+	var mu sync.Mutex
+	var queue []contextRound
+	client := &stubTurnClient{title: streamedTitle("Title"), fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+		mu.Lock()
+		next := queue[0]
+		queue = queue[1:]
+		mu.Unlock()
+		return next(ctx)
 	}}
 	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
 
+	type step struct {
+		name, prompt string
+		rounds       []contextRound
+		want         string
+	}
+	steps := []step{
+		{"tool rounds ending at 8% then 30% free", "a1", []contextRound{contextToolRound(920), contextReply(700)}, ""},
+		{"advisory", "a2", []contextRound{contextReply(815)}, advisoryNotice("19")},
+		{"advisory already used", "a3", []contextRound{contextReply(820)}, ""},
+		{"urgent after advisory", "a4", []contextRound{contextToolRound(500), contextReply(905)}, urgentNotice("10")},
+		{"recovery", "a5", []contextRound{contextReply(100)}, ""},
+		{"no repeat after recovery", "a6", []contextRound{contextReply(950)}, ""},
+		{"clear", "/clear", nil, ""},
+		{"direct urgent", "b1", []contextRound{contextToolRound(300), contextReply(960)}, urgentNotice("4")},
+		{"advisory consumed by the urgent notice", "b2", []contextRound{contextReply(850)}, ""},
+		{"clear again", "/clear", nil, ""},
+		{"failure after a successful request", "c1", []contextRound{contextToolRound(950), contextFailure}, urgentNotice("5")},
+		{"resume the first session", "", nil, ""},
+		{"no repeat after resume", "a7", []contextRound{contextReply(950)}, ""},
+		{"independent session", "/clear", nil, ""},
+		{"fresh session advisory", "d1", []contextRound{contextReply(815)}, advisoryNotice("19")},
+	}
 	store := titledStore(t)
-	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900. This is not one request's size. If individual requests approach the limit, check the server/model limit and match `context_windows`; the declaration does not raise capacity. For Ollama, check `OLLAMA_CONTEXT_LENGTH` or model `num_ctx`."
-	var afterClear, returned string
-	var departedResponses int
+	var got []string
+	var afterSubmit, transcript string
 	defer runLiveApp(t, tcell.NewSimulationScreen("UTF-8"), func(app *tui.App) {
-		if !submitOnEventLoop(t, app, "first") {
-			t.Fatal("prompt rejected")
+		for _, st := range steps {
+			mu.Lock()
+			queue = st.rounds
+			mu.Unlock()
+			switch {
+			case st.prompt == "":
+				back := storeAt(t, filepath.Join(t.TempDir(), "session.json"), store.SessionID(), "/proj")
+				onEventLoop(t, app, func() { app.SetActiveStore(back) })
+			case st.prompt == "a3":
+				onEventLoop(t, app, func() {
+					if !app.SubmitInput(st.prompt) {
+						t.Errorf("prompt %q rejected", st.prompt)
+					}
+					afterSubmit = app.NoticeText()
+					transcript = app.TranscriptText()
+				})
+			case !submitOnEventLoop(t, app, st.prompt):
+				t.Errorf("prompt %q rejected", st.prompt)
+			}
+			turns.Wait()
+			waitTitleBackgroundDone(t)
+			got = append(got, noticeOnEventLoop(t, app))
 		}
-		<-ready
-		if !submitOnEventLoop(t, app, "/clear") {
-			t.Fatal("/clear rejected")
-		}
-		turns.Wait()
-		waitTitleBackgroundDone(t)
-		afterClear = noticeOnEventLoop(t, app)
-		departedResponses = len(kindEvents(t, store, events.KindModelResponse))
-
-		back := storeAt(t, filepath.Join(t.TempDir(), "session.json"), store.SessionID(), "/proj")
-		onEventLoop(t, app, func() { app.SetActiveStore(back) })
-		if !submitOnEventLoop(t, app, "back again") {
-			t.Fatal("prompt on the returned session rejected")
-		}
-		turns.Wait()
-		waitTitleBackgroundDone(t)
-		returned = noticeOnEventLoop(t, app)
 	})()
 	if err := StartTUI(context.Background(), windowResult(t, store), io.Discard); err != nil {
 		t.Fatalf("StartTUI error: %v", err)
 	}
 
-	if departedResponses != 1 {
-		t.Fatalf("departed session model_response records = %d, want the interrupted turn's one", departedResponses)
+	if len(got) != len(steps) {
+		t.Fatalf("observed %d steps, want %d", len(got), len(steps))
 	}
-	if afterClear != "" {
-		t.Fatalf("notice after /clear = %q, want the departed session's warning dropped", afterClear)
+	for i, st := range steps {
+		if st.prompt != "/clear" && st.prompt != "" && got[i] != st.want {
+			t.Errorf("%s: notice = %q, want %q", st.name, got[i], st.want)
+		}
 	}
-	if returned != want {
-		t.Fatalf("notice on returning to the unwarned session = %q, want %q", returned, want)
+	if afterSubmit != "" {
+		t.Errorf("notice after the next submission = %q, want it cleared", afterSubmit)
+	}
+	if strings.Contains(transcript, "Free context") {
+		t.Errorf("transcript = %q, want the notices kept out of committed history", transcript)
+	}
+}
+
+func swapTerminalToolLoop() func() {
+	terminal := &fakeTurnDispatcher{results: map[string]turn.ToolResult{"call_1": {Content: "done", Terminal: true}}}
+	return swapToolLoop(func(d turn.Deps, _ turn.ToolDispatcher, n int) *turn.ToolLoop {
+		return turn.NewToolLoop(d, terminal, n)
+	})
+}
+
+func waitTurnEndQueued(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, "[chan receive") && strings.Contains(g, "(*App).UserMessagesUnsent.func") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the turn end was not queued on the event loop within 5s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStartTUI_StaleContextNoticeYieldsToANewerSubmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		duringA string
+		hold    func(t *testing.T, app *tui.App, act chan<- func())
+	}{
+		{"queued prompt dispatched before the delivery", "b", func(t *testing.T, _ *tui.App, act chan<- func()) {
+			waitTurnEndQueued(t)
+			act <- func() {}
+		}},
+		{"prompt typed after the drain is released", "", func(t *testing.T, app *tui.App, act chan<- func()) {
+			act <- func() {
+				if !app.SubmitInput("b") {
+					t.Error("typed prompt rejected")
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var turns sync.WaitGroup
+			var app *tui.App
+			var launches atomic.Int32
+			held := make(chan struct{})
+			act := make(chan func())
+			defer swapGoTurn(func(fn func()) {
+				turns.Add(1)
+				if launches.Add(1) == 2 {
+					go app.RunOnEventLoopForTest(func() { close(held); (<-act)() })
+					<-held
+				}
+				go func() { defer turns.Done(); fn() }()
+			})()
+			entered, release := make(chan struct{}), make(chan struct{})
+			nextEntered, nextRelease := make(chan struct{}), make(chan struct{})
+			var round atomic.Int32
+			client := &stubTurnClient{title: streamedTitle("Title"), fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+				switch round.Add(1) {
+				case 1:
+					close(entered)
+					<-release
+					return contextToolRound(850)(ctx)
+				case 2:
+					close(nextEntered)
+					<-nextRelease
+					return contextReply(100)(ctx)
+				}
+				return contextReply(850)(ctx)
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			defer swapTerminalToolLoop()()
+
+			var during, afterNext, later string
+			defer runLiveApp(t, tcell.NewSimulationScreen("UTF-8"), func(a *tui.App) {
+				app = a
+				if !submitOnEventLoop(t, a, "a") {
+					t.Fatal("prompt a rejected")
+				}
+				<-entered
+				if tc.duringA != "" && !submitOnEventLoop(t, a, tc.duringA) {
+					t.Fatalf("prompt %q rejected", tc.duringA)
+				}
+				close(release)
+				<-held
+				tc.hold(t, a, act)
+				<-nextEntered
+				waitTitleBackgroundDone(t)
+				during = noticeOnEventLoop(t, a)
+				close(nextRelease)
+				turns.Wait()
+				waitTitleBackgroundDone(t)
+				afterNext = noticeOnEventLoop(t, a)
+				if !submitOnEventLoop(t, a, "c") {
+					t.Fatal("prompt c rejected")
+				}
+				turns.Wait()
+				waitTitleBackgroundDone(t)
+				later = noticeOnEventLoop(t, a)
+			})()
+			if err := StartTUI(context.Background(), windowResult(t, titledStore(t)), io.Discard); err != nil {
+				t.Fatalf("StartTUI error: %v", err)
+			}
+
+			if during != "" || afterNext != "" {
+				t.Errorf("notice during the next turn = %q, after it = %q; want turn a's warning never shown", during, afterNext)
+			}
+			if want := advisoryNotice("15"); later != want {
+				t.Errorf("later turn notice = %q, want %q (the dropped warning left the threshold unused)", later, want)
+			}
+		})
+	}
+}
+
+func TestStartTUI_DeliveredContextNoticeClearedByTheQueuedDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		queue func(app *tui.App) bool
+	}{
+		{"queued prompt", func(app *tui.App) bool { return app.SubmitInput("b") }},
+		{"queued literal prompt", func(app *tui.App) bool { return app.SubmitLiteral("b") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var launched []func()
+			defer swapGoTurn(func(fn func()) { launched = append(launched, fn) })()
+			rounds := []contextRound{contextToolRound(850), contextReply(100), contextReply(850)}
+			client := &stubTurnClient{title: streamedTitle("Title"), fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+				next := rounds[0]
+				rounds = rounds[1:]
+				return next(ctx)
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			defer swapTerminalToolLoop()()
+
+			var afterA, later string
+			var stillQueued bool
+			defer swapRunApp(func(app *tui.App) error {
+				runAll := func() {
+					for len(launched) > 0 {
+						fn := launched[0]
+						launched = launched[1:]
+						fn()
+					}
+				}
+				if !app.SubmitInput("a") || !tc.queue(app) {
+					t.Fatal("prompt rejected")
+				}
+				runA := launched[0]
+				launched = launched[1:]
+				runA()
+				afterA, stillQueued = app.NoticeText(), app.HasQueuedPrompt()
+				runAll()
+				if !app.SubmitInput("c") {
+					t.Fatal("prompt c rejected")
+				}
+				runAll()
+				later = app.NoticeText()
+				return nil
+			})()
+			if err := StartTUI(context.Background(), windowResult(t, titledStore(t)), io.Discard); err != nil {
+				t.Fatalf("StartTUI error: %v", err)
+			}
+
+			if stillQueued || client.callCount() != 3 {
+				t.Fatalf("queued after turn a = %v, provider calls = %d; want b dispatched automatically and 3 calls", stillQueued, client.callCount())
+			}
+			if afterA != "" {
+				t.Errorf("notice once b is dispatched = %q, want turn a's warning cleared", afterA)
+			}
+			if later != "" {
+				t.Errorf("later turn notice = %q, want none: turn a's delivered warning used the advisory threshold", later)
+			}
+		})
+	}
+}
+
+func freeContextResult(t *testing.T, store *sessions.Store) *BootstrapResult {
+	t.Helper()
+	result := titleResult(t, store, t.TempDir())
+	delete(result.Config["provider"].(map[string]any)["openai"].(map[string]any), "models")
+	result.ConfigLayerPaths = []string{SettingsPath(result.Home)}
+	seedOpenAIDiscoveredModels(t, SettingsPath(result.Home), []config.DiscoveredModel{
+		{ID: "gpt-5.5", ContextWindow: 1000}, {ID: "gpt-small", ContextWindow: 2000}, {ID: "gpt-unknown"},
+	})
+	return result
+}
+
+func contextRoundTrip(in, out int64) contextRound {
+	return func(context.Context) (provider.Response, error) {
+		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"), usageChunk(in, out))}, nil
+	}
+}
+
+func contextToolRoundTrip(in, out int64) contextRound {
+	return func(context.Context) (provider.Response, error) {
+		return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_1", "no_such_tool", `{}`)), usageChunk(in, out))}, nil
+	}
+}
+
+func contextNoUsage(context.Context) (provider.Response, error) {
+	return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+}
+
+type freeContextRun struct {
+	t      *testing.T
+	app    *tui.App
+	screen tcell.SimulationScreen
+	turns  *sync.WaitGroup
+	mu     *sync.Mutex
+	queue  *[]contextRound
+}
+
+func (r freeContextRun) screenText() string {
+	r.t.Helper()
+	var text string
+	onEventLoop(r.t, r.app, func() {})
+	onEventLoop(r.t, r.app, func() { text = simScreenText(r.screen) })
+	return text
+}
+
+func (r freeContextRun) submit(input string, rounds ...contextRound) {
+	r.t.Helper()
+	r.mu.Lock()
+	*r.queue = rounds
+	r.mu.Unlock()
+	if !submitOnEventLoop(r.t, r.app, input) {
+		r.t.Fatalf("prompt %q rejected", input)
+	}
+	r.turns.Wait()
+	waitTitleBackgroundDone(r.t)
+}
+
+func (r freeContextRun) footer() string {
+	r.t.Helper()
+	for line := range strings.SplitSeq(r.screenText(), "\n") {
+		if strings.Contains(line, "sandbox:") {
+			return line
+		}
+	}
+	r.t.Fatalf("no footer drawn\n%s", r.screenText())
+	return ""
+}
+
+func (r freeContextRun) panel() string {
+	r.t.Helper()
+	if !submitOnEventLoop(r.t, r.app, "/context") {
+		r.t.Fatal("/context rejected")
+	}
+	text := r.screenText()
+	r.screen.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(r.screenText(), "sandbox:") {
+		if time.Now().After(deadline) {
+			r.t.Fatal("the /context panel did not close")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return text
+}
+
+func (r freeContextRun) refreshInPicker(status string) {
+	r.t.Helper()
+	if !submitOnEventLoop(r.t, r.app, "/model") {
+		r.t.Fatal("/model rejected")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(r.screenText(), status) {
+		if time.Now().After(deadline) {
+			r.t.Fatalf("model picker never showed %q\n%s", status, r.screenText())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.screen.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
+	for strings.Contains(r.screenText(), "model picker") {
+		if time.Now().After(deadline) {
+			r.t.Fatal("the model picker did not close")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func runFreeContext(t *testing.T, result *BootstrapResult, drive func(r freeContextRun)) {
+	t.Helper()
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	var mu sync.Mutex
+	var queue []contextRound
+	client := &stubTurnClient{title: streamedTitle("Title"), fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+		mu.Lock()
+		next := queue[0]
+		queue = queue[1:]
+		mu.Unlock()
+		return next(ctx)
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	screen := tcell.NewSimulationScreen("UTF-8")
+	defer runLiveApp(t, screen, func(app *tui.App) {
+		onEventLoop(t, app, func() { screen.SetSize(300, 60) })
+		drive(freeContextRun{t: t, app: app, screen: screen, turns: &turns, mu: &mu, queue: &queue})
+	})()
+	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+		t.Fatalf("StartTUI error: %v", err)
+	}
+}
+
+func TestStartTUIFreeContext(t *testing.T) {
+	var footer, panel string
+	runFreeContext(t, freeContextResult(t, titledStore(t)), func(r freeContextRun) {
+		r.submit("go", contextToolRoundTrip(300, 20), contextRoundTrip(640, 50))
+		footer = r.footer()
+		panel = r.panel()
+	})
+	if !strings.Contains(footer, "Free context: 31%") {
+		t.Errorf("footer = %q, want the last request's estimate Free context: 31%%", footer)
+	}
+	for _, want := range []string{"Free context: 31%", "Token usage: 940 input, 70 output (1010 total)", "Context window: 1000 tokens"} {
+		if !strings.Contains(panel, want) {
+			t.Errorf("/context panel lacks %q\n%s", want, panel)
+		}
+	}
+	if strings.Contains(panel, "Context used") {
+		t.Errorf("/context panel still shows Context used\n%s", panel)
+	}
+}
+
+func TestFreeContextUnavailable(t *testing.T) {
+	type check struct{ name, footer, panel string }
+	var got []check
+	runFreeContext(t, freeContextResult(t, titledStore(t)), func(r freeContextRun) {
+		look := func(name string) { got = append(got, check{name, r.footer(), r.panel()}) }
+		r.submit("a", contextRoundTrip(500, 100))
+		look("known on gpt-5.5")
+		r.submit("/model gpt-small")
+		look("after a model change")
+		r.submit("/model gpt-5.5")
+		look("back on the first model without a request")
+		r.submit("/model gpt-small")
+		r.submit("b", contextRoundTrip(600, 0))
+		look("known on gpt-small")
+		r.submit("/clear")
+		look("after a session change")
+		r.submit("c", contextRoundTrip(600, 0))
+		r.submit("d", contextNoUsage)
+		look("after a request with incomplete usage")
+		r.submit("/model gpt-unknown")
+		r.submit("e", contextRoundTrip(100, 0))
+		look("on a model with no window")
+	})
+	want := map[string]string{"known on gpt-5.5": "Free context: 40%", "known on gpt-small": "Free context: 70%"}
+	if len(got) != 7 {
+		t.Fatalf("observed %d checks, want 7", len(got))
+	}
+	for _, c := range got {
+		if label, known := want[c.name]; known {
+			if !strings.Contains(c.footer, label) || !strings.Contains(c.panel, label) {
+				t.Errorf("%s: footer %q / panel %q, want %q in both", c.name, c.footer, c.panel, label)
+			}
+			continue
+		}
+		if strings.Contains(c.footer, "Free context") {
+			t.Errorf("%s: footer = %q, want no free-context suffix", c.name, c.footer)
+		}
+		if !strings.Contains(c.panel, "Free context: unknown") {
+			t.Errorf("%s: panel lacks Free context: unknown\n%s", c.name, c.panel)
+		}
+	}
+}
+
+func TestFreeContextAfterCatalogRefresh(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"gpt-5.5"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	result := freeContextResult(t, titledStore(t))
+	providers := result.Config["provider"].(map[string]any)
+	providers["openai"].(map[string]any)["base_url"] = srv.URL
+	providers["local"] = map[string]any{"base_url": srv.URL, "api_key": ""}
+	writeOpenAI := func(refreshedAt string, window int64) {
+		if err := config.UpdateDiscoveredModelsProvider(config.DiscoveredModelsPath(SettingsPath(result.Home)), "openai",
+			config.DiscoveredProvider{RefreshedAt: refreshedAt, Models: []config.DiscoveredModel{{ID: "gpt-5.5", ContextWindow: window}}}); err != nil {
+			t.Fatalf("rewrite discovered openai models: %v", err)
+		}
+	}
+	type check struct{ name, footer, panel string }
+	var got []check
+	runFreeContext(t, result, func(r freeContextRun) {
+		look := func(name string) { got = append(got, check{name, r.footer(), r.panel()}) }
+		r.submit("a", contextRoundTrip(500, 100))
+		look("known with a 1000-token window")
+		writeOpenAI(time.Now().UTC().Format(time.RFC3339), 4000)
+		r.refreshInPicker("refreshed local models")
+		look("after the window changed")
+		r.submit("b", contextRoundTrip(1000, 200))
+		look("known with a 4000-token window")
+		writeOpenAI("", 4000)
+		r.refreshInPicker("refreshed openai models")
+		look("after the window disappeared")
+	})
+	want := map[string]string{"known with a 1000-token window": "Free context: 40%", "known with a 4000-token window": "Free context: 70%"}
+	if len(got) != 4 {
+		t.Fatalf("observed %d checks, want 4", len(got))
+	}
+	for _, c := range got {
+		if label, known := want[c.name]; known {
+			if !strings.Contains(c.footer, label) || !strings.Contains(c.panel, label) {
+				t.Errorf("%s: footer %q / panel %q, want %q in both", c.name, c.footer, c.panel, label)
+			}
+			continue
+		}
+		if strings.Contains(c.footer, "Free context") {
+			t.Errorf("%s: footer = %q, want no free-context suffix", c.name, c.footer)
+		}
+		if !strings.Contains(c.panel, "Free context: unknown") {
+			t.Errorf("%s: panel lacks Free context: unknown\n%s", c.name, c.panel)
+		}
 	}
 }
 
@@ -8074,12 +8494,12 @@ func TestCapabilityRecorderActivate_NewSessionStartsWithEachMCPServerState(t *te
 		docs := newMCPTestServer(t, mcpTestOptions{})
 		const otherURL = "http://127.0.0.1:1/mcp"
 		approveMCPServer(t, home, root, "docs", docs.url())
-		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: "other", Decision: "declined", URL: otherURL})
+		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, ID: "other", Decision: "declined", URL: otherURL})
 		app := tui.New(nil)
 		prior := storeAt(t, filepath.Join(t.TempDir(), "prior.json"), "01890000-0000-7000-8000-0000000000a1", root)
 		app.SetActiveStore(prior)
 		m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, ApprovalStore: mcpapproval.StorePath(home), Registry: tools.NewRegistry(),
-			Cache:        mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: docs.url()}, config.MCPServer{Name: "other", URL: otherURL}),
+			Cache:        mcpTestCache(t, root, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()}, config.MCPServer{Name: "other", ID: "other", URL: otherURL}),
 			SessionStore: app.ActiveStore})
 		t.Cleanup(m.Close)
 		recorder := fixedRecorder(injectedResolution)

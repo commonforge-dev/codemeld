@@ -10,8 +10,7 @@ import (
 )
 
 func (p *terminalPrompter) promptMCP(ctx, readCtx context.Context, req permissions.MatchRequest, disp dispatch.PromptDisplay) (permissions.PromptOutcome, error) {
-	server := permissions.MCPServerOf(req.Subject)
-	p.renderMCP(req, disp, server)
+	p.renderMCP(disp)
 	read, err := p.readLine(readCtx)
 	if err != nil {
 		return permissions.PromptOutcome{}, err
@@ -19,15 +18,15 @@ func (p *terminalPrompter) promptMCP(ctx, readCtx context.Context, req permissio
 	if err := ctx.Err(); err != nil {
 		return permissions.PromptOutcome{}, err
 	}
-	return p.mcpChoiceOf(read, server), nil
+	return p.mcpChoiceOf(read, permissions.MCPServerOf(req.Subject)), nil
 }
 
-func (p *terminalPrompter) renderMCP(req permissions.MatchRequest, disp dispatch.PromptDisplay, server string) {
+func (p *terminalPrompter) renderMCP(disp dispatch.PromptDisplay) {
 	p.outMu.Lock()
 	defer p.outMu.Unlock()
 	_, _ = fmt.Fprintln(p.out)
 	_, _ = fmt.Fprintln(p.out, "codemeld: approval required for a tool call (nothing pre-authorized it)")
-	_, _ = fmt.Fprintf(p.out, "  Run MCP tool: %s\n", visible(req.Subject))
+	_, _ = fmt.Fprintf(p.out, "  Run MCP tool: %s\n", visible(disp.Subject))
 	if disp.Body != "" {
 		_, _ = fmt.Fprintln(p.out, visible(disp.Body))
 	}
@@ -39,11 +38,11 @@ func (p *terminalPrompter) renderMCP(req permissions.MatchRequest, disp dispatch
 		return
 	}
 	_, _ = fmt.Fprintln(p.out, "  [4] allow this tool in this project — saved in .codemeld/settings.local.yaml")
-	_, _ = fmt.Fprintf(p.out, "  [5] allow every tool from %s in this project — saved there; covers tools it offers now or later\n", fact(server))
+	_, _ = fmt.Fprintf(p.out, "  [5] allow every tool from %s in this project — saved there; covers tools it offers now or later\n", fact(permissions.MCPServerOf(disp.Subject)))
 	_, _ = fmt.Fprint(p.out, "codemeld: choose 1-5: ")
 }
 
-func (p *terminalPrompter) mcpChoiceOf(read lineRead, server string) permissions.PromptOutcome {
+func (p *terminalPrompter) mcpChoiceOf(read lineRead, serverID string) permissions.PromptOutcome {
 	choice := strings.ToLower(strings.TrimSpace(read.line))
 	if read.err != nil && choice == "" {
 		return denyOutcome()
@@ -62,7 +61,7 @@ func (p *terminalPrompter) mcpChoiceOf(read lineRead, server string) permissions
 		if p.projectUntrusted {
 			return denyOutcome()
 		}
-		return permissions.PromptOutcome{Choice: permissions.PromptAllowProject, StoredSubject: "mcp__" + server + "__*"}
+		return permissions.PromptOutcome{Choice: permissions.PromptAllowProject, StoredSubject: "mcp__" + serverID + "__*"}
 	default:
 		return denyOutcome()
 	}

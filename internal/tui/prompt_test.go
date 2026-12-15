@@ -6172,6 +6172,7 @@ func mcpPromptRequest(untrusted bool) PromptRequest {
 		ProjectRoot:      "/work/project",
 		ProjectUntrusted: untrusted,
 		MCPServer:        "docs",
+		MCPServerID:      "docs",
 		Summary: permissions.PromptSummary(
 			permissions.MatchRequest{Kind: "tool", Subject: "mcp__docs__search", PathScope: "/work/elsewhere"},
 			permissions.PromptSummaryInput{Action: "Run MCP tool", Command: "mcp__docs__search", Body: body},
@@ -6253,6 +6254,23 @@ func TestPromptOverlay_MCPProjectChoices(t *testing.T) {
 				t.Fatalf("decision = %+v, want option %d stored subject %q", d, tc.want, tc.saved)
 			}
 		})
+	}
+}
+
+func TestPromptOverlay_MCPServerGrantSavesServerID(t *testing.T) {
+	req := mcpPromptRequest(false)
+	req.MCPServerID = "srv"
+	h := startPrompt(t, New(nil), req)
+	h.screen.SetSize(200, 50)
+	readScreenSync(t, h.a, h.screen)
+	labels := mcpListLabels(h)
+	if want := promptRowLabel(promptOptionRow{OptionAllowServer, "allow every tool from docs in this project"}); len(labels) != 5 || labels[4] != want {
+		h.a.app.Stop()
+		t.Fatalf("option rows = %q, want the fifth %q", labels, want)
+	}
+	h.typeText("e")
+	if d := h.await(); d.Option != OptionAllowServer || d.StoredSubject != "mcp__srv__*" {
+		t.Fatalf("decision = %+v, want allow server stored subject mcp__srv__*", d)
 	}
 }
 

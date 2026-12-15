@@ -1157,7 +1157,8 @@ func (d *productionToolDispatcher) askElicitation(ctx context.Context, req mcpho
 			options = append(options, tui.MCPElicitOption(o))
 		}
 		fields[i] = tui.MCPElicitField{Name: f.Name, Title: f.Title, Description: f.Description, Kind: f.Kind, Format: f.Format, Options: options,
-			Default: f.Default, Min: f.Min, Max: f.Max, MinLength: f.MinLength, MaxLength: f.MaxLength, Required: f.Required}
+			Default: f.Default, Min: f.Min, Max: f.Max, MinLength: f.MinLength, MaxLength: f.MaxLength,
+			MinItems: f.MinItems, MaxItems: f.MaxItems, Required: f.Required}
 	}
 	ans, err := d.elicit(ctx, tui.MCPElicitRequest{Server: req.Server, Message: req.Message, Mode: req.Mode, URL: req.URL, Fields: fields})
 	if errors.Is(err, tui.ErrMCPElicitBusy) {

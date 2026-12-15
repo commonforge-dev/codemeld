@@ -370,3 +370,31 @@ func classifyLiteralCompound(canonical string) OperationClass {
 	}
 	return ClassReadOnly
 }
+
+// The shell does not re-read the names a wildcard expands to, so only an argument-dependent stage
+// must hold no unexpanded token.
+func classifyShellRoutedLine(canonical string, sourceStages []StageNormalization, runDir string) OperationClass {
+	if strings.Contains(canonical, "$(") || strings.Contains(canonical, "`") {
+		return ClassMutating
+	}
+	literal, ok := breakDownLiteral(canonical)
+	if !ok || literal.wrapped || literal.stripped != canonical || len(literal.stages) != len(sourceStages) {
+		return ClassMutating
+	}
+	for _, op := range literal.operators {
+		if op != "|" {
+			return ClassMutating
+		}
+	}
+	for _, stage := range literal.stages {
+		if stage.Route != RouteDirect || len(stage.Assignments) > 0 || stage.ClearEnvironment ||
+			stageIsShellProgram(stage.Tokens) || stageNeedsOwnedArgv(stage.Tokens) || !stageTokensReadOnly(stage.Tokens) ||
+			LiteralRewriteAsksSandboxed(stage, runDir) {
+			return ClassMutating
+		}
+		if stageArgDependent(stage.Tokens) && !stagesExpansionFree([]StageNormalization{stage}) {
+			return ClassMutating
+		}
+	}
+	return ClassReadOnly
+}

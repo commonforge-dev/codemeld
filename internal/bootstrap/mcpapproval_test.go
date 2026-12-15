@@ -27,7 +27,7 @@ import (
 
 type storedMCPServer struct {
 	ProjectRoot string            `yaml:"project_root"`
-	Name        string            `yaml:"name"`
+	ID          string            `yaml:"id"`
 	Decision    string            `yaml:"decision"`
 	Modes       []string          `yaml:"modes"`
 	Paused      *bool             `yaml:"paused"`
@@ -51,17 +51,18 @@ func readMCPStore(t *testing.T, home string) map[string]storedMCPServer {
 		t.Fatalf("read store: %v", err)
 	}
 	var doc struct {
+		Version int               `yaml:"version"`
 		Servers []storedMCPServer `yaml:"servers"`
 	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := yaml.UnmarshalWithOptions(data, &doc, yaml.DisallowUnknownField()); err != nil {
 		t.Fatalf("parse store %q: %v", data, err)
 	}
 	out := map[string]storedMCPServer{}
 	for _, s := range doc.Servers {
-		if _, dup := out[s.Name]; dup {
-			t.Fatalf("store lists %s twice:\n%s", s.Name, data)
+		if _, dup := out[s.ID]; dup {
+			t.Fatalf("store lists %s twice:\n%s", s.ID, data)
 		}
-		out[s.Name] = s
+		out[s.ID] = s
 	}
 	return out
 }
@@ -70,7 +71,7 @@ func seedMCPStore(t *testing.T, home string, entries ...mcpapproval.Entry) {
 	t.Helper()
 	for _, e := range entries {
 		if err := mcpapproval.Record(mcpStoreFile(home), e); err != nil {
-			t.Fatalf("seed %s: %v", e.Name, err)
+			t.Fatalf("seed %s: %v", e.ID, err)
 		}
 	}
 }
@@ -229,8 +230,10 @@ func TestStartTUI_AsksEachDeclaredMCPServerAndSavesAnswers(t *testing.T) {
 	settingsPath := filepath.Join(project, ".codemeld", "settings.yaml")
 	settings := "mcp_servers:\n" +
 		"  - name: docs\n" +
+		"    id: docs\n" +
 		"    url: " + docsURL + "\n" +
 		"  - name: mdnav\n" +
+		"    id: mdnav\n" +
 		"    command: mdnav\n" +
 		"    args: [\"--root\", \"notes\"]\n" +
 		"    env:\n" +
@@ -341,9 +344,9 @@ func TestStartTUI_AsksEachDeclaredMCPServerAndSavesAnswers(t *testing.T) {
 func TestStartMCPApprovals_AsksInDeclaredOrderAndSkipsAnswered(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	servers := []config.MCPServer{
-		{Name: "zeta", URL: "https://zeta.example.com"},
-		{Name: "alpha", URL: "https://alpha.example.com"},
-		{Name: "mid", URL: "https://mid.example.com"},
+		{Name: "zeta", ID: "zeta", URL: "https://zeta.example.com"},
+		{Name: "alpha", ID: "alpha", URL: "https://alpha.example.com"},
+		{Name: "mid", ID: "mid", URL: "https://mid.example.com"},
 	}
 	first := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{
 		"zeta":  {approve("plan")},
@@ -374,9 +377,9 @@ func TestStartMCPApprovals_AsksInDeclaredOrderAndSkipsAnswered(t *testing.T) {
 
 func TestStartMCPApprovals_ChangedServerAsksAgainWithItsLastModes(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
-	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"plan"}, Paused: true, URL: "https://old.example.com"})
+	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"plan"}, Paused: true, URL: "https://old.example.com"})
 	f := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{"docs": {approve("build", "auto_edits")}}}
-	runMCPApprovals(t, f, []config.MCPServer{{Name: "docs", URL: "https://new.example.com"}}, root, home)
+	runMCPApprovals(t, f, []config.MCPServer{{Name: "docs", ID: "docs", URL: "https://new.example.com"}}, root, home)
 
 	if len(f.requests) != 1 || !reflect.DeepEqual(f.requests[0].Modes, []string{"plan"}) {
 		t.Fatalf("requests = %+v, want docs asked once with modes [plan]", f.requests)
@@ -388,6 +391,67 @@ func TestStartMCPApprovals_ChangedServerAsksAgainWithItsLastModes(t *testing.T) 
 	}
 }
 
+func TestStartMCPApprovals_SavedApprovalAppliesByID(t *testing.T) {
+	root := t.TempDir()
+	env := func(v string) map[string]string { return map[string]string{"K": v} }
+	for _, tc := range []struct {
+		name   string
+		server config.MCPServer
+		asked  bool
+	}{
+		{"renamed remote", config.MCPServer{Name: "docs-new", ID: "docs", URL: "https://docs.example.com"}, false},
+		{"renamed local", config.MCPServer{Name: "nav-new", ID: "nav", Command: "mdnav", Args: []string{"-v"}, Env: env("v")}, false},
+		{"approved name under another id", config.MCPServer{Name: "docs", ID: "other", URL: "https://docs.example.com"}, true},
+		{"changed url", config.MCPServer{Name: "docs", ID: "docs", URL: "https://docs.example.com/v2"}, true},
+		{"changed command", config.MCPServer{Name: "nav", ID: "nav", Command: "mdnav2", Args: []string{"-v"}, Env: env("v")}, true},
+		{"changed args", config.MCPServer{Name: "nav", ID: "nav", Command: "mdnav", Args: []string{"-q"}, Env: env("v")}, true},
+		{"changed env", config.MCPServer{Name: "nav", ID: "nav", Command: "mdnav", Args: []string{"-v"}, Env: env("w")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			seedMCPStore(t, home,
+				mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: "https://docs.example.com"},
+				mcpapproval.Entry{ProjectRoot: root, ID: "nav", Decision: "approved", Modes: []string{"build"}, Command: "mdnav", Args: []string{"-v"}, Env: env("v")})
+			f := &fakeMCPAsk{}
+			runMCPApprovals(t, f, []config.MCPServer{tc.server}, root, home)
+			if asked := len(f.requests) > 0; asked != tc.asked {
+				t.Fatalf("asked = %v, want %v", asked, tc.asked)
+			}
+		})
+	}
+}
+
+func storedMCPEntryKeys(t *testing.T, home string) []map[string]any {
+	t.Helper()
+	var doc struct {
+		Servers []map[string]any `yaml:"servers"`
+	}
+	if err := yaml.Unmarshal([]byte(readFileString(t, mcpStoreFile(home))), &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Servers
+}
+
+func checkStoredUnderID(t *testing.T, home, id string) {
+	t.Helper()
+	servers := storedMCPEntryKeys(t, home)
+	if len(servers) != 1 || servers[0]["id"] != id {
+		t.Fatalf("stored servers = %v, want one with id %s", servers, id)
+	}
+	if _, ok := servers[0]["name"]; ok {
+		t.Fatalf("stored server %v has a name key", servers[0])
+	}
+}
+
+func TestMCPRecordAnswer_SavesTheEntryUnderTheServerID(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	s := config.MCPServer{Name: "docs-new", ID: "docs", URL: "https://docs.example.com"}
+	if !mcpRecordAnswer(home, root, s, approve("build"), newMCPSessionApprovals(), newMCPUnsaved(), func(n string) { t.Errorf("notice %q", n) }) {
+		t.Fatal("answer not recorded")
+	}
+	checkStoredUnderID(t, home, "docs")
+}
+
 func TestStartMCPApprovals_LocalServerRequestShowsResolvedPath(t *testing.T) {
 	root, bin := t.TempDir(), t.TempDir()
 	program := filepath.Join(bin, "mdnav")
@@ -396,9 +460,9 @@ func TestStartMCPApprovals_LocalServerRequestShowsResolvedPath(t *testing.T) {
 	}
 	f := &fakeMCPAsk{}
 	runMCPApprovals(t, f, []config.MCPServer{
-		{Name: "onpath", Command: "mdnav", Args: []string{"-v"}, Env: map[string]string{"PATH": bin}},
-		{Name: "relative", Command: "tools/serve"},
-		{Name: "missing", Command: "no-such-program", Env: map[string]string{"PATH": bin}},
+		{Name: "onpath", ID: "onpath", Command: "mdnav", Args: []string{"-v"}, Env: map[string]string{"PATH": bin}},
+		{Name: "relative", ID: "relative", Command: "tools/serve"},
+		{Name: "missing", ID: "missing", Command: "no-such-program", Env: map[string]string{"PATH": bin}},
 	}, root, t.TempDir())
 
 	if len(f.requests) != 3 {
@@ -430,7 +494,7 @@ func TestStartMCPApprovals_SaveFailureKeepsTheAnswerForThisSession(t *testing.T)
 	t.Cleanup(func() { _ = os.Chmod(folder, 0o700) })
 
 	f := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{"docs": {approve("build")}}}
-	approvals, notices := runMCPApprovals(t, f, []config.MCPServer{{Name: "docs", URL: "https://docs.example.com"}}, root, home)
+	approvals, notices := runMCPApprovals(t, f, []config.MCPServer{{Name: "docs", ID: "docs", URL: "https://docs.example.com"}}, root, home)
 
 	prefix, suffix := "MCP server docs: approval not saved: ", "; it applies to this session only"
 	if len(notices) != 1 || !strings.HasPrefix(notices[0], prefix) || !strings.HasSuffix(notices[0], suffix) ||
@@ -447,7 +511,7 @@ func TestStartMCPApprovals_SaveFailureKeepsTheAnswerForThisSession(t *testing.T)
 
 func TestStartMCPApprovals_SavedAnswerStaysOutOfSessionApprovals(t *testing.T) {
 	f := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{"docs": {approve("build")}}}
-	approvals, _ := runMCPApprovals(t, f, []config.MCPServer{{Name: "docs", URL: "https://docs.example.com"}}, t.TempDir(), t.TempDir())
+	approvals, _ := runMCPApprovals(t, f, []config.MCPServer{{Name: "docs", ID: "docs", URL: "https://docs.example.com"}}, t.TempDir(), t.TempDir())
 	approvals.mu.Lock()
 	defer approvals.mu.Unlock()
 	if len(approvals.entries) != 0 {
@@ -456,37 +520,47 @@ func TestStartMCPApprovals_SavedAnswerStaysOutOfSessionApprovals(t *testing.T) {
 }
 
 func TestStartMCPApprovals_BrokenStoreNoticedOnceAndLeftAlone(t *testing.T) {
-	home, root := t.TempDir(), t.TempDir()
-	path := mcpStoreFile(home)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	broken := []byte("servers: [not: valid\n")
-	if err := os.WriteFile(path, broken, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{"docs": {approve("plan")}}}
-	_, notices := runMCPApprovals(t, f, []config.MCPServer{
-		{Name: "docs", URL: "https://docs.example.com"},
-		{Name: "search", URL: "https://search.example.com"},
-	}, root, home)
+	for name, text := range map[string]string{
+		"not yaml":  "servers: [not: valid\n",
+		"name keys": "version: 1\nservers:\n  - project_root: ROOT\n    name: docs\n    decision: approved\n    modes: [plan]\n    url: https://docs.example.com\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, root := t.TempDir(), t.TempDir()
+			path := mcpStoreFile(home)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			broken := []byte(strings.ReplaceAll(text, "ROOT", root))
+			if err := os.WriteFile(path, broken, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{"docs": {approve("plan")}}}
+			_, notices := runMCPApprovals(t, f, []config.MCPServer{
+				{Name: "docs", ID: "docs", URL: "https://docs.example.com"},
+				{Name: "search", ID: "search", URL: "https://search.example.com"},
+			}, root, home)
 
-	if got := f.asked(); !reflect.DeepEqual(got, []string{"docs", "search"}) {
-		t.Fatalf("asked %v, want both servers", got)
-	}
-	if len(notices) != 2 || !strings.Contains(notices[0], path) || strings.Contains(notices[1], path) ||
-		!strings.HasPrefix(notices[1], "MCP server docs: approval not saved: ") {
-		t.Fatalf("notices = %q, want one naming %s, then docs not saved", notices, path)
-	}
-	if after, _ := os.ReadFile(path); !bytes.Equal(after, broken) {
-		t.Fatalf("store changed to %q", after)
+			if got := f.asked(); !reflect.DeepEqual(got, []string{"docs", "search"}) {
+				t.Fatalf("asked %v, want both servers", got)
+			}
+			if len(notices) != 2 || !strings.Contains(notices[0], path) || !strings.Contains(notices[0], "could not be read") || strings.Contains(notices[1], path) ||
+				!strings.HasPrefix(notices[1], "MCP server docs: approval not saved: ") {
+				t.Fatalf("notices = %q, want one could-not-be-read naming %s, then docs not saved", notices, path)
+			}
+			if err := mcpapproval.Record(path, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "declined", URL: "https://docs.example.com"}); err == nil {
+				t.Fatal("Record succeeded over an unreadable store")
+			}
+			if after, _ := os.ReadFile(path); !bytes.Equal(after, broken) {
+				t.Fatalf("store changed to %q", after)
+			}
+		})
 	}
 }
 
 func TestStartMCPApprovals_BusyFormIsRetried(t *testing.T) {
 	home := t.TempDir()
 	f := &fakeMCPAsk{errs: []error{tui.ErrMCPApprovalBusy}, answers: map[string][]tui.MCPApprovalAnswer{"docs": {approve("build")}}}
-	stop := startMCPApprovals(context.Background(), f.ask, func(string) {}, newMCPSessionApprovals(), alwaysPendingMCP, []config.MCPServer{{Name: "docs", URL: "https://docs.example.com"}}, t.TempDir(), home, nil)
+	stop := startMCPApprovals(context.Background(), f.ask, func(string) {}, newMCPSessionApprovals(), alwaysPendingMCP, []config.MCPServer{{Name: "docs", ID: "docs", URL: "https://docs.example.com"}}, t.TempDir(), home, nil)
 	for deadline := time.Now().Add(5 * time.Second); len(f.asked()) < 2 && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -511,8 +585,8 @@ func TestStartMCPApprovals_StopWhileAskingEndsPromptly(t *testing.T) {
 		return tui.MCPApprovalAnswer{}, ctx.Err()
 	}
 	stop := startMCPApprovals(context.Background(), ask, func(string) {}, newMCPSessionApprovals(), alwaysPendingMCP, []config.MCPServer{
-		{Name: "docs", URL: "https://docs.example.com"},
-		{Name: "search", URL: "https://search.example.com"},
+		{Name: "docs", ID: "docs", URL: "https://docs.example.com"},
+		{Name: "search", ID: "search", URL: "https://search.example.com"},
 	}, t.TempDir(), home, nil)
 	<-entered
 	stopped := make(chan struct{})
@@ -536,7 +610,7 @@ func TestStartMCPApprovals_StopWhileAskingEndsPromptly(t *testing.T) {
 }
 
 func TestStartMCPApprovals_StopWithTheUIUpdateQueuedEndsPromptly(t *testing.T) {
-	servers := []config.MCPServer{{Name: "docs", URL: "https://docs.example.com"}}
+	servers := []config.MCPServer{{Name: "docs", ID: "docs", URL: "https://docs.example.com"}}
 	stopAndCheck := func(t *testing.T, home string, stop func()) {
 		t.Helper()
 		stopped := make(chan struct{})
@@ -579,8 +653,8 @@ func TestStartMCPApprovals_StopWithTheUIUpdateQueuedEndsPromptly(t *testing.T) {
 func TestNoticeUnapprovedMCPServers_NamesUnapprovedOnStderr(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	seedMCPStore(t, home,
-		mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: "https://docs.example.com"},
-		mcpapproval.Entry{ProjectRoot: root, Name: "old", Decision: "declined", URL: "https://old.example.com"},
+		mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: "https://docs.example.com"},
+		mcpapproval.Entry{ProjectRoot: root, ID: "old", Decision: "declined", URL: "https://old.example.com"},
 	)
 	before, err := os.ReadFile(mcpStoreFile(home))
 	if err != nil {
@@ -588,10 +662,10 @@ func TestNoticeUnapprovedMCPServers_NamesUnapprovedOnStderr(t *testing.T) {
 	}
 	var stderr bytes.Buffer
 	noticeUnapprovedMCPServers(stderrNoticeRenderer{w: &stderr}.Notice, []config.MCPServer{
-		{Name: "docs", URL: "https://docs.example.com"},
-		{Name: "beta", URL: "https://beta.example.com"},
-		{Name: "old", URL: "https://old.example.com"},
-		{Name: "alpha", Command: "alpha"},
+		{Name: "docs", ID: "docs", URL: "https://docs.example.com"},
+		{Name: "beta", ID: "beta", URL: "https://beta.example.com"},
+		{Name: "old", ID: "old", URL: "https://old.example.com"},
+		{Name: "alpha", ID: "alpha", Command: "alpha"},
 	}, root, home)
 
 	want := "MCP servers not approved, not started: beta, alpha (approve them in an interactive session)\n"
@@ -620,7 +694,7 @@ func answerMCPApproval(t *testing.T, answer tui.MCPApprovalAnswer, unwritable bo
 		t.Cleanup(func() { _ = os.Chmod(folder, 0o700) })
 	}
 	docs = newMCPTestServer(t, mcpTestOptions{})
-	cache := mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: docs.url()})
+	cache := mcpTestCache(t, root, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()})
 	approvals := newMCPSessionApprovals()
 	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: cache, ApprovalStore: mcpapproval.StorePath(home),
 		SessionApprovals: approvals.lookup, Registry: tools.NewRegistry()})
@@ -691,7 +765,7 @@ func TestMCPApprovals_NeverMovesTheServerToDeclined(t *testing.T) {
 func TestMCPApprovals_EntryRemovedWhileTheFormIsBusyIsNotRecorded(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	docs := newMCPTestServer(t, mcpTestOptions{})
-	cache := mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: docs.url()})
+	cache := mcpTestCache(t, root, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()})
 	approvals := newMCPSessionApprovals()
 	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: cache, ApprovalStore: mcpapproval.StorePath(home),
 		SessionApprovals: approvals.lookup, Registry: tools.NewRegistry()})
@@ -721,7 +795,7 @@ func TestMCPApprovals_EntryRemovedWhileTheFormIsBusyIsNotRecorded(t *testing.T) 
 	}
 	stop := startMCPApprovals(context.Background(), ask, func(string) {}, approvals, connect, cache.MCPServers(), root, home, nil)
 	<-busy
-	m.Remove("docs", nil)
+	m.Remove("docs")
 	mu.Lock()
 	released = true
 	mu.Unlock()
@@ -752,11 +826,11 @@ func TestMCPApprovalRequest_UsesTheCurrentServerAndOnlyModesFromTheStore(t *test
 		}
 	}
 	seedMCPStore(t, home,
-		mcpapproval.Entry{ProjectRoot: root, Name: "local", Decision: "approved", Modes: []string{"plan", "auto_edits"},
+		mcpapproval.Entry{ProjectRoot: root, ID: "local", Decision: "approved", Modes: []string{"plan", "auto_edits"},
 			Command: "mdnav", Args: []string{"--old"}, Env: map[string]string{"PATH": oldBin, "K": "old"}},
-		mcpapproval.Entry{ProjectRoot: root, Name: "rel", Decision: "approved", Modes: []string{"plan"}, Command: "old/serve"})
+		mcpapproval.Entry{ProjectRoot: root, ID: "rel", Decision: "approved", Modes: []string{"plan"}, Command: "old/serve"})
 
-	current := config.MCPServer{Name: "local", Command: "mdnav", Args: []string{"--new"}, Env: map[string]string{"PATH": newBin, "K": "new"}}
+	current := config.MCPServer{Name: "local", ID: "local", Command: "mdnav", Args: []string{"--new"}, Env: map[string]string{"PATH": newBin, "K": "new"}}
 	r := mcpApprovalRequest(home, root, current, nil)
 	if r.ResolvedPath != filepath.Join(newBin, "mdnav") || r.ResolveErr != "" {
 		t.Errorf("resolved = (%q, %q), want %s from the current PATH", r.ResolvedPath, r.ResolveErr, filepath.Join(newBin, "mdnav"))
@@ -768,11 +842,11 @@ func TestMCPApprovalRequest_UsesTheCurrentServerAndOnlyModesFromTheStore(t *test
 		t.Errorf("request = %+v, want modes [plan auto_edits] from the store", r)
 	}
 
-	if r := mcpApprovalRequest(home, root, config.MCPServer{Name: "rel", Command: "tools/serve"}, nil); r.ResolvedPath != filepath.Join(root, "tools", "serve") {
+	if r := mcpApprovalRequest(home, root, config.MCPServer{Name: "rel", ID: "rel", Command: "tools/serve"}, nil); r.ResolvedPath != filepath.Join(root, "tools", "serve") {
 		t.Errorf("relative request resolved to %q, want the current command under the project root", r.ResolvedPath)
 	}
 
-	r = mcpApprovalRequest(home, root, config.MCPServer{Name: "fresh", URL: "https://fresh.example.com"}, nil)
+	r = mcpApprovalRequest(home, root, config.MCPServer{Name: "fresh", ID: "fresh", URL: "https://fresh.example.com"}, nil)
 	if len(r.Modes) != 0 || r.URL != "https://fresh.example.com" {
 		t.Errorf("fresh request = %+v, want no modes", r)
 	}
@@ -780,7 +854,7 @@ func TestMCPApprovalRequest_UsesTheCurrentServerAndOnlyModesFromTheStore(t *test
 
 func TestMCPPageApprove_UnapprovedServerRequestCarriesNoModes(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
-	cache := mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: "https://docs.example.com/mcp"})
+	cache := mcpTestCache(t, root, config.MCPServer{Name: "docs", ID: "docs", URL: "https://docs.example.com/mcp"})
 	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: cache, ApprovalStore: mcpapproval.StorePath(home),
 		SessionApprovals: newMCPSessionApprovals().lookup, Registry: tools.NewRegistry()})
 	defer m.Close()

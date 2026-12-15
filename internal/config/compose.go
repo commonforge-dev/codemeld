@@ -207,18 +207,11 @@ func composeMCPServers(projectLayer, localLayer, composed map[string]any) error 
 		return nil
 	}
 	out := make([]any, 0, len(shared)+len(local))
-	replaced := make([]bool, len(local))
 	for _, s := range shared {
-		entry, source := s, "settings.yaml"
-		if i := slices.IndexFunc(local, func(l map[string]any) bool { return l["name"] == s["name"] }); i >= 0 {
-			entry, source, replaced[i] = local[i], localSettingsName, true
-		}
-		out = append(out, sourcedMCPServer(entry, source))
+		out = append(out, sourcedMCPServer(s, "settings.yaml"))
 	}
-	for i, l := range local {
-		if !replaced[i] {
-			out = append(out, sourcedMCPServer(l, localSettingsName))
-		}
+	for _, l := range local {
+		out = append(out, sourcedMCPServer(l, localSettingsName))
 	}
 	composed[mcpServersKey] = out
 	return nil

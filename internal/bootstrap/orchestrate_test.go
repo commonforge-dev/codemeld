@@ -2972,6 +2972,109 @@ func TestDefaultFreshSteps_ComposeConfig_AbortsOnAnUnusableLocalFile(t *testing.
 	}
 }
 
+func TestDefaultComposeConfig_RefusesAnMCPServerNameInBothSettingsFiles(t *testing.T) {
+	projectRoot := t.TempDir()
+	dir := filepath.Join(projectRoot, ".codemeld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir .codemeld: %v", err)
+	}
+	sharedPath := filepath.Join(dir, "settings.yaml")
+	localPath := filepath.Join(dir, "settings.local.yaml")
+	shared := "mcp_servers:\n  - name: docs\n    id: docs\n    url: https://shared.example.com/mcp\n"
+	local := "mcp_servers:\n  - name: extra\n    id: extra\n    url: https://extra.example.com/mcp\n  - name: docs\n    id: docs\n    url: https://local.example.com/mcp\n"
+	if err := os.WriteFile(sharedPath, []byte(shared), 0o600); err != nil {
+		t.Fatalf("write shared settings: %v", err)
+	}
+	if err := os.WriteFile(localPath, []byte(local), 0o600); err != nil {
+		t.Fatalf("write local settings: %v", err)
+	}
+
+	_, err := defaultComposeConfig(map[string]any{}, projectRoot)
+	if err == nil {
+		t.Fatalf("defaultComposeConfig succeeded, want the launch aborted")
+	}
+	msg := err.Error()
+	for _, want := range []string{localPath, "mcp_servers.1.name", `"docs"`, "in " + sharedPath + " at mcp_servers.0", "codemeld did not start"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q missing %q", msg, want)
+		}
+	}
+}
+
+func TestDefaultComposeConfig_MCPServerIDs(t *testing.T) {
+	const s, l = "settings.yaml", "settings.local.yaml"
+	entries := func(items ...string) string { return "mcp_servers:\n  - " + strings.Join(items, "\n  - ") + "\n" }
+	for _, tc := range []struct {
+		name, shared, local string
+		file                string
+		want                []string
+	}{
+		{"id missing in settings.yaml", entries("{name: docs, command: a}"), "", s, []string{"mcp_servers.0", "missing property 'id'"}},
+		{"id missing in settings.local.yaml", entries("{name: docs, id: docs, command: a}"), entries("{name: x, id: x, command: x}", "{name: web, command: b}"), l,
+			[]string{"mcp_servers.1", "missing property 'id'"}},
+		{"id uppercase", entries("{name: docs, id: Docs, command: a}"), "", s, []string{"mcp_servers.0.id", "Docs"}},
+		{"id underscore", entries("{name: docs, id: my_docs, command: a}"), "", s, []string{"mcp_servers.0.id", "my_docs"}},
+		{"id leading dash", entries("{name: docs, id: -docs, command: a}"), "", s, []string{"mcp_servers.0.id", "-docs"}},
+		{"id of 25 characters", "", entries("{name: docs, id: abcdefghijklmnopqrstuvwxy, command: a}"), l, []string{"mcp_servers.0.id", "abcdefghijklmnopqrstuvwxy"}},
+		{"id twice in one file", entries("{name: a, id: docs, command: a}", "{name: b, id: docs, command: b}"), "", s,
+			[]string{`mcp_servers.1.id: server id "docs" is already declared at mcp_servers.0`}},
+		{"id in both files", entries("{name: a, id: docs, command: a}"), entries("{name: x, id: x, command: x}", "{name: b, id: docs, command: b}"), l,
+			[]string{`mcp_servers.1.id: server id "docs" is already declared in SHARED at mcp_servers.0`}},
+		{"name equal to an earlier id in one file", "", entries("{name: other, id: docs, command: a}", "{name: docs, id: b, command: b}"), l,
+			[]string{`mcp_servers.1.name: server name "docs" is already the id of mcp_servers.0`}},
+		{"id equal to an earlier name in one file", entries("{name: docs, id: a, command: a}", "{name: other, id: docs, command: b}"), "", s,
+			[]string{`mcp_servers.1.id: server id "docs" is already the name of mcp_servers.0`}},
+		{"local name equal to a shared id", entries("{name: other, id: docs, command: a}"), entries("{name: docs, id: b, command: b}"), l,
+			[]string{`mcp_servers.0.name: server name "docs" is already the id of mcp_servers.0 in SHARED`}},
+		{"local id equal to a shared name", entries("{name: docs, id: a, command: a}"), entries("{name: other, id: docs, command: b}"), l,
+			[]string{`mcp_servers.0.id: server id "docs" is already the name of mcp_servers.0 in SHARED`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			projectRoot := t.TempDir()
+			dir := filepath.Join(projectRoot, ".codemeld")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("mkdir .codemeld: %v", err)
+			}
+			sharedPath := filepath.Join(dir, s)
+			for name, body := range map[string]string{s: tc.shared, l: tc.local} {
+				if body == "" {
+					continue
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			_, err := defaultComposeConfig(map[string]any{}, projectRoot)
+			if err == nil {
+				t.Fatalf("defaultComposeConfig succeeded, want the launch aborted")
+			}
+			msg := err.Error()
+			for _, want := range append([]string{filepath.Join(dir, tc.file) + ":", "codemeld did not start"}, tc.want...) {
+				if want = strings.ReplaceAll(want, "SHARED", sharedPath); !strings.Contains(msg, want) {
+					t.Fatalf("error %q missing %q", msg, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDefaultComposeConfig_AcceptsAnMCPServerNamedAfterItsOwnID(t *testing.T) {
+	projectRoot := t.TempDir()
+	dir := filepath.Join(projectRoot, ".codemeld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir .codemeld: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.yaml"), []byte("mcp_servers:\n  - {name: docs, id: docs, command: a}\n"), 0o600); err != nil {
+		t.Fatalf("write shared settings: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.local.yaml"), []byte("mcp_servers:\n  - {name: web, id: web, command: b}\n"), 0o600); err != nil {
+		t.Fatalf("write local settings: %v", err)
+	}
+	if _, err := defaultComposeConfig(map[string]any{}, projectRoot); err != nil {
+		t.Fatalf("defaultComposeConfig: %v", err)
+	}
+}
+
 // Project-root discovery keys on .codemeld/settings.yaml alone, so the local file must never
 // turn a folder into a project root under either boundary.
 func TestDefaultFreshSteps_ResolveProjectRoot_LocalFileIsNotAProjectMarker(t *testing.T) {
@@ -3903,8 +4006,8 @@ func TestRunFresh_StopsWhenSettingsCannotBeReloadedAfterTheVCSQuestion(t *testin
 
 func TestRunFresh_MCPServersComeOnlyFromATrustedProject(t *testing.T) {
 	files := map[string]string{
-		"settings.yaml":       "mcp_servers:\n  - {name: docs, url: \"https://docs.example.com/mcp\"}\n",
-		"settings.local.yaml": "mcp_servers:\n  - {name: tool, command: /usr/bin/tool}\n",
+		"settings.yaml":       "mcp_servers:\n  - {name: docs, id: docs, url: \"https://docs.example.com/mcp\"}\n",
+		"settings.local.yaml": "mcp_servers:\n  - {name: tool, id: tool, command: /usr/bin/tool}\n",
 	}
 	for _, trusted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("trusted=%v", trusted), func(t *testing.T) {
@@ -3924,8 +4027,8 @@ func TestRunFresh_MCPServersComeOnlyFromATrustedProject(t *testing.T) {
 			var want []config.MCPServer
 			if trusted {
 				want = []config.MCPServer{
-					{Name: "docs", URL: "https://docs.example.com/mcp", Source: "settings.yaml"},
-					{Name: "tool", Command: "/usr/bin/tool", Source: "settings.local.yaml"},
+					{Name: "docs", ID: "docs", URL: "https://docs.example.com/mcp", Source: "settings.yaml"},
+					{Name: "tool", ID: "tool", Command: "/usr/bin/tool", Source: "settings.local.yaml"},
 				}
 			}
 			got := cache.MCPServers()

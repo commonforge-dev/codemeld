@@ -48,6 +48,8 @@ type MCPElicitField struct {
 	Max         *float64
 	MinLength   *int
 	MaxLength   *int
+	MinItems    *int
+	MaxItems    *int
 	Required    bool
 }
 
@@ -114,9 +116,14 @@ func (o *mcpElicitOverlay) Draw(screen tcell.Screen) {
 		d.view.SetSize(h, 0)
 		rows += h
 	}
+	for _, w := range o.f.widgets {
+		if m, ok := w.(*mcpElicitMulti); ok {
+			rows += m.GetFieldHeight() - 1
+		}
+	}
 	avail := max(height-1, 0)
 	header := len(tview.WordWrap(o.f.header.GetText(false), width))
-	o.ResizeItem(o.f.form, min(rows, avail-min(header, max(avail-rows, avail/2))), 0)
+	o.ResizeItem(mcpAddClippedForm{o.f.form}, min(rows, avail-min(header, max(avail-rows, avail/2))), 0)
 	o.Flex.Draw(screen)
 }
 
@@ -202,10 +209,16 @@ func (f *mcpElicitForm) build(req MCPElicitRequest) tview.Primitive {
 	f.addButton("Cancel", func() { f.app.finishMCPElicit(MCPElicitAnswer{Action: mcpElicitCancel}) })
 	f.errLine = tview.NewTextView().SetDynamicColors(true)
 	f.form.SetInputCapture(f.handleKey)
+	f.form.SetMouseCapture(func(action tview.MouseAction, ev *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		if !f.form.InRect(ev.Position()) {
+			return action, nil
+		}
+		return action, ev
+	})
 
 	body := tview.NewFlex().SetDirection(tview.FlexRow)
 	body.AddItem(f.header, 0, 1, false)
-	body.AddItem(f.form, 0, 0, true)
+	body.AddItem(mcpAddClippedForm{f.form}, 0, 0, true)
 	body.AddItem(f.errLine, 1, 0, false)
 	body.SetBorder(true)
 	body.SetTitle(" " + mcpElicitShown(req.Server) + " ")
@@ -272,6 +285,8 @@ func (f *mcpElicitForm) widget(field MCPElicitField) tview.FormItem {
 			}
 		}
 		return newDropDown(f.app.app, "", titles, current, nil)
+	case "multiselect":
+		return newMCPElicitMulti(field)
 	default:
 		return tview.NewInputField().SetText(mcpElicitDefault(field))
 	}
@@ -301,6 +316,10 @@ func mcpElicitValue(field MCPElicitField, w tview.FormItem) (any, string) {
 	case *tview.DropDown:
 		if i, _ := w.GetCurrentOption(); i >= 0 {
 			text, chosen = field.Options[i].Value, true
+		}
+	case *mcpElicitMulti:
+		if values := w.values(); len(values) > 0 {
+			return mcpElicitItems(field, values)
 		}
 	case *tview.InputField:
 		text = w.GetText()

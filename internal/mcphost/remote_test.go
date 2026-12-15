@@ -615,6 +615,9 @@ var rawElicitCases = map[string]mcp.ElicitationParams{
 	"null requestedSchema":    {Message: "m", RequestedSchema: json.RawMessage("null")},
 	"unknown mode":            {Mode: "voice", Message: "m", RequestedSchema: elicitNameForm().RequestedSchema},
 	"object schema":           elicitNameForm(),
+	"server-everything multi-select": {Message: "m", RequestedSchema: json.RawMessage(`{"type":"object","properties":{` +
+		`"untitledMultipleSelectEnum":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","enum":["Guitar","Piano","Violin","Drums","Bass"]},"default":["Guitar"]},` +
+		`"titledMultipleSelectEnum":{"type":"array","minItems":1,"maxItems":3,"items":{"anyOf":[{"const":"fish-1","title":"Tuna"},{"const":"fish-2","title":"Salmon"},{"const":"fish-3","title":"Trout"}]},"default":["fish-1"]}}}`)},
 }
 
 // The session sends params as given; MCPServer.RequestElicitation would refuse the invalid ones before sending.
@@ -635,14 +638,26 @@ func assertRawElicitation(t *testing.T, srv, name string, invoke func(context.Co
 	t.Helper()
 	calls := 0
 	var report CallReport
-	ctx := WithElicitor(WithCallReport(context.Background(), &report), func(context.Context, ElicitRequest) (ElicitAnswer, error) {
+	multi := name == "server-everything multi-select"
+	ctx := WithElicitor(WithCallReport(context.Background(), &report), func(_ context.Context, req ElicitRequest) (ElicitAnswer, error) {
 		calls++
+		if multi {
+			if len(req.Fields) != 2 || req.Fields[0].Kind != "multiselect" || req.Fields[1].Kind != "multiselect" {
+				t.Errorf("fields = %+v, want two multiselect fields", req.Fields)
+			}
+			return ElicitAnswer{Action: "accept", Values: map[string]any{
+				"untitledMultipleSelectEnum": []string{"Guitar", "Drums"}, "titledMultipleSelectEnum": []string{"fish-2"}}}, nil
+		}
 		return ElicitAnswer{Action: "accept", Values: map[string]any{"name": "x-typed-value"}}, nil
 	})
 	got, err := invoke(ctx)
+	accepted := "codemeld: server " + srv + " asked the user for input (form); the user accepted\n"
 	want, action, wantCalls := "codemeld: server "+srv+" asked for input with a form codemeld cannot show; declined\n"+`{"action":"decline"}`, "decline", 0
-	if name == "object schema" {
-		want, action, wantCalls = "codemeld: server "+srv+" asked the user for input (form); the user accepted\n"+`{"action":"accept","content":{"name":"x-typed-value"}}`, "accept", 1
+	switch {
+	case name == "object schema":
+		want, action, wantCalls = accepted+`{"action":"accept","content":{"name":"x-typed-value"}}`, "accept", 1
+	case multi:
+		want, action, wantCalls = accepted+`{"action":"accept","content":{"titledMultipleSelectEnum":["fish-2"],"untitledMultipleSelectEnum":["Guitar","Drums"]}}`, "accept", 1
 	}
 	if err != nil || got.ExitCode != 0 || string(got.Stdout) != want {
 		t.Fatalf("Invoke = exit %d, stdout %q, stderr %q, %v; want stdout %q", got.ExitCode, got.Stdout, got.Stderr, err, want)
@@ -1687,7 +1702,7 @@ func TestOAuthHTTPSServerRefusesPlainHTTPLoopbackEndpoints(t *testing.T) {
 			}
 			global := writeGlobal(t, "", oauthEntryYAML(srv.URL+"/mcp", issuer, oldAccess, oldRefresh, tc.expires))
 
-			m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.URL + "/mcp"})
+			m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.URL + "/mcp"})
 			if s := mgrStatus(t, m, "work"); s.State != StateSignInRequired {
 				t.Fatalf("status = %+v, want sign-in required", s)
 			}
@@ -1748,7 +1763,7 @@ func TestOAuthBoundsUntypedAuthorizationResponses(t *testing.T) {
 					global := writeGlobal(t, "sessions:\n  max_tool_output_bytes: 1500\n",
 						oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, expires))
 
-					m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+					m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 					s := mgrStatus(t, m, "work")
 					headers := authHeaders(log)
 					if n := tokens.Load(); n != wantTokens {

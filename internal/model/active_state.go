@@ -15,9 +15,10 @@ package model
 // own validation, notices, model_changed, WriteActive, and WriteLastUsed. The
 // zero value is a valid "no model selected" state.
 type ActiveState struct {
-	sel      Selection
-	source   Source
-	selected bool
+	sel          Selection
+	source       Source
+	selected     bool
+	modelChanges uint64
 }
 
 // NewActiveState builds the run's active-model state from a DetermineSelection
@@ -38,14 +39,30 @@ func NewActiveState(sel *Selection, source Source) *ActiveState {
 // selected state carrying the given source.
 func (s *ActiveState) set(sel *Selection, source Source) {
 	if sel == nil {
+		if s.selected {
+			s.modelChanges++
+		}
 		s.sel = Selection{}
 		s.source = ""
 		s.selected = false
 		return
 	}
+	s.noteModel(*sel)
 	s.sel = *sel
 	s.source = source
 	s.selected = true
+}
+
+func (s *ActiveState) noteModel(sel Selection) {
+	if !s.selected || sel.Provider != s.sel.Provider || sel.ID != s.sel.ID {
+		s.modelChanges++
+	}
+}
+
+// ModelGeneration changes whenever the selected provider or model changes, including
+// a switch back to an earlier one, and stays the same across effort-only changes.
+func (s *ActiveState) ModelGeneration() uint64 {
+	return s.modelChanges
 }
 
 // Current returns the active selection and the Source to record on the next
@@ -67,6 +84,7 @@ func (s *ActiveState) Current() (sel Selection, source Source, ok bool) {
 // PickerResult.Degraded. This ends any prior SourceResume carry-over: once the
 // user picks, the run no longer reports the resumed source.
 func (s *ActiveState) ApplyUserSelection(sel Selection, degraded bool) {
+	s.noteModel(sel)
 	s.sel = sel
 	s.selected = true
 	if degraded {

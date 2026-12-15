@@ -301,7 +301,7 @@ func lpExe(t *testing.T) string {
 func lpManager(t *testing.T, root string, extra map[string]any, s config.MCPServer) (*Manager, *tools.Registry) {
 	t.Helper()
 	store := mgrStorePath(t)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: s.Name, Decision: "approved", Modes: []string{"build"},
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: s.Name, Decision: "approved", Modes: []string{"build"},
 		Command: s.Command, Args: s.Args, Env: s.Env})
 	reg := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, Cache: mgrCache(t, root, extra, s), ApprovalStore: store, Registry: reg})
@@ -313,7 +313,7 @@ func lpManager(t *testing.T, root string, extra map[string]any, s config.MCPServ
 func lpStart(t *testing.T, global string, s config.MCPServer, store *sessions.Store) (*Manager, *tools.Registry) {
 	t.Helper()
 	root, approvals := t.TempDir(), mgrStorePath(t)
-	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, Name: s.Name, Decision: "approved", Modes: []string{"build"},
+	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, ID: s.Name, Decision: "approved", Modes: []string{"build"},
 		Command: s.Command, Env: s.Env})
 	raw, cat, err := config.ValidateGlobalSettingsBytes([]byte(global), filepath.Join(t.TempDir(), "settings.yaml"))
 	if cat != config.LoadOK {
@@ -323,7 +323,7 @@ func lpStart(t *testing.T, global string, s config.MCPServer, store *sessions.St
 	for k, v := range s.Env {
 		env[k] = v
 	}
-	composed, err := config.Compose(raw, map[string]any{"mcp_servers": []any{map[string]any{"name": s.Name, "command": s.Command, "env": env}}})
+	composed, err := config.Compose(raw, map[string]any{"mcp_servers": []any{map[string]any{"name": s.Name, "id": s.Name, "command": s.Command, "env": env}}})
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
@@ -429,7 +429,7 @@ func (b *lpSyncBuffer) String() string {
 func TestLocalServerStartsConnectsAndCalls(t *testing.T) {
 	root := t.TempDir()
 	exe := lpExe(t)
-	m, reg := lpManager(t, root, nil, config.MCPServer{Name: "lp", Command: exe, Env: map[string]string{lpModeEnv: "serve"}})
+	m, reg := lpManager(t, root, nil, config.MCPServer{Name: "lp", ID: "lp", Command: exe, Env: map[string]string{lpModeEnv: "serve"}})
 	mgrAwaitState(t, m, "lp", StateConnected)
 
 	if got := mgrToolNames(reg); !slices.Equal(got, []string{"mcp__lp__probe"}) {
@@ -453,7 +453,7 @@ func TestLocalServerStartsConnectsAndCalls(t *testing.T) {
 }
 
 func TestLocalServerElicitation(t *testing.T) {
-	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "elicit"}})
+	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "elicit"}})
 	mgrAwaitState(t, m, "lp", StateConnected)
 	if got := string(lpCall(t, reg, map[string]any{"action": "caps"}).Stdout); got != `{"elicitation":{"form":{},"url":{}}}` {
 		t.Fatalf("declared capabilities = %s", got)
@@ -466,7 +466,7 @@ func TestLocalServerElicitation(t *testing.T) {
 }
 
 func TestLocalServerRawElicitation(t *testing.T) {
-	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}})
+	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}})
 	mgrAwaitState(t, m, "lp", StateConnected)
 	tool, ok := reg.Lookup("mcp__lp__probe")
 	if !ok {
@@ -483,7 +483,7 @@ func TestLocalServerRawElicitation(t *testing.T) {
 
 func TestLocalServerElicitationOpenWhenCallEnds(t *testing.T) {
 	hold := filepath.Join(t.TempDir(), "open")
-	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve", lpHoldEnv: hold}})
+	m, reg := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve", lpHoldEnv: hold}})
 	mgrAwaitState(t, m, "lp", StateConnected)
 	tool, ok := reg.Lookup("mcp__lp__probe")
 	if !ok {
@@ -513,7 +513,7 @@ func TestLocalServerEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	declared := map[string]string{lpModeEnv: "serve", "HOME": "/declared/home", "PATH": bin}
-	m, reg := lpManager(t, root, nil, config.MCPServer{Name: "lp", Command: "mcp-env-probe", Env: declared})
+	m, reg := lpManager(t, root, nil, config.MCPServer{Name: "lp", ID: "lp", Command: "mcp-env-probe", Env: declared})
 	mgrAwaitState(t, m, "lp", StateConnected)
 
 	got := map[string]string{}
@@ -542,7 +542,7 @@ func TestLocalServerCommandLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := map[string]string{lpModeEnv: "serve", lpLogEnv: logPath, "PATH": t.TempDir()}
-		m, _ := lpManager(t, root, nil, config.MCPServer{Name: "lp", Command: "no-such-mcp-program", Env: env})
+		m, _ := lpManager(t, root, nil, config.MCPServer{Name: "lp", ID: "lp", Command: "no-such-mcp-program", Env: env})
 		mgrAwaitState(t, m, "lp", StateFailed)
 		if got := mgrStatus(t, m, "lp").Reason; got != "no-such-mcp-program not found in PATH" {
 			t.Fatalf("reason = %q", got)
@@ -560,7 +560,7 @@ func TestLocalServerCommandLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := map[string]string{lpModeEnv: "serve", "PATH": t.TempDir()}
-		m, _ := lpManager(t, root, nil, config.MCPServer{Name: "lp", Command: "bin/lp", Env: env})
+		m, _ := lpManager(t, root, nil, config.MCPServer{Name: "lp", ID: "lp", Command: "bin/lp", Env: env})
 		mgrAwaitState(t, m, "lp", StateConnected)
 	})
 }
@@ -574,7 +574,7 @@ func TestLocalServerOversizeLineFailsWithoutLogging(t *testing.T) {
 	const maxToolOutput = 300
 	limit := 2 * maxToolOutput
 	m, reg := lpManager(t, t.TempDir(), map[string]any{"sessions": map[string]any{"max_tool_output_bytes": maxToolOutput}},
-		config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}})
+		config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}})
 	mgrAwaitState(t, m, "lp", StateConnected)
 	pid, err := strconv.Atoi(string(lpCall(t, reg, map[string]any{"action": "pid"}).Stdout))
 	if err != nil {
@@ -585,7 +585,7 @@ func TestLocalServerOversizeLineFailsWithoutLogging(t *testing.T) {
 		t.Fatalf("flood call = %+v, want a tool error", res)
 	}
 	mgrAwaitState(t, m, "lp", StateFailed)
-	if got, want := mgrStatus(t, m, "lp").Reason, "message from lp over "+strconv.Itoa(limit)+" bytes"; got != want {
+	if got, want := mgrStatus(t, m, "lp").Reason, "message over "+strconv.Itoa(limit)+" bytes"; got != want {
 		t.Fatalf("reason = %q, want %q", got, want)
 	}
 	lpAwait(t, "the process group to stop", func() bool { return errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH) })
@@ -598,7 +598,7 @@ func TestLocalServerOversizeLineFailsWithoutLogging(t *testing.T) {
 func TestLocalServerCrashStaysFailed(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "log")
 	m, reg := lpManager(t, t.TempDir(), nil,
-		config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve", lpLogEnv: logPath}})
+		config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve", lpLogEnv: logPath}})
 	m.learn(lpSecret)
 	mgrAwaitState(t, m, "lp", StateConnected)
 
@@ -655,7 +655,7 @@ func TestLocalServerStopKillsItsProcessGroup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logPath := filepath.Join(t.TempDir(), "log")
 			m, _ := lpManager(t, t.TempDir(), nil,
-				config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: tc.mode, lpLogEnv: logPath}})
+				config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: tc.mode, lpLogEnv: logPath}})
 			mgrAwaitState(t, m, "lp", StateConnected)
 			lines := lpLogLines(t, logPath)
 			leader, child := lpLogged(lines, "start"), lpLogged(lines, "child")
@@ -697,7 +697,7 @@ func TestLocalServerLostPipeFailsAndStops(t *testing.T) {
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			logPath, store := filepath.Join(t.TempDir(), "log"), evStore(t)
-			m, reg := lpStart(t, "", config.MCPServer{Name: "lp", Command: lpExe(t),
+			m, reg := lpStart(t, "", config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t),
 				Env: map[string]string{lpModeEnv: "linger", lpLogEnv: logPath}}, store)
 			mgrAwaitState(t, m, "lp", StateConnected)
 			pid := lpLogged(lpLogLines(t, logPath), "start")
@@ -760,12 +760,12 @@ func TestLocalServerDisconnectDoesNotWaitForPendingCall(t *testing.T) {
 	}{
 		{"pause", func(m *Manager) error { return m.Pause("lp") }},
 		{"revoke", func(m *Manager) error { return m.Revoke("lp") }},
-		{"remove", func(m *Manager) error { m.Remove("lp", nil); return nil }},
+		{"remove", func(m *Manager) error { m.Remove("lp"); return nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logPath := filepath.Join(t.TempDir(), "log")
 			m, reg := lpManager(t, t.TempDir(), nil,
-				config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "keep-child", lpLogEnv: logPath}})
+				config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "keep-child", lpLogEnv: logPath}})
 			mgrAwaitState(t, m, "lp", StateConnected)
 			leader := lpLogged(lpLogLines(t, logPath), "start")
 			t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL) })
@@ -839,13 +839,13 @@ func TestLocalServerBlockedHandshakeWriteStops(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"remove", 15 * time.Second, func(t *testing.T, m *Manager) { m.Remove("lp", nil) }},
+		{"remove", 15 * time.Second, func(t *testing.T, m *Manager) { m.Remove("lp") }},
 		{"close", 15 * time.Second, closeWithin},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			localHandshakeTimeout = tc.timeout
 			logPath, store := filepath.Join(t.TempDir(), "log"), evStore(t)
-			m, _ := lpStart(t, "", config.MCPServer{Name: "lp", Command: lpExe(t),
+			m, _ := lpStart(t, "", config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t),
 				Env: map[string]string{lpModeEnv: "stuck-cursor", lpLogEnv: logPath}}, store)
 			lpAwait(t, "the program to stop reading", func() bool {
 				data, _ := os.ReadFile(logPath)
@@ -881,7 +881,7 @@ func TestLocalServerSlowStartGetsTheLocalLimit(t *testing.T) {
 	handshakeTimeout, localHandshakeTimeout = 100*time.Millisecond, 10*time.Second
 	t.Cleanup(func() { handshakeTimeout, localHandshakeTimeout = oldRemote, oldLocal })
 
-	m, _ := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "slow-start"}})
+	m, _ := lpManager(t, t.TempDir(), nil, config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "slow-start"}})
 	mgrAwaitState(t, m, "lp", StateConnected)
 }
 
@@ -913,7 +913,7 @@ func TestLocalServerBlockedCallWriteFailsTheServer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			callTimeout = tc.deadline
 			logPath, store := filepath.Join(t.TempDir(), "log"), evStore(t)
-			m, reg := lpStart(t, "", config.MCPServer{Name: "lp", Command: lpExe(t),
+			m, reg := lpStart(t, "", config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t),
 				Env: map[string]string{lpModeEnv: "stuck-after-list", lpLogEnv: logPath}}, store)
 			mgrAwaitState(t, m, "lp", StateConnected)
 			pid := lpLogged(lpLogLines(t, logPath), "start")
@@ -979,7 +979,7 @@ func TestLocalServerBlockedCallWriteFailsTheServer(t *testing.T) {
 
 func TestLocalServerRedactsConfiguredCredentials(t *testing.T) {
 	m, reg := lpStart(t, "mcp_credentials:\n  - origin: https://mcp.example.com\n    token: "+lpSecret+"\n",
-		config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}}, nil)
+		config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}}, nil)
 	mgrAwaitState(t, m, "lp", StateConnected)
 	if res := lpCall(t, reg, map[string]any{"action": "secret"}); string(res.Stdout) != "key=[redacted]" {
 		t.Fatalf("secret call = %+v", res)
@@ -1003,7 +1003,7 @@ func TestLocalServerOversizeThenExitKeepsTheLimitReason(t *testing.T) {
 	const maxToolOutput = 300
 	limit, store := 2*maxToolOutput, evStore(t)
 	m, reg := lpStart(t, "sessions:\n  max_tool_output_bytes: 300\n",
-		config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}}, store)
+		config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}}, store)
 	mgrAwaitState(t, m, "lp", StateConnected)
 	pid, err := strconv.Atoi(string(lpCall(t, reg, map[string]any{"action": "pid"}).Stdout))
 	if err != nil {
@@ -1012,7 +1012,7 @@ func TestLocalServerOversizeThenExitKeepsTheLimitReason(t *testing.T) {
 
 	lpCall(t, reg, map[string]any{"action": "flood-exit", "n": limit + 1})
 	mgrAwaitState(t, m, "lp", StateFailed)
-	want := "message from lp over " + strconv.Itoa(limit) + " bytes"
+	want := "message over " + strconv.Itoa(limit) + " bytes"
 	if got := mgrStatus(t, m, "lp").Reason; got != want {
 		t.Fatalf("reason = %q, want %q", got, want)
 	}
@@ -1034,7 +1034,7 @@ func lpConnectRuns(t *testing.T, runs string, limit time.Duration) (*Conn, int, 
 		localHandshakeTimeout, localProbeTimeout, stopTermAfter, stopKillAfter = oldLimit, oldProbe, oldTerm, oldKill
 	})
 	logPath := filepath.Join(t.TempDir(), "log")
-	s := config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "runs", lpRunsEnv: runs, lpLogEnv: logPath}}
+	s := config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "runs", lpRunsEnv: runs, lpLogEnv: logPath}}
 	start := time.Now()
 	conn, _, err := connectLocal(context.Background(), s, t.TempDir(), 1<<20)
 	elapsed := time.Since(start)
@@ -1109,7 +1109,7 @@ func TestLocalServerMissingProgramIsNotRestarted(t *testing.T) {
 		attempts++
 		return old(s, root, limit)
 	}
-	s := config.MCPServer{Name: "lp", Command: "no-such-mcp-program", Env: map[string]string{"PATH": t.TempDir()}}
+	s := config.MCPServer{Name: "lp", ID: "lp", Command: "no-such-mcp-program", Env: map[string]string{"PATH": t.TempDir()}}
 	_, _, err := connectLocal(context.Background(), s, t.TempDir(), 1<<20)
 	if err == nil || err.Error() != "no-such-mcp-program not found in PATH" || attempts != 1 {
 		t.Fatalf("err %v, attempts %d; want not found, 1", err, attempts)

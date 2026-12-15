@@ -203,6 +203,8 @@ type Deps struct {
 	// Runner (no tool-call iteration) leaves it nil and records only its own round.
 	UsageAcc *model.UsageAccumulator
 
+	RequestUsage func(sel model.Selection, inputTokens, outputTokens int64, ok bool)
+
 	// SubmitStart is the wall-clock instant the user's input for this turn was
 	// accepted at the pre-turn boundary (sessionturn.Persister), threaded through
 	// bootstrap so the final provider round can record one end-to-end turn_latency
@@ -380,6 +382,9 @@ func New(deps Deps) *Runner {
 	}
 	if deps.Usage == nil {
 		deps.Usage = func(int64, int64) {}
+	}
+	if deps.RequestUsage == nil {
+		deps.RequestUsage = func(model.Selection, int64, int64, bool) {}
 	}
 	if deps.Notice == nil {
 		deps.Notice = func(string) {}
@@ -613,6 +618,8 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 	completed := false
 	completeRound := func() {
 		completed = true
+		inputTokens, outputTokens, _, _, anomalies := model.UsageFromStreamUsage(usage, usageValid)
+		r.deps.RequestUsage(sel, inputTokens, outputTokens, len(anomalies) == 0)
 		if r.deps.UsageAcc != nil {
 			r.deps.UsageAcc.Add(usage, usageValid)
 		}

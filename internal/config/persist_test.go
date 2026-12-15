@@ -2281,6 +2281,7 @@ func TestValidateLocalSettingsBytes_MCPGrantShape(t *testing.T) {
 	valid := []string{
 		`{kind: tool, subject: mcp__docs__search, grant_kind: project}`,
 		`{kind: tool, subject: "mcp__docs__*", grant_kind: project}`,
+		`{kind: tool, subject: mcp__` + strings.Repeat("s", 24) + `__` + strings.Repeat("a", 56) + `, grant_kind: project}`,
 	}
 	for _, entry := range valid {
 		if _, cat, err := ValidateLocalSettingsBytes([]byte("permissions:\n  - "+entry+"\n"), "settings.local.yaml"); cat != LoadOK || err != nil {
@@ -2305,7 +2306,7 @@ func TestValidateLocalSettingsBytes_MCPGrantShape(t *testing.T) {
 	for _, s := range []string{
 		"mcp__", "mcp__docs", "mcp__docs__", "mcp____x", "mcp__Docs__x", "mcp__-docs__x", "mcp__docs_x__y",
 		"mcp__dоcs__x", "mcp__" + strings.Repeat("s", 25) + "__x", "mcp__docs__x y", "mcp__docs__*x",
-		"mcp__docs__**", "mcp__docs__a*", "mcp__docs__" + strings.Repeat("a", 54),
+		"mcp__docs__**", "mcp__docs__a*", "mcp__docs__" + strings.Repeat("a", 57),
 	} {
 		invalid = append(invalid, `{kind: tool, subject: "`+s+`", grant_kind: project}`)
 	}

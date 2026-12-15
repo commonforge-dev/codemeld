@@ -220,7 +220,7 @@ func TestSessionWithoutMCPEventsLoadsUnchanged(t *testing.T) {
 }
 
 func TestProductionDispatcher_ElicitorReceivesTheRequestUnchanged(t *testing.T) {
-	one, nine, three := 1.0, 9.0, 3
+	one, nine, three, two, four := 1.0, 9.0, 3, 2, 4
 	var got []tui.MCPElicitRequest
 	d := &productionToolDispatcher{}
 	d.setElicit(func(_ context.Context, req tui.MCPElicitRequest) (tui.MCPElicitAnswer, error) {
@@ -233,6 +233,8 @@ func TestProductionDispatcher_ElicitorReceivesTheRequestUnchanged(t *testing.T) 
 			{Name: "region", Title: "Region", Description: "where", Kind: "enum", Default: "eu", Required: true,
 				Options: []mcphost.ElicitOption{{Value: "eu", Title: "Europe"}, {Value: "us", Title: "US"}}},
 			{Name: "count", Kind: "integer", Min: &one, Max: &nine, MinLength: &three, MaxLength: &three},
+			{Name: "fish", Kind: "multiselect", Default: []any{"tuna"}, MinItems: &two, MaxItems: &four,
+				Options: []mcphost.ElicitOption{{Value: "tuna", Title: "Tuna"}, {Value: "trout"}}},
 		},
 	})
 	want := []tui.MCPElicitRequest{{
@@ -241,6 +243,8 @@ func TestProductionDispatcher_ElicitorReceivesTheRequestUnchanged(t *testing.T) 
 			{Name: "region", Title: "Region", Description: "where", Kind: "enum", Default: "eu", Required: true,
 				Options: []tui.MCPElicitOption{{Value: "eu", Title: "Europe"}, {Value: "us", Title: "US"}}},
 			{Name: "count", Kind: "integer", Min: &one, Max: &nine, MinLength: &three, MaxLength: &three},
+			{Name: "fish", Kind: "multiselect", Default: []any{"tuna"}, MinItems: &two, MaxItems: &four,
+				Options: []tui.MCPElicitOption{{Value: "tuna", Title: "Tuna"}, {Value: "trout"}}},
 		},
 	}}
 	if !reflect.DeepEqual(got, want) {

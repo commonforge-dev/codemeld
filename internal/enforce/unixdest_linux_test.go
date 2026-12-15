@@ -2,6 +2,7 @@ package enforce
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -37,6 +38,7 @@ func unixDestListen(t *testing.T, path string) *net.UnixListener {
 	t.Helper()
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
+		skipIfOuterSandboxRefused(t, errors.Is(err, unix.EPERM), "the unix socket listen on "+path)
 		t.Fatal(err)
 	}
 	ln.SetUnlinkOnClose(false)

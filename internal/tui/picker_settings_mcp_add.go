@@ -204,8 +204,8 @@ func splitMCPCommandLine(line string) ([]string, string) {
 	if inWord {
 		words = append(words, string(word))
 	}
-	if len(words) == 0 {
-		return nil, "Enter the program to start."
+	if len(words) == 0 || strings.TrimSpace(words[0]) == "" {
+		return nil, "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"
 	}
 	return words, ""
 }
@@ -469,18 +469,15 @@ func (a *App) showMCPAddSummary() {
 	}
 	a.showConfirmPage(settingsMCPAddPage, mcpAddSummary(d, file, pg.add.credentialSummary()), "Confirm", func() {
 		pg.add = nil
+		id := pg.highlightedName()
 		a.Notice(pp.deps.MCP.Add(d))
-		pp.renderMCPRows()
-		signIn := false
-		for i, row := range pg.view.Rows {
-			if row.Name == d.Name {
-				pg.list.SetCurrentItem(i)
-				signIn = d.BrowserSignIn && mcpApproved(row) && mcpCanSignIn(row) && pp.deps.MCP.SignIn != nil
-			}
+		if slices.ContainsFunc(pp.deps.MCP.View().Rows, func(r MCPServerRow) bool { return r.ID == d.Name }) {
+			id = d.Name
 		}
+		pp.reselectMCPRow(id)
 		a.app.SetFocus(pg.list)
-		if signIn {
-			a.openMCPSignIn(d.Name)
+		if row, ok := pg.rowAt(pg.list.GetCurrentItem()); ok && row.ID == d.Name && d.BrowserSignIn && mcpApproved(row) && mcpCanSignIn(row) && pp.deps.MCP.SignIn != nil {
+			a.openMCPSignIn(row.ID, row.Name)
 		}
 	}, a.endMCPAdd)
 }

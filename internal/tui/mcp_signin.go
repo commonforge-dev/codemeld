@@ -28,6 +28,7 @@ type MCPSignInPrompt struct {
 }
 
 type mcpSignIn struct {
+	id     string
 	name   string
 	cancel context.CancelFunc
 	text   *tview.TextView
@@ -58,11 +59,11 @@ func (s *mcpSignIn) tryCancel() bool {
 	return true
 }
 
-func (a *App) openMCPSignIn(name string) {
+func (a *App) openMCPSignIn(id, name string) {
 	pp := a.settingsPicker
 	pg := pp.mcp
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &mcpSignIn{name: name, cancel: cancel, text: tview.NewTextView().SetWordWrap(true).SetDynamicColors(true)}
+	s := &mcpSignIn{id: id, name: name, cancel: cancel, text: tview.NewTextView().SetWordWrap(true).SetDynamicColors(true)}
 	s.text.SetText("Starting sign-in to " + escapeTags(fserrors.CollapseControls(name)) + "…\n\nEsc cancels.")
 	s.text.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
 		if ev.Key() != tcell.KeyRune || ev.Rune() != 'c' {
@@ -89,7 +90,7 @@ func (a *App) openMCPSignIn(name string) {
 		}
 	}()
 	go func() {
-		err := signIn(ctx, name, func(p MCPSignInPrompt) {
+		err := signIn(ctx, id, func(p MCPSignInPrompt) {
 			_ = a.onEventLoop(ctx, func() {
 				if pg.signIn == s {
 					s.url = p.AuthorizationURL
@@ -140,13 +141,13 @@ func (a *App) finishMCPSignIn(s *mcpSignIn, err error) {
 	switch {
 	case err == nil:
 		a.closeMCPSignIn()
-		a.mcpAfter(s.name, "")
+		a.mcpAfter(s.id, "")
 	case errors.Is(err, ErrMCPSignInTimedOut):
 		s.url = ""
 		s.text.SetText("Sign-in timed out after 5 minutes; nothing was saved.\n\nEsc closes.")
 	case errors.Is(err, ErrMCPSignInNotNeeded):
 		a.closeMCPSignIn()
-		a.mcpAfter(s.name, fserrors.CollapseControls(s.name)+" connected without sign-in")
+		a.mcpAfter(s.id, fserrors.CollapseControls(s.name)+" connected without sign-in")
 	default:
 		s.url = ""
 		s.text.SetText("Sign-in failed: " + escapeTags(fserrors.CollapseControls(err.Error())) + "\n\nEsc closes.")

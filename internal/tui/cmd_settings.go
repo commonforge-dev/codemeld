@@ -25,9 +25,10 @@ type SettingsPicker interface {
 // PermissionRow is one management copy of a grant. Layer and Path are empty for a session
 // grant, whatever Entry.Layer says.
 type PermissionRow struct {
-	Entry permissions.PermissionEntry
-	Layer permissions.LayerKind
-	Path  string
+	Entry         permissions.PermissionEntry
+	Layer         permissions.LayerKind
+	Path          string
+	MCPServerName string
 }
 
 type ShareResult struct {

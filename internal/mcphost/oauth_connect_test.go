@@ -160,8 +160,8 @@ func oauthStart(t *testing.T, global string, servers ...config.MCPServer) (*Mana
 	}
 	list := make([]any, 0, len(servers))
 	for _, s := range servers {
-		list = append(list, map[string]any{"name": s.Name, "url": s.URL})
-		mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: s.Name, Decision: "approved", Modes: []string{"build"}, URL: s.URL})
+		list = append(list, map[string]any{"name": s.Name, "id": s.Name, "url": s.URL})
+		mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: s.Name, Decision: "approved", Modes: []string{"build"}, URL: s.URL})
 	}
 	composed, err := config.Compose(raw, map[string]any{"mcp_servers": list})
 	if err != nil {
@@ -222,7 +222,7 @@ func TestOAuthRefreshesExpiredTokenBeforeUseAndSavesIt(t *testing.T) {
 	asURL = as.URL
 	global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, pastExpiry))
 
-	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 	if s := mgrStatus(t, m, "work"); s.State != StateConnected || !s.SignedIn {
 		t.Fatalf("status = %+v", s)
 	}
@@ -281,7 +281,7 @@ func TestOAuth401RefreshesOnce(t *testing.T) {
 			asURL = as.URL
 			global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
 
-			m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+			m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 			if s := mgrStatus(t, m, "work"); s.State != tc.want {
 				t.Fatalf("status = %+v, want %s", s, tc.want)
 			}
@@ -319,7 +319,7 @@ func TestOAuth401RefreshAndRetryShareOneHandshakeDeadline(t *testing.T) {
 	global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
 
 	start := time.Now()
-	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 	if s := mgrStatus(t, m, "work"); s.State != StateFailed {
 		t.Fatalf("status = %+v, want %s: two 250ms handshakes must not fit one 400ms deadline", s, StateFailed)
 	}
@@ -339,7 +339,7 @@ func TestOAuthIssuerChangeKeepsStoredTokenAway(t *testing.T) {
 	asURL = other.URL
 	global := writeGlobal(t, "", oauthEntryYAML(srv.url(), stored.URL, oldAccess, oldRefresh, futureExpiry))
 
-	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 	if s := mgrStatus(t, m, "work"); s.State != StateSignInRequired {
 		t.Fatalf("status = %+v", s)
 	}
@@ -365,7 +365,7 @@ func TestOAuthStaticTokenWinsAndLoginsAreKeyedByExactURL(t *testing.T) {
 
 	static := writeGlobal(t, "mcp_credentials:\n  - origin: "+srv.origin()+"\n    token: "+testToken+"\n",
 		oauthEntryYAML(a, as.URL, oldAccess, oldRefresh, futureExpiry))
-	oauthStart(t, static, config.MCPServer{Name: "a", URL: a})
+	oauthStart(t, static, config.MCPServer{Name: "a", ID: "a", URL: a})
 	headers := authHeaders(log)
 	if len(headers) == 0 || slices.ContainsFunc(headers, func(h string) bool { return h != "Bearer "+testToken }) {
 		t.Fatalf("MCP server saw %q, want only the static token", headers)
@@ -378,7 +378,7 @@ func TestOAuthStaticTokenWinsAndLoginsAreKeyedByExactURL(t *testing.T) {
 	log.reqs = nil
 	log.mu.Unlock()
 	global := writeGlobal(t, "", oauthEntryYAML(a, as.URL, oldAccess, oldRefresh, futureExpiry))
-	m, _ := oauthStart(t, global, config.MCPServer{Name: "b", URL: b})
+	m, _ := oauthStart(t, global, config.MCPServer{Name: "b", ID: "b", URL: b})
 	for _, r := range log.all() {
 		if r.auth != "" {
 			t.Fatalf("%s got Authorization %q", r.path, r.auth)
@@ -389,7 +389,7 @@ func TestOAuthStaticTokenWinsAndLoginsAreKeyedByExactURL(t *testing.T) {
 	}
 
 	empty := filepath.Join(t.TempDir(), "settings.yaml")
-	m, _ = oauthStart(t, empty, config.MCPServer{Name: "a", URL: a}, config.MCPServer{Name: "b", URL: b})
+	m, _ = oauthStart(t, empty, config.MCPServer{Name: "a", ID: "a", URL: a}, config.MCPServer{Name: "b", ID: "b", URL: b})
 	for _, name := range []string{"a", "b"} {
 		m.SaveSignIn(name, OAuthEntry{Issuer: as.URL, ClientID: "cid-" + name, AccessToken: "at-" + name, RefreshToken: "rt-" + name,
 			ExpiresAt: time.Now().Add(time.Hour), TokenEndpoint: as.URL + "/token"})
@@ -420,7 +420,7 @@ func TestOAuthRefreshDiscoveryRefusesPlainHTTPAuthorizationServer(t *testing.T) 
 	asURL = as.URL
 	global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
 
-	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 	if s := mgrStatus(t, m, "work"); s.State != StateSignInRequired {
 		t.Fatalf("status = %+v", s)
 	}
@@ -446,7 +446,7 @@ func TestOAuthSaveFailureKeepsSessionLogin(t *testing.T) {
 		as := newFakeAS(t, nil)
 		asURL = as.URL
 		global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
-		m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+		m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 		if err := os.Remove(global); err != nil {
 			t.Fatal(err)
 		}
@@ -481,7 +481,7 @@ func TestOAuthSaveFailureKeepsSessionLogin(t *testing.T) {
 		if err := os.Mkdir(global, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+		m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 		mgrAwaitState(t, m, "work", StateSignInRequired)
 
 		m.SaveSignIn("work", OAuthEntry{Issuer: as.URL, ClientID: "cid", AccessToken: newAccess, RefreshToken: newRefresh,
@@ -530,7 +530,7 @@ func TestOAuthSecretsAreRedacted(t *testing.T) {
 	global := writeGlobal(t, "",
 		oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, pastExpiry),
 		oauthEntryYAML(down, as.URL, oldAccess, oldRefresh, futureExpiry))
-	m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()}, config.MCPServer{Name: "down", URL: down})
+	m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()}, config.MCPServer{Name: "down", ID: "down", URL: down})
 
 	leak, ok := registry.Lookup(ToolName("work", "leak"))
 	if !ok {
@@ -572,7 +572,7 @@ func TestOAuthSavedLoginSecretsAreRedactedBehindAWinningStaticToken(t *testing.T
 	asURL := "https://auth.example"
 	srv, log := oauthServe(t, s, &asURL, nil)
 	global := writeGlobal(t, tokenEntry(srv.origin()), oauthEntryYAML(srv.url(), asURL, oldAccess, oldRefresh, futureExpiry))
-	m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 
 	if st := mgrStatus(t, m, "work"); st.State != StateConnected || !st.StaticToken || !st.SignedIn {
 		t.Fatalf("work = %+v, want connected with the static token and a saved login", st)
@@ -637,7 +637,7 @@ func TestOAuthInitialSaveIsOrderedBeforeItsRefresh(t *testing.T) {
 	as := newFakeAS(t, nil)
 	asURL = as.URL
 	global := writeGlobal(t, "")
-	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, _ := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 	mgrAwaitState(t, m, "work", StateSignInRequired)
 
 	release, _, err := locks.Acquire(global+".lock", time.Second)
@@ -681,7 +681,7 @@ func TestOAuthLateRefreshNeverOverwritesItsSuccessor(t *testing.T) {
 			as.hold = make(chan struct{})
 			asURL = as.URL
 			global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
-			m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+			m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 			tool, ok := registry.Lookup(ToolName("work", "echo"))
 			if !ok {
 				t.Fatalf("echo not registered: %+v", m.Snapshot())
@@ -746,7 +746,7 @@ func TestOAuthSimultaneous401sShareOneRefresh(t *testing.T) {
 	as.oneUse = true
 	asURL = as.URL
 	global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
-	m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+	m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 	tool, ok := registry.Lookup(ToolName("work", "echo"))
 	if !ok {
 		t.Fatalf("echo not registered: %+v", m.Snapshot())
@@ -828,7 +828,7 @@ func TestOAuthFailedRefreshStaysSignInRequired(t *testing.T) {
 			var servers []config.MCPServer
 			for _, name := range tc.names {
 				if !slices.ContainsFunc(servers, func(s config.MCPServer) bool { return s.Name == name }) {
-					servers = append(servers, config.MCPServer{Name: name, URL: srv.url()})
+					servers = append(servers, config.MCPServer{Name: name, ID: name, URL: srv.url()})
 				}
 			}
 			m, registry := oauthStart(t, global, servers...)
@@ -904,7 +904,7 @@ func TestOAuthLegacyReconnectKeepsSignInRequired(t *testing.T) {
 			as, other := newFakeAS(t, nil), newFakeAS(t, nil)
 			asURL.Store(&as.URL)
 			global := writeGlobal(t, "", oauthEntryYAML(srv.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
-			m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: srv.url()})
+			m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: srv.url()})
 			name := ToolName("work", "echo")
 			if res := credInvoke(t, registry, name); res.ExitCode != 0 {
 				t.Fatalf("first call failed: %s", res.Stderr)
@@ -978,7 +978,7 @@ func TestOAuthLearnedSecretsRemoveAlreadyAdmittedToolNames(t *testing.T) {
 				entries = append(entries, oauthEntryYAML(work.url(), as.URL, oldAccess, oldRefresh, futureExpiry))
 			}
 			global := writeGlobal(t, "", entries...)
-			m, registry := oauthStart(t, global, config.MCPServer{Name: "work", URL: work.url()}, config.MCPServer{Name: "other", URL: other.url()})
+			m, registry := oauthStart(t, global, config.MCPServer{Name: "work", ID: "work", URL: work.url()}, config.MCPServer{Name: "other", ID: "other", URL: other.url()})
 
 			leaks := []string{ToolName("work", "t_"+tc.workLeak), ToolName("other", "x_"+tc.otherLeak)}
 			kept := []string{ToolName("work", "echo"), ToolName("other", "keep")}

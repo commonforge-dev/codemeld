@@ -980,7 +980,7 @@ func splitPermissionGrants(rows []PermissionRow) (global, folders, hosts []Permi
 
 func sortPermissionRows(rows []PermissionRow) {
 	sort.SliceStable(rows, func(i, j int) bool {
-		a, b := strings.ToLower(renderPermissionEntry(rows[i].Entry)), strings.ToLower(renderPermissionEntry(rows[j].Entry))
+		a, b := strings.ToLower(renderPermissionEntry(rows[i])), strings.ToLower(renderPermissionEntry(rows[j]))
 		if a != b {
 			return a < b
 		}
@@ -1275,7 +1275,7 @@ func revokeConfirmText(row PermissionRow) (text, action string) {
 	if row.Layer != permissions.LayerProject {
 		return "Revoke this grant?\n\n" + tview.Escape(renderPermissionRow(row)), "Revoke"
 	}
-	return "Remove this shared grant?\n\n" + shareConfirmFact(renderPermissionEntry(row.Entry)) +
+	return "Remove this shared grant?\n\n" + shareConfirmFact(renderPermissionEntry(row)) +
 		"\n\nIt is removed from " + shareConfirmFact(row.Path) +
 		" for everyone who pulls the repository.", "Remove"
 }
@@ -1289,14 +1289,15 @@ func (a *App) showSettingsShare() {
 	if !ok || !pp.shareable(row) {
 		return
 	}
-	a.showSettingsConfirm(shareConfirmText(row.Entry, a.refProjectRoot()), "Share", func() { a.applySettingsShare(row) })
+	a.showSettingsConfirm(shareConfirmText(row, a.refProjectRoot()), "Share", func() { a.applySettingsShare(row) })
 }
 
 // shareConfirmText escapes every fact because tview.Modal parses style tags.
-func shareConfirmText(e permissions.PermissionEntry, projectRoot string) string {
+func shareConfirmText(row PermissionRow, projectRoot string) string {
+	e := row.Entry
 	var b strings.Builder
 	b.WriteString("Share this grant with the team?\n\n")
-	b.WriteString(shareConfirmFact(renderPermissionEntry(e)))
+	b.WriteString(shareConfirmFact(renderPermissionEntry(row)))
 	switch {
 	case permissionIsHostGrant(e):
 		b.WriteString("\n\nIt authorizes network access to " + shareConfirmFact(e.HostScope) + ".")
@@ -1639,18 +1640,19 @@ func permissionIsHostGrant(e permissions.PermissionEntry) bool {
 }
 
 func renderPermissionRow(row PermissionRow) string {
-	label := renderPermissionEntry(row.Entry)
+	label := renderPermissionEntry(row)
 	if row.Layer == "" {
 		return label
 	}
 	return label + " — " + row.Path + " [" + string(row.Layer) + "]"
 }
 
-func renderPermissionEntry(e permissions.PermissionEntry) string {
+func renderPermissionEntry(row PermissionRow) string {
+	e := row.Entry
 	if permissionIsHostGrant(e) {
 		return "allow the " + e.Subject + " tool — " + e.HostScope
 	}
-	return permissionSubjectPhrase(e) + " — " + permissionScopePhrase(e)
+	return permissionSubjectPhrase(e, row.MCPServerName) + " — " + permissionScopePhrase(e)
 }
 
 // permissionSubjectPhrase renders the "what" of a grant. A capability tool subject
@@ -1658,8 +1660,15 @@ func renderPermissionEntry(e permissions.PermissionEntry) string {
 // member list cannot drift from the matcher's source of truth; a legacy concrete tool
 // subject (create, edit, grep, glob, list, tree, read, file_count) names the tool so old
 // grants stay understandable; a direct/literal subject is the command line itself.
-func permissionSubjectPhrase(e permissions.PermissionEntry) string {
+func permissionSubjectPhrase(e permissions.PermissionEntry, mcpName string) string {
 	if e.Kind == permKindTool {
+		if id := permissions.MCPServerOf(e.Subject); id != "" && mcpName != "" && mcpName != id {
+			server := mcpName + " (" + id + ")"
+			if tool := strings.TrimPrefix(e.Subject, "mcp__"+id+"__"); tool != "*" {
+				return "allow the " + tool + " tool of " + server
+			}
+			return "allow every tool of " + server
+		}
 		if phrase := CapabilityCoveragePhrase(e.Subject); phrase != "" {
 			return "allow " + phrase
 		}

@@ -30,10 +30,11 @@ type sessionTempDir struct {
 
 type sessionTempRecord struct {
 	Path    string `json:"path"`
-	Dev     uint64 `json:"dev"`
 	Ino     uint64 `json:"ino"`
 	BtimeNs *int64 `json:"btime_ns,omitempty"`
 }
+
+var errUntrustedRecord = errors.New("untrusted record")
 
 const (
 	openDirPath = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -249,11 +250,11 @@ func procFD(fd int) string {
 }
 
 func (d *sessionTempDir) publishRecord() error {
-	dev, ino, err := d.identity()
+	_, ino, err := d.identity()
 	if err != nil {
 		return err
 	}
-	rec := sessionTempRecord{Path: d.path, Dev: dev, Ino: ino}
+	rec := sessionTempRecord{Path: d.path, Ino: ino}
 	btime, ok, err := heldBirthTime(d.fd, d.path)
 	if err != nil {
 		return err
@@ -364,12 +365,15 @@ func removeRecordedSessionTempDir(records *os.File, name string) error {
 	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
+	if errors.Is(err, errUntrustedRecord) {
+		return dropUntrustedRecord(records, name, err)
+	}
 	if err != nil {
 		return err
 	}
 	parentPath := filepath.Dir(rec.Path)
 	parent, err := unix.Open(parentPath, openDirRead, 0)
-	if errors.Is(err, unix.ENOENT) {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
 		return dropRecordAt(records, name)
 	}
 	if err != nil {
@@ -400,7 +404,7 @@ func removeRecordedSessionTempDir(records *os.File, name string) error {
 	if rec.BtimeNs == nil || !ok {
 		return errors.Join(fmt.Errorf("bootstrap: %s has no birth time to prove codemeld created it; left untouched (record %s dropped)", rec.Path, recordPath), dropRecordAt(records, name))
 	}
-	if uint64(st.Dev) != rec.Dev || st.Ino != rec.Ino || btime != *rec.BtimeNs {
+	if st.Ino != rec.Ino || btime != *rec.BtimeNs {
 		return errors.Join(fmt.Errorf("bootstrap: %s is not the folder codemeld recorded; left untouched", rec.Path), dropRecordAt(records, name))
 	}
 	if err := removeHeldDir(parent, name, fd, rec.Path); err != nil && !onlyNotExist(err) {
@@ -409,9 +413,42 @@ func removeRecordedSessionTempDir(records *os.File, name string) error {
 	return dropRecordAt(records, name)
 }
 
+func dropUntrustedRecord(records *os.File, name string, untrusted error) error {
+	dropErr := dropRecordAt(records, name)
+	if !errors.Is(dropErr, unix.EISDIR) {
+		return errors.Join(fmt.Errorf("%w; record dropped", untrusted), dropErr)
+	}
+	dir := int(records.Fd())
+	recordPath := filepath.Join(records.Name(), name)
+	err := unix.Unlinkat(dir, name, unix.AT_REMOVEDIR)
+	if err == nil {
+		return fmt.Errorf("%w; record dropped", untrusted)
+	}
+	if !errors.Is(err, unix.ENOTEMPTY) && !errors.Is(err, unix.EEXIST) {
+		return errors.Join(untrusted, &os.PathError{Op: "remove", Path: recordPath, Err: err})
+	}
+	quarantineName := func(suffix string) string {
+		return "untrusted-" + name[:min(len(name), unix.NAME_MAX-len("untrusted-")-len(suffix))] + suffix
+	}
+	target := quarantineName("")
+	for try := 0; ; try++ {
+		err = unix.Renameat2(dir, name, dir, target, unix.RENAME_NOREPLACE)
+		if err == nil {
+			return fmt.Errorf("%w; moved to %s with its contents left untouched", untrusted, filepath.Join(records.Name(), target))
+		}
+		if !errors.Is(err, unix.EEXIST) || try == 8 {
+			return errors.Join(untrusted, &os.PathError{Op: "rename", Path: recordPath, Err: err})
+		}
+		target = quarantineName(fmt.Sprintf("-%016x", rand.Uint64()))
+	}
+}
+
 func readSessionTempRecord(records *os.File, name string) (sessionTempRecord, error) {
 	recordPath := filepath.Join(records.Name(), name)
 	fd, err := unix.Openat(int(records.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ELOOP) {
+		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w: %w", errUntrustedRecord, &os.PathError{Op: "open", Path: recordPath, Err: err})
+	}
 	if err != nil {
 		return sessionTempRecord{}, &os.PathError{Op: "open", Path: recordPath, Err: err}
 	}
@@ -420,27 +457,31 @@ func readSessionTempRecord(records *os.File, name string) (sessionTempRecord, er
 	if info, err := f.Stat(); err != nil {
 		return sessionTempRecord{}, err
 	} else if !info.Mode().IsRegular() {
-		return sessionTempRecord{}, fmt.Errorf("bootstrap: record %s is not a regular file", recordPath)
+		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w %s is not a regular file", errUntrustedRecord, recordPath)
 	}
 	var raw struct {
 		Path    string  `json:"path"`
-		Dev     *uint64 `json:"dev"`
 		Ino     *uint64 `json:"ino"`
 		BtimeNs *int64  `json:"btime_ns"`
 	}
 	dec := json.NewDecoder(f)
-	if err := dec.Decode(&raw); err != nil {
-		return sessionTempRecord{}, fmt.Errorf("bootstrap: unreadable record %s: %w", recordPath, err)
+	var readErr *os.PathError
+	if err := dec.Decode(&raw); errors.As(err, &readErr) {
+		return sessionTempRecord{}, err
+	} else if err != nil {
+		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w %s is unreadable: %w", errUntrustedRecord, recordPath, err)
 	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return sessionTempRecord{}, fmt.Errorf("bootstrap: record %s has data after its JSON object", recordPath)
+	if err := dec.Decode(&struct{}{}); errors.As(err, &readErr) {
+		return sessionTempRecord{}, err
+	} else if !errors.Is(err, io.EOF) {
+		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w %s has data after its JSON object", errUntrustedRecord, recordPath)
 	}
-	if raw.Dev == nil || raw.Ino == nil {
-		return sessionTempRecord{}, fmt.Errorf("bootstrap: record %s lacks the folder's dev or ino", recordPath)
+	if raw.Ino == nil {
+		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w %s lacks the folder's ino", errUntrustedRecord, recordPath)
 	}
-	rec := sessionTempRecord{Path: raw.Path, Dev: *raw.Dev, Ino: *raw.Ino, BtimeNs: raw.BtimeNs}
+	rec := sessionTempRecord{Path: raw.Path, Ino: *raw.Ino, BtimeNs: raw.BtimeNs}
 	if !filepath.IsAbs(rec.Path) || filepath.Clean(rec.Path) != rec.Path || filepath.Base(rec.Path) != name {
-		return sessionTempRecord{}, fmt.Errorf("bootstrap: record %s names %q, not a folder called %s", recordPath, rec.Path, name)
+		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w %s names %q, not a folder called %s", errUntrustedRecord, recordPath, rec.Path, name)
 	}
 	return rec, nil
 }

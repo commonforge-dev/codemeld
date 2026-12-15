@@ -5430,7 +5430,9 @@ func TestRevokeRow_DeletesOnlyTheRowsOwnFile(t *testing.T) {
 	}
 	requireRows(t, auth, localRow(root, entry), projectRow(root, entry))
 
-	auth.RevokeRow(localRow(root, entry), notices)
+	if !auth.RevokeRow(localRow(root, entry), notices) {
+		t.Fatal("RevokeRow = false for a grant it deleted")
+	}
 
 	requireFileGrants(t, config.LocalSettingsPath(root), root)
 	requireSharedProjectSettingsUnchanged(t, root, sharedBytes, "a local-row revoke")
@@ -5479,7 +5481,9 @@ func TestRevokeRow_UnlayeredRowRevokesTheSessionGrant(t *testing.T) {
 	auth.grants.AppendPermission(entry)
 	requireRows(t, auth, tui.PermissionRow{Entry: entry})
 
-	auth.RevokeRow(tui.PermissionRow{Entry: entry}, &recordingNotices{})
+	if !auth.RevokeRow(tui.PermissionRow{Entry: entry}, &recordingNotices{}) {
+		t.Fatal("RevokeRow = false for a session grant it revoked")
+	}
 
 	if cacheHasGrant(auth.grants.cache, entry.DedupKey()) {
 		t.Fatal("the session grant kept authorizing after its revoke")
@@ -5564,7 +5568,9 @@ func TestRevokeRow_ProjectEntryAbsentFromTheSharedFileSkips(t *testing.T) {
 			wantRows = append(wantRows, projectRow(root, entry))
 			notices := &recordingNotices{}
 
-			auth.RevokeRow(projectRow(root, entry), notices)
+			if auth.RevokeRow(projectRow(root, entry), notices) {
+				t.Fatal("RevokeRow = true for a skipped revoke")
+			}
 
 			requireSharedProjectSettingsUnchanged(t, root, sharedBytes, "a skipped project-row revoke")
 			if want := tui.RenderRevokeSkipNotice(projectSettingsPath(root), holding); len(notices.texts) != 1 || notices.texts[0] != want {
@@ -5596,7 +5602,9 @@ func TestRevokeRow_ProjectEntryRemovedBeforeTheLockSkips(t *testing.T) {
 	t.Cleanup(func() { beforeRevokeRowPersist = nil })
 	notices := &recordingNotices{}
 
-	auth.RevokeRow(projectRow(root, entry), notices)
+	if auth.RevokeRow(projectRow(root, entry), notices) {
+		t.Fatal("RevokeRow = true for a locked no-op")
+	}
 
 	if !ran {
 		t.Fatal("the hook between the preflight and the locked delete never ran")
@@ -5610,6 +5618,34 @@ func TestRevokeRow_ProjectEntryRemovedBeforeTheLockSkips(t *testing.T) {
 	if !cacheHasGrant(auth.grants.cache, entry.DedupKey()) {
 		t.Fatal("a locked no-op dropped the live grant")
 	}
+	requireRows(t, auth, projectRow(root, entry))
+	assertNoRevokeEvent(t, store)
+}
+
+func TestRevokeRow_PersistFailureReportsNothingRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	auth, root, _, store := approvedShareAuthorizer(t)
+	entry := folderGrant(root, "read_file")
+	seedProjectGrant(t, auth, root, entry)
+	path := projectSettingsPath(root)
+	dir := filepath.Dir(path)
+	beforeRevokeRowPersist = func() {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { beforeRevokeRowPersist = nil; _ = os.Chmod(dir, 0o755) })
+	notices := &recordingNotices{}
+
+	if auth.RevokeRow(projectRow(root, entry), notices) {
+		t.Fatal("RevokeRow = true after the settings write failed")
+	}
+	if prefix := "revoke failed — could not remove the grant from " + path + ": "; len(notices.texts) != 1 || !strings.HasPrefix(notices.texts[0], prefix) {
+		t.Fatalf("revoke notices = %v, want one starting %q", notices.texts, prefix)
+	}
+	requireFileGrants(t, path, root, entry)
 	requireRows(t, auth, projectRow(root, entry))
 	assertNoRevokeEvent(t, store)
 }
@@ -5651,7 +5687,9 @@ func TestRevokeRow_UninspectableSharedFileFailsAndKeepsTheGrant(t *testing.T) {
 			}
 			notices := &recordingNotices{}
 
-			auth.RevokeRow(projectRow(root, entry), notices)
+			if auth.RevokeRow(projectRow(root, entry), notices) {
+				t.Fatal("RevokeRow = true for a failed revoke")
+			}
 
 			if tc.unreadable {
 				_ = os.Chmod(path, 0o600)

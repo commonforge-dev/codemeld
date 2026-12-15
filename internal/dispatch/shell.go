@@ -172,6 +172,10 @@ type ConfinementReporter interface {
 	Confined(ctx context.Context) (bool, error)
 }
 
+type ShellSandboxReporter interface {
+	Sandboxed(ctx context.Context) (bool, error)
+}
+
 // OutsideEntryMatcher is asked before authorization to choose a route, so an implementation must
 // only read state.
 type OutsideEntryMatcher interface {
@@ -352,11 +356,12 @@ func DispatchShell(ctx context.Context, input string, home string, processCWD st
 	}
 
 	if !split.AllowedShell {
-		ask, err := refuseReadOnlyLiteral(split.LiteralInput, scope, home, modeCtx, policy)
+		ask, wildcardOnly, err := refuseReadOnlyLiteral(split.LiteralInput, scope, home, modeCtx, policy)
 		if err != nil {
 			return tools.Result{}, err
 		}
 		modeCtx.ShellPathAsk = ask
+		modeCtx.WildcardOnlyAsk = wildcardOnly
 		return dispatchLiteral(ctx, split.LiteralInput, scope, authorizer, runner, modeCtx)
 	}
 	if split.LiteralRoute {
@@ -395,11 +400,12 @@ func DispatchShell(ctx context.Context, input string, home string, processCWD st
 		if err := refuseLiteralEntry(ctx, runner, split.LiteralInput, scope, home); err != nil {
 			return tools.Result{}, err
 		}
-		ask, err := refuseReadOnlyLiteral(split.LiteralInput, scope, home, modeCtx, policy)
+		ask, wildcardOnly, err := refuseReadOnlyLiteral(split.LiteralInput, scope, home, modeCtx, policy)
 		if err != nil {
 			return tools.Result{}, err
 		}
 		modeCtx.ShellPathAsk = ask
+		modeCtx.WildcardOnlyAsk = wildcardOnly
 		return dispatchLiteral(ctx, split.LiteralInput, scope, authorizer, runner, modeCtx)
 	}
 	reroute, err := confinedStagesNeedShell(ctx, runner, split.Stages, scope, home)
@@ -536,11 +542,23 @@ func confinedStagesNeedShell(ctx context.Context, run Runner, stages []permissio
 	if slices.ContainsFunc(stages, permissions.StageForcesShell) {
 		return true, nil
 	}
-	if !slices.ContainsFunc(stages, func(stage permissions.StageNormalization) bool { return permissions.StageNeedsShell(stage, scope) }) &&
-		verifyStagePrograms(stages, scope, home) == nil {
+	needsShell := slices.ContainsFunc(stages, func(stage permissions.StageNormalization) bool { return permissions.StageNeedsShell(stage, scope) })
+	found := verifyStagePrograms(stages, scope, home) == nil
+	if !needsShell && found {
 		return false, nil
 	}
-	return runsConfined(ctx, run)
+	confined, err := runsConfined(ctx, run)
+	if err != nil || confined {
+		return confined, err
+	}
+	if !needsShell || !found {
+		return false, nil
+	}
+	sandbox, ok := run.(ShellSandboxReporter)
+	if !ok {
+		return false, nil
+	}
+	return sandbox.Sandboxed(ctx)
 }
 
 func runsConfined(ctx context.Context, run Runner) (bool, error) {
@@ -565,24 +583,25 @@ func dispatchConfinedShell(ctx context.Context, literalInput string, stages []pe
 	}
 	modeCtx.LiteralRoute = true
 	modeCtx.Stages = stages
-	ask, err := refuseReadOnlyLiteral(literalInput, scope, home, modeCtx, guard)
+	ask, wildcardOnly, err := refuseReadOnlyLiteral(literalInput, scope, home, modeCtx, guard)
 	if err != nil {
 		return tools.Result{}, err
 	}
 	modeCtx.ShellPathAsk = ask || slices.Contains(asks, true)
+	modeCtx.WildcardOnlyAsk = wildcardOnly && !slices.Contains(asks, true)
 	return dispatchLiteral(ctx, literalInput, scope, authorizer, run, modeCtx)
 }
 
-func refuseReadOnlyLiteral(literalInput string, scope string, home string, modeCtx permissions.ModeContext, guard securitystate.Policy) (bool, error) {
+func refuseReadOnlyLiteral(literalInput string, scope string, home string, modeCtx permissions.ModeContext, guard securitystate.Policy) (ask bool, wildcardOnly bool, err error) {
 	if guard.Blocked == nil {
-		return false, nil
+		return false, false, nil
 	}
 	canonical, err := permissions.CanonicalLiteralForm(literalInput)
 	if err != nil {
-		return false, nil
+		return false, false, nil
 	}
 	if !permissions.ReadOnlyShell(permissions.MatchRequest{Kind: "literal", Subject: canonical, PathScope: scope}, modeCtx) {
-		return false, nil
+		return false, false, nil
 	}
 	stages := permissions.LiteralStages(canonical)
 	var candidates []string
@@ -591,15 +610,22 @@ func refuseReadOnlyLiteral(literalInput string, scope string, home string, modeC
 	}
 	if refusal := guard.RefuseShell("literal", canonical, scope, candidates); refusal != nil {
 		refusal.ArgumentHash = permissions.ComputeArgumentHash(canonical)
-		return false, refusal
+		return false, false, refusal
 	}
+	otherReason := false
 	for _, stage := range stages {
 		argv := execArgv(stage, home)
-		if permissions.LiteralRewriteAsks(stage, scope) || permissions.ShellPathAsks(guard.Blocked, scope, argv, permissions.ShellPathCandidates(argv, scope, home)) {
-			return true, nil
+		if permissions.ShellPathAsks(guard.Blocked, scope, argv, permissions.ShellPathCandidates(argv, scope, home)) {
+			return true, false, nil
+		}
+		if permissions.LiteralRewriteAsks(stage, scope) {
+			ask = true
+			if permissions.LiteralRewriteAsksSandboxed(stage, scope) {
+				otherReason = true
+			}
 		}
 	}
-	return false, nil
+	return ask, ask && !otherReason, nil
 }
 
 func refuseReadOnlyStages(stages []permissions.StageNormalization, scope string, home string, modeCtx permissions.ModeContext, guard securitystate.Policy) ([]bool, error) {

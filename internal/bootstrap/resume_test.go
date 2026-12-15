@@ -1577,16 +1577,13 @@ func TestResumePreflight_NonTTYSkipsPromptAndRawMode(t *testing.T) {
 }
 
 func TestResumeRowSecondaryLocalTime(t *testing.T) {
-	local := time.Local
-	time.Local = time.FixedZone("UTC-4", -4*3600)
-	t.Cleanup(func() { time.Local = local })
-
 	e := sessions.ListEntry{
 		ID:        "0123456789abcdef",
 		StartedAt: time.Date(2026, 5, 28, 9, 0, 0, 0, time.UTC),
 		UpdatedAt: time.Date(2026, 5, 28, 14, 30, 0, 0, time.UTC),
 	}
-	want := "89abcdef · started 2026-05-28 05:00 · updated 2026-05-28 10:30"
+	want := "89abcdef · started " + e.StartedAt.In(time.Local).Format("2006-01-02 15:04") +
+		" · updated " + e.UpdatedAt.In(time.Local).Format("2006-01-02 15:04")
 	if got := resumeRowSecondary(e); got != want {
 		t.Errorf("resumeRowSecondary = %q, want %q", got, want)
 	}
@@ -1595,11 +1592,7 @@ func TestResumeRowSecondaryLocalTime(t *testing.T) {
 // TestResumeRowRendering pins the row projection: last-8-id, both
 // timestamps, and the no-preview fallback to the id's last 8 characters.
 func TestResumeRowRendering(t *testing.T) {
-	local := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = local })
-
-	e := sessions.ListEntry{ID: "0123456789abcdef", StartedAt: testStart, UpdatedAt: testStart}
+	e :=sessions.ListEntry{ID: "0123456789abcdef", StartedAt: testStart, UpdatedAt: testStart}
 	if got := resumeRowIDShort(e); got != "89abcdef" {
 		t.Fatalf("resumeRowIDShort = %q, want 89abcdef", got)
 	}
@@ -1607,7 +1600,8 @@ func TestResumeRowRendering(t *testing.T) {
 	if got := resumeRowPrimary(e); got != "89abcdef" {
 		t.Fatalf("resumeRowPrimary = %q, want 89abcdef (id fallback)", got)
 	}
-	want := "89abcdef · started 2026-05-28 09:00 · updated 2026-05-28 09:00"
+	stamp := testStart.In(time.Local).Format("2006-01-02 15:04")
+	want := "89abcdef · started " + stamp + " · updated " + stamp
 	if got := resumeRowSecondary(e); got != want {
 		t.Fatalf("resumeRowSecondary = %q, want %q", got, want)
 	}

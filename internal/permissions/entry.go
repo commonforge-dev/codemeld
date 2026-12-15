@@ -76,10 +76,10 @@ func IsMCPSubject(subject string) bool {
 	return MCPServerOf(subject) != ""
 }
 
+// The longest tool part a 64-byte model-facing tool name leaves under a one-character server name.
+const maxMCPToolBytes = 64 - len("mcp__a__")
+
 func MCPServerOf(subject string) string {
-	if len(subject) > 64 {
-		return ""
-	}
 	rest, ok := strings.CutPrefix(subject, mcpSubjectPrefix)
 	if !ok {
 		return ""
@@ -88,7 +88,7 @@ func MCPServerOf(subject string) string {
 	if !ok || !mcpServerPattern.MatchString(server) {
 		return ""
 	}
-	if tool != "*" && !mcpToolPattern.MatchString(tool) {
+	if tool != "*" && (len(tool) > maxMCPToolBytes || !mcpToolPattern.MatchString(tool)) {
 		return ""
 	}
 	return server

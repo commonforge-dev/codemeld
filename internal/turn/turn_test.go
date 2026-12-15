@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3165,5 +3166,91 @@ func TestRun_ProviderRoundTripCountsChunksAndReasoningRunes(t *testing.T) {
 	}
 	if rounds := providerRoundTripEvents(t, diskRecords(t, store)); len(rounds) != 1 || rounds[0].Chunks != 5 || rounds[0].ReasoningChars != 5 {
 		t.Fatalf("provider_round_trip = %+v, want chunks 5 and reasoning_chars 5", rounds)
+	}
+}
+
+type requestUsageSample struct {
+	provider, modelID string
+	in, out           int64
+	ok                bool
+}
+
+func recordRequestUsage(samples *[]requestUsageSample) func(model.Selection, int64, int64, bool) {
+	return func(sel model.Selection, in, out int64, ok bool) {
+		*samples = append(*samples, requestUsageSample{sel.Provider, sel.ID, in, out, ok})
+	}
+}
+
+func TestToolLoop_RequestUsageReportsEachSuccessfulRequestOnce(t *testing.T) {
+	noSleep(t)
+	store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+	detailed := []byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":900,"completion_tokens":10,"total_tokens":910,"prompt_tokens_details":{"cached_tokens":800},"completion_tokens_details":{"reasoning_tokens":8}}}`)
+	client := steppedClient(func(call int) (provider.Response, error) {
+		switch call {
+		case 1:
+			dec := &dropDecoder{first: usageChunk(7000, 7), err: io.ErrUnexpectedEOF}
+			return provider.Response{Stream: ssestream.NewStream[openai.ChatCompletionChunk](dec, nil)}, nil
+		case 2:
+			return provider.Response{Stream: newStream(toolCallChunk(), detailed)}, nil
+		default:
+			return provider.Response{Stream: newStream(contentChunk("done"), finishChunk("stop"), usageChunk(100, 5))}, nil
+		}
+	})
+	var samples []requestUsageSample
+	loop := NewToolLoop(Deps{
+		Active:          selectedState("openai", "gpt-x", model.EffortDefault),
+		Store:           store,
+		Client:          client,
+		Retry:           retryOn(),
+		RollbackPartial: func() {},
+		Flush:           storeFlush(store),
+		RequestUsage:    recordRequestUsage(&samples),
+	}, &fakeDispatcher{}, 1)
+
+	if err := loop.Run(context.Background()); err != nil {
+		t.Fatalf("ToolLoop.Run() error = %v, want nil", err)
+	}
+	want := []requestUsageSample{{"openai", "gpt-x", 900, 10, true}, {"openai", "gpt-x", 100, 5, true}}
+	if !slices.Equal(samples, want) {
+		t.Fatalf("request usage = %+v, want %+v (the failed attempt never reported)", samples, want)
+	}
+	mr := decodeModelResponse(t, store.Records())
+	if mr.InputTokens != 8000 || mr.OutputTokens != 22 {
+		t.Fatalf("model_response tokens = (%d, %d), want the cumulative (8000, 22)", mr.InputTokens, mr.OutputTokens)
+	}
+}
+
+func TestRun_RequestUsageUnknownForMissingOrMalformedCounts(t *testing.T) {
+	usage := func(fields string) []byte {
+		return []byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{` + fields + `}}`)
+	}
+	cases := []struct {
+		name   string
+		chunks [][]byte
+	}{
+		{"no usage chunk", nil},
+		{"missing output", [][]byte{usage(`"prompt_tokens":900`)}},
+		{"missing input", [][]byte{usage(`"completion_tokens":9`)}},
+		{"negative input", [][]byte{usage(`"prompt_tokens":-1,"completion_tokens":9`)}},
+		{"malformed output", [][]byte{usage(`"prompt_tokens":900,"completion_tokens":"nine"`)}},
+		{"null output", [][]byte{usage(`"prompt_tokens":900,"completion_tokens":null`)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var samples []requestUsageSample
+			chunks := append([][]byte{contentChunk("ok"), finishChunk("stop")}, tc.chunks...)
+			runner := New(Deps{
+				Active:       selectedState("openai", "gpt-x", model.EffortDefault),
+				Store:        storeAt(filepath.Join(t.TempDir(), "session.json")),
+				Client:       streamClient(chunks...),
+				RequestUsage: recordRequestUsage(&samples),
+			})
+			if err := runner.Run(context.Background()); err != nil {
+				t.Fatalf("Run() error = %v, want nil", err)
+			}
+			if len(samples) != 1 || samples[0].ok {
+				t.Fatalf("request usage = %+v, want one sample marked unknown", samples)
+			}
+		})
 	}
 }

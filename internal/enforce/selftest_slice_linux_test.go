@@ -190,6 +190,7 @@ func TestSliceSelfTestPolicyFrame(t *testing.T) {
 func TestSliceSelfTestThreadIdentityChecks(t *testing.T) {
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
+		skipIfOuterSandboxRefused(t, errors.Is(err, unix.EPERM), "the loopback TCP listen")
 		t.Fatal(err)
 	}
 	defer func() { _ = ln.Close() }()
@@ -228,6 +229,8 @@ func TestSliceSelfTestThreadIdentityChecks(t *testing.T) {
 		if err != nil {
 			_ = ln.SetDeadline(time.Now())
 			<-accepted
+			var ee *exec.ExitError
+			skipIfOuterSandboxRefused(t, errors.As(err, &ee) && ee.ExitCode() == probeDenied, p+"'s connect")
 			t.Fatalf("%s unconfined: %v\n%s", p, err, out)
 		}
 		if got := <-accepted; got != "payload-"+p {

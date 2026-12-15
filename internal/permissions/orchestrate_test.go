@@ -1647,6 +1647,74 @@ func TestAuthorizeShellPathAskSkipsModePosture(t *testing.T) {
 	})
 }
 
+func TestModePostureSandboxedBuildWildcardOnlyAsk(t *testing.T) {
+	readOnly := MatchRequest{Kind: subjectKindLiteral, Subject: "ls /d/*.lock 2>/dev/null", PathScope: scopeProj}
+	flagged := ModeContext{Mode: "build", Class: ClassMutating, LiteralRoute: true, ShellPathAsk: true, WildcardOnlyAsk: true, ExecutionConstrained: true}
+	run := func(t *testing.T, req MatchRequest, mc ModeContext) (Decision, bool, []orchEmitted) {
+		t.Helper()
+		f := newFixture(neverPrompt, nil)
+		d, handled, err := modePosture(context.Background(), req, mc, f.deps)
+		if err != nil {
+			t.Fatalf("modePosture: %v", err)
+		}
+		return d, handled, f.cap.events
+	}
+
+	d, handled, events := run(t, readOnly, flagged)
+	if !handled || !d.ReadOnlyAuto || d.Outcome != outcomeOnce {
+		t.Fatalf("decision = %+v, handled = %v; want the read-only auto-allow", d, handled)
+	}
+	if len(events) != 1 || events[0].outcomeSource != "mode_auto" {
+		t.Fatalf("events = %+v, want one mode_auto event", events)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		req    MatchRequest
+		modify func(*ModeContext)
+	}{
+		{"unsandboxed", readOnly, func(mc *ModeContext) { mc.ExecutionConstrained = false }},
+		{"settings broken", readOnly, func(mc *ModeContext) { mc.SettingsBroken = true }},
+		{"not wildcard only", readOnly, func(mc *ModeContext) { mc.WildcardOnlyAsk = false }},
+		{"direct request", MatchRequest{Kind: subjectKindDirect, Subject: "ls", SubjectTokens: []string{"ls"}, PathScope: scopeProj}, func(mc *ModeContext) {
+			mc.LiteralRoute = false
+			mc.Stages = []StageNormalization{{Route: RouteDirect, Tokens: []string{"ls"}, ExecForms: []HomeExpansion{{}}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := flagged
+			tc.modify(&mc)
+			if d, handled, events := run(t, tc.req, mc); handled || len(events) != 0 {
+				t.Fatalf("decision = %+v, handled = %v, events = %+v; want not handled and no events", d, handled, events)
+			}
+		})
+	}
+
+	for _, m := range []string{"plan", "auto_edits"} {
+		for _, constrained := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s constrained=%v", m, constrained), func(t *testing.T) {
+				mc := flagged
+				mc.Mode = m
+				mc.ExecutionConstrained = constrained
+				dOn, handledOn, eventsOn := run(t, readOnly, mc)
+				mc.WildcardOnlyAsk = false
+				dOff, handledOff, eventsOff := run(t, readOnly, mc)
+				if !reflect.DeepEqual(dOn, dOff) || handledOn != handledOff || !reflect.DeepEqual(eventsOn, eventsOff) {
+					t.Fatalf("with flag: %+v %v %+v; without: %+v %v %+v", dOn, handledOn, eventsOn, dOff, handledOff, eventsOff)
+				}
+			})
+		}
+	}
+
+	t.Run("change", func(t *testing.T) {
+		change := MatchRequest{Kind: subjectKindLiteral, Subject: "rm /d/*.lock 2>/dev/null", PathScope: scopeProj}
+		d, _, events := run(t, change, flagged)
+		if d.ReadOnlyAuto || d.Outcome == outcomeOnce || len(events) != 0 {
+			t.Fatalf("decision = %+v, events = %+v; want no auto-allow", d, events)
+		}
+	})
+}
+
 func webReq(subject string) MatchRequest {
 	return MatchRequest{Kind: subjectKindTool, Subject: subject, PathScope: scopeProj}
 }

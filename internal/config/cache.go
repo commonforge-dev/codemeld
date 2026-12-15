@@ -63,10 +63,10 @@ type RetrySettings struct {
 
 // WebResearchSettings excludes the API key so formatted settings cannot disclose it.
 type MCPServer struct {
-	Name, URL, Command string
-	Args               []string
-	Env                map[string]string
-	Source             string
+	Name, ID, URL, Command string
+	Args                   []string
+	Env                    map[string]string
+	Source                 string
 }
 
 type MCPCredential struct{ Origin, Token, TokenEnv string }
@@ -1003,7 +1003,7 @@ func parseMCPServers(composed map[string]any) ([]MCPServer, error) {
 			return nil, fmt.Errorf("config: %s.%d is not a mapping, got %T", mcpServersKey, i, item)
 		}
 		var s MCPServer
-		for key, dst := range map[string]*string{"name": &s.Name, "url": &s.URL, "command": &s.Command, "source": &s.Source} {
+		for key, dst := range map[string]*string{"name": &s.Name, "id": &s.ID, "url": &s.URL, "command": &s.Command, "source": &s.Source} {
 			v, has := m[key]
 			if !has {
 				continue

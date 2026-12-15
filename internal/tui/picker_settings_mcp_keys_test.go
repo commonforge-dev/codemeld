@@ -19,11 +19,11 @@ type mcpKeyCalls struct {
 
 func mcpKeysView() MCPPageView {
 	return MCPPageView{Rows: []MCPServerRow{
-		{Name: "docs", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "connected"},
-		{Name: "git", Source: "settings.local.yaml", Target: "git-mcp", Modes: []string{"build"}, State: "paused"},
-		{Name: "web", Source: "settings.yaml", Target: "https://web.example.com", Remote: true, State: "declined"},
-		{Name: "new", Source: "settings.yaml", Target: "https://new.example.com", Remote: true, State: "not approved"},
-		{Name: "mine", Source: "settings.local.yaml", Target: "https://mine.example.com", Remote: true, Modes: []string{"build"}, State: "connected", Shadows: true},
+		{Name: "docs", ID: "d1", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "connected"},
+		{Name: "git", ID: "g1", Source: "settings.local.yaml", Target: "git-mcp", Modes: []string{"build"}, State: "paused"},
+		{Name: "web", ID: "w1", Source: "settings.yaml", Target: "https://web.example.com", Remote: true, State: "declined"},
+		{Name: "new", ID: "n1", Source: "settings.yaml", Target: "https://new.example.com", Remote: true, State: "not approved"},
+		{Name: "mine", ID: "m1", Source: "settings.local.yaml", Target: "https://mine.example.com", Remote: true, Modes: []string{"build"}, State: "connected"},
 	}}
 }
 
@@ -36,23 +36,25 @@ func openMCPKeysPage(t *testing.T) (*App, *mcpKeyCalls) {
 		c.calls = append(c.calls, call)
 		return ""
 	}
-	deps.MCP.SetModes = func(name string, modes []string) string {
+	deps.MCP.SetModes = func(id string, modes []string) string {
 		c.modes = modes
-		return record("modes " + name)
+		return record("modes " + id)
 	}
-	deps.MCP.ApprovalRequest = func(name string, grants []PermissionRow) (MCPApprovalRequest, string) {
+	deps.MCP.ApprovalRequest = func(id string, grants []PermissionRow) (MCPApprovalRequest, string) {
 		c.grants = grants
-		record("request " + name)
+		record("request " + id)
+		rows := mcpKeysView().Rows
+		name := rows[slices.IndexFunc(rows, func(r MCPServerRow) bool { return r.ID == id })].Name
 		return MCPApprovalRequest{ProjectRoot: "/p", Name: name, URL: "https://" + name + ".example.com/mcp", Modes: []string{"build"}}, ""
 	}
-	deps.MCP.Answer = func(name string, ans MCPApprovalAnswer) string {
+	deps.MCP.Answer = func(id string, ans MCPApprovalAnswer) string {
 		c.answer = ans
-		return record("answer " + name)
+		return record("answer " + id)
 	}
-	deps.MCP.Revoke = func(name string) string { return record("revoke " + name) }
-	deps.MCP.Pause = func(name string) string { return record("pause " + name) }
-	deps.MCP.Resume = func(name string) string { return record("resume " + name) }
-	deps.MCP.Remove = func(name string) string { return record("remove " + name) }
+	deps.MCP.Revoke = func(id string) string { return record("revoke " + id) }
+	deps.MCP.Pause = func(id string) string { return record("pause " + id) }
+	deps.MCP.Resume = func(id string) string { return record("resume " + id) }
+	deps.MCP.Remove = func(id string) string { return record("remove " + id) }
 	openSettingsForMCP(t, a, deps)
 	if !a.OpenMCPRowForTest() {
 		t.Fatal("the MCP page did not open")
@@ -103,8 +105,8 @@ func TestMCPKeys_ModesOpensTickedBoxesAndSavesTheNewSet(t *testing.T) {
 	sendFocusedKey(a, keyEv(tcell.KeyEnter))
 	sendFocusedKey(a, keyEv(tcell.KeyTab))
 	sendFocusedKey(a, keyEv(tcell.KeyEnter))
-	if !reflect.DeepEqual(c.calls, []string{"modes docs"}) || !reflect.DeepEqual(c.modes, []string{"plan", "build"}) {
-		t.Fatalf("calls = %v with modes %v, want SetModes(docs, [plan build])", c.calls, c.modes)
+	if !reflect.DeepEqual(c.calls, []string{"modes d1"}) || !reflect.DeepEqual(c.modes, []string{"plan", "build"}) {
+		t.Fatalf("calls = %v with modes %v, want SetModes(d1, [plan build])", c.calls, c.modes)
 	}
 	pg := a.settingsPicker.mcp
 	if pg.modes != nil || a.pages.HasPage(settingsMCPModesPage) || a.app.GetFocus() != pg.list || pg.list.GetCurrentItem() != 0 {
@@ -116,8 +118,8 @@ func TestMCPKeys_ApproveOpensThePromptAndPassesTheAnswer(t *testing.T) {
 	a, c := openMCPKeysPage(t)
 	mcpKeysSelect(a, "web")
 	mcpKeysPress(a, 'y')
-	if !reflect.DeepEqual(c.calls, []string{"request web"}) || !reflect.DeepEqual(c.grants, []PermissionRow{mcpTestGrant}) {
-		t.Fatalf("calls = %v grants = %v, want ApprovalRequest(web) with the picker's grant rows", c.calls, c.grants)
+	if !reflect.DeepEqual(c.calls, []string{"request w1"}) || !reflect.DeepEqual(c.grants, []PermissionRow{mcpTestGrant}) {
+		t.Fatalf("calls = %v grants = %v, want ApprovalRequest(w1) with the picker's grant rows", c.calls, c.grants)
 	}
 	form := a.mcpApproval
 	if form == nil || !a.mcpApprovalOpen || !strings.Contains(form.text, "Server: web") {
@@ -126,8 +128,8 @@ func TestMCPKeys_ApproveOpensThePromptAndPassesTheAnswer(t *testing.T) {
 	form.field.setModes([]string{"plan", "build"})
 	form.approve.InputHandler()(keyEv(tcell.KeyEnter), func(p tview.Primitive) { a.app.SetFocus(p) })
 	want := MCPApprovalAnswer{Choice: "approve", Modes: []string{"plan", "build"}}
-	if !reflect.DeepEqual(c.calls, []string{"request web", "answer web"}) || !reflect.DeepEqual(c.answer, want) {
-		t.Fatalf("calls = %v answer = %+v, want Answer(web, %+v)", c.calls, c.answer, want)
+	if !reflect.DeepEqual(c.calls, []string{"request w1", "answer w1"}) || !reflect.DeepEqual(c.answer, want) {
+		t.Fatalf("calls = %v answer = %+v, want Answer(w1, %+v)", c.calls, c.answer, want)
 	}
 	pg := a.settingsPicker.mcp
 	if a.mcpApprovalOpen || !a.pages.HasPage(settingsMCPPage) || a.app.GetFocus() != pg.list || pg.list.GetCurrentItem() != 2 {
@@ -168,8 +170,8 @@ func TestMCPKeys_RevokeAsksFirst(t *testing.T) {
 	}
 	mcpKeysPress(a, 'y')
 	sendFocusedKey(a, keyEv(tcell.KeyEnter))
-	if !reflect.DeepEqual(c.calls, []string{"revoke docs"}) {
-		t.Fatalf("calls = %v, want Revoke(docs) after confirming", c.calls)
+	if !reflect.DeepEqual(c.calls, []string{"revoke d1"}) {
+		t.Fatalf("calls = %v, want Revoke(d1) after confirming", c.calls)
 	}
 }
 
@@ -181,8 +183,26 @@ func TestMCPKeys_PauseAndResume(t *testing.T) {
 	mcpKeysPress(a, 'p')
 	mcpKeysSelect(a, "web")
 	mcpKeysPress(a, 'p')
-	if want := []string{"pause docs", "resume git"}; !reflect.DeepEqual(c.calls, want) {
+	if want := []string{"pause d1", "resume g1"}; !reflect.DeepEqual(c.calls, want) {
 		t.Fatalf("calls = %v, want %v", c.calls, want)
+	}
+}
+
+func TestMCPKeys_ActionReselectsTheRowByID(t *testing.T) {
+	a, c := openMCPKeysPage(t)
+	pp := a.settingsPicker
+	view := mcpKeysView()
+	view.Rows[0].Name = "renamed"
+	view.Rows[0], view.Rows[1] = view.Rows[1], view.Rows[0]
+	pp.deps.MCP.Pause = func(id string) string {
+		pp.deps.MCP.View = fixedMCPView(view)
+		c.calls = append(c.calls, "pause "+id)
+		return ""
+	}
+	mcpKeysSelect(a, "docs")
+	mcpKeysPress(a, 'p')
+	if !reflect.DeepEqual(c.calls, []string{"pause d1"}) || pp.mcp.list.GetCurrentItem() != 1 {
+		t.Fatalf("calls = %v, cursor = %d; want Pause(d1) and the renamed d1 row highlighted at 1", c.calls, pp.mcp.list.GetCurrentItem())
 	}
 }
 
@@ -204,12 +224,11 @@ func TestMCPKeys_FooterFollowsTheRow(t *testing.T) {
 func TestMCPKeys_RemoveConfirmations(t *testing.T) {
 	const kept = "Your approval is deleted and the server is disconnected; its saved tool permissions are deleted; any credential stays in place."
 	for _, tc := range []struct {
-		name         string
+		name, id     string
 		want, absent []string
 	}{
-		{"docs", []string{"Remove `docs` from the project's .codemeld/settings.yaml? It is removed for everyone who pulls the change. " + kept}, nil},
-		{"mine", []string{"Remove `mine` from your .codemeld/settings.local.yaml? The `mine` entry in the project's .codemeld/settings.yaml comes back, not approved until you approve it. " + kept}, nil},
-		{"git", []string{"Remove `git` from your .codemeld/settings.local.yaml? " + kept}, []string{"comes back", "everyone who pulls"}},
+		{"docs", "d1", []string{"Remove `docs` from the project's .codemeld/settings.yaml? It is removed for everyone who pulls the change. " + kept}, nil},
+		{"git", "g1", []string{"Remove `git` from your .codemeld/settings.local.yaml? " + kept}, []string{"comes back", "everyone who pulls"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, c := openMCPKeysPage(t)
@@ -233,8 +252,8 @@ func TestMCPKeys_RemoveConfirmations(t *testing.T) {
 			}
 			mcpKeysPress(a, 'r')
 			sendFocusedKey(a, keyEv(tcell.KeyEnter))
-			if !reflect.DeepEqual(c.calls, []string{"remove " + tc.name}) {
-				t.Fatalf("calls = %v, want Remove(%s) after confirming", c.calls, tc.name)
+			if !reflect.DeepEqual(c.calls, []string{"remove " + tc.id}) {
+				t.Fatalf("calls = %v, want Remove(%s) after confirming", c.calls, tc.id)
 			}
 		})
 	}
@@ -266,7 +285,71 @@ func TestMCPKeys_ActOnTheCurrentStateAfterTheRowConnects(t *testing.T) {
 	a.HandleEsc()
 	pp.mcp.view = mcpKeysView()
 	mcpKeysPress(a, 'p')
-	if !reflect.DeepEqual(c.calls, []string{"pause new"}) {
-		t.Fatalf("calls = %v, want Pause(new)", c.calls)
+	if !reflect.DeepEqual(c.calls, []string{"pause n1"}) {
+		t.Fatalf("calls = %v, want Pause(n1)", c.calls)
+	}
+}
+
+func TestMCPKeys_RenameAsksForTheNameAndKeepsTheRowByID(t *testing.T) {
+	a, c := openMCPKeysPage(t)
+	pp := a.settingsPicker
+	var renamed []string
+	pp.deps.MCP.Rename = func(id, name string) string {
+		renamed = append(renamed, id+" "+name)
+		view := mcpKeysView()
+		view.Rows[1].Name = name
+		view.Rows[0], view.Rows[1] = view.Rows[1], view.Rows[0]
+		pp.deps.MCP.View = fixedMCPView(view)
+		return ""
+	}
+	for _, tc := range []struct{ name, want string }{
+		{"new", "approve y   rename n   remove r   details enter   esc back"},
+		{"docs", "modes m   revoke y   pause p   rename n   remove r   details enter   esc back"},
+	} {
+		mcpKeysSelect(a, tc.name)
+		if got := mcpKeysFooter(a); got != tc.want {
+			t.Fatalf("footer on %s = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	mcpKeysSelect(a, "git")
+	mcpKeysPress(a, 'n')
+	field := pp.mcp.rename
+	if field == nil || a.app.GetFocus() != field || field.GetText() != "git" {
+		t.Fatal("n did not open a focused name input holding git")
+	}
+	const rule = "Use lowercase letters, digits and dashes, up to 24 characters, starting with a letter or digit."
+	if text := strings.Join(strings.Fields(overlayText(drawPrimitive(t, a.pages.GetPage(settingsMCPRenamePage), 200, 20))), " "); !strings.Contains(text, rule) {
+		t.Fatalf("rename input = %q, want the name rule %q", text, rule)
+	}
+	a.HandleEsc()
+	if len(renamed) != 0 || pp.mcp.rename != nil || a.pages.HasPage(settingsMCPRenamePage) || a.app.GetFocus() != pp.mcp.list {
+		t.Fatalf("Esc left the input open or renamed %v", renamed)
+	}
+
+	mcpKeysPress(a, 'n')
+	pp.mcp.rename.SetText("tools")
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	if !reflect.DeepEqual(renamed, []string{"g1 tools"}) || len(c.calls) != 0 {
+		t.Fatalf("renamed = %v, calls = %v; want Rename(g1, tools) only", renamed, c.calls)
+	}
+	if pp.mcp.rename != nil || a.pages.HasPage(settingsMCPRenamePage) || a.app.GetFocus() != pp.mcp.list || pp.mcp.list.GetCurrentItem() != 0 {
+		t.Fatalf("after Enter: cursor = %d; want the input closed and the renamed g1 row highlighted at 0", pp.mcp.list.GetCurrentItem())
+	}
+}
+
+func TestMCPKeys_RemoveHighlightsTheServerThatFollowed(t *testing.T) {
+	a, _ := openMCPKeysPage(t)
+	pp := a.settingsPicker
+	pp.deps.MCP.Remove = func(string) string {
+		rows := mcpKeysView().Rows
+		pp.deps.MCP.View = fixedMCPView(MCPPageView{Rows: []MCPServerRow{rows[4], rows[3], rows[0], rows[2]}})
+		return ""
+	}
+	mcpKeysSelect(a, "git")
+	mcpKeysPress(a, 'r')
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	if got := pp.mcp.highlightedName(); got != "w1" {
+		t.Fatalf("after removing g1 the highlight is on %q, want w1, the server that followed it", got)
 	}
 }

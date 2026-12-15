@@ -19,6 +19,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"codemeld.dev/codemeld/internal/mcpapproval"
 	"codemeld.dev/codemeld/internal/tools"
 )
 
@@ -278,6 +279,29 @@ func TestToolSurface(t *testing.T) {
 	}
 }
 
+func TestPermissionSubjectUsesServerID(t *testing.T) {
+	root, store := t.TempDir(), mgrStorePath(t)
+	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "srv", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	registry := tools.NewRegistry()
+	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
+		Cache: mgrCache(t, root, map[string]any{"mcp_servers": []any{map[string]any{"name": "docs", "id": "srv", "url": srv.url()}}})})
+	m.Start(context.Background())
+	m.Wait()
+	defer m.Close()
+
+	admitted, ok := registry.Lookup("mcp__docs__search")
+	if !ok {
+		t.Fatalf("registry = %v, want mcp__docs__search", mgrToolNames(registry))
+	}
+	if got := admitted.(*Tool).PermissionSubject(); got != "mcp__srv__search" {
+		t.Fatalf("admitted PermissionSubject = %q, want mcp__srv__search", got)
+	}
+	if got := NewTool("docs", true, "https://mcp.example.com", searchDef(), &fakeCaller{}, nil).PermissionSubject(); got != "mcp__docs__search" {
+		t.Fatalf("fake-caller PermissionSubject = %q, want the tool name", got)
+	}
+}
+
 func TestAdvertiseRedactsNestedSchemaText(t *testing.T) {
 	def := searchDef()
 	def.InputSchema = mcp.ToolInputSchema{
@@ -497,7 +521,11 @@ func TestElicitationUnsupportedRequestsAreDeclined(t *testing.T) {
 		{"link without a URL", mcp.ElicitationParams{Mode: "url", Message: "m", ElicitationID: "id"}, "url", link},
 		{"nested object property", form(map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}}), "form", cannotShow},
 		{"array property", form(map[string]any{"type": "array", "items": map[string]any{"type": "string"}}), "form", cannotShow},
-		{"multi-select enum array", form(map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []any{"a", "b"}}}), "form", cannotShow},
+		{"array without items", form(map[string]any{"type": "array"}), "form", cannotShow},
+		{"array of numbers", form(map[string]any{"type": "array", "items": map[string]any{"type": "number", "enum": []any{1, 2}}}), "form", cannotShow},
+		{"array with a non-string enum", form(map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []any{1}}}), "form", cannotShow},
+		{"array with a non-string const", form(map[string]any{"type": "array", "items": map[string]any{"anyOf": []any{map[string]any{"const": 1}}}}), "form", cannotShow},
+		{"array of objects", form(map[string]any{"type": "array", "items": map[string]any{"type": "object"}}), "form", cannotShow},
 		{"unknown format", form(map[string]any{"type": "string", "format": "ipv4"}), "form", cannotShow},
 		{"unknown format on enum", form(map[string]any{"type": "string", "enum": []any{"10.0.0.1"}, "format": "ipv4"}), "form", cannotShow},
 		{"unknown format on oneOf", form(map[string]any{"type": "string", "oneOf": []any{map[string]any{"const": "10.0.0.1", "title": "Home"}}, "format": "ipv4"}), "form", cannotShow},
@@ -601,6 +629,12 @@ func TestElicitationFields(t *testing.T) {
 			"legacy": map[string]any{"type": "string", "enum": []any{"a", "b"}, "enumNames": []any{"Alpha", "Beta"}},
 			"day":    map[string]any{"type": "string", "enum": []any{"2026-01-01"}, "format": "date"},
 			"inbox":  map[string]any{"type": "string", "oneOf": []any{map[string]any{"const": "a@example.com", "title": "Work"}}, "format": "email"},
+			"untitledMultipleSelectEnum": map[string]any{"type": "array", "minItems": 1, "maxItems": 3,
+				"items": map[string]any{"type": "string", "enum": []any{"Guitar", "Piano", "Violin", "Drums", "Bass"}}, "default": []any{"Guitar"}},
+			"titledMultipleSelectEnum": map[string]any{"type": "array", "minItems": 1, "maxItems": 3,
+				"items": map[string]any{"anyOf": []any{
+					map[string]any{"const": "fish-1", "title": "Tuna"}, map[string]any{"const": "fish-2", "title": "Salmon"}, map[string]any{"const": "fish-3", "title": "Trout"}}},
+				"default": []any{"fish-1"}},
 		},
 	}
 	raw, err := json.Marshal(schema)
@@ -625,6 +659,10 @@ func TestElicitationFields(t *testing.T) {
 		{Name: "ok", Kind: "boolean", Default: true},
 		{Name: "ratio", Kind: "number", Min: f64(0.5)},
 		{Name: "size", Kind: "enum", Options: []ElicitOption{{Value: "s", Title: "s"}, {Value: "l", Title: "l"}}, Required: true},
+		{Name: "titledMultipleSelectEnum", Kind: "multiselect", Default: []any{"fish-1"}, MinItems: i(1), MaxItems: i(3),
+			Options: []ElicitOption{{Value: "fish-1", Title: "Tuna"}, {Value: "fish-2", Title: "Salmon"}, {Value: "fish-3", Title: "Trout"}}},
+		{Name: "untitledMultipleSelectEnum", Kind: "multiselect", Default: []any{"Guitar"}, MinItems: i(1), MaxItems: i(3),
+			Options: []ElicitOption{{Value: "Guitar", Title: "Guitar"}, {Value: "Piano", Title: "Piano"}, {Value: "Violin", Title: "Violin"}, {Value: "Drums", Title: "Drums"}, {Value: "Bass", Title: "Bass"}}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("fields =\n%+v\nwant\n%+v", got, want)

@@ -202,7 +202,6 @@ func failIfAsked(t *testing.T) netproxy.Asker {
 }
 
 func TestLaunchConfinement_GlobalDomainGrantSkipsTheAsker(t *testing.T) {
-	testsupport.SkipIfConfined(t)
 	granted := sessionWithGlobalGrant(t, "127.0.0.1")
 	if got := sessionProxyRefusal(t, granted, failIfAsked(t), "127.0.0.1:9"); got != "not public" {
 		t.Fatalf("granted session refusal = %q, want the address check to refuse after the grant skipped the asker", got)
@@ -214,7 +213,6 @@ func TestLaunchConfinement_GlobalDomainGrantSkipsTheAsker(t *testing.T) {
 }
 
 func TestSessionProxy_SessionsKeepTheirOwnSavedGrants(t *testing.T) {
-	testsupport.SkipIfConfined(t)
 	a, b := sessionWithGlobalGrant(t, "127.0.0.1"), sessionWithGlobalGrant(t, "127.0.0.2")
 	real := startSessionProxy
 	var together sync.WaitGroup
@@ -1305,6 +1303,23 @@ func TestConfinedShell_BuildKeepsTodaysRoutingSeam(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfinedShell_SandboxedReportsTheSandboxInEveryMode(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.Plan, mode.AutoEdits} {
+		t.Run(string(m), func(t *testing.T) {
+			conf := withSessionTemp(t, &confinement{constrained: true, mode: fixedMode(string(m)), blocked: testBlocked(t)})
+			if got, err := shellAdapter(conf, &confineInner{}).Sandboxed(context.Background()); err != nil || !got {
+				t.Fatalf("Sandboxed = %v, %v; want true", got, err)
+			}
+		})
+	}
+	t.Run("unconstrained build", func(t *testing.T) {
+		conf := &confinement{mode: fixedMode(string(mode.Build))}
+		if got, err := shellAdapter(conf, &confineInner{}).Sandboxed(context.Background()); err != nil || got {
+			t.Fatalf("Sandboxed = %v, %v; want false", got, err)
+		}
+	})
 }
 
 func TestConfinedRunner_ConfinedExecNeedsBoundedCapability(t *testing.T) {

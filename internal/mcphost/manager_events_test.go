@@ -82,7 +82,7 @@ func evManager(t *testing.T, root, approvals string, store func() *sessions.Stor
 }
 
 func evApproved(root, name, url string) mcpapproval.Entry {
-	return mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: url}
+	return mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "approved", Modes: []string{"build"}, URL: url}
 }
 
 func TestManagerStateEventsStartInDeclaredOrder(t *testing.T) {
@@ -91,10 +91,10 @@ func TestManagerStateEventsStartInDeclaredOrder(t *testing.T) {
 	paused := evApproved(root, "rest", srv.url())
 	paused.Paused = true
 	mgrRecord(t, approvals, evApproved(root, "docs", srv.url()),
-		mcpapproval.Entry{ProjectRoot: root, Name: "nope", Decision: "declined", URL: srv.url()}, paused)
+		mcpapproval.Entry{ProjectRoot: root, ID: "nope", Decision: "declined", URL: srv.url()}, paused)
 	m := evManager(t, root, approvals, func() *sessions.Store { return store },
-		config.MCPServer{Name: "docs", URL: srv.url()}, config.MCPServer{Name: "nope", URL: srv.url()},
-		config.MCPServer{Name: "ask", URL: srv.url()}, config.MCPServer{Name: "rest", URL: srv.url()})
+		config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()}, config.MCPServer{Name: "nope", ID: "nope", URL: srv.url()},
+		config.MCPServer{Name: "ask", ID: "ask", URL: srv.url()}, config.MCPServer{Name: "rest", ID: "rest", URL: srv.url()})
 	mgrAwaitState(t, m, "docs", StateConnected)
 
 	want := []events.MCPServerState{
@@ -120,13 +120,13 @@ func TestManagerStateEventsFailuresPauseAndSignIn(t *testing.T) {
 		credUnauthorized(w, r)
 		return true
 	})
-	local := config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "exit-now"}}
+	local := config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "exit-now"}}
 	mgrRecord(t, approvals, evApproved(root, "docs", docs.url()), evApproved(root, "broken", broken.url()),
 		evApproved(root, "auth", auth.url()),
-		mcpapproval.Entry{ProjectRoot: root, Name: "lp", Decision: "approved", Modes: []string{"build"}, Command: local.Command, Env: local.Env})
+		mcpapproval.Entry{ProjectRoot: root, ID: "lp", Decision: "approved", Modes: []string{"build"}, Command: local.Command, Env: local.Env})
 	m := evManager(t, root, approvals, func() *sessions.Store { return store },
-		config.MCPServer{Name: "docs", URL: docs.url()}, config.MCPServer{Name: "broken", URL: broken.url()},
-		config.MCPServer{Name: "auth", URL: auth.url()}, local)
+		config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()}, config.MCPServer{Name: "broken", ID: "broken", URL: broken.url()},
+		config.MCPServer{Name: "auth", ID: "auth", URL: auth.url()}, local)
 	mgrAwaitState(t, m, "docs", StateConnected)
 	if err := m.Pause("docs"); err != nil {
 		t.Fatal(err)
@@ -167,8 +167,8 @@ func TestManagerStateEventsFailuresPauseAndSignIn(t *testing.T) {
 func TestManagerStateEventReasonIsRedactedAndCut(t *testing.T) {
 	const secret = "ev-secret-0123456789"
 	root, approvals, store := t.TempDir(), mgrStorePath(t), evStore(t)
-	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "declined", URL: "http://127.0.0.1:1/mcp"})
-	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "docs", URL: "http://127.0.0.1:1/mcp"})
+	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "declined", URL: "http://127.0.0.1:1/mcp"})
+	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "docs", ID: "docs", URL: "http://127.0.0.1:1/mcp"})
 	m.learn(secret)
 	raw := "key=" + secret + " " + strings.Repeat("é", 987) + "x"
 	if len(raw) != 2000 {
@@ -193,8 +193,8 @@ func TestManagerStateEventReasonIsRedactedAndCut(t *testing.T) {
 
 func TestManagerStateEventReasonInvalidUTF8AtTheCap(t *testing.T) {
 	root, approvals, store := t.TempDir(), mgrStorePath(t), evStore(t)
-	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "declined", URL: "http://127.0.0.1:1/mcp"})
-	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "docs", URL: "http://127.0.0.1:1/mcp"})
+	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "declined", URL: "http://127.0.0.1:1/mcp"})
+	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "docs", ID: "docs", URL: "http://127.0.0.1:1/mcp"})
 	raw := strings.Repeat("a", 511) + "\xff"
 
 	m.mu.Lock()
@@ -214,14 +214,14 @@ func TestManagerStateEventReasonInvalidUTF8AtTheCap(t *testing.T) {
 func TestManagerStateEventsNeverAnswerWritesDeclined(t *testing.T) {
 	root, approvals, store := t.TempDir(), mgrStorePath(t), evStore(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "ask", URL: srv.url()})
+	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "ask", ID: "ask", URL: srv.url()})
 	s, ok := m.Server("ask")
 	if !ok {
 		t.Fatal("ask not declared")
 	}
 
 	if !m.Connect(s, func() bool {
-		return mcpapproval.Record(approvals, mcpapproval.Entry{ProjectRoot: root, Name: "ask", Decision: "declined", URL: srv.url()}) == nil
+		return mcpapproval.Record(approvals, mcpapproval.Entry{ProjectRoot: root, ID: "ask", Decision: "declined", URL: srv.url()}) == nil
 	}) {
 		t.Fatal("Connect reported no pending approval")
 	}
@@ -241,8 +241,8 @@ func TestManagerStateEventsNeverAnswerWritesDeclined(t *testing.T) {
 
 func TestManagerStateEventsRepeatedStateAppendsOnce(t *testing.T) {
 	root, approvals, store := t.TempDir(), mgrStorePath(t), evStore(t)
-	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "declined", URL: "http://127.0.0.1:1/mcp"})
-	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "docs", URL: "http://127.0.0.1:1/mcp"})
+	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "declined", URL: "http://127.0.0.1:1/mcp"})
+	m := evManager(t, root, approvals, func() *sessions.Store { return store }, config.MCPServer{Name: "docs", ID: "docs", URL: "http://127.0.0.1:1/mcp"})
 
 	m.mu.Lock()
 	m.setStateLocked(m.servers[0], StateFailed, "boom")
@@ -264,7 +264,7 @@ func TestManagerStateChangesWithoutASessionStore(t *testing.T) {
 			root, approvals := t.TempDir(), mgrStorePath(t)
 			srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
 			mgrRecord(t, approvals, evApproved(root, "docs", srv.url()))
-			m := evManager(t, root, approvals, accessor, config.MCPServer{Name: "docs", URL: srv.url()})
+			m := evManager(t, root, approvals, accessor, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 			mgrAwaitState(t, m, "docs", StateConnected)
 			if err := m.Pause("docs"); err != nil {
 				t.Fatal(err)
@@ -288,7 +288,7 @@ func TestManagerStateEventsMidCallTokenRejection(t *testing.T) {
 	mgrRecord(t, approvals, evApproved(root, "docs", srv.url()))
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: approvals, Registry: registry,
-		Cache:        credCache(t, root, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()}),
+		Cache:        credCache(t, root, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()}),
 		SessionStore: func() *sessions.Store { return store }})
 	t.Cleanup(m.Close)
 	m.Start(context.Background())
@@ -318,8 +318,8 @@ func TestManagerStateEventsMidCallTokenRejection(t *testing.T) {
 
 func TestManagerStateEventsLocalCrashAfterConnect(t *testing.T) {
 	root, approvals, store := t.TempDir(), mgrStorePath(t), evStore(t)
-	local := config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}}
-	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, Name: "lp", Decision: "approved", Modes: []string{"build"}, Command: local.Command, Env: local.Env})
+	local := config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "serve"}}
+	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, ID: "lp", Decision: "approved", Modes: []string{"build"}, Command: local.Command, Env: local.Env})
 	reg := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, Cache: mgrCache(t, root, nil, local), ApprovalStore: approvals,
 		Registry: reg, SessionStore: func() *sessions.Store { return store }})
@@ -369,7 +369,7 @@ func TestManagerStateEventsKeepAcceptedTransitionsAcrossPauseAndClose(t *testing
 	mgrRecord(t, approvals, evApproved(root, "docs", srv.url()))
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: approvals, Registry: registry,
-		Cache:        credCache(t, root, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()}),
+		Cache:        credCache(t, root, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()}),
 		SessionStore: func() *sessions.Store { return store }})
 	t.Cleanup(m.Close)
 	m.Start(context.Background())
@@ -412,8 +412,8 @@ func TestManagerStateEventsLocalExitBeforeAttachment(t *testing.T) {
 		t.Skip("inspects /proc")
 	}
 	root, approvals, store, logPath := t.TempDir(), mgrStorePath(t), evStore(t), filepath.Join(t.TempDir(), "log")
-	local := config.MCPServer{Name: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "exit-after-list", lpLogEnv: logPath}}
-	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, Name: "lp", Decision: "approved", Modes: []string{"build"}, Command: local.Command, Env: local.Env})
+	local := config.MCPServer{Name: "lp", ID: "lp", Command: lpExe(t), Env: map[string]string{lpModeEnv: "exit-after-list", lpLogEnv: logPath}}
+	mgrRecord(t, approvals, mcpapproval.Entry{ProjectRoot: root, ID: "lp", Decision: "approved", Modes: []string{"build"}, Command: local.Command, Env: local.Env})
 	m := NewManager(ManagerConfig{ProjectRoot: root, Cache: mgrCache(t, root, nil, local), ApprovalStore: approvals,
 		Registry: tools.NewRegistry(), SessionStore: func() *sessions.Store { return store }})
 	t.Cleanup(m.Close)

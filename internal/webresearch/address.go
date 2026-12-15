@@ -13,8 +13,10 @@ import (
 
 var errBlockedAddress = errors.New("webresearch: destination address is not permitted")
 
+var ownAddrs = netproxy.OwnAddrs
+
 func mustNotDial(addr netip.Addr) bool {
-	return !addr.IsValid() || !netproxy.Public(addr)
+	return !addr.IsValid() || !netproxy.Dialable(addr, ownAddrs)
 }
 
 // Control runs after resolution with the address that will actually be connected, so this

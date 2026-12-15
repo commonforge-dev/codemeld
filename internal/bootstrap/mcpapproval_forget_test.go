@@ -30,7 +30,7 @@ func newForgetFixture(t *testing.T, declared string, grants ...string) forgetFix
 	f := forgetFixture{home: t.TempDir(), root: t.TempDir()}
 	f.local = filepath.Join(f.root, ".codemeld", "settings.local.yaml")
 	f.store = filepath.Join(f.home, ".codemeld", "global", "approved-mcp-servers.yaml")
-	writeProjectSettings(t, f.root, "mcp_servers:\n  - name: "+declared+"\n    url: https://"+declared+".example/mcp\n")
+	writeProjectSettings(t, f.root, "mcp_servers:\n  - name: "+declared+"\n    id: "+declared+"\n    url: https://"+declared+".example/mcp\n")
 	writeGrantSettings(t, f.local, grants...)
 	text := readFileString(t, f.local) + "  - {kind: tool, subject: web_fetch, host_scope: example.test, grant_kind: project}\n"
 	if err := os.WriteFile(f.local, []byte(text), 0o600); err != nil {
@@ -42,7 +42,7 @@ func newForgetFixture(t *testing.T, declared string, grants ...string) forgetFix
 func (f forgetFixture) approve(t *testing.T, names ...string) {
 	t.Helper()
 	for _, name := range names {
-		e := mcpapproval.Entry{ProjectRoot: f.root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: "https://" + name + ".example/mcp"}
+		e := mcpapproval.Entry{ProjectRoot: f.root, ID: name, Decision: "approved", Modes: []string{"build"}, URL: "https://" + name + ".example/mcp"}
 		if err := mcpapproval.Record(f.store, e); err != nil {
 			t.Fatal(err)
 		}
@@ -117,7 +117,11 @@ func (f forgetFixture) freshStart(t *testing.T, trusted bool) (*BootstrapResult,
 	return res, stderr.String()
 }
 
-const forgetNotice = "MCP servers no longer declared, their saved permissions and approvals deleted: "
+const (
+	forgetNotice    = "MCP servers no longer declared, their saved permissions and approvals deleted: "
+	permsNotice     = "MCP servers no longer declared, their saved permissions deleted: "
+	approvalsNotice = "MCP servers no longer declared, their approvals deleted: "
+)
 
 func TestForgetUndeclared_FreshStartDeletesUndeclaredGrantsAndApprovals(t *testing.T) {
 	f := standardForgetFixture(t)
@@ -129,7 +133,7 @@ func TestForgetUndeclared_FreshStartDeletesUndeclaredGrantsAndApprovals(t *testi
 	if f.approved(t, "foo") || !f.approved(t, "bar") {
 		t.Fatalf("approvals foo=%v bar=%v, want only bar kept", f.approved(t, "foo"), f.approved(t, "bar"))
 	}
-	if want := forgetNotice + "foo, foo-bar\n"; stderr != want {
+	if want := forgetNotice + "foo\n" + permsNotice + "foo-bar\n"; stderr != want {
 		t.Fatalf("stderr = %q, want %q", stderr, want)
 	}
 	if got, want := composedSubjects(res), []string{"mcp__bar__search", "web_fetch"}; !slices.Equal(got, want) {
@@ -196,8 +200,8 @@ func TestForgetUndeclared_PersistErrorAfterPublishStillRecomposes(t *testing.T) 
 			t.Fatalf("stderr = %q, want the delete failure for %s", stderr, name)
 		}
 	}
-	if strings.Count(stderr, forgetNotice) != 1 || !strings.Contains(stderr, forgetNotice+"foo\n") {
-		t.Fatalf("stderr = %q, want one success notice naming only foo", stderr)
+	if strings.Contains(stderr, forgetNotice) || strings.Contains(stderr, permsNotice) || !strings.HasSuffix(stderr, "\n"+approvalsNotice+"foo\n") {
+		t.Fatalf("stderr = %q, want only foo's approval named as deleted", stderr)
 	}
 }
 
@@ -216,6 +220,33 @@ func TestForgetUndeclared_UnreadableLocalPermissionsDeleteNothing(t *testing.T) 
 	}
 	if readFileString(t, f.local) != local || readFileString(t, f.store) != store {
 		t.Fatal("settings.local.yaml or the approval store changed")
+	}
+}
+
+func TestForgetUndeclared_ApprovalsFollowTheDeclaredID(t *testing.T) {
+	f := newForgetFixture(t, "bar")
+	writeProjectSettings(t, f.root, "mcp_servers:\n  - name: bar-new\n    id: bar\n    url: https://bar.example/mcp\n")
+	f.approve(t, "foo", "bar", "bar-new")
+	_, stderr := f.freshStart(t, true)
+
+	if f.approved(t, "foo") || f.approved(t, "bar-new") || !f.approved(t, "bar") {
+		t.Fatalf("approvals foo=%v bar-new=%v bar=%v, want only bar kept", f.approved(t, "foo"), f.approved(t, "bar-new"), f.approved(t, "bar"))
+	}
+	if want := approvalsNotice + "bar-new, foo\n"; stderr != want {
+		t.Fatalf("stderr = %q, want %q", stderr, want)
+	}
+}
+
+func TestForgetUndeclared_GrantsFollowTheDeclaredID(t *testing.T) {
+	f := newForgetFixture(t, "docs", "mcp__srv__search", "mcp__srv__*", "mcp__docs__search")
+	writeProjectSettings(t, f.root, "mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example/mcp\n")
+	_, stderr := f.freshStart(t, true)
+
+	if got, want := f.diskSubjects(t), []string{"mcp__srv__*", "mcp__srv__search", "web_fetch"}; !slices.Equal(got, want) {
+		t.Fatalf("subjects on disk = %v, want %v", got, want)
+	}
+	if want := permsNotice + "docs\n"; stderr != want {
+		t.Fatalf("stderr = %q, want %q", stderr, want)
 	}
 }
 
@@ -270,5 +301,62 @@ func TestForgetUndeclared_FIFOSidecarIsReportedAndStartContinues(t *testing.T) {
 	}
 	if got := readFileString(t, f.store); got != before {
 		t.Fatalf("store = %q, want unchanged", got)
+	}
+}
+
+func TestForgetUndeclared_OneFailedGrantKeepsTheServerOutOfThePermissionsNotice(t *testing.T) {
+	f := newForgetFixture(t, "bar", "mcp__foo__search", "mcp__foo__*")
+	f.approve(t, "foo")
+	orig := persistSettings
+	t.Cleanup(func() { persistSettings = orig })
+	calls := 0
+	persistSettings = func(path, key string, v any) (config.PersistReason, fserrors.Category, error) {
+		if calls++; calls == 1 {
+			return config.ReasonParentDirError, "", errors.New("disk full")
+		}
+		return config.Persist(path, key, v)
+	}
+	_, stderr := f.freshStart(t, true)
+
+	if want := "couldn't delete saved permissions of undeclared MCP server foo: disk full\n" + approvalsNotice + "foo\n"; stderr != want {
+		t.Fatalf("stderr = %q, want %q", stderr, want)
+	}
+}
+
+func TestForgetUndeclared_FailedApprovalStoreNamesNoApproval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f := newForgetFixture(t, "bar", "mcp__foo__search")
+	f.approve(t, "foo")
+	dir := filepath.Dir(f.store)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	_, stderr := f.freshStart(t, true)
+
+	if !strings.HasPrefix(stderr, "couldn't delete approvals of undeclared MCP servers: ") || !strings.HasSuffix(stderr, "\n"+permsNotice+"foo\n") || strings.Contains(stderr, "approvals deleted") {
+		t.Fatalf("stderr = %q, want the store failure and only foo's permissions named as deleted", stderr)
+	}
+}
+
+func TestForgetUndeclared_GrantAbsentAtTheLockedDeleteIsNotClaimed(t *testing.T) {
+	f := newForgetFixture(t, "bar", "mcp__foo__search")
+	f.approve(t, "foo")
+	orig := persistSettings
+	t.Cleanup(func() { persistSettings = orig })
+	persistSettings = func(path, key string, v any) (config.PersistReason, fserrors.Category, error) {
+		if op, ok := v.(*config.PermissionDeleteOp); ok {
+			if _, _, err := config.Persist(path, key, config.PermissionDelete(op.Key)); err != nil {
+				t.Errorf("other writer: %v", err)
+			}
+		}
+		return config.Persist(path, key, v)
+	}
+	_, stderr := f.freshStart(t, true)
+
+	if want := approvalsNotice + "foo\n"; stderr != want {
+		t.Fatalf("stderr = %q, want %q", stderr, want)
 	}
 }

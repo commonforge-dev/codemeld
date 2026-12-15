@@ -69,7 +69,7 @@ func credCache(t *testing.T, root, global string, servers ...config.MCPServer) *
 	}
 	list := make([]any, 0, len(servers))
 	for _, s := range servers {
-		list = append(list, map[string]any{"name": s.Name, "url": s.URL})
+		list = append(list, map[string]any{"name": s.Name, "id": s.Name, "url": s.URL})
 	}
 	composed, err := config.Compose(raw, map[string]any{"mcp_servers": list})
 	if err != nil {
@@ -86,7 +86,7 @@ func credStart(t *testing.T, global string, servers ...config.MCPServer) (*Manag
 	t.Helper()
 	root, store := t.TempDir(), mgrStorePath(t)
 	for _, s := range servers {
-		mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: s.Name, Decision: "approved", Modes: []string{"build"}, URL: s.URL})
+		mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: s.Name, Decision: "approved", Modes: []string{"build"}, URL: s.URL})
 	}
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry, Cache: credCache(t, root, global, servers...)})
@@ -172,9 +172,9 @@ func TestManagerSendsStaticTokenOnlyToItsExactOrigin(t *testing.T) {
 			_, portA, _ := strings.Cut(a.Listener.Addr().String(), ":")
 			viaLocalhost := "localhost:" + portA
 			m, registry := credStart(t, tc.entry(a.origin()),
-				config.MCPServer{Name: "a", URL: a.url()},
-				config.MCPServer{Name: "b", URL: b.url()},
-				config.MCPServer{Name: "loc", URL: "http://" + viaLocalhost + "/mcp"})
+				config.MCPServer{Name: "a", ID: "a", URL: a.url()},
+				config.MCPServer{Name: "b", ID: "b", URL: b.url()},
+				config.MCPServer{Name: "loc", ID: "loc", URL: "http://" + viaLocalhost + "/mcp"})
 
 			for _, name := range []string{"a", "b", "loc"} {
 				if s := mgrStatus(t, m, name); s.State != StateConnected || s.StaticToken != (name == "a") {
@@ -213,13 +213,13 @@ func TestManagerSendsStaticTokenOnlyToItsExactOrigin(t *testing.T) {
 func TestManagerReadsCredentialsAtEveryConnect(t *testing.T) {
 	root, store := t.TempDir(), mgrStorePath(t)
 	srv, log := credServe(t, credEchoServer("search"), nil)
-	cache := credCache(t, root, "{}\n", config.MCPServer{Name: "docs", URL: srv.url()})
+	cache := credCache(t, root, "{}\n", config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(), Cache: cache})
 	m.Start(context.Background())
 	defer m.Close()
 
 	cache.SetMCPCredential(config.MCPCredential{Origin: srv.origin(), Token: testToken})
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	declared, _ := m.Server("docs")
 	if !m.Connect(declared, nil) {
 		t.Fatal("Connect = false")
@@ -248,7 +248,7 @@ func TestManagerUnsetTokenVariableDoesNotConnect(t *testing.T) {
 			}
 			srv, log := credServe(t, credEchoServer("search"), nil)
 			m, registry := credStart(t, "mcp_credentials:\n  - origin: "+srv.origin()+"\n    token_env: CODEMELD_TEST_MCP_MISSING\n",
-				config.MCPServer{Name: "docs", URL: srv.url()})
+				config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 			want := "token variable CODEMELD_TEST_MCP_MISSING not set"
 			s := mgrStatus(t, m, "docs")
@@ -272,7 +272,7 @@ func TestManagerRedactsHeldTokenFromWarnings(t *testing.T) {
 	srv, log := credServe(t, credEchoServer("search"), nil)
 	m, _ := credStart(t, "mcp_credentials:\n  - origin: http://127.0.0.1:9\n    token: "+literal+
 		"\n  - origin: "+srv.origin()+"\n    token_env: "+literal+"\n",
-		config.MCPServer{Name: "docs", URL: srv.url()})
+		config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 	s := mgrStatus(t, m, "docs")
 	if s.State != StateFailed || len(s.Warnings) == 0 {
@@ -298,7 +298,7 @@ func TestManagerTokenRejectedAtHandshake(t *testing.T) {
 		credUnauthorized(w, r)
 		return true
 	})
-	m, _ := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()})
+	m, _ := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 	if s := mgrStatus(t, m, "docs"); s.State != StateFailed || s.Reason != "token rejected" {
 		t.Fatalf("docs = %+v, want failed: token rejected", s)
@@ -317,7 +317,7 @@ func TestManagerTokenRejectedAtToolsCall(t *testing.T) {
 		credUnauthorized(w, r)
 		return true
 	})
-	m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()})
+	m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 	if res := credInvoke(t, registry, "mcp__docs__search"); res.ExitCode == 0 {
 		t.Fatalf("call answered 401 = %+v, want a tool error", res)
@@ -353,7 +353,7 @@ func TestManagerTokenRejectedSurvivesInFlightTransportFailures(t *testing.T) {
 		}
 		return true
 	})
-	m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()})
+	m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	tool, ok := registry.Lookup("mcp__docs__search")
 	if !ok {
 		t.Fatalf("search not registered; registry has %v", mgrToolNames(registry))
@@ -431,7 +431,7 @@ func TestManagerTokenRejectedSurvivesHeldReconnect(t *testing.T) {
 			})
 			t.Cleanup(reject)
 			t.Cleanup(handshake)
-			m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()})
+			m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 			tool, ok := registry.Lookup("mcp__docs__search")
 			if !ok {
 				t.Fatalf("search not registered; registry has %v", mgrToolNames(registry))
@@ -516,7 +516,7 @@ func TestManagerRedactsTokenFromEverythingAServerControls(t *testing.T) {
 		return true
 	})
 	m, registry := credStart(t, tokenEntry(docs.origin())+"  - origin: "+broken.origin()+"\n    token: "+testToken+"\n",
-		config.MCPServer{Name: "docs", URL: docs.url()}, config.MCPServer{Name: "broken", URL: broken.url()})
+		config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()}, config.MCPServer{Name: "broken", ID: "broken", URL: broken.url()})
 
 	tool, _ := registry.Lookup("mcp__docs__search")
 	if desc := tool.Advertise().Description; desc != "search with [redacted]" {
@@ -546,7 +546,7 @@ func TestManagerWithholdsToolsNamedWithAToken(t *testing.T) {
 	for _, name := range []string{testToken, "x" + testToken + "y"} {
 		t.Run(name, func(t *testing.T) {
 			srv, log := credServe(t, credEchoServer("search", name), nil)
-			m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", URL: srv.url()})
+			m, registry := credStart(t, tokenEntry(srv.origin()), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 			if got := mgrToolNames(registry); !slices.Equal(got, []string{"mcp__docs__search"}) {
 				t.Fatalf("registry = %v, want only mcp__docs__search", got)
@@ -583,9 +583,9 @@ func TestManagerWithdrawsToolsNamedWithATokenSavedMidSession(t *testing.T) {
 			a, _ := credServe(t, s, nil)
 			b, _ := credServe(t, credEchoServer("search"), nil)
 			root, store := t.TempDir(), mgrStorePath(t)
-			mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "a", Decision: "approved", Modes: []string{"build"}, URL: a.url()})
+			mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "a", Decision: "approved", Modes: []string{"build"}, URL: a.url()})
 			registry := tools.NewRegistry()
-			cache := credCache(t, root, "{}\n", config.MCPServer{Name: "a", URL: a.url()}, config.MCPServer{Name: "b", URL: b.url()})
+			cache := credCache(t, root, "{}\n", config.MCPServer{Name: "a", ID: "a", URL: a.url()}, config.MCPServer{Name: "b", ID: "b", URL: b.url()})
 			m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry, Cache: cache})
 			m.SetMentioned([]string{"a", "b"})
 			m.Start(context.Background())
@@ -599,7 +599,7 @@ func TestManagerWithdrawsToolsNamedWithATokenSavedMidSession(t *testing.T) {
 
 			cache.SetMCPCredential(config.MCPCredential{Origin: b.origin(), Token: secret})
 			if via == "Connect" {
-				mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "b", Decision: "approved", Modes: []string{"build"}, URL: b.url()})
+				mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "b", Decision: "approved", Modes: []string{"build"}, URL: b.url()})
 				declared, _ := m.Server("b")
 				if !m.Connect(declared, nil) {
 					t.Fatal("Connect = false")
@@ -671,7 +671,7 @@ func TestManagerRedactsTokenFromReconnectFailureReason(t *testing.T) {
 		return true
 	})
 	m, registry := credStart(t, "mcp_credentials:\n  - origin: "+srv.origin()+"\n    token: \""+token+"\"\n",
-		config.MCPServer{Name: "docs", URL: srv.url()})
+		config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 	failNext.Store(true)
 	credInvoke(t, registry, "mcp__docs__t")
@@ -731,7 +731,7 @@ func TestManagerRedactsNumericTokenFromAdvertisedSchema(t *testing.T) {
 	s.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) { return mcp.NewToolResultText("ok"), nil })
 	srv, _ := credServe(t, s, nil)
 	_, registry := credStart(t, "mcp_credentials:\n  - origin: "+srv.origin()+"\n    token: \""+secret+"\"\n",
-		config.MCPServer{Name: "docs", URL: srv.url()})
+		config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 	got, ok := registry.Lookup("mcp__docs__search")
 	if !ok {
@@ -774,16 +774,16 @@ func TestManagerReportsStaticTokenWithoutConnecting(t *testing.T) {
 			srv    mgrServer
 		}{{"-match", match}, {"-other", other}} {
 			name := kind + side.suffix
-			servers = append(servers, config.MCPServer{Name: name, URL: side.srv.url()})
+			servers = append(servers, config.MCPServer{Name: name, ID: name, URL: side.srv.url()})
 			switch kind {
 			case "declined":
-				mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "declined", URL: side.srv.url()})
+				mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "declined", URL: side.srv.url()})
 			case "paused":
-				mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: []string{"build"}, Paused: true, URL: side.srv.url()})
+				mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "approved", Modes: []string{"build"}, Paused: true, URL: side.srv.url()})
 			}
 		}
 	}
-	servers = append(servers, config.MCPServer{Name: "late", URL: late.url()})
+	servers = append(servers, config.MCPServer{Name: "late", ID: "late", URL: late.url()})
 	cache := credCache(t, root, tokenEntry(match.origin()), servers...)
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(), Cache: cache})
 	m.Start(context.Background())

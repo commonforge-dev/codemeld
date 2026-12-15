@@ -558,8 +558,9 @@ func buildPromptRequest(req permissions.MatchRequest, display PromptDisplay, esc
 		OutsideReasons:          display.OutsideReasons,
 		OfferAlwaysOutside:      display.OfferAlwaysOutside && display.ExceptionalAuthority == outsideSandboxAuthority && req.Kind == matchKindDirect,
 	}
-	if kind == tui.SubjectStructuredTool {
-		pr.MCPServer = permissions.MCPServerOf(req.Subject)
+	if id := permissions.MCPServerOf(req.Subject); kind == tui.SubjectStructuredTool && id != "" {
+		pr.MCPServer = permissions.MCPServerOf(display.Subject)
+		pr.MCPServerID = id
 	}
 	// CanonicalProgram/CanonicalArgs drive the direct-command scope
 	// sub-choice; only a direct command carries SubjectTokens, and the prompt leaves

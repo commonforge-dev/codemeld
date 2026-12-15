@@ -306,12 +306,14 @@ func (p PreparedTool) IndependentRequest() IndependentAuthRequest {
 }
 
 func (p PreparedTool) authorizationInputs() (permissions.MatchRequest, PromptDisplay, permissions.ModeContext) {
-	// tool requests match on exact registered name; tool matching ignores SubjectTokens
-	// so it is left unset ('s token sequence is a direct-subject concern only).
+	// Tool matching ignores SubjectTokens, so it is left unset.
 	req := permissions.MatchRequest{
 		Kind:      "tool",
 		Subject:   p.name,
 		PathScope: p.scope,
+	}
+	if t, ok := p.tool.(permissionSubjectTool); ok {
+		req.Subject = t.PermissionSubject()
 	}
 	display := toolPromptDisplay(p.name, p.args, p.editPatch)
 	if permissions.IsMCPSubject(p.name) {
@@ -760,6 +762,10 @@ const (
 
 type mcpServerTargetTool interface {
 	MCPServerTarget() (remote bool, target string)
+}
+
+type permissionSubjectTool interface {
+	PermissionSubject() string
 }
 
 func mcpPromptDisplay(name string, args map[string]any, tool tools.Tool) PromptDisplay {

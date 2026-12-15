@@ -41,24 +41,24 @@ type mcpUnsaved struct {
 }
 
 type mcpUnsavedChange struct {
-	kind, store, reason string
-	entry               mcpapproval.Entry
+	kind, store, reason, name string
+	entry                     mcpapproval.Entry
 }
 
 func newMCPUnsaved() *mcpUnsaved {
 	return &mcpUnsaved{changes: map[string]mcpUnsavedChange{}}
 }
 
-func (u *mcpUnsaved) failed(store, kind string, entry mcpapproval.Entry, err error) {
+func (u *mcpUnsaved) failed(store, kind, name string, entry mcpapproval.Entry, err error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.changes[entry.Name] = mcpUnsavedChange{kind: kind, store: store, reason: err.Error(), entry: entry}
+	u.changes[entry.ID] = mcpUnsavedChange{kind: kind, store: store, reason: err.Error(), name: name, entry: entry}
 }
 
-func (u *mcpUnsaved) saved(name string) {
+func (u *mcpUnsaved) saved(id string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	delete(u.changes, name)
+	delete(u.changes, id)
 }
 
 func (u *mcpUnsaved) begin() bool {
@@ -79,10 +79,10 @@ func (u *mcpUnsaved) whileOpen(write func() string) string {
 	return write()
 }
 
-func (u *mcpUnsaved) reason(name string) string {
+func (u *mcpUnsaved) reason(id string) string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.changes[name].reason
+	return u.changes[id].reason
 }
 
 var mcpUnsavedLines = map[string]struct{ change, consequence string }{
@@ -105,13 +105,13 @@ func (u *mcpUnsaved) retry(w io.Writer) {
 		u.mu.Lock()
 		changes := maps.Clone(u.changes)
 		u.mu.Unlock()
-		for _, name := range slices.Sorted(maps.Keys(changes)) {
-			c := changes[name]
+		for _, id := range slices.Sorted(maps.Keys(changes)) {
+			c := changes[id]
 			reason := c.reason
 			if c.kind != "add" {
 				var err error
 				if c.kind == "revoke" || c.kind == "remove" {
-					err = mcpapproval.Remove(c.store, c.entry.ProjectRoot, name)
+					err = mcpapproval.Remove(c.store, c.entry.ProjectRoot, id)
 				} else {
 					err = mcpapproval.Record(c.store, c.entry)
 				}
@@ -121,7 +121,7 @@ func (u *mcpUnsaved) retry(w io.Writer) {
 				reason = err.Error()
 			}
 			line := mcpUnsavedLines[c.kind]
-			_, _ = fmt.Fprintf(w, "MCP server %q: %s not saved to %s (%s); %s\n", name, line.change,
+			_, _ = fmt.Fprintf(w, "MCP server %q: %s not saved to %s (%s); %s\n", c.name, line.change,
 				fserrors.CollapseControls(c.store), fserrors.CollapseControls(reason), line.consequence)
 		}
 	})
@@ -130,15 +130,15 @@ func (u *mcpUnsaved) retry(w io.Writer) {
 func (a *mcpSessionApprovals) lookup(s config.MCPServer) (entry mcpapproval.Entry, notSaved string, ok bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	e, ok := a.entries[s.Name]
+	e, ok := a.entries[s.ID]
 	if !ok || e.URL != s.URL || e.Command != s.Command || !slices.Equal(e.Args, s.Args) || !maps.Equal(e.Env, s.Env) {
 		return mcpapproval.Entry{}, "", false
 	}
-	return e, a.notSaved[s.Name], true
+	return e, a.notSaved[s.ID], true
 }
 
 func mcpEntry(s config.MCPServer, projectRoot string) mcpapproval.Entry {
-	return mcpapproval.Entry{ProjectRoot: projectRoot, Name: s.Name, URL: s.URL, Command: s.Command, Args: s.Args, Env: s.Env}
+	return mcpapproval.Entry{ProjectRoot: projectRoot, ID: s.ID, URL: s.URL, Command: s.Command, Args: s.Args, Env: s.Env}
 }
 
 var recordMCPApproval = mcpapproval.Record
@@ -201,12 +201,12 @@ func mcpRecordAnswer(home, projectRoot string, s config.MCPServer, ans tui.MCPAp
 	store := mcpapproval.StorePath(home)
 	err := recordMCPApproval(store, entry)
 	if err == nil {
-		unsaved.saved(s.Name)
+		unsaved.saved(s.ID)
 	} else {
-		unsaved.failed(store, kind, entry, err)
+		unsaved.failed(store, kind, s.Name, entry, err)
 		approvals.mu.Lock()
-		approvals.entries[s.Name] = entry
-		approvals.notSaved[s.Name] = err.Error()
+		approvals.entries[s.ID] = entry
+		approvals.notSaved[s.ID] = err.Error()
 		approvals.mu.Unlock()
 		notice(fmt.Sprintf("MCP server %s: approval not saved: %v; it applies to this session only", s.Name, err))
 	}
@@ -241,8 +241,8 @@ func mcpApprovalRequest(home, projectRoot string, s config.MCPServer, rows []tui
 		Command:     s.Command,
 		Args:        s.Args,
 		Env:         s.Env,
-		Modes:       mcpapproval.LastModes(mcpapproval.StorePath(home), projectRoot, s.Name),
-		GrantsNote:  mcpReapprovalNote(home, projectRoot, s.Name, rows),
+		Modes:       mcpapproval.LastModes(mcpapproval.StorePath(home), projectRoot, s.ID),
+		GrantsNote:  mcpReapprovalNote(home, projectRoot, s.ID, s.Name, rows),
 	}
 	if s.Command == "" {
 		return req
@@ -259,12 +259,12 @@ func mcpApprovalRequest(home, projectRoot string, s config.MCPServer, rows []tui
 	return req
 }
 
-func mcpReapprovalNote(home, projectRoot, server string, rows []tui.PermissionRow) string {
-	prev, ok, err := mcpapproval.Previous(mcpapproval.StorePath(home), projectRoot, server)
+func mcpReapprovalNote(home, projectRoot, id, server string, rows []tui.PermissionRow) string {
+	prev, ok, err := mcpapproval.Previous(mcpapproval.StorePath(home), projectRoot, id)
 	if err != nil || !ok || prev.Decision != "approved" {
 		return ""
 	}
-	prefix := "mcp__" + server + "__"
+	prefix := "mcp__" + id + "__"
 	subjects := map[string]bool{}
 	for _, r := range rows {
 		if r.Layer == permissions.LayerLocal && r.Entry.Kind == "tool" && r.Entry.GrantKind == "project" && strings.HasPrefix(r.Entry.Subject, prefix) {
@@ -286,12 +286,12 @@ func mcpReapprovalNote(home, projectRoot, server string, rows []tui.PermissionRo
 var persistSettings = config.Persist
 
 func forgetUndeclaredMCPServers(home, projectRoot string, composed, localLayer map[string]any, notice func(string)) bool {
-	var declared []string
+	var declaredIDs []string
 	list, _ := composed["mcp_servers"].([]any)
 	for _, item := range list {
 		m, _ := item.(map[string]any)
-		if name, ok := m["name"].(string); ok {
-			declared = append(declared, name)
+		if id, ok := m["id"].(string); ok {
+			declaredIDs = append(declaredIDs, id)
 		}
 	}
 	entries, err := config.LayerPermissions(localLayer, permissions.LayerLocal)
@@ -299,29 +299,48 @@ func forgetUndeclaredMCPServers(home, projectRoot string, composed, localLayer m
 		notice(fmt.Sprintf("couldn't read saved permissions of undeclared MCP servers: %v", err))
 		return false
 	}
-	forgotten := map[string]bool{}
+	grantsDeleted := map[string]bool{}
 	attempted := false
 	for _, e := range entries {
 		server := permissions.MCPServerOf(e.Subject)
-		if e.Kind != "tool" || e.GrantKind != "project" || server == "" || slices.Contains(declared, server) {
+		if e.Kind != "tool" || e.GrantKind != "project" || server == "" || slices.Contains(declaredIDs, server) {
 			continue
 		}
 		attempted = true
-		if _, _, err := persistSettings(config.LocalSettingsPath(projectRoot), config.KeyPermissions, config.PermissionDelete(e.DedupKey())); err != nil {
+		op := &config.PermissionDeleteOp{Key: e.DedupKey()}
+		_, _, err := persistSettings(config.LocalSettingsPath(projectRoot), config.KeyPermissions, op)
+		if err != nil {
 			notice(fmt.Sprintf("couldn't delete saved permissions of undeclared MCP server %s: %v", server, err))
-			continue
 		}
-		forgotten[server] = true
+		if ok, seen := grantsDeleted[server]; !seen || ok {
+			grantsDeleted[server] = err == nil && op.Removed
+		}
 	}
-	removed, err := mcpapproval.RemoveUndeclared(mcpapproval.StorePath(home), projectRoot, declared)
+	removed, err := mcpapproval.RemoveUndeclared(mcpapproval.StorePath(home), projectRoot, declaredIDs)
 	if err != nil {
 		notice(fmt.Sprintf("couldn't delete approvals of undeclared MCP servers: %v", err))
 	}
-	for _, name := range removed {
-		forgotten[name] = true
+	var both, permsOnly, approvalsOnly []string
+	for server, ok := range grantsDeleted {
+		switch {
+		case ok && slices.Contains(removed, server):
+			both = append(both, server)
+		case ok:
+			permsOnly = append(permsOnly, server)
+		}
 	}
-	if len(forgotten) > 0 {
-		notice("MCP servers no longer declared, their saved permissions and approvals deleted: " + strings.Join(slices.Sorted(maps.Keys(forgotten)), ", "))
+	for _, id := range removed {
+		if !grantsDeleted[id] {
+			approvalsOnly = append(approvalsOnly, id)
+		}
+	}
+	for _, n := range []struct {
+		what  string
+		names []string
+	}{{"saved permissions and approvals", both}, {"saved permissions", permsOnly}, {"approvals", approvalsOnly}} {
+		if len(n.names) > 0 {
+			notice("MCP servers no longer declared, their " + n.what + " deleted: " + strings.Join(slices.Sorted(slices.Values(n.names)), ", "))
+		}
 	}
 	return attempted
 }

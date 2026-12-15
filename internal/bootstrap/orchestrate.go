@@ -932,6 +932,10 @@ func defaultComposeConfig(global map[string]any, projectRoot string) (ConfigComp
 	if err != nil {
 		return ConfigComposition{}, err
 	}
+	localPath := config.LocalSettingsPath(projectRoot)
+	if err := config.ValidateMCPServersAcross(projectSettingsPath(projectRoot), project, localPath, local); err != nil {
+		return ConfigComposition{}, errors.New(config.FormatLoadError(localPath, config.SchemaValidationError, err, config.LaunchAborted))
+	}
 	composed, err := config.Compose(global, project, local)
 	if err != nil {
 		return ConfigComposition{}, err

@@ -2744,19 +2744,24 @@ func TestAddOutsideCommand_RefusesWithoutWriting(t *testing.T) {
 
 func TestBuildPromptRequest_MCPServer(t *testing.T) {
 	for _, tc := range []struct {
-		req  permissions.MatchRequest
-		want string
+		req            permissions.MatchRequest
+		displaySubject string
+		wantName       string
+		wantID         string
 	}{
-		{permissions.MatchRequest{Kind: "tool", Subject: "mcp__docs__search", PathScope: "/work/proj"}, "docs"},
-		{permissions.MatchRequest{Kind: "tool", Subject: "read_file", PathScope: "/work/proj"}, ""},
-		{permissions.MatchRequest{Kind: "direct", Subject: "mcp__docs__search", SubjectTokens: []string{"mcp__docs__search"}, PathScope: "/work/proj"}, ""},
+		{permissions.MatchRequest{Kind: "tool", Subject: "mcp__docs__search", PathScope: "/work/proj"}, "mcp__docs__search", "docs", "docs"},
+		{permissions.MatchRequest{Kind: "tool", Subject: "mcp__srv__search", PathScope: "/work/proj"}, "mcp__docs__search", "docs", "srv"},
+		{permissions.MatchRequest{Kind: "tool", Subject: "read_file", PathScope: "/work/proj"}, "read_file", "", ""},
+		{permissions.MatchRequest{Kind: "tool", Subject: "create", PathScope: "/work/proj"}, "mcp__docs__search", "", ""},
+		{permissions.MatchRequest{Kind: "direct", Subject: "mcp__docs__search", SubjectTokens: []string{"mcp__docs__search"}, PathScope: "/work/proj"}, "mcp__docs__search", "", ""},
 	} {
-		got, err := buildPromptRequest(tc.req, PromptDisplay{Action: "Run MCP tool", Subject: tc.req.Subject}, permissions.ScopeEscalation{})
+		got, err := buildPromptRequest(tc.req, PromptDisplay{Action: "Run MCP tool", Subject: tc.displaySubject}, permissions.ScopeEscalation{})
 		if err != nil {
 			t.Fatalf("buildPromptRequest(%+v): %v", tc.req, err)
 		}
-		if got.MCPServer != tc.want {
-			t.Errorf("%s %s: MCPServer = %q, want %q", tc.req.Kind, tc.req.Subject, got.MCPServer, tc.want)
+		if got.MCPServer != tc.wantName || got.MCPServerID != tc.wantID {
+			t.Errorf("%s %s shown as %s: MCPServer = %q, MCPServerID = %q; want %q, %q",
+				tc.req.Kind, tc.req.Subject, tc.displaySubject, got.MCPServer, got.MCPServerID, tc.wantName, tc.wantID)
 		}
 	}
 }

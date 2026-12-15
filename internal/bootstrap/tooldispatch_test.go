@@ -10901,34 +10901,21 @@ func TestProductionDispatcher_OnlyTheVCSRunnerMayWriteTheHistoryStore(t *testing
 	}
 }
 
-func requireConfinedLiteralWildcard(t *testing.T, inner *confineInner) {
-	t.Helper()
-	if len(inner.bounded) != 1 || len(inner.execs) != 0 || filepath.Base(inner.bounded[0].Argv[2]) != "grep" || !slices.Equal(inner.bounded[0].Argv[3:], []string{"-n", "x", "dir/*.md"}) {
-		t.Fatalf("bounded = %+v, execs = %+v; want one confined run with the literal wildcard argv", inner.bounded, inner.execs)
-	}
-}
-
 func TestProductionDispatcher_ConfinedWildcardFollowsTheCallsPinnedMode(t *testing.T) {
 	const command = "grep -n x dir/*.md"
-	for _, tc := range []struct {
-		live, pinned mode.Mode
-		confined     bool
-	}{
-		{mode.Build, mode.Plan, true},
-		{mode.Build, mode.AutoEdits, true},
-		{mode.Plan, mode.Build, false},
-		{mode.AutoEdits, mode.Build, false},
+	for _, tc := range []struct{ live, pinned mode.Mode }{
+		{mode.Build, mode.Plan},
+		{mode.Build, mode.AutoEdits},
+		{mode.Plan, mode.Build},
+		{mode.AutoEdits, mode.Build},
+		{mode.Build, mode.Build},
 	} {
 		t.Run(string(tc.live)+"/"+string(tc.pinned), func(t *testing.T) {
 			h := newPinShellHarness(t, mode.NewActiveState(tc.live, mode.SourceUserCommand), nil, "sh")
 			if _, err := h.d.Dispatch(vcs.WithConfinementMode(context.Background(), string(tc.pinned)), bashCall("c1", command)); err != nil {
 				t.Fatalf("Dispatch: %v", err)
 			}
-			if tc.confined {
-				requireConfinedShellRun(t, h.inner, command)
-				return
-			}
-			requireConfinedLiteralWildcard(t, h.inner)
+			requireConfinedShellRun(t, h.inner, command)
 		})
 	}
 }
@@ -10963,11 +10950,7 @@ func TestGeneralAgentBinding_ChildConfinedWildcardRunsThroughTheShell(t *testing
 			if err != nil || got.Denied {
 				t.Fatalf("Dispatch = %+v, %v; want the command run", got, err)
 			}
-			if m != mode.Build {
-				requireConfinedShellRun(t, inner, command)
-				return
-			}
-			requireConfinedLiteralWildcard(t, inner)
+			requireConfinedShellRun(t, inner, command)
 		})
 	}
 }

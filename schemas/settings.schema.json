@@ -154,7 +154,7 @@
     "mcp_servers": {
       "type": "array",
       "items": { "$ref": "#/$defs/mcpServer" },
-      "description": "MCP servers this project declares, each a remote server at an https:// url (http:// only for localhost, 127.0.0.1 and [::1]) or a local program run from command with optional args and env. Read only from the project's .codemeld/settings.yaml and .codemeld/settings.local.yaml; a settings.local.yaml entry replaces the settings.yaml entry with the same name whole. A name may appear only once per file. Rejected in the global settings file."
+      "description": "MCP servers this project declares, each a remote server at an https:// url (http:// only for localhost, 127.0.0.1 and [::1]) or a local program run from command with optional args and env. Read only from the project's .codemeld/settings.yaml and .codemeld/settings.local.yaml, whose entries are listed together. Every entry has a name and an id; across both files each name and each id belongs to one entry, and no name equals another entry's id. Rejected in the global settings file."
     },
     "mcp_credentials": {
       "type": "array",
@@ -303,9 +303,10 @@
     "mcpServer": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name"],
+      "required": ["name", "id"],
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,23}$" },
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,23}$" },
         "url": { "type": "string", "minLength": 1 },
         "command": { "type": "string", "minLength": 1 },
         "args": { "type": "array", "items": { "type": "string" } },
@@ -369,7 +370,7 @@
             "then": {
               "properties": {
                 "kind": { "const": "tool" },
-                "subject": { "maxLength": 64, "pattern": "^mcp__[a-z0-9][a-z0-9-]{0,23}__(\\*|[a-zA-Z0-9_-]+)$" },
+                "subject": { "pattern": "^mcp__[a-z0-9][a-z0-9-]{0,23}__(\\*|[a-zA-Z0-9_-]{1,56})$" },
                 "grant_kind": { "const": "project" },
                 "path_scope": false,
                 "argument_hash": false

@@ -40,8 +40,8 @@ func newMCPModesFixture(t *testing.T, o mcpTestOptions, decision string, modes .
 	t.Helper()
 	o.tool = "search"
 	f := &mcpModesFixture{docs: newMCPTestServer(t, o), home: t.TempDir(), root: t.TempDir(), session: mkStore(t)}
-	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: "docs", Decision: decision, Modes: modes, URL: f.docs.url()})
-	f.cache = mcpTestCache(t, f.root, config.MCPServer{Name: "docs", URL: f.docs.url()})
+	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: "docs", Decision: decision, Modes: modes, URL: f.docs.url()})
+	f.cache = mcpTestCache(t, f.root, config.MCPServer{Name: "docs", ID: "docs", URL: f.docs.url()})
 	reg, err := (&toolRegistryFactory{active: nil}).realize(f.cache, func() *sessions.Store { return f.session }, f.home, f.root, securitystate.Policy{})
 	if err != nil {
 		t.Fatalf("realize: %v", err)
@@ -57,7 +57,7 @@ func newMCPModesFixture(t *testing.T, o mcpTestOptions, decision string, modes .
 
 func (f *mcpModesFixture) approve(t *testing.T, paused bool, modes ...string) {
 	t.Helper()
-	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: "docs", Decision: "approved", Modes: modes, Paused: paused, URL: f.docs.url()})
+	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: "docs", Decision: "approved", Modes: modes, Paused: paused, URL: f.docs.url()})
 }
 
 func (f *mcpModesFixture) dispatcher(auth dispatch.Authorizer, modeName string) *productionToolDispatcher {
@@ -271,8 +271,8 @@ func TestProductionDispatcher_MCPModeMembershipNeverAllowsByItself(t *testing.T)
 func TestProductionDispatcher_PlanRefusesAnMCPCallBetweenReadsOutsideEveryGroup(t *testing.T) {
 	project, home := readToolsProject(t), t.TempDir()
 	docs := newMCPTestServer(t, mcpTestOptions{tool: "search"})
-	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: project, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
-	cache := mcpTestCache(t, project, config.MCPServer{Name: "docs", URL: docs.url()})
+	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: project, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
+	cache := mcpTestCache(t, project, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()})
 	h := newReadToolsHarness(t, project, home, mode.Plan, cache)
 	mgr := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: project, Cache: cache, ApprovalStore: mcpapproval.StorePath(home), Registry: h.dispatcher.registry})
 	mgr.SetMentioned([]string{"docs"})
@@ -377,7 +377,7 @@ func TestRunHeadless_GeneralAgentChildIsOfferedNoMCPTool(t *testing.T) {
 	dir, home := declaredScopeDir(t), t.TempDir()
 	docs := newMCPTestServer(t, mcpTestOptions{tool: "search"})
 	writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
-	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: dir, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
+	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: dir, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
 
 	var mu sync.Mutex
 	var requests []provider.Request
@@ -433,7 +433,7 @@ func TestRunHeadless_PlanOffersAndAllowsMCPToolsOnlyWhenTheServerListsPlan(t *te
 		dir, home := t.TempDir(), t.TempDir()
 		docs := newMCPTestServer(t, mcpTestOptions{tool: "search"})
 		writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
-		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: dir, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
+		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: dir, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()})
 
 		run := runMCPHeadlessIn(t, dir, home, nil, "1\n", mode.Plan, "mcp__docs__search", `{}`)
 
@@ -451,7 +451,7 @@ func TestRunHeadless_PlanOffersAndAllowsMCPToolsOnlyWhenTheServerListsPlan(t *te
 		dir, home := t.TempDir(), t.TempDir()
 		docs := newMCPTestServer(t, mcpTestOptions{tool: "search"})
 		writeMCPProject(t, dir, map[string]string{"docs": docs.url()}, "docs")
-		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: dir, Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: docs.url()})
+		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: dir, ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: docs.url()})
 
 		run := runMCPHeadlessIn(t, dir, home, nil, "1\n", mode.Plan, "mcp__docs__search", `{"text":"hi"}`)
 

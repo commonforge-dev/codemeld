@@ -55,7 +55,7 @@ func rawServer(t *testing.T, doc map[string]any, root, name string) map[string]a
 	t.Helper()
 	for _, s := range doc["servers"].([]any) {
 		m := s.(map[string]any)
-		if m["project_root"] == root && m["name"] == name {
+		if m["project_root"] == root && m["id"] == name {
 			return m
 		}
 	}
@@ -70,8 +70,8 @@ func TestStorePath(t *testing.T) {
 
 func TestRecord_RoundTripReadBackFromDisk(t *testing.T) {
 	path := storeIn(t)
-	remote := Entry{ProjectRoot: "/home/u/proj", Name: "docs", Decision: "approved", Modes: []string{"plan", "build", "auto_edits"}, URL: "https://mcp.example.com/mcp"}
-	local := Entry{ProjectRoot: "/home/u/proj", Name: "mdnav", Decision: "approved", Modes: []string{"build"}, Paused: true,
+	remote := Entry{ProjectRoot: "/home/u/proj", ID: "docs", Decision: "approved", Modes: []string{"plan", "build", "auto_edits"}, URL: "https://mcp.example.com/mcp"}
+	local := Entry{ProjectRoot: "/home/u/proj", ID: "mdnav", Decision: "approved", Modes: []string{"build"}, Paused: true,
 		Command: "markdown-navigator-mcp", Args: []string{"--root", "."}, Env: map[string]string{"LOG": "1"}}
 	mustRecord(t, path, remote)
 	mustRecord(t, path, local)
@@ -87,12 +87,12 @@ func TestRecord_RoundTripReadBackFromDisk(t *testing.T) {
 	want := decodeRaw(t, []byte(`version: 1
 servers:
   - project_root: /home/u/proj
-    name: docs
+    id: docs
     decision: approved
     modes: [plan, build, auto_edits]
     url: https://mcp.example.com/mcp
   - project_root: /home/u/proj
-    name: mdnav
+    id: mdnav
     decision: approved
     modes: [build]
     paused: true
@@ -113,7 +113,7 @@ servers:
 		key.Decision, key.Modes, key.Paused = "", nil, false
 		got, found, notice, err := Lookup(path, key)
 		if err != nil || notice != "" || !found || !reflect.DeepEqual(got, e) {
-			t.Fatalf("Lookup(%s) = %+v, %v, %q, %v; want %+v", e.Name, got, found, notice, err, e)
+			t.Fatalf("Lookup(%s) = %+v, %v, %q, %v; want %+v", e.ID, got, found, notice, err, e)
 		}
 	}
 }
@@ -133,10 +133,10 @@ func TestLookup_MatchesOnlyTheExactServer(t *testing.T) {
 				other = "approved"
 			}
 			path := storeIn(t)
-			local := Entry{ProjectRoot: "/p", Name: "mdnav", Decision: decision, Modes: []string{"build"},
+			local := Entry{ProjectRoot: "/p", ID: "mdnav", Decision: decision, Modes: []string{"build"},
 				Command: "mcp-x", Args: []string{"-a", "-b"}, Env: map[string]string{"A": "1", "B": "2"}}
-			remote := Entry{ProjectRoot: "/p", Name: "docs", Decision: decision, Modes: []string{"plan"}, URL: "https://mcp.example.com:8443/mcp"}
-			bare := Entry{ProjectRoot: "/p", Name: "bare", Decision: decision, Modes: []string{"plan"}, Command: "plain"}
+			remote := Entry{ProjectRoot: "/p", ID: "docs", Decision: decision, Modes: []string{"plan"}, URL: "https://mcp.example.com:8443/mcp"}
+			bare := Entry{ProjectRoot: "/p", ID: "bare", Decision: decision, Modes: []string{"plan"}, Command: "plain"}
 			mustRecord(t, path, local)
 			mustRecord(t, path, remote)
 			mustRecord(t, path, bare)
@@ -149,7 +149,7 @@ func TestLookup_MatchesOnlyTheExactServer(t *testing.T) {
 			}{
 				{"local unchanged", local, func(*Entry) {}, true},
 				{"other project_root", local, func(e *Entry) { e.ProjectRoot = "/q" }, false},
-				{"other name", local, func(e *Entry) { e.Name = "mdnav2" }, false},
+				{"other name", local, func(e *Entry) { e.ID = "mdnav2" }, false},
 				{"other command", local, func(e *Entry) { e.Command = "mcp-y" }, false},
 				{"argument changed", local, func(e *Entry) { e.Args[1] = "-c" }, false},
 				{"arguments reordered", local, func(e *Entry) { e.Args = []string{"-b", "-a"} }, false},
@@ -186,9 +186,9 @@ func TestLookup_MatchesOnlyTheExactServer(t *testing.T) {
 			}
 
 			for _, bad := range []Entry{
-				{ProjectRoot: "p", Name: "mdnav", Command: "mcp-x"},
-				{ProjectRoot: "/p/", Name: "mdnav", Command: "mcp-x"},
-				{ProjectRoot: "/p", Name: "Docs", URL: "https://mcp.example.com:8443/mcp"},
+				{ProjectRoot: "p", ID: "mdnav", Command: "mcp-x"},
+				{ProjectRoot: "/p/", ID: "mdnav", Command: "mcp-x"},
+				{ProjectRoot: "/p", ID: "Docs", URL: "https://mcp.example.com:8443/mcp"},
 			} {
 				if _, found, _, err := Lookup(path, bad); err == nil || found {
 					t.Errorf("Lookup(%+v) = found %v, err %v; want an error", bad, found, err)
@@ -200,9 +200,9 @@ func TestLookup_MatchesOnlyTheExactServer(t *testing.T) {
 
 func TestRecord_ReplacesSameProjectAndName(t *testing.T) {
 	path := storeIn(t)
-	old := Entry{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"plan"}, Paused: true, URL: "https://a.example/mcp"}
-	otherName := Entry{ProjectRoot: "/p", Name: "other", Decision: "declined", Command: "x", Args: []string{"1"}}
-	otherProject := Entry{ProjectRoot: "/q", Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"}
+	old := Entry{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"plan"}, Paused: true, URL: "https://a.example/mcp"}
+	otherName := Entry{ProjectRoot: "/p", ID: "other", Decision: "declined", Command: "x", Args: []string{"1"}}
+	otherProject := Entry{ProjectRoot: "/q", ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"}
 	mustRecord(t, path, old)
 	mustRecord(t, path, otherName)
 	mustRecord(t, path, otherProject)
@@ -211,14 +211,14 @@ func TestRecord_ReplacesSameProjectAndName(t *testing.T) {
 	if got := LastModes(path, "/p", "docs"); !slices.Equal(got, []string{"plan"}) {
 		t.Fatalf("LastModes before = %v", got)
 	}
-	updated := Entry{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"build", "auto_edits"}, URL: "https://b.example/mcp"}
+	updated := Entry{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"build", "auto_edits"}, URL: "https://b.example/mcp"}
 	mustRecord(t, path, updated)
 
 	after := decodeRaw(t, readFile(t, path))
 	if n := len(after["servers"].([]any)); n != 3 {
 		t.Fatalf("servers = %d, want 3", n)
 	}
-	wantDocs := map[string]any{"project_root": "/p", "name": "docs", "decision": "approved",
+	wantDocs := map[string]any{"project_root": "/p", "id": "docs", "decision": "approved",
 		"modes": []any{"build", "auto_edits"}, "url": "https://b.example/mcp"}
 	if got := rawServer(t, after, "/p", "docs"); !reflect.DeepEqual(got, wantDocs) {
 		t.Fatalf("replaced entry = %v, want %v", got, wantDocs)
@@ -238,16 +238,16 @@ func TestRecord_ReplacesSameProjectAndName(t *testing.T) {
 
 func TestRecord_RejectsInvalidEntryWithoutTouchingFile(t *testing.T) {
 	path := storeIn(t)
-	mustRecord(t, path, Entry{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"})
+	mustRecord(t, path, Entry{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"})
 	before := readFile(t, path)
 
-	valid := Entry{ProjectRoot: "/p", Name: "new", Decision: "approved", Modes: []string{"plan"}, URL: "https://b.example/mcp"}
+	valid := Entry{ProjectRoot: "/p", ID: "new", Decision: "approved", Modes: []string{"plan"}, URL: "https://b.example/mcp"}
 	cases := map[string]func(*Entry){
 		"approved with no modes":  func(e *Entry) { e.Modes = nil },
 		"duplicate mode":          func(e *Entry) { e.Modes = []string{"plan", "plan"} },
 		"mode edit":               func(e *Entry) { e.Modes = []string{"edit"} },
 		"relative project_root":   func(e *Entry) { e.ProjectRoot = "p" },
-		"name Docs":               func(e *Entry) { e.Name = "Docs" },
+		"name Docs":               func(e *Entry) { e.ID = "Docs" },
 		"both url and command":    func(e *Entry) { e.Command = "x" },
 		"args with url":           func(e *Entry) { e.Args = []string{"a"} },
 		"neither url nor command": func(e *Entry) { e.URL = "" },
@@ -270,26 +270,26 @@ func TestRecord_RejectsInvalidEntryWithoutTouchingFile(t *testing.T) {
 const validStoreText = `version: 1
 servers:
   - project_root: /p
-    name: docs
+    id: docs
     decision: approved
     modes: [plan]
     url: https://a.example/mcp
 `
 
 func localStoreEntry(name, fields string) string {
-	return "  - project_root: /p\n    name: " + name + "\n    decision: declined\n    " + fields + "\n"
+	return "  - project_root: /p\n    id: " + name + "\n    decision: declined\n    " + fields + "\n"
 }
 
 func TestLookup_AcceptsBooleanOrOmittedPausedAndEmptyStrings(t *testing.T) {
 	path := storeIn(t)
 	writeStoreText(t, path, validStoreText+`  - project_root: /p
-    name: on
+    id: on
     decision: approved
     modes: [build]
     paused: true
     url: https://b.example/mcp
   - project_root: /p
-    name: off
+    id: off
     decision: approved
     modes: [build]
     paused: false
@@ -298,13 +298,13 @@ func TestLookup_AcceptsBooleanOrOmittedPausedAndEmptyStrings(t *testing.T) {
     env: {A: ""}
 `, 0o600)
 	for _, want := range []Entry{
-		{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
-		{ProjectRoot: "/p", Name: "on", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: "https://b.example/mcp"},
-		{ProjectRoot: "/p", Name: "off", Decision: "approved", Modes: []string{"build"}, Command: "tool", Args: []string{""}, Env: map[string]string{"A": ""}},
+		{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "on", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: "https://b.example/mcp"},
+		{ProjectRoot: "/p", ID: "off", Decision: "approved", Modes: []string{"build"}, Command: "tool", Args: []string{""}, Env: map[string]string{"A": ""}},
 	} {
 		got, found, notice, err := Lookup(path, want)
 		if err != nil || notice != "" || !found || !reflect.DeepEqual(got, want) {
-			t.Fatalf("Lookup(%s) = %+v, %v, %q, %v; want %+v", want.Name, got, found, notice, err, want)
+			t.Fatalf("Lookup(%s) = %+v, %v, %q, %v; want %+v", want.ID, got, found, notice, err, want)
 		}
 	}
 }
@@ -312,7 +312,7 @@ func TestLookup_AcceptsBooleanOrOmittedPausedAndEmptyStrings(t *testing.T) {
 func TestRecord_ScalarLookingStringsReadBack(t *testing.T) {
 	path := storeIn(t)
 	values := []string{"", "true", "null", "~", "1", "0x1", "1.5", "a\nb", "- a", "{a: b}"}
-	e := Entry{ProjectRoot: "/p", Name: "tool", Decision: "declined", Command: "1", Args: values, Env: map[string]string{}}
+	e := Entry{ProjectRoot: "/p", ID: "tool", Decision: "declined", Command: "1", Args: values, Env: map[string]string{}}
 	for i, v := range values {
 		e.Env[fmt.Sprintf("V%d", i)] = v
 		if !strings.Contains(v, "\n") {
@@ -339,8 +339,8 @@ func writeStoreText(t *testing.T, path, text string, perm os.FileMode) {
 }
 
 func TestStore_BrokenStoreFailsClosedAndIsNeverWritten(t *testing.T) {
-	key := Entry{ProjectRoot: "/p", Name: "docs", URL: "https://a.example/mcp"}
-	newEntry := Entry{ProjectRoot: "/p", Name: "new", Decision: "approved", Modes: []string{"plan"}, URL: "https://b.example/mcp"}
+	key := Entry{ProjectRoot: "/p", ID: "docs", URL: "https://a.example/mcp"}
+	newEntry := Entry{ProjectRoot: "/p", ID: "new", Decision: "approved", Modes: []string{"plan"}, URL: "https://b.example/mcp"}
 	fileCase := func(text string, perm os.FileMode) func(*testing.T, string) {
 		return func(t *testing.T, path string) { writeStoreText(t, path, text, perm) }
 	}
@@ -349,12 +349,12 @@ func TestStore_BrokenStoreFailsClosedAndIsNeverWritten(t *testing.T) {
 		"version 2":     fileCase(strings.Replace(validStoreText, "version: 1", "version: 2", 1), 0o600),
 		"unknown field": fileCase(validStoreText+"    extra: x\n", 0o600),
 		"duplicate project and name": fileCase(validStoreText+`  - project_root: /p
-    name: docs
+    id: docs
     decision: declined
     url: https://c.example/mcp
 `, 0o600),
 		"approved with empty modes": fileCase(validStoreText+`  - project_root: /p
-    name: other
+    id: other
     decision: approved
     modes: []
     url: https://c.example/mcp
@@ -438,14 +438,14 @@ func TestStore_BrokenStoreFailsClosedAndIsNeverWritten(t *testing.T) {
 
 func TestRecord_FailsWhileTheSidecarLockIsHeld(t *testing.T) {
 	path := storeIn(t)
-	mustRecord(t, path, Entry{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"})
+	mustRecord(t, path, Entry{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"})
 	before := readFile(t, path)
 
 	release, reason, err := locks.Acquire(path+".lock", time.Second)
 	if reason != locks.ReasonNone {
 		t.Fatalf("acquire: %v", err)
 	}
-	next := Entry{ProjectRoot: "/p", Name: "next", Decision: "approved", Modes: []string{"build"}, URL: "https://b.example/mcp"}
+	next := Entry{ProjectRoot: "/p", ID: "next", Decision: "approved", Modes: []string{"build"}, URL: "https://b.example/mcp"}
 	start := time.Now()
 	err = Record(path, next)
 	elapsed := time.Since(start)
@@ -468,9 +468,9 @@ func TestRecord_FailsWhileTheSidecarLockIsHeld(t *testing.T) {
 
 func TestSetModesSetPausedRemove_ChangeOnlyTheNamedEntry(t *testing.T) {
 	entries := []Entry{
-		{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
-		{ProjectRoot: "/p", Name: "other", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: "https://b.example/mcp"},
-		{ProjectRoot: "/q", Name: "docs", Decision: "approved", Modes: []string{"auto_edits"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "other", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: "https://b.example/mcp"},
+		{ProjectRoot: "/q", ID: "docs", Decision: "approved", Modes: []string{"auto_edits"}, URL: "https://a.example/mcp"},
 	}
 	cases := []struct {
 		name       string
@@ -479,11 +479,11 @@ func TestSetModesSetPausedRemove_ChangeOnlyTheNamedEntry(t *testing.T) {
 		want       map[string]any
 	}{
 		{"SetModes", "/p", "docs", func(p string) error { return SetModes(p, "/p", "docs", []string{"build", "auto_edits"}) },
-			map[string]any{"project_root": "/p", "name": "docs", "decision": "approved", "modes": []any{"build", "auto_edits"}, "url": "https://a.example/mcp"}},
+			map[string]any{"project_root": "/p", "id": "docs", "decision": "approved", "modes": []any{"build", "auto_edits"}, "url": "https://a.example/mcp"}},
 		{"SetPaused true", "/p", "docs", func(p string) error { return SetPaused(p, "/p", "docs", true) },
-			map[string]any{"project_root": "/p", "name": "docs", "decision": "approved", "modes": []any{"plan"}, "paused": true, "url": "https://a.example/mcp"}},
+			map[string]any{"project_root": "/p", "id": "docs", "decision": "approved", "modes": []any{"plan"}, "paused": true, "url": "https://a.example/mcp"}},
 		{"SetPaused false", "/p", "other", func(p string) error { return SetPaused(p, "/p", "other", false) },
-			map[string]any{"project_root": "/p", "name": "other", "decision": "approved", "modes": []any{"build"}, "url": "https://b.example/mcp"}},
+			map[string]any{"project_root": "/p", "id": "other", "decision": "approved", "modes": []any{"build"}, "url": "https://b.example/mcp"}},
 		{"Remove", "/p", "docs", func(p string) error { return Remove(p, "/p", "docs") }, nil},
 	}
 	for _, tc := range cases {
@@ -508,11 +508,11 @@ func TestSetModesSetPausedRemove_ChangeOnlyTheNamedEntry(t *testing.T) {
 				t.Fatalf("servers = %d, want %d", n, wantCount)
 			}
 			for _, e := range entries {
-				if e.ProjectRoot == tc.root && e.Name == tc.item {
+				if e.ProjectRoot == tc.root && e.ID == tc.item {
 					continue
 				}
-				if a, b := rawServer(t, after, e.ProjectRoot, e.Name), rawServer(t, before, e.ProjectRoot, e.Name); b == nil || !reflect.DeepEqual(a, b) {
-					t.Fatalf("entry %s %s changed: %v -> %v", e.ProjectRoot, e.Name, b, a)
+				if a, b := rawServer(t, after, e.ProjectRoot, e.ID), rawServer(t, before, e.ProjectRoot, e.ID); b == nil || !reflect.DeepEqual(a, b) {
+					t.Fatalf("entry %s %s changed: %v -> %v", e.ProjectRoot, e.ID, b, a)
 				}
 			}
 			info, err := os.Stat(path)
@@ -593,10 +593,10 @@ func TestSetModesSetPausedRemove_FailOrSkipWithoutWriting(t *testing.T) {
 
 func TestPrevious_ReturnsTheEntryForProjectAndName(t *testing.T) {
 	path := storeIn(t)
-	docs := Entry{ProjectRoot: "/p", Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"}
+	docs := Entry{ProjectRoot: "/p", ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"}
 	mustRecord(t, path, docs)
-	mustRecord(t, path, Entry{ProjectRoot: "/q", Name: "docs", Decision: "declined", Command: "x"})
-	mustRecord(t, path, Entry{ProjectRoot: "/p", Name: "other", Decision: "declined", Command: "y"})
+	mustRecord(t, path, Entry{ProjectRoot: "/q", ID: "docs", Decision: "declined", Command: "x"})
+	mustRecord(t, path, Entry{ProjectRoot: "/p", ID: "other", Decision: "declined", Command: "y"})
 
 	got, ok, err := Previous(path, "/p", "docs")
 	if err != nil || !ok || !reflect.DeepEqual(got, docs) {
@@ -621,10 +621,10 @@ func TestPrevious_ReturnsTheEntryForProjectAndName(t *testing.T) {
 func TestRemoveUndeclared_DeletesOnlyThisProjectsUndeclaredEntries(t *testing.T) {
 	path := storeIn(t)
 	for _, e := range []Entry{
-		{ProjectRoot: "/p", Name: "gone", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
-		{ProjectRoot: "/p", Name: "kept", Decision: "declined", URL: "https://b.example/mcp"},
-		{ProjectRoot: "/p", Name: "also-gone", Decision: "declined", URL: "https://c.example/mcp"},
-		{ProjectRoot: "/q", Name: "gone", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "gone", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "kept", Decision: "declined", URL: "https://b.example/mcp"},
+		{ProjectRoot: "/p", ID: "also-gone", Decision: "declined", URL: "https://c.example/mcp"},
+		{ProjectRoot: "/q", ID: "gone", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"},
 	} {
 		mustRecord(t, path, e)
 	}
@@ -649,9 +649,9 @@ func TestRemoveUndeclared_DeletesOnlyThisProjectsUndeclaredEntries(t *testing.T)
 func seedCleanupStore(t *testing.T, path string) {
 	t.Helper()
 	for _, e := range []Entry{
-		{ProjectRoot: "/p", Name: "gone", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
-		{ProjectRoot: "/p", Name: "kept", Decision: "declined", URL: "https://b.example/mcp"},
-		{ProjectRoot: "/q", Name: "gone", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "gone", Decision: "approved", Modes: []string{"plan"}, URL: "https://a.example/mcp"},
+		{ProjectRoot: "/p", ID: "kept", Decision: "declined", URL: "https://b.example/mcp"},
+		{ProjectRoot: "/q", ID: "gone", Decision: "approved", Modes: []string{"build"}, URL: "https://a.example/mcp"},
 	} {
 		mustRecord(t, path, e)
 	}
@@ -737,7 +737,7 @@ func TestRemoveUndeclared_PublishesMode0600UnderARestrictiveUmask(t *testing.T) 
 	}
 	var got []string
 	for _, e := range s.Servers {
-		got = append(got, e.ProjectRoot+" "+e.Name)
+		got = append(got, e.ProjectRoot+" "+e.ID)
 	}
 	if want := []string{"/p kept", "/q gone"}; !slices.Equal(got, want) {
 		t.Fatalf("entries = %v, want %v", got, want)
@@ -758,7 +758,7 @@ func TestRemoveUndeclared_NeverOverwritesAReplacedStore(t *testing.T) {
 	path := storeIn(t)
 	seedCleanupStore(t, path)
 	foreign := filepath.Join(filepath.Dir(path), "foreign")
-	writeStoreText(t, foreign, "version: 1\nservers:\n  - {project_root: /r, name: new, decision: declined, url: \"https://n.example/mcp\"}\n", 0o600)
+	writeStoreText(t, foreign, "version: 1\nservers:\n  - {project_root: /r, id: new, decision: declined, url: \"https://n.example/mcp\"}\n", 0o600)
 	want := readFile(t, foreign)
 	withStorePrePublish(t, func(t *testing.T) {
 		if err := os.Rename(foreign, path); err != nil {

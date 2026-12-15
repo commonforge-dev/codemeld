@@ -18,16 +18,16 @@ import (
 )
 
 type ServerStatus struct {
-	Name, Source, Target string
-	Remote, StaticToken  bool
-	SignedIn             bool
-	Modes                []string
-	State                State
-	Reason               string
-	Warnings             []string
-	ToolCount, Skipped   int
-	Tools                []string
-	StderrTail           string
+	Name, ID, Source, Target string
+	Remote, StaticToken      bool
+	SignedIn                 bool
+	Modes                    []string
+	State                    State
+	Reason                   string
+	Warnings                 []string
+	ToolCount, Skipped       int
+	Tools                    []string
+	StderrTail               string
 }
 
 type ManagerConfig struct {
@@ -117,7 +117,7 @@ func (m *Manager) Start(ctx context.Context) {
 func (m *Manager) Connect(s config.MCPServer, record func() bool) (pending bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ms := m.findLocked(s.Name)
+	ms := m.findLocked(s.ID)
 	if m.closed || ms == nil || ms.session != nil || ms.paused != nil || ms.state != StateNotApproved || !sameServer(ms.server, s) {
 		return false
 	}
@@ -138,7 +138,7 @@ func (m *Manager) Add(s config.MCPServer) {
 		return
 	}
 	ms := &managedServer{server: s}
-	if i := slices.IndexFunc(m.servers, func(old *managedServer) bool { return old.server.Name == s.Name }); i >= 0 {
+	if i := slices.IndexFunc(m.servers, func(old *managedServer) bool { return old.server.ID == s.ID }); i >= 0 {
 		m.retireLocked(i)
 		m.servers[i] = ms
 	} else {
@@ -188,7 +188,7 @@ func (m *Manager) Snapshot() []ServerStatus {
 		s := ms.server
 		_, static := chooseCredential(s.URL, creds)
 		st := ServerStatus{
-			Name: s.Name, Source: s.Source, Target: m.statusTarget(s), Remote: s.Command == "", StaticToken: s.Command == "" && static,
+			Name: s.Name, ID: s.ID, Source: s.Source, Target: m.statusTarget(s), Remote: s.Command == "", StaticToken: s.Command == "" && static,
 			Modes: slices.Clone(ms.modes), State: ms.state, Reason: ms.reason,
 			ToolCount: len(ms.tools), Skipped: ms.skipped, Tools: slices.Clone(ms.tools), SignedIn: signedIn[ms],
 		}
@@ -281,7 +281,7 @@ func (a approval) usable() bool {
 }
 
 func (m *Manager) approval(s config.MCPServer) approval {
-	key := mcpapproval.Entry{ProjectRoot: m.cfg.ProjectRoot, Name: s.Name, URL: s.URL, Command: s.Command, Args: s.Args, Env: s.Env}
+	key := mcpapproval.Entry{ProjectRoot: m.cfg.ProjectRoot, ID: s.ID, URL: s.URL, Command: s.Command, Args: s.Args, Env: s.Env}
 	if e, found, notice, err := mcpapproval.Lookup(m.cfg.ApprovalStore, key); found && notice == "" && err == nil {
 		return approval{entry: e, found: true}
 	}
@@ -376,9 +376,9 @@ func (m *Manager) finish(ms *managedServer, gen int, conn *Conn, p *localProc, e
 	return nil
 }
 
-func (m *Manager) Pause(name string) error {
+func (m *Manager) Pause(id string) error {
 	m.mu.Lock()
-	ms, err := m.approvedLocked(name)
+	ms, err := m.approvedLocked(id)
 	if err != nil || ms.state == StatePaused {
 		m.mu.Unlock()
 		return err
@@ -416,9 +416,9 @@ func (m *Manager) disconnectLocked(ms *managedServer) {
 	ms.conn, ms.calls = nil, nil
 }
 
-func (m *Manager) Resume(name string) error {
+func (m *Manager) Resume(id string) error {
 	m.mu.Lock()
-	ms, err := m.approvedLocked(name)
+	ms, err := m.approvedLocked(id)
 	if err != nil || ms.state != StatePaused {
 		m.mu.Unlock()
 		return err
@@ -430,29 +430,29 @@ func (m *Manager) Resume(name string) error {
 	return m.savePaused(ms, false)
 }
 
-func (m *Manager) approvedLocked(name string) (*managedServer, error) {
+func (m *Manager) approvedLocked(id string) (*managedServer, error) {
 	if m.closed {
 		return nil, errors.New("mcphost: manager is closed")
 	}
-	ms := m.findLocked(name)
+	ms := m.findLocked(id)
 	if ms == nil {
-		return nil, fmt.Errorf("mcphost: no MCP server %q", name)
+		return nil, fmt.Errorf("mcphost: no MCP server with id %q", id)
 	}
 	if ms.state == StateNotApproved || ms.state == StateDeclined {
-		return nil, fmt.Errorf("mcphost: MCP server %q is %s", name, ms.state)
+		return nil, fmt.Errorf("mcphost: MCP server %q is %s", ms.server.Name, ms.state)
 	}
 	return ms, nil
 }
 
-func (m *Manager) findLocked(name string) *managedServer {
-	if i := slices.IndexFunc(m.servers, func(ms *managedServer) bool { return ms.server.Name == name }); i >= 0 {
+func (m *Manager) findLocked(id string) *managedServer {
+	if i := slices.IndexFunc(m.servers, func(ms *managedServer) bool { return ms.server.ID == id }); i >= 0 {
 		return m.servers[i]
 	}
 	return nil
 }
 
 func (m *Manager) savePaused(ms *managedServer, paused bool) error {
-	return m.noteSave(ms, mcpapproval.SetPaused(m.cfg.ApprovalStore, m.cfg.ProjectRoot, ms.server.Name, paused))
+	return m.noteSave(ms, mcpapproval.SetPaused(m.cfg.ApprovalStore, m.cfg.ProjectRoot, ms.server.ID, paused))
 }
 
 func (m *Manager) noteSave(ms *managedServer, err error) error {
@@ -464,18 +464,18 @@ func (m *Manager) noteSave(ms *managedServer, err error) error {
 	return err
 }
 
-func (m *Manager) Server(name string) (config.MCPServer, bool) {
+func (m *Manager) Server(id string) (config.MCPServer, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if ms := m.findLocked(name); ms != nil {
+	if ms := m.findLocked(id); ms != nil {
 		return ms.server, true
 	}
 	return config.MCPServer{}, false
 }
 
-func (m *Manager) SetModes(name string, modes []string) error {
+func (m *Manager) SetModes(id string, modes []string) error {
 	m.mu.Lock()
-	ms, err := m.approvedLocked(name)
+	ms, err := m.approvedLocked(id)
 	var session *approval
 	var s config.MCPServer
 	if err == nil {
@@ -492,7 +492,7 @@ func (m *Manager) SetModes(name string, modes []string) error {
 		a = m.approval(s)
 	}
 	a.found, a.entry.Decision, a.entry.Modes, a.notSaved = true, "approved", slices.Clone(modes), ""
-	err = mcpapproval.SetModes(m.cfg.ApprovalStore, m.cfg.ProjectRoot, name, modes)
+	err = mcpapproval.SetModes(m.cfg.ApprovalStore, m.cfg.ProjectRoot, s.ID, modes)
 	if err != nil {
 		a.notSaved = err.Error()
 	}
@@ -502,18 +502,18 @@ func (m *Manager) SetModes(name string, modes []string) error {
 	return m.noteSave(ms, err)
 }
 
-func (m *Manager) Approved(name string, modes []string, notSaved string) {
-	m.decide(name, approval{found: true, notSaved: notSaved, entry: mcpapproval.Entry{Decision: "approved", Modes: slices.Clone(modes)}})
+func (m *Manager) Approved(id string, modes []string, notSaved string) {
+	m.decide(id, approval{found: true, notSaved: notSaved, entry: mcpapproval.Entry{Decision: "approved", Modes: slices.Clone(modes)}})
 }
 
-func (m *Manager) Declined(name string) {
-	m.decide(name, approval{found: true, entry: mcpapproval.Entry{Decision: "declined"}})
+func (m *Manager) Declined(id string) {
+	m.decide(id, approval{found: true, entry: mcpapproval.Entry{Decision: "declined"}})
 }
 
-func (m *Manager) decide(name string, a approval) {
+func (m *Manager) decide(id string, a approval) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ms := m.findLocked(name)
+	ms := m.findLocked(id)
 	if ms == nil || m.closed {
 		return
 	}
@@ -524,16 +524,16 @@ func (m *Manager) decide(name string, a approval) {
 	ms.notSaved = notSaved
 }
 
-func (m *Manager) Revoke(name string) error {
+func (m *Manager) Revoke(id string) error {
 	m.mu.Lock()
-	ms, err := m.approvedLocked(name)
+	ms, err := m.approvedLocked(id)
 	if err != nil {
 		m.mu.Unlock()
 		return err
 	}
 	m.revokeLocked(ms)
 	m.mu.Unlock()
-	return m.noteSave(ms, mcpapproval.Remove(m.cfg.ApprovalStore, m.cfg.ProjectRoot, name))
+	return m.noteSave(ms, mcpapproval.Remove(m.cfg.ApprovalStore, m.cfg.ProjectRoot, id))
 }
 
 func (m *Manager) revokeLocked(ms *managedServer) {
@@ -547,26 +547,21 @@ func (m *Manager) retireLocked(i int) {
 	m.removed = append(m.removed, m.servers[i])
 }
 
-func (m *Manager) Remove(name string, shared *config.MCPServer) {
+func (m *Manager) Remove(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	i := slices.IndexFunc(m.servers, func(ms *managedServer) bool { return ms.server.Name == name })
+	i := slices.IndexFunc(m.servers, func(ms *managedServer) bool { return ms.server.ID == id })
 	if i < 0 || m.closed {
 		return
 	}
 	m.retireLocked(i)
-	if shared == nil {
-		m.servers = slices.Delete(m.servers, i, i+1)
-		return
-	}
-	m.servers[i] = &managedServer{server: *shared, session: &approval{}}
-	m.setStateLocked(m.servers[i], StateNotApproved, "")
+	m.servers = slices.Delete(m.servers, i, i+1)
 }
 
-func (m *Manager) Reconnect(name string) {
+func (m *Manager) Reconnect(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ms := m.findLocked(name)
+	ms := m.findLocked(id)
 	if m.closed || ms == nil || !slices.Contains([]State{StateConnecting, StateConnected, StateSignInRequired, StateFailed}, ms.state) {
 		return
 	}

@@ -3095,7 +3095,6 @@ func proxyRefusal(addr string, owner *netproxy.Owner, target string) (string, er
 }
 
 func TestTerminalPrompter_NetworkAnswersThroughTheSessionProxy(t *testing.T) {
-	testsupport.SkipIfConfined(t)
 	var out bytes.Buffer
 	p := newTerminalPrompter(strings.NewReader("1\n1\n3\nmaybe\n2\n4\n"), &out)
 	addr, server, owner := startTerminalProxy(t, p.askNetwork)
@@ -3146,9 +3145,6 @@ func TestTerminalPrompter_NetworkAnswerReadWithAStdinErrorApprovesNothing(t *tes
 		{"allow session as the final line at EOF", []chunk{{"3", io.EOF}}, []string{approved, approved}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if slices.Contains(tc.want, approved) {
-				testsupport.SkipIfConfined(t)
-			}
 			chunks := tc.chunks
 			stdin := readerFunc(func(b []byte) (int, error) {
 				if len(chunks) == 0 {
@@ -3190,9 +3186,6 @@ func TestTerminalPrompter_EndedRunRefusesAReadySessionAnswerThroughTheProxy(t *t
 		{"live run with the final line at EOF", false, false, approved},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.want == approved {
-				testsupport.SkipIfConfined(t)
-			}
 			runCtx := &errOnlyCtx{Context: context.Background()}
 			runCtx.cancelled.Store(tc.endBefore)
 			sent := false
@@ -3228,7 +3221,6 @@ func TestTerminalPrompter_EndedRunRefusesAReadySessionAnswerThroughTheProxy(t *t
 }
 
 func TestTerminalPrompter_SessionAnswerIsAcceptedBeforeTheQueuedRequestRuns(t *testing.T) {
-	testsupport.SkipIfConfined(t)
 	var out bytes.Buffer
 	stdin, stdinWriter := io.Pipe()
 	t.Cleanup(func() { _ = stdinWriter.Close() })
@@ -3290,7 +3282,6 @@ func TestTerminalPrompter_SessionAnswerIsAcceptedBeforeTheQueuedRequestRuns(t *t
 }
 
 func TestTerminalPrompter_NetworkProjectAnswerSavesTheGrantAndCoversTheQueuedRequest(t *testing.T) {
-	testsupport.SkipIfConfined(t)
 	var out bytes.Buffer
 	stdin, stdinWriter := io.Pipe()
 	t.Cleanup(func() { _ = stdinWriter.Close() })

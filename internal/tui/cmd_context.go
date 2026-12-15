@@ -1,7 +1,6 @@
-// /context command: builds a single in-memory snapshot of how much of the model's
-// context window the current session has used — active provider/model, session token
-// totals, whether those totals are incomplete, and the context-window size and
-// percentage used when codemeld knows the window — and renders it as a modal panel.
+// /context command: builds a single in-memory snapshot of the active provider/model,
+// session token totals, whether those totals are incomplete, the context-window size and
+// the estimated free context, and renders it as a modal panel.
 package tui
 
 import (
@@ -46,7 +45,25 @@ type ContextSnapshot struct {
 	CachedReported    bool
 	CachedPartial     bool
 	// Window is the context-window size in tokens, or 0 when unknown.
-	Window int64
+	Window      int64
+	FreePercent int
+	FreeKnown   bool
+}
+
+type freeContextReader interface {
+	FreeContext() (percent int, known bool)
+}
+
+func readFreeContext(state any) (int, bool) {
+	r, ok := state.(freeContextReader)
+	if !ok {
+		return 0, false
+	}
+	return r.FreeContext()
+}
+
+func freeContextLabel(percent int) string {
+	return fmt.Sprintf("Free context: %d%%", percent)
 }
 
 // BuildContextSnapshot freezes the ContextState into a ContextSnapshot at open time,
@@ -55,6 +72,7 @@ type ContextSnapshot struct {
 func BuildContextSnapshot(state ContextState) ContextSnapshot {
 	provider, modelID := state.Selection()
 	snap := ContextSnapshot{Provider: provider, ModelID: modelID, Window: state.ContextWindow()}
+	snap.FreePercent, snap.FreeKnown = readFreeContext(state)
 	cachedOmitted := false
 	for _, rec := range state.Records() {
 		ev, ok := rec.(sessions.Event)
@@ -87,11 +105,10 @@ func BuildContextSnapshot(state ContextState) ContextSnapshot {
 	return snap
 }
 
-// RenderContext returns the deterministic /context panel text: active provider/model,
-// session token totals, and the context-window size with the percentage used when the
-// window is known. An unknown window renders an explicit "unknown" fallback and no
-// percentage; incomplete counts add a notice while still showing available totals. It
-// never includes the system message, environment block, or advertised tool list.
+// RenderContext returns the deterministic /context panel text. An unknown window or free
+// context renders an explicit "unknown" fallback; incomplete counts add a notice while still
+// showing available totals. It never includes the system message, environment block, or
+// advertised tool list.
 func RenderContext(snap ContextSnapshot) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Provider: %s\n", snap.Provider)
@@ -111,9 +128,13 @@ func RenderContext(snap ContextSnapshot) string {
 	}
 	if snap.Window > 0 {
 		fmt.Fprintf(&b, "Context window: %d tokens\n", snap.Window)
-		fmt.Fprintf(&b, "Context used: %d%% of window\n", total*100/snap.Window)
 	} else {
 		b.WriteString("Context window: unknown\n")
+	}
+	if snap.FreeKnown {
+		b.WriteString(freeContextLabel(snap.FreePercent) + "\n")
+	} else {
+		b.WriteString("Free context: unknown\n")
 	}
 	if snap.Incomplete {
 		b.WriteString("Token counts: incomplete (some turns did not report usage)\n")

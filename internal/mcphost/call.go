@@ -43,6 +43,13 @@ func NewTool(server string, remote bool, target string, def mcp.Tool, c Caller, 
 
 func (t *Tool) Name() string { return "mcp__" + t.server + "__" + t.def.Name }
 
+func (t *Tool) PermissionSubject() string {
+	if c, ok := t.caller.(interface{ ServerID() string }); ok {
+		return "mcp__" + c.ServerID() + "__" + t.def.Name
+	}
+	return t.Name()
+}
+
 func (t *Tool) SubjectKind() string { return "tool" }
 
 func (t *Tool) Server() string { return t.server }
@@ -299,6 +306,8 @@ type ElicitField struct {
 	Max         *float64
 	MinLength   *int
 	MaxLength   *int
+	MinItems    *int
+	MaxItems    *int
 	Required    bool
 }
 
@@ -440,91 +449,6 @@ func answerElicitation(ctx context.Context, p mcp.ElicitationParams) mcp.Elicita
 		st.record(mode, "cancel", "asked the user for input ("+label+"); the user cancelled")
 	}
 	return mcp.ElicitationResult{ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionCancel}}
-}
-
-var elicitFormats = []string{"", "email", "uri", "date", "date-time"}
-
-func elicitFields(p mcp.ElicitationParams) ([]ElicitField, bool) {
-	if p.Mode != "" && p.Mode != mcp.ElicitationModeForm {
-		return nil, false
-	}
-	raw, err := json.Marshal(p.RequestedSchema)
-	var schema struct {
-		Type       string                     `json:"type"`
-		Properties map[string]json.RawMessage `json:"properties"`
-		Required   []string                   `json:"required"`
-	}
-	if err != nil || json.Unmarshal(raw, &schema) != nil || schema.Type != "object" {
-		return nil, false
-	}
-	fields := make([]ElicitField, 0, len(schema.Properties))
-	for _, name := range slices.Sorted(maps.Keys(schema.Properties)) {
-		var prop struct {
-			Type        string   `json:"type"`
-			Title       string   `json:"title"`
-			Description string   `json:"description"`
-			Format      string   `json:"format"`
-			Enum        []any    `json:"enum"`
-			EnumNames   []string `json:"enumNames"`
-			OneOf       []struct {
-				Const any    `json:"const"`
-				Title string `json:"title"`
-			} `json:"oneOf"`
-			Default   any      `json:"default"`
-			Minimum   *float64 `json:"minimum"`
-			Maximum   *float64 `json:"maximum"`
-			MinLength *int     `json:"minLength"`
-			MaxLength *int     `json:"maxLength"`
-		}
-		if json.Unmarshal(schema.Properties[name], &prop) != nil {
-			return nil, false
-		}
-		f := ElicitField{Name: name, Title: prop.Title, Description: prop.Description, Kind: prop.Type, Default: prop.Default,
-			Min: prop.Minimum, Max: prop.Maximum, MinLength: prop.MinLength, MaxLength: prop.MaxLength, Required: slices.Contains(schema.Required, name)}
-		switch prop.Type {
-		case "number", "integer", "boolean":
-		case "string":
-			if !slices.Contains(elicitFormats, prop.Format) {
-				return nil, false
-			}
-			f.Format = prop.Format
-			switch {
-			case len(prop.Enum) > 0:
-				if len(prop.EnumNames) != 0 && len(prop.EnumNames) != len(prop.Enum) {
-					return nil, false
-				}
-				for i, v := range prop.Enum {
-					value, ok := v.(string)
-					if !ok {
-						return nil, false
-					}
-					title := value
-					if len(prop.EnumNames) > 0 {
-						title = prop.EnumNames[i]
-					}
-					f.Options = append(f.Options, ElicitOption{Value: value, Title: title})
-				}
-				f.Kind = "enum"
-			case len(prop.OneOf) > 0:
-				for _, o := range prop.OneOf {
-					value, ok := o.Const.(string)
-					if !ok {
-						return nil, false
-					}
-					title := o.Title
-					if title == "" {
-						title = value
-					}
-					f.Options = append(f.Options, ElicitOption{Value: value, Title: title})
-				}
-				f.Kind = "enum"
-			}
-		default:
-			return nil, false
-		}
-		fields = append(fields, f)
-	}
-	return fields, true
 }
 
 type pauseKey struct{}

@@ -897,8 +897,10 @@ var mcpProjectValidators = map[string]func([]byte, string) (map[string]any, Load
 func TestValidateProjectSettingsBytes_AcceptsMCPServers(t *testing.T) {
 	content := `mcp_servers:
   - name: docs
+    id: docs
     url: https://mcp.example.com/mcp
   - name: local-tool
+    id: local-tool
     command: /usr/bin/tool
     args: ["--stdio", "-v"]
     env:
@@ -906,10 +908,11 @@ func TestValidateProjectSettingsBytes_AcceptsMCPServers(t *testing.T) {
       1X: two
       lower-case: three
       EMPTY: ""
-  - {name: lh, url: "http://localhost:8080/mcp"}
-  - {name: lh-upper, url: "http://LOCALHOST/mcp"}
-  - {name: v4, url: "http://127.0.0.1:3000/mcp"}
-  - {name: v6, url: "http://[::1]:3000/mcp"}
+  - {name: lh, id: lh, url: "http://localhost:8080/mcp"}
+  - {name: lh-upper, id: lh-upper, url: "http://LOCALHOST/mcp"}
+  - {name: v4, id: v4, url: "http://127.0.0.1:3000/mcp"}
+  - {name: v6, id: v6, url: "http://[::1]:3000/mcp"}
+  - {name: same, id: same, command: tool}
 `
 	for file, validate := range mcpProjectValidators {
 		t.Run(file, func(t *testing.T) {
@@ -919,8 +922,8 @@ func TestValidateProjectSettingsBytes_AcceptsMCPServers(t *testing.T) {
 				t.Fatalf("cat = %q, err = %v; want LoadOK and nil", cat, err)
 			}
 			list, _ := raw["mcp_servers"].([]any)
-			if len(list) != 6 {
-				t.Fatalf("mcp_servers = %v, want 6 entries", raw["mcp_servers"])
+			if len(list) != 7 {
+				t.Fatalf("mcp_servers = %v, want 7 entries", raw["mcp_servers"])
 			}
 		})
 	}
@@ -928,30 +931,34 @@ func TestValidateProjectSettingsBytes_AcceptsMCPServers(t *testing.T) {
 
 func TestValidateProjectSettingsBytes_RejectsInvalidMCPServers(t *testing.T) {
 	entry := func(fields string) string { return "mcp_servers:\n  - " + fields + "\n" }
-	urlEntry := func(u string) string { return entry(`{name: docs, url: "` + u + `"}`) }
+	urlEntry := func(u string) string { return entry(`{name: docs, id: docs, url: "` + u + `"}`) }
 	rows := []struct {
 		name, content string
 		at            []string
 	}{
-		{"unknown field headers", entry(`{name: docs, url: "https://x/", headers: {A: b}}`), nil},
-		{"unknown field modes", entry(`{name: docs, command: tool, modes: {a: b}}`), nil},
-		{"url and command", entry(`{name: docs, url: "https://x/", command: tool}`), nil},
-		{"neither url nor command", entry(`{name: docs}`), nil},
-		{"args with url", entry(`{name: docs, url: "https://x/", args: [a]}`), nil},
-		{"env with url", entry(`{name: docs, url: "https://x/", env: {A: b}}`), nil},
-		{"empty command", entry(`{name: docs, command: ""}`), nil},
-		{"args number", entry(`{name: docs, command: tool, args: [1]}`), nil},
-		{"env value number", entry(`{name: docs, command: tool, env: {A: 1}}`), nil},
-		{"env empty name", entry(`{name: docs, command: tool, env: {"": b}}`), nil},
-		{"env name with equals", entry(`{name: docs, command: tool, env: {"A=B": b}}`), nil},
-		{"env name with NUL", entry(`{name: docs, command: tool, env: {"A\0B": b}}`), []string{"mcp_servers.0.env"}},
-		{"env value with NUL", entry(`{name: docs, command: tool, env: {A: "b\0c"}}`), []string{"mcp_servers.0.env"}},
-		{"name uppercase", entry(`{name: Docs, command: tool}`), nil},
-		{"name 25 characters", entry(`{name: ` + strings.Repeat("a", 25) + `, command: tool}`), nil},
-		{"name leading dash", entry(`{name: -docs, command: tool}`), nil},
-		{"name underscore", entry(`{name: my_docs, command: tool}`), nil},
-		{"name empty", entry(`{name: "", command: tool}`), nil},
-		{"duplicate name", "mcp_servers:\n  - {name: docs, command: a}\n  - {name: other, command: b}\n  - {name: docs, url: \"https://x/\"}\n", []string{"mcp_servers.2.name", "mcp_servers.0"}},
+		{"unknown field headers", entry(`{name: docs, id: docs, url: "https://x/", headers: {A: b}}`), nil},
+		{"unknown field modes", entry(`{name: docs, id: docs, command: tool, modes: {a: b}}`), nil},
+		{"url and command", entry(`{name: docs, id: docs, url: "https://x/", command: tool}`), nil},
+		{"neither url nor command", entry(`{name: docs, id: docs}`), nil},
+		{"id missing", entry(`{name: docs, command: tool}`), []string{"mcp_servers.0", "missing property 'id'"}},
+		{"args with url", entry(`{name: docs, id: docs, url: "https://x/", args: [a]}`), nil},
+		{"env with url", entry(`{name: docs, id: docs, url: "https://x/", env: {A: b}}`), nil},
+		{"empty command", entry(`{name: docs, id: docs, command: ""}`), nil},
+		{"args number", entry(`{name: docs, id: docs, command: tool, args: [1]}`), nil},
+		{"env value number", entry(`{name: docs, id: docs, command: tool, env: {A: 1}}`), nil},
+		{"env empty name", entry(`{name: docs, id: docs, command: tool, env: {"": b}}`), nil},
+		{"env name with equals", entry(`{name: docs, id: docs, command: tool, env: {"A=B": b}}`), nil},
+		{"env name with NUL", entry(`{name: docs, id: docs, command: tool, env: {"A\0B": b}}`), []string{"mcp_servers.0.env"}},
+		{"env value with NUL", entry(`{name: docs, id: docs, command: tool, env: {A: "b\0c"}}`), []string{"mcp_servers.0.env"}},
+		{"name uppercase", entry(`{name: Docs, id: docs, command: tool}`), nil},
+		{"name 25 characters", entry(`{name: ` + strings.Repeat("a", 25) + `, id: docs, command: tool}`), nil},
+		{"name leading dash", entry(`{name: -docs, id: docs, command: tool}`), nil},
+		{"name underscore", entry(`{name: my_docs, id: docs, command: tool}`), nil},
+		{"name empty", entry(`{name: "", id: docs, command: tool}`), nil},
+		{"duplicate name", "mcp_servers:\n  - {name: docs, id: docs, command: a}\n  - {name: other, id: other, command: b}\n  - {name: docs, id: docs, url: \"https://x/\"}\n", []string{`schema validation failed at mcp_servers.2.name: server name "docs" is already declared at mcp_servers.0`}},
+		{"duplicate id", "mcp_servers:\n  - {name: a, id: docs, command: a}\n  - {name: b, id: docs, command: b}\n", []string{`schema validation failed at mcp_servers.1.id: server id "docs" is already declared at mcp_servers.0`}},
+		{"name equal to an earlier id", "mcp_servers:\n  - {name: other, id: docs, command: a}\n  - {name: docs, id: b, command: b}\n", []string{`schema validation failed at mcp_servers.1.name: server name "docs" is already the id of mcp_servers.0`}},
+		{"id equal to an earlier name", "mcp_servers:\n  - {name: docs, id: a, command: a}\n  - {name: other, id: docs, command: b}\n", []string{`schema validation failed at mcp_servers.1.id: server id "docs" is already the name of mcp_servers.0`}},
 	}
 	for _, u := range []string{
 		"http://example.com/mcp",
@@ -1003,7 +1010,7 @@ func TestValidateGlobalSettingsBytes_RejectsMCPServers(t *testing.T) {
 	path := "/home/u/.codemeld/global/settings.yaml"
 	for _, content := range []string{
 		"mcp_servers: []\n",
-		"mcp_servers:\n  - {name: docs, url: \"https://x/\"}\n",
+		"mcp_servers:\n  - {name: docs, id: docs, url: \"https://x/\"}\n",
 	} {
 		t.Run(content, func(t *testing.T) {
 			raw, cat, err := ValidateGlobalSettingsBytes([]byte(content), path)

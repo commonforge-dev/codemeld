@@ -249,7 +249,8 @@ type PromptRequest struct {
 	OutsideReasons       []string
 	OfferAlwaysOutside   bool
 
-	MCPServer string
+	MCPServer   string
+	MCPServerID string
 }
 
 func (r PromptRequest) isHost() bool { return r.Kind == SubjectHost }
@@ -862,7 +863,7 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 		}
 		decision := PromptDecision{Option: opt}
 		if opt == OptionAllowServer {
-			decision.StoredSubject = "mcp__" + req.MCPServer + "__*"
+			decision.StoredSubject = "mcp__" + req.MCPServerID + "__*"
 		} else if opt.createsGrant() {
 			// A structured-tool grant stores the capability subject dispatch
 			// precomputed, so the grant folds the sibling member tools. Empty for a

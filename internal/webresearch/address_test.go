@@ -5,12 +5,37 @@ package webresearch
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"testing"
+
+	"codemeld.dev/codemeld/internal/netproxy"
 )
 
+func fakeOwnAddrs(t *testing.T, own ...string) {
+	t.Helper()
+	prev := ownAddrs
+	ownAddrs = func() ([]netip.Addr, error) {
+		out := make([]netip.Addr, 0, len(own))
+		for _, s := range own {
+			out = append(out, netip.MustParseAddr(s))
+		}
+		return out, nil
+	}
+	t.Cleanup(func() { ownAddrs = prev })
+}
+
+func failingOwnAddrs(t *testing.T) {
+	t.Helper()
+	prev := ownAddrs
+	ownAddrs = func() ([]netip.Addr, error) { return nil, errors.New("no interfaces") }
+	t.Cleanup(func() { ownAddrs = prev })
+}
+
 func TestMustNotDial_RefusesEveryNonPublicAddressClass(t *testing.T) {
+	fakeOwnAddrs(t)
 	refused := map[string]string{
 		"loopback ipv4":             "127.0.0.1",
 		"loopback ipv4 range":       "127.255.255.254",
@@ -95,6 +120,7 @@ func TestMustNotDial_RefusesEveryNonPublicAddressClass(t *testing.T) {
 }
 
 func TestGuardDial_RefusesTheConcreteAddressItIsHanded(t *testing.T) {
+	fakeOwnAddrs(t)
 	for _, tc := range []struct {
 		name    string
 		network string
@@ -176,5 +202,81 @@ func TestGuardedDialContext_RefusesALoopbackListenerBeforeConnecting(t *testing.
 	case <-accepted:
 		t.Fatal("the loopback listener accepted a connection, want the guard to refuse before connecting")
 	default:
+	}
+}
+
+func TestMustNotDial_RefusesOwnAddressesInEveryForm(t *testing.T) {
+	fakeOwnAddrs(t, "9.9.9.10", "2606:4700::10")
+	for _, tc := range []struct {
+		addr    string
+		refused bool
+	}{
+		{"9.9.9.10", true},
+		{"::ffff:9.9.9.10", true},
+		{"64:ff9b::909:90a", true},
+		{"2002:909:90a::1", true},
+		{"2606:4700::10", true},
+		{"2606:4700::10%eth0", true},
+		{"9.9.9.11", false},
+		{"2606:4700::11", false},
+	} {
+		t.Run(tc.addr, func(t *testing.T) {
+			if got := mustNotDial(netip.MustParseAddr(tc.addr)); got != tc.refused {
+				t.Fatalf("mustNotDial(%s) = %v, want %v", tc.addr, got, tc.refused)
+			}
+			address := net.JoinHostPort(tc.addr, "443")
+			if got := guardDial("tcp", address, nil) != nil; got != tc.refused {
+				t.Fatalf("guardDial(%q) refused = %v, want %v", address, got, tc.refused)
+			}
+		})
+	}
+}
+
+func TestMustNotDial_NormalizesTheOwnList(t *testing.T) {
+	fakeOwnAddrs(t, "::ffff:9.9.9.10", "2606:4700::10%eth0")
+	for _, raw := range []string{"9.9.9.10", "2606:4700::10"} {
+		if !mustNotDial(netip.MustParseAddr(raw)) {
+			t.Fatalf("mustNotDial(%s) = false, want an own address listed in another form refused", raw)
+		}
+		if guardDial("tcp", net.JoinHostPort(raw, "443"), nil) == nil {
+			t.Fatalf("guardDial(%s) allowed an own address listed in another form", raw)
+		}
+	}
+}
+
+func TestMustNotDial_RefusesEverythingWhenOwnAddressesAreUnknown(t *testing.T) {
+	failingOwnAddrs(t)
+	if !mustNotDial(netip.MustParseAddr("93.184.216.34")) {
+		t.Fatal("mustNotDial allowed a public address while the own-address list could not be read")
+	}
+	if guardDial("tcp4", "93.184.216.34:443", nil) == nil {
+		t.Fatal("guardDial allowed a public address while the own-address list could not be read")
+	}
+}
+
+func TestGuardDial_ReadsTheOwnListOnEveryDial(t *testing.T) {
+	prev := ownAddrs
+	t.Cleanup(func() { ownAddrs = prev })
+	lists := [][]netip.Addr{nil, {netip.MustParseAddr("9.9.9.12")}}
+	calls := 0
+	ownAddrs = func() ([]netip.Addr, error) {
+		calls++
+		return lists[calls-1], nil
+	}
+
+	if err := guardDial("tcp4", "9.9.9.12:443", nil); err != nil {
+		t.Fatalf("first dial refused with %v, want it allowed while the address is not own", err)
+	}
+	if err := guardDial("tcp4", "9.9.9.12:443", nil); err == nil {
+		t.Fatal("second dial allowed, want it refused once the address became own")
+	}
+	if calls != 2 {
+		t.Fatalf("own-address list read %d times, want once per dial", calls)
+	}
+}
+
+func TestOwnAddrs_ProductionReaderIsTheProxys(t *testing.T) {
+	if reflect.ValueOf(ownAddrs).Pointer() != reflect.ValueOf(netproxy.OwnAddrs).Pointer() {
+		t.Fatal("webresearch does not read own addresses through netproxy.OwnAddrs")
 	}
 }

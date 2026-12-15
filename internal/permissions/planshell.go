@@ -406,6 +406,10 @@ func classifyReadOnlyShell(req MatchRequest, mc ModeContext) OperationClass {
 		// every stage is read-only is safe to auto-allow. Only a literal-subject
 		// request carries the canonical compound text RecognizeSimpleCompound needs to decompose.
 		if req.Kind == subjectKindLiteral {
+			if mc.Mode == modeBuild && mc.ExecutionConstrained && len(mc.Stages) > 0 &&
+				classifyShellRoutedLine(req.Subject, mc.Stages, req.PathScope) == ClassReadOnly {
+				return ClassReadOnly
+			}
 			return classifyLiteralCompound(req.Subject)
 		}
 		return ClassMutating

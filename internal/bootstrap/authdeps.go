@@ -829,15 +829,15 @@ func (a *productionAuthorizer) announceLocalSettings() {
 // live grant is dropped before that recording is attempted: settings and session are separate files
 // with no cross-file transaction, and a revoked grant that keeps authorizing is the worse failure
 // than a revoke with no event.
-func (a *productionAuthorizer) RevokeGrant(entry permissions.PermissionEntry, notices tui.NoticeRenderer) {
+func (a *productionAuthorizer) RevokeGrant(entry permissions.PermissionEntry, notices tui.NoticeRenderer) bool {
 	target, persisted := revokeTarget(a.display, entry.GrantKind)
 	if !persisted {
 		// Session-only grant: it is memory-only, so removing it from the table is the whole revoke.
 		if !a.grants.RemovePermission(tui.PermissionRow{Entry: entry}) {
-			return
+			return false
 		}
 		a.recordRevokeRequest(entry, notices)
-		return
+		return true
 	}
 	layer := permissions.LayerLocal
 	if entry.GrantKind == globalGrantKind {
@@ -849,43 +849,43 @@ func (a *productionAuthorizer) RevokeGrant(entry permissions.PermissionEntry, no
 		// whether it holds the grant. Report a revoke failure with the real reason and keep the live
 		// grant rather than dropping one that may still be set on disk.
 		notices.Notice(tui.RenderRevokeFailedNotice(target, inspectErr.Error()))
-		return
+		return false
 	}
 	if !present {
 		// The grant matches in memory but is absent from its writable target. Deleting there is a
 		// no-op, so report and keep the live grant rather than dropping a grant that may still be set
 		// on disk.
 		notices.Notice(tui.RenderRevokeSkipNotice(target, a.grants.holdingRow(entry.DedupKey(), layer)))
-		return
+		return false
 	}
 	if err := permissionpersist.DeleteGrant(notices, a.display.localSettingsPath, a.display.globalSettingsPath, entry); err != nil {
 		notices.Notice(tui.RenderRevokeFailedNotice(target, err.Error()))
-		return
+		return false
 	}
 	a.grants.RemovePermission(tui.PermissionRow{Entry: entry, Layer: layer, Path: target})
 	a.recordRevokeRequest(entry, notices)
+	return true
 }
 
 var beforeRevokeRowPersist func()
 
-func (a *productionAuthorizer) RevokeRow(row tui.PermissionRow, notices tui.NoticeRenderer) {
+func (a *productionAuthorizer) RevokeRow(row tui.PermissionRow, notices tui.NoticeRenderer) bool {
 	if row.Layer == "" {
-		a.RevokeGrant(row.Entry, notices)
-		return
+		return a.RevokeGrant(row.Entry, notices)
 	}
 	if row.Layer != permissions.LayerLocal && row.Layer != permissions.LayerGlobal && row.Layer != permissions.LayerProject {
-		return
+		return false
 	}
 	row.Path = layerSettingsPath(a.display, row.Layer)
 	key := row.Entry.DedupKey()
 	present, inspectErr := targetHasGrant(row.Path, a.display.projectRoot, key)
 	if inspectErr != nil {
 		notices.Notice(tui.RenderRevokeFailedNotice(row.Path, inspectErr.Error()))
-		return
+		return false
 	}
 	if !present {
 		notices.Notice(tui.RenderRevokeSkipNotice(row.Path, a.grants.holdingRow(key, row.Layer)))
-		return
+		return false
 	}
 	if beforeRevokeRowPersist != nil {
 		beforeRevokeRowPersist()
@@ -893,14 +893,15 @@ func (a *productionAuthorizer) RevokeRow(row tui.PermissionRow, notices tui.Noti
 	op := &config.PermissionDeleteOp{Key: key}
 	if _, _, err := config.Persist(row.Path, config.KeyPermissions, op); err != nil {
 		notices.Notice(tui.RenderRevokeFailedNotice(row.Path, err.Error()))
-		return
+		return false
 	}
 	if !op.Removed {
 		notices.Notice(tui.RenderRevokeSkipNotice(row.Path, a.grants.holdingRow(key, row.Layer)))
-		return
+		return false
 	}
 	a.grants.removeRow(row)
 	a.recordRevokeRequest(row.Entry, notices)
+	return true
 }
 
 // ShareGrant leaves the effective grant table alone: the grant authorizes the same before and after.

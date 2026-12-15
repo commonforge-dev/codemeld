@@ -81,8 +81,8 @@ func revokeNotApproved(t *testing.T, m *Manager, registry *tools.Registry, serve
 func TestManagerRevokeDisconnectsAndApprovedReconnects(t *testing.T) {
 	root, store := t.TempDir(), pauseStore(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	declared := config.MCPServer{Name: "docs", URL: srv.url()}
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	declared := config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()}
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	registry := tools.NewRegistry()
 	m := pauseManager(t, root, store, registry, declared)
 	m.Wait()
@@ -126,9 +126,9 @@ func TestManagerSetModesAppliesNowAndWarnsWhenNotSaved(t *testing.T) {
 	}
 	root, store := t.TempDir(), pauseStore(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-	approved := mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
+	approved := mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
 	mgrRecord(t, store, approved)
-	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", URL: srv.url()})
+	m := pauseManager(t, root, store, tools.NewRegistry(), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 	m.Wait()
 
 	if err := m.SetModes("docs", []string{"plan"}); err != nil {
@@ -158,65 +158,6 @@ func TestManagerSetModesAppliesNowAndWarnsWhenNotSaved(t *testing.T) {
 	}
 }
 
-func TestManagerRemoveHandsOverToTheSharedEntry(t *testing.T) {
-	root, store := t.TempDir(), pauseStore(t)
-	local := mgrServe(t, server.NewStreamableHTTPServer(revokeToolServer("local", "search", "old")), nil)
-	shared := mgrServe(t, server.NewStreamableHTTPServer(revokeToolServer("shared", "search", "extra")), nil)
-	other := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("find")), nil)
-	mgrRecord(t, store,
-		mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: local.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "other", Decision: "approved", Modes: []string{"build"}, URL: other.url()})
-	registry := tools.NewRegistry()
-	m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", URL: local.url(), Source: "settings.local.yaml"}, config.MCPServer{Name: "other", URL: other.url()})
-	m.Wait()
-	if err := mcpapproval.Remove(store, root, "docs"); err != nil {
-		t.Fatal(err)
-	}
-
-	m.Remove("docs", &config.MCPServer{Name: "docs", URL: shared.url(), Source: "settings.yaml"})
-	snap := m.Snapshot()
-	if len(snap) != 2 || snap[0].Name != "docs" || snap[0].Source != "settings.yaml" || snap[0].State != StateNotApproved || snap[0].Target != shared.url() || snap[1].Name != "other" {
-		t.Fatalf("Snapshot = %+v, want the shared docs not approved in first place, then other", snap)
-	}
-	revokeNotApproved(t, m, registry, "docs", "search")
-	m.Wait()
-	if n := shared.rec.count(); n != 0 || revokeCalls(local) != 0 {
-		t.Fatalf("shared server got %v before approval, local got %d calls", shared.rec.all(), revokeCalls(local))
-	}
-
-	m.Approved("docs", []string{"build"}, "")
-	mgrAwaitState(t, m, "docs", StateConnected)
-	tool, _ := registry.Lookup("mcp__docs__search")
-	_, target := tool.(*Tool).MCPServerTarget()
-	meta := tool.(*Tool).Advertise()
-	props, _ := meta.Parameters["properties"].(map[string]any)
-	if _, ok := props["shared"]; !ok || target != shared.origin() || meta.Description != "shared search" {
-		t.Fatalf("search after the hand-over: target %q, %+v; want the shared declaration's", target, meta)
-	}
-	if res := revokeDispatch(t, m, registry, "mcp__docs__search", "build"); string(res.Stdout) != "shared" || revokeCalls(shared) != 1 {
-		t.Fatalf("search after approving the shared entry = %+v; shared calls %d", res, revokeCalls(shared))
-	}
-	if res := revokeDispatch(t, m, registry, "mcp__docs__extra", "build"); string(res.Stdout) != "shared" {
-		t.Fatalf("extra = %+v, want the shared server's new tool", res)
-	}
-	revokeNotApproved(t, m, registry, "docs", "old")
-	if n := revokeCalls(local); n != 0 || revokeCalls(shared) != 2 {
-		t.Fatalf("local got %d calls, shared %d; want the local tool not forwarded", n, revokeCalls(shared))
-	}
-	if got := slices.Sorted(slices.Values(m.Offered("build"))); !slices.Equal(got, []string{"mcp__docs__extra", "mcp__docs__search", "mcp__other__find"}) {
-		t.Fatalf("Offered = %v, want docs search, extra and other find once each", got)
-	}
-
-	m.Remove("other", nil)
-	if snap := m.Snapshot(); len(snap) != 1 || snap[0].Name != "docs" {
-		t.Fatalf("Snapshot after removing other = %+v", snap)
-	}
-	revokeNotApproved(t, m, registry, "other", "find")
-	if n := revokeCalls(other); n != 0 {
-		t.Fatalf("removed server got %d calls", n)
-	}
-}
-
 func TestManagerRevokedOrRemovedServerToolsAreNotOffered(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -224,7 +165,6 @@ func TestManagerRevokedOrRemovedServerToolsAreNotOffered(t *testing.T) {
 	}{
 		{"revoke", []string{"revoke"}},
 		{"remove", []string{"remove"}},
-		{"remove of a local entry hiding a shared one", []string{"remove hiding shared"}},
 		{"revoke then remove", []string{"revoke", "remove"}},
 		{"revoke then add", []string{"revoke", "add"}},
 		{"pause then revoke", []string{"pause", "revoke"}},
@@ -242,8 +182,8 @@ func TestManagerRevokedOrRemovedServerToolsAreNotOffered(t *testing.T) {
 				}
 				return legacy(w, r, method, id)
 			})
-			mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: allModes, URL: srv.url()})
-			declared := config.MCPServer{Name: "docs", URL: srv.url(), Source: "settings.local.yaml"}
+			mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: allModes, URL: srv.url()})
+			declared := config.MCPServer{Name: "docs", ID: "docs", URL: srv.url(), Source: "settings.local.yaml"}
 			registry := tools.NewRegistry()
 			m := pauseManager(t, root, store, registry, declared)
 			m.Wait()
@@ -263,9 +203,7 @@ func TestManagerRevokedOrRemovedServerToolsAreNotOffered(t *testing.T) {
 				case "revoke":
 					err = m.Revoke("docs")
 				case "remove":
-					m.Remove("docs", nil)
-				case "remove hiding shared":
-					m.Remove("docs", &config.MCPServer{Name: "docs", URL: srv.url(), Source: "settings.yaml"})
+					m.Remove("docs")
 				case "add":
 					m.Add(declared)
 				}
@@ -298,11 +236,11 @@ func TestManagerReplacementIsChargedOnlyForTheFinalInventory(t *testing.T) {
 	local := mgrServe(t, server.NewStreamableHTTPServer(budgetToolServer("local", 8)), nil)
 	shared := mgrServe(t, server.NewStreamableHTTPServer(budgetToolServer("shared", 8)), nil)
 	other := mgrServe(t, server.NewStreamableHTTPServer(budgetToolServer("other", 8)), nil)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: local.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: local.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
 		Cache: mgrCache(t, root, map[string]any{"sessions": map[string]any{"max_tool_output_bytes": 1 << 20}},
-			config.MCPServer{Name: "docs", URL: local.url(), Source: "settings.local.yaml"})})
+			config.MCPServer{Name: "docs", ID: "docs", URL: local.url(), Source: "settings.local.yaml"})})
 	m.SetMentioned([]string{"docs"})
 	m.Start(context.Background())
 	t.Cleanup(m.Close)
@@ -325,70 +263,27 @@ func TestManagerReplacementIsChargedOnlyForTheFinalInventory(t *testing.T) {
 	}
 	check(local, "local")
 
-	m.Remove("docs", &config.MCPServer{Name: "docs", URL: shared.url(), Source: "settings.yaml"})
+	m.Remove("docs")
+	m.Add(config.MCPServer{Name: "docs", ID: "docs", URL: shared.url(), Source: "settings.yaml"})
 	m.Approved("docs", []string{"build"}, "")
 	mgrAwaitState(t, m, "docs", StateConnected)
 	m.Wait()
 	check(shared, "shared")
 
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: shared.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: shared.url()})
 	for range 3 {
-		m.Remove("docs", nil)
-		m.Add(config.MCPServer{Name: "docs", URL: shared.url(), Source: "settings.yaml"})
+		m.Remove("docs")
+		m.Add(config.MCPServer{Name: "docs", ID: "docs", URL: shared.url(), Source: "settings.yaml"})
 		mgrAwaitState(t, m, "docs", StateConnected)
 		m.Wait()
 		check(shared, "shared")
 	}
 
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "other", Decision: "approved", Modes: []string{"build"}, URL: other.url()})
-	m.Add(config.MCPServer{Name: "other", URL: other.url(), Source: "settings.yaml"})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "other", Decision: "approved", Modes: []string{"build"}, URL: other.url()})
+	m.Add(config.MCPServer{Name: "other", ID: "other", URL: other.url(), Source: "settings.yaml"})
 	mgrAwaitState(t, m, "other", StateConnected)
 	if s := mgrStatus(t, m, "other"); len(s.Tools) != 4 || s.Skipped != 4 {
 		t.Fatalf("other = %v tools, %d skipped; want 4 admitted in what the docs inventory leaves", s.Tools, s.Skipped)
-	}
-}
-
-func TestManagerRevealedSharedEntryIgnoresMatchingApprovals(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		keepStore     bool
-		sessionApprov bool
-	}{
-		{"startup session-only approval", false, true},
-		{"approval deletion failed", true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root, store := t.TempDir(), pauseStore(t)
-			srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
-			entry := mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
-			if tc.keepStore {
-				mgrRecord(t, store, entry)
-			}
-			cfg := ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(),
-				Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: srv.url(), Source: "settings.local.yaml"})}
-			if tc.sessionApprov {
-				cfg.SessionApprovals = func(config.MCPServer) (mcpapproval.Entry, string, bool) { return entry, "", true }
-			}
-			m := NewManager(cfg)
-			m.Start(context.Background())
-			t.Cleanup(m.Close)
-			mgrAwaitState(t, m, "docs", StateConnected)
-			m.Wait()
-			seen := srv.rec.count()
-
-			m.Remove("docs", &config.MCPServer{Name: "docs", URL: srv.url(), Source: "settings.yaml"})
-			m.Wait()
-			if s := mgrStatus(t, m, "docs"); s.State != StateNotApproved || s.Source != "settings.yaml" {
-				t.Fatalf("revealed docs = %+v, want not approved", s)
-			}
-			for _, r := range srv.rec.all()[seen:] {
-				if strings.HasSuffix(r, " initialize") {
-					t.Fatalf("revealed shared entry got a handshake before approval: %v", srv.rec.all()[seen:])
-				}
-			}
-			m.Approved("docs", []string{"build"}, "")
-			mgrAwaitState(t, m, "docs", StateConnected)
-		})
 	}
 }
 
@@ -396,14 +291,14 @@ func TestManagerAddAfterRemoveUsesTheNewDeclaration(t *testing.T) {
 	root, store := t.TempDir(), pauseStore(t)
 	before := mgrServe(t, server.NewStreamableHTTPServer(revokeToolServer("before", "search", "old")), nil)
 	after := mgrServe(t, server.NewStreamableHTTPServer(revokeToolServer("after", "search", "new")), nil)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: before.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: before.url()})
 	registry := tools.NewRegistry()
-	m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", URL: before.url()})
+	m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", ID: "docs", URL: before.url()})
 	m.Wait()
 	oldSearch, _ := registry.Lookup("mcp__docs__search")
-	m.Remove("docs", nil)
+	m.Remove("docs")
 
-	m.Add(config.MCPServer{Name: "docs", URL: after.url(), Source: "settings.yaml"})
+	m.Add(config.MCPServer{Name: "docs", ID: "docs", URL: after.url(), Source: "settings.yaml"})
 	m.Wait()
 	revokeNotApproved(t, m, registry, "docs", "search")
 	m.Approved("docs", []string{"build"}, "")
@@ -450,8 +345,8 @@ func TestManagerLateStartupConnectKeepsPageDecisions(t *testing.T) {
 		}
 		return legacy(w, r, method, id)
 	})
-	declared := config.MCPServer{Name: "docs", URL: srv.url(), Source: "settings.yaml"}
-	approved := mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
+	declared := config.MCPServer{Name: "docs", ID: "docs", URL: srv.url(), Source: "settings.yaml"}
+	approved := mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()}
 
 	t.Run("revoke", func(t *testing.T) {
 		m := pauseManager(t, root, store, tools.NewRegistry(), declared)
@@ -495,7 +390,7 @@ func TestManagerLateStartupConnectKeepsPageDecisions(t *testing.T) {
 	})
 	t.Run("removed", func(t *testing.T) {
 		m := pauseManager(t, root, store, tools.NewRegistry(), declared)
-		m.Remove("docs", nil)
+		m.Remove("docs")
 		if m.Connect(declared, nil) || len(m.Snapshot()) != 0 {
 			t.Fatalf("Connect after a remove = %+v, want nothing brought back", m.Snapshot())
 		}

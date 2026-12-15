@@ -39,14 +39,14 @@ func (f *fakeMCPAdd) check(d MCPServerDraft, withName bool) string {
 func (f *fakeMCPAdd) add(d MCPServerDraft) string {
 	f.added = append(f.added, d)
 	if f.fail != "" {
-		f.view.Rows = append(f.view.Rows, MCPServerRow{Name: d.Name, Source: "settings.yaml", Target: "t", Remote: d.URL != "", State: "not approved"})
+		f.view.Rows = append(f.view.Rows, MCPServerRow{Name: d.Name, ID: d.Name, Source: "settings.yaml", Target: "t", Remote: d.URL != "", State: "not approved"})
 		return f.fail
 	}
 	state := "connecting"
 	if f.state != "" {
 		state = f.state
 	}
-	f.view.Rows = append(f.view.Rows, MCPServerRow{Name: d.Name, Source: "settings.yaml", Target: "t", Remote: d.URL != "", State: state})
+	f.view.Rows = append(f.view.Rows, MCPServerRow{Name: d.Name, ID: d.Name, Source: "settings.yaml", Target: "t", Remote: d.URL != "", State: state})
 	return d.Name + " added"
 }
 
@@ -282,6 +282,56 @@ func TestMCPAdd_BrowserSignInStartsAfterTheWrites(t *testing.T) {
 	}
 }
 
+func TestMCPAdd_BrowserSignInUsesIDAndShowsName(t *testing.T) {
+	a, f := openMCPAddPage(t, mcpAddView())
+	ids, release := make(chan string, 1), make(chan struct{})
+	pp := a.settingsPicker
+	pp.deps.MCP.Add = func(MCPServerDraft) string {
+		f.view.Rows = []MCPServerRow{
+			{Name: "docs", ID: "d1", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "connecting"},
+			{Name: "wiki", ID: "w1", Source: "settings.yaml", Target: "https://wiki.example.com", Remote: true, Modes: []string{"build"}, State: "connecting"},
+		}
+		return "added"
+	}
+	pp.deps.MCP.SignIn = func(_ context.Context, id string, _ func(MCPSignInPrompt), _ func() bool) error {
+		ids <- id
+		<-release
+		return nil
+	}
+	mcpAddRune(a, 'a')
+	fillMCPAddForm(a, "d1", false, "https://docs.example.com", "")
+	pressMCPAddNext(a)
+	pickMCPAddChoice(a, 1)
+	finishMCPAddToSummary(t, a)
+	h := newAppHarnessFor(t, a, 120, 40)
+	t.Cleanup(h.stop)
+	var text string
+	h.runDraw(func() {
+		mcpAddKey(a, tcell.KeyEnter)
+		text = a.MCPSignInTextForTest()
+	})
+	if !strings.Contains(text, "docs") || strings.Contains(text, "d1") {
+		t.Errorf("sign-in screen = %q, want the name docs and not the id d1", text)
+	}
+	select {
+	case id := <-ids:
+		if id != "d1" {
+			t.Fatalf("SignIn got %q, want the id d1", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SignIn was not called")
+	}
+	pg := pp.mcp
+	h.runDraw(func() { pg.list.SetCurrentItem(1) })
+	close(release)
+	waitOnLoop(t, a, "sign-in screen closes", func() bool { return pg.signIn == nil })
+	var highlighted string
+	h.runDraw(func() { highlighted = pg.view.Rows[pg.list.GetCurrentItem()].Name })
+	if highlighted != "docs" {
+		t.Errorf("highlighted row = %q, want docs", highlighted)
+	}
+}
+
 func TestMCPAdd_BrowserSignInSkippedWhenAlreadyConnected(t *testing.T) {
 	a, f := openMCPCredentialStep(t, "https://mcp.example.com/mcp", nil)
 	f.state = "connected"
@@ -319,7 +369,11 @@ func TestSplitMCPCommandLine(t *testing.T) {
 		{`srv pre"mid dle"post`, []string{"srv", "premid dlepost"}, ""},
 		{`srv "open`, nil, "unmatched quote in the command line"},
 		{`srv 'open`, nil, "unmatched quote in the command line"},
-		{" \t  ", nil, "Enter the program to start."},
+		{"", nil, "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"},
+		{" \t  ", nil, "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"},
+		{`""`, nil, "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"},
+		{`"" -y`, nil, "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"},
+		{`" " -y`, nil, "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"},
 		{"npx -y @m/s\n", []string{"npx", "-y", "@m/s"}, ""},
 		{"npx -y @m/s\r\n", []string{"npx", "-y", "@m/s"}, ""},
 		{"npx -y\n@m/s", nil, "the command line must be one line"},
@@ -618,10 +672,33 @@ func TestMCPAdd_EmptyTargetStaysWithoutCheck(t *testing.T) {
 	if fl := a.settingsPicker.mcp.add; fl.step != "form" || fl.problem.GetText(false) != "Use a URL starting with https:// (http:// only for localhost, 127.0.0.1 or [::1])." || len(f.checks) != 0 {
 		t.Fatalf("empty URL: step %q, problem %q, Check calls %d", fl.step, fl.problem.GetText(false), len(f.checks))
 	}
-	fillMCPAddForm(a, "n", true, "   ", "")
-	pressMCPAddNext(a)
-	if fl := a.settingsPicker.mcp.add; fl.step != "form" || fl.problem.GetText(false) != "Enter the program to start." || len(f.checks) != 0 {
-		t.Fatalf("all-space command: step %q, problem %q, Check calls %d", fl.step, fl.problem.GetText(false), len(f.checks))
+	for _, command := range []string{"   ", `""`} {
+		fillMCPAddForm(a, "n", true, command, "")
+		pressMCPAddNext(a)
+		if fl := a.settingsPicker.mcp.add; fl.step != "form" || fl.problem.GetText(false) != "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything" || len(f.checks) != 0 {
+			t.Fatalf("command %q: step %q, problem %q, Check calls %d", command, fl.step, fl.problem.GetText(false), len(f.checks))
+		}
+	}
+}
+
+func TestMCPAdd_EmptyCommandLineAsksForWholeCommand(t *testing.T) {
+	const msg = "Enter the whole command, for example: npx -y @modelcontextprotocol/server-everything"
+	a, _ := openMCPAddPage(t, mcpAddView())
+	mcpAddRune(a, 'a')
+	a.settingsPicker.mcp.add.kind.SetCurrentOption(1)
+	for _, width := range []int{80, 40} {
+		s := drawPrimitive(t, a.pages, width, 24)
+		screen := overlayText(s)
+		if !strings.Contains(strings.Join(strings.Fields(screen), ""), strings.Join(strings.Fields(msg), "")) {
+			t.Fatalf("%d columns: runs line does not show %q:\n%s", width, msg, screen)
+		}
+		if strings.Contains(screen, "Enter the program to start.") {
+			t.Fatalf("%d columns: old message on screen:\n%s", width, screen)
+		}
+		labelRow, _ := findCell(t, s, "command line")
+		if msgRow, _ := findCell(t, s, "Enter"); msgRow < labelRow {
+			t.Fatalf("%d columns: message on row %d, above the command line label (row %d):\n%s", width, msgRow, labelRow, screen)
+		}
 	}
 }
 
@@ -817,5 +894,21 @@ func TestMCPAdd_NextButtonFocusReversed(t *testing.T) {
 	a.app.SetFocus(fl.name)
 	if got := nextReversed(fl.next, 8, 1); slices.Contains(got, true) {
 		t.Fatalf("unfocused Next cells reversed = %v, want all false", got)
+	}
+}
+
+func TestMCPAdd_FailedAddKeepsTheHighlightedServer(t *testing.T) {
+	a, f := openMCPAddPage(t, mcpAddView())
+	a.settingsPicker.deps.MCP.Add = func(MCPServerDraft) string {
+		f.view.Rows = []MCPServerRow{f.view.Rows[1], f.view.Rows[0]}
+		return "couldn't add everything"
+	}
+	mcpAddRune(a, 'a')
+	fillMCPAddForm(a, "everything", true, "npx -y server-everything", "")
+	pressMCPAddNext(a)
+	mcpAddKey(a, tcell.KeyEnter)
+	pg := a.settingsPicker.mcp
+	if a.NoticeText() != "couldn't add everything" || pg.highlightedName() != "d1" || pg.list.GetCurrentItem() != 1 {
+		t.Fatalf("notice %q, row %d (%q) highlighted; want the failure notice and d1 kept at row 1", a.NoticeText(), pg.list.GetCurrentItem(), pg.highlightedName())
 	}
 }

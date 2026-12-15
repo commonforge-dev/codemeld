@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -61,7 +62,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.5.1"
+var codemeldVersion = "Beta 0.5.2"
 
 const discoveryLaunchDirOnly = "launch-dir-only"
 
@@ -265,7 +266,8 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	turnCtl.setTurnCompleteHook(newTitleOnComplete(app, func(providerID, modelID string) []string {
 		return cache.SelectableCatalog().SupportedEffort(providerID, modelID)
 	}))
-	turnCtl.setResponseObserver(newContextWindowNotice(app, cache))
+	estimate := newContextEstimate(app, cache, active)
+	turnCtl.setContextEstimate(estimate)
 	turnCtl.setUnsentHook(func(store *sessions.Store, unsent []turn.PendingUserMessage, outcome string) func() {
 		recorded := 0
 		if outcome != "completed" {
@@ -305,7 +307,9 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	})
 	status := newStatusState(app, cache, active, result, execution)
 	status.live = recorder.current
+	status.estimate = estimate
 	contextSt := newContextState(app, cache, active)
+	contextSt.estimate = estimate
 
 	// Wire /clear's transcript reset now that statusState exists: after the session
 	// swap, /clear wipes the visible pane and re-renders the launch banner for the fresh
@@ -393,6 +397,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	defer func() { retErr = errors.Join(retErr, compact.end()) }()
 	entry := newPromptEntrypoint(ctx, app, turnCtl)
 	app.SetLiteralPrompt(func(input string, imageParts ...sessions.ContentPart) bool {
+		estimate.submitted()
 		if compact.held() {
 			app.Notice("compaction is running; your input was kept")
 			return false
@@ -400,6 +405,8 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		return entry(input, imageParts...)
 	})
 	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations))
+	permissionRows := settingsDeps.Rows
+	settingsDeps.Rows = func() []tui.PermissionRow { return withMCPServerNames(permissionRows(), mcpManager.Snapshot()) }
 	mcpSettingsPage := newMCPPage(result.Home, cache, result.TrustDecision.Trusted, mcpManager)
 	mcpSettingsPage.unsaved = mcpApprovals.unsaved
 	mcpSettingsPage.grants = authorizer.grants.LayeredPermissions
@@ -446,6 +453,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	app.SetRegistry(reg)
 	submit := tui.NewSubmitFunc(reg, app, entry)
 	app.SetSubmit(func(input string, imageParts ...sessions.ContentPart) bool {
+		estimate.submitted()
 		if compact.held() {
 			app.Notice("compaction is running; your input was kept")
 			return false
@@ -473,6 +481,19 @@ func connectedMCPServerNames(view func() tui.MCPPageView) func() []string {
 		}
 		return names
 	}
+}
+
+func withMCPServerNames(rows []tui.PermissionRow, servers []mcphost.ServerStatus) []tui.PermissionRow {
+	names := make(map[string]string, len(servers))
+	for _, s := range servers {
+		names[s.ID] = s.Name
+	}
+	for i := range rows {
+		if id := permissions.MCPServerOf(rows[i].Entry.Subject); id != "" {
+			rows[i].MCPServerName = names[id]
+		}
+	}
+	return rows
 }
 
 func registeredMCPServerNames(mgr *mcphost.Manager) func() []string {
@@ -868,9 +889,10 @@ func turnEnvironmentInputs(result *BootstrapResult) agentinstr.EnvironmentInputs
 // store — the same live sources /status reads — so /context reports current usage, not
 // a startup copy.
 type contextState struct {
-	app    *tui.App
-	cache  *config.Cache
-	active *model.ActiveState
+	app      *tui.App
+	cache    *config.Cache
+	active   *model.ActiveState
+	estimate *contextEstimate
 }
 
 func newContextState(app *tui.App, cache *config.Cache, active *model.ActiveState) contextState {
@@ -897,6 +919,10 @@ func (s contextState) Records() []sessions.Record {
 // codemeld does not know it.
 func (s contextState) ContextWindow() int64 {
 	return s.cache.ContextWindow(s.Selection())
+}
+
+func (s contextState) FreeContext() (int, bool) {
+	return s.estimate.freeContext()
 }
 
 // newToolAdvertiser returns the per-turn advertised-tool source the turn controller
@@ -1257,31 +1283,117 @@ func newTitleOnComplete(app *tui.App, supportedEffort func(providerID, modelID s
 	}
 }
 
-func newContextWindowNotice(app *tui.App, cache *config.Cache) func(sessionID string, resp events.ModelResponse) {
-	warned := map[string]bool{}
-	return func(sessionID string, resp events.ModelResponse) {
-		window := cache.ContextWindow(resp.Provider, resp.ModelID)
-		threshold := window - window/10
-		if window <= 0 || resp.InputTokens < threshold {
-			return
-		}
-		amount := fmt.Sprint(resp.InputTokens)
-		if slices.Contains(resp.Anomaly, "usage_missing") {
-			amount = "at least " + amount
-		}
-		advice := "If individual requests approach the limit, check the server/model limit and match `context_windows`; the declaration does not raise capacity. For Ollama, check `OLLAMA_CONTEXT_LENGTH` or model `num_ctx`."
-		if entry, ok := cache.SelectableCatalog().Entry(resp.Provider); ok && entry.AuthKind == provider.AuthKindChatGPTSession {
-			advice = "If individual requests approach the limit, start a shorter or new session, or switch to a larger-window model."
-		}
-		text := fmt.Sprintf("%s/%s: %s recorded input tokens across rounds/retries; window %d, 90%% threshold %d. This is not one request's size. %s", resp.Provider, resp.ModelID, amount, window, threshold, advice)
-		app.RunBackgroundAfterDraw(func() error { return nil }, func(error) {
-			if active := app.ActiveStore(); active == nil || active.SessionID() != sessionID || warned[sessionID] {
+type contextSample struct {
+	turn       *liveTurn
+	store      *sessions.Store
+	generation uint64
+	sel        model.Selection
+	window     int64
+	free       int64
+	known      bool
+}
+
+type contextEstimate struct {
+	app    *tui.App
+	cache  *config.Cache
+	active *model.ActiveState
+	mu     sync.Mutex
+	latest contextSample
+	warned map[string]int
+	// submissions changes only on the event loop, which may read it without mu.
+	submissions uint64
+}
+
+func newContextEstimate(app *tui.App, cache *config.Cache, active *model.ActiveState) *contextEstimate {
+	return &contextEstimate{app: app, cache: cache, active: active, warned: map[string]int{}}
+}
+
+func (e *contextEstimate) record(turn *liveTurn, store *sessions.Store, generation uint64, sel model.Selection, inputTokens, outputTokens int64, ok bool) {
+	if e.app.ActiveStore() != store {
+		return
+	}
+	sample := contextSample{turn: turn, store: store, generation: generation, sel: sel}
+	if window := e.cache.ContextWindow(sel.Provider, sel.ID); ok && window > 0 {
+		sample.window, sample.free, sample.known = window, freeTokens(window, inputTokens, outputTokens), true
+	}
+	e.mu.Lock()
+	e.latest = sample
+	e.mu.Unlock()
+}
+
+// owns must run on the event loop, which is the only goroutine that changes the active selection.
+func (e *contextEstimate) owns(sample contextSample) bool {
+	return sample.store == e.app.ActiveStore() && sample.generation == e.active.ModelGeneration()
+}
+
+func (e *contextEstimate) freeContext() (int, bool) {
+	if e == nil {
+		return 0, false
+	}
+	e.mu.Lock()
+	sample := e.latest
+	e.mu.Unlock()
+	if !sample.known || !e.owns(sample) || e.cache.ContextWindow(sample.sel.Provider, sample.sel.ID) != sample.window {
+		return 0, false
+	}
+	return freePercent(sample.window, sample.free), true
+}
+
+func freePercent(window, free int64) int {
+	return int(math.Round(100 * float64(free) / float64(window)))
+}
+
+func freeTokens(window, inputTokens, outputTokens int64) int64 {
+	if inputTokens >= window || outputTokens >= window-inputTokens {
+		return 0
+	}
+	return window - inputTokens - outputTokens
+}
+
+const (
+	contextAdvisory = 1
+	contextUrgent   = 2
+)
+
+func (e *contextEstimate) submitted() {
+	e.app.ClearNotice()
+	e.mu.Lock()
+	e.submissions++
+	e.mu.Unlock()
+}
+
+// endTurn must run before the turn's drain is released, so a queued turn cannot replace the sample first.
+func (e *contextEstimate) endTurn(turn *liveTurn) func() {
+	e.mu.Lock()
+	sample, submissions := e.latest, e.submissions
+	e.mu.Unlock()
+	if sample.turn != turn || !sample.known {
+		return func() {}
+	}
+	level, text := contextNotice(sample.window, sample.free)
+	if level == 0 {
+		return func() {}
+	}
+	return func() {
+		e.app.RunBackgroundAfterDraw(func() error { return nil }, func(error) {
+			if !e.owns(sample) || e.submissions != submissions || e.warned[sample.store.SessionID()] >= level {
 				return
 			}
-			app.Notice(text)
-			warned[sessionID] = true
+			e.app.Notice(text)
+			e.warned[sample.store.SessionID()] = level
 		})
 	}
+}
+
+func contextNotice(window, free int64) (int, string) {
+	percent := freePercent(window, free)
+	switch {
+	case free <= window/10:
+		return contextUrgent, fmt.Sprintf("Free context: %d%%. Run /compact now or start a new session.", percent)
+	case free <= window/5:
+		return contextAdvisory, fmt.Sprintf("Free context: %d%%. Use /compact to summarize this conversation and free up space.", percent)
+	}
+	return 0, ""
 }
 
 // firstTurnTitleInputs reports ok only for a non-child session with exactly one user
@@ -1406,6 +1518,7 @@ type statusState struct {
 	approval  tui.ApprovalDisclosure
 	execution enforce.Resolution
 	live      func() enforce.Resolution
+	estimate  *contextEstimate
 }
 
 func newStatusState(app *tui.App, cache *config.Cache, active *model.ActiveState, result *BootstrapResult, execution enforce.Resolution) statusState {
@@ -1521,6 +1634,10 @@ func (s statusState) SandboxStatus() (state, reason, modeKey string) {
 	}
 	modeKey = s.app.StatusModeKey()
 	return execution.SandboxState(modeKey), execution.Reason, modeKey
+}
+
+func (s statusState) FreeContext() (int, bool) {
+	return s.estimate.freeContext()
 }
 
 func (s statusState) WebResearch() bool {

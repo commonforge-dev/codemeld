@@ -81,7 +81,15 @@ func LiteralRewriteAsks(stage StageNormalization, runDir string) bool {
 	if err != nil || len(raw) != len(stage.Tokens) {
 		return true
 	}
-	return tokensNeedShell(raw, stage, runDir)
+	return tokensNeedShell(raw, stage, runDir, false)
+}
+
+func LiteralRewriteAsksSandboxed(stage StageNormalization, runDir string) bool {
+	raw, err := tokenizeShell(stage.Source)
+	if err != nil || len(raw) != len(stage.Tokens) {
+		return true
+	}
+	return tokensNeedShell(raw, stage, runDir, true)
 }
 
 // StageNeedsShell inspects only the trailing raw tokens that produced stage.Tokens, so stripped
@@ -94,7 +102,7 @@ func StageNeedsShell(stage StageNormalization, runDir string) bool {
 	if len(raw) < len(stage.Tokens) {
 		return false
 	}
-	return tokensNeedShell(raw[len(raw)-len(stage.Tokens):], stage, runDir)
+	return tokensNeedShell(raw[len(raw)-len(stage.Tokens):], stage, runDir, false)
 }
 
 func StageForcesShell(stage StageNormalization) bool {
@@ -102,14 +110,15 @@ func StageForcesShell(stage StageNormalization) bool {
 	return err != nil || slices.ContainsFunc(raw, func(token ShellToken) bool { return strings.HasPrefix(token.Raw, "#") })
 }
 
-func tokensNeedShell(raw []ShellToken, stage StageNormalization, runDir string) bool {
+func tokensNeedShell(raw []ShellToken, stage StageNormalization, runDir string, sandboxed bool) bool {
 	options := true
 	for i, token := range raw {
 		text := token.Raw
 		if i < len(stage.ExecForms) && stage.ExecForms[i].Expand {
 			text = strings.TrimPrefix(strings.TrimPrefix(text, "$HOME"), "~")
 		}
-		if !tokenExpansionFree(text) && (i == 0 || !options || !unexpandedOptionGlob(token, runDir)) {
+		if !tokenExpansionFree(text) && (i == 0 || !options || !unexpandedOptionGlob(token, runDir)) &&
+			(i == 0 || !sandboxed || !sandboxWildcard(token, text)) {
 			return true
 		}
 		if token.Value == "--" {
@@ -117,6 +126,13 @@ func tokensNeedShell(raw []ShellToken, stage StageNormalization, runDir string) 
 		}
 	}
 	return false
+}
+
+func sandboxWildcard(token ShellToken, text string) bool {
+	if token.Quoted || !strings.ContainsAny(text, "*?[") || strings.IndexAny(text, "-*?[") == 0 {
+		return false
+	}
+	return !strings.ContainsFunc(text, func(r rune) bool { return !strings.ContainsRune("*?[]", r) && runeNeedsQuote(r) })
 }
 
 func unexpandedOptionGlob(token ShellToken, runDir string) bool {

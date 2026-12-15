@@ -698,11 +698,10 @@ func TestCompose_CommittedConnectGrantsAloneAreDropped(t *testing.T) {
 }
 
 func TestCompose_MCPServers(t *testing.T) {
-	docs := map[string]any{"name": "docs", "command": "docs-server", "args": []any{"--stdio"}, "env": map[string]any{"A": "1"}}
-	search := map[string]any{"name": "search", "url": "https://search.example.com/mcp"}
-	localDocs := map[string]any{"name": "docs", "url": "https://docs.example.com/mcp"}
-	extra := map[string]any{"name": "extra", "command": "extra"}
-	more := map[string]any{"name": "more", "url": "https://more.example.com/mcp"}
+	docs := map[string]any{"name": "docs", "id": "docs", "command": "docs-server", "args": []any{"--stdio"}, "env": map[string]any{"A": "1"}}
+	search := map[string]any{"name": "search", "id": "search", "url": "https://search.example.com/mcp"}
+	extra := map[string]any{"name": "extra", "id": "extra", "command": "extra"}
+	more := map[string]any{"name": "more", "id": "more", "url": "https://more.example.com/mcp"}
 	withSource := func(entry map[string]any, source string) map[string]any {
 		out := map[string]any{"source": source}
 		for k, v := range entry {
@@ -726,18 +725,12 @@ func TestCompose_MCPServers(t *testing.T) {
 			want:  []any{withSource(extra, "settings.local.yaml"), withSource(more, "settings.local.yaml")},
 		},
 		{
-			name:    "local replaces shared whole at its position",
-			project: map[string]any{"mcp_servers": []any{docs, search}},
-			local:   map[string]any{"mcp_servers": []any{localDocs}},
-			want:    []any{withSource(localDocs, "settings.local.yaml"), withSource(search, "settings.yaml")},
-		},
-		{
-			name:    "shared first then local-only in file order",
+			name:    "shared first then local in file order",
 			project: map[string]any{"mcp_servers": []any{search, docs}},
-			local:   map[string]any{"mcp_servers": []any{more, localDocs, extra}},
+			local:   map[string]any{"mcp_servers": []any{more, extra}},
 			want: []any{
 				withSource(search, "settings.yaml"),
-				withSource(localDocs, "settings.local.yaml"),
+				withSource(docs, "settings.yaml"),
 				withSource(more, "settings.local.yaml"),
 				withSource(extra, "settings.local.yaml"),
 			},
@@ -758,10 +751,10 @@ func TestCompose_MCPServers(t *testing.T) {
 
 func TestCompose_MCPServersShareNothingWithInputs(t *testing.T) {
 	project := map[string]any{"mcp_servers": []any{
-		map[string]any{"name": "docs", "command": "docs", "args": []any{"a"}, "env": map[string]any{"K": "v"}},
+		map[string]any{"name": "docs", "id": "docs", "command": "docs", "args": []any{"a"}, "env": map[string]any{"K": "v"}},
 	}}
 	local := map[string]any{"mcp_servers": []any{
-		map[string]any{"name": "extra", "command": "extra", "args": []any{"b"}},
+		map[string]any{"name": "extra", "id": "extra", "command": "extra", "args": []any{"b"}},
 	}}
 	got, err := Compose(nil, project, local)
 	if err != nil {

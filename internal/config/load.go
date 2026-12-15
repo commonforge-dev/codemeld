@@ -4,7 +4,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"regexp"
 	"runtime"
@@ -270,58 +269,6 @@ func rejectGlobalMCPServers(path string, raw map[string]any) error {
 		return nil
 	}
 	return fmt.Errorf("%s: schema validation failed at %s: %s", path, mcpServersKey, globalMCPServersDetail)
-}
-
-const mcpURLDetail = "url must start with https:// (http:// is accepted only for localhost, 127.0.0.1 and [::1])"
-
-// Errors name keys and indexes only: a url or env value can carry a credential.
-func validateMCPServers(path string, raw map[string]any) error {
-	list, _ := raw[mcpServersKey].([]any)
-	seen := map[string]int{}
-	for i, item := range list {
-		m, _ := item.(map[string]any)
-		name, _ := m["name"].(string)
-		if j, dup := seen[name]; dup {
-			return fmt.Errorf("%s: schema validation failed at %s.%d.name: server name %q is already declared at %s.%d", path, mcpServersKey, i, name, mcpServersKey, j)
-		}
-		seen[name] = i
-		if u, ok := m["url"].(string); ok && !allowedMCPURL(u) {
-			return fmt.Errorf("%s: schema validation failed at %s.%d.url: %s", path, mcpServersKey, i, mcpURLDetail)
-		}
-	}
-	return nil
-}
-
-// YAMLToJSON in Validate cannot carry a NUL, so the schema's NUL rules never see one.
-func rejectMCPEnvNUL(path string, root any) error {
-	m, _ := root.(map[string]any)
-	list, _ := m[mcpServersKey].([]any)
-	for i, item := range list {
-		s, _ := item.(map[string]any)
-		env, _ := s["env"].(map[string]any)
-		for name, value := range env {
-			v, _ := value.(string)
-			if strings.ContainsRune(name, 0) || strings.ContainsRune(v, 0) {
-				return fmt.Errorf("%s: schema validation failed at %s.%d.env: environment names and values must not contain a NUL character", path, mcpServersKey, i)
-			}
-		}
-	}
-	return nil
-}
-
-func allowedMCPURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return u.Hostname() != ""
-	case "http":
-		host := u.Hostname()
-		return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || (host == "::1" && strings.HasPrefix(u.Host, "["))
-	}
-	return false
 }
 
 // LoadConsequence states what the failure did to the run in progress. The formatter cannot

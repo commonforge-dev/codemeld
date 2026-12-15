@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"codemeld.dev/codemeld/internal/config"
+	"codemeld.dev/codemeld/internal/fsutil"
 	"codemeld.dev/codemeld/internal/mcpapproval"
 	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
@@ -27,6 +31,7 @@ import (
 type mcpManageFixture struct {
 	home, root    string
 	shared, local string
+	globals       []string
 	registry      *tools.Registry
 	manager       *mcphost.Manager
 	page          mcpPage
@@ -51,7 +56,7 @@ func (f *mcpManageFixture) write(t *testing.T, path, body string) {
 
 func (f *mcpManageFixture) approve(t *testing.T, name, url string, modes ...string) {
 	t.Helper()
-	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: name, Decision: "approved", Modes: modes, URL: url})
+	seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: name, Decision: "approved", Modes: modes, URL: url})
 }
 
 func (f *mcpManageFixture) begin(t *testing.T) {
@@ -83,7 +88,7 @@ func (f *mcpManageFixture) start(t *testing.T, registry *tools.Registry) (*mcpho
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache, err := config.NewCache(composed, f.root, nil)
+	cache, err := config.NewCache(composed, f.root, f.globals)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +133,203 @@ func offersMCPTool(offered []string, server string) bool {
 }
 
 func docsSettings(url string) string {
-	return "mcp_servers:\n  - name: docs\n    url: " + url + "\n"
+	return "mcp_servers:\n  - name: docs\n    id: docs\n    url: " + url + "\n"
+}
+
+func TestMCPManage_ActionsChangeTheApprovalUnderTheServerID(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs-new\n    id: docs\n    url: "+docs.url()+"\n")
+	f.approve(t, "docs", docs.url(), "build")
+	f.begin(t)
+	if st := mcpManageStatus(t, f.manager, "docs-new"); st.State != mcphost.StateConnected || st.ID != "docs" {
+		t.Fatalf("docs-new = %+v, want connected with id docs from the approval saved for id docs", st)
+	}
+	stored := func() (storedMCPServer, bool) {
+		got, found := readMCPStore(t, f.home)["docs"]
+		return got, found
+	}
+	steps := []struct {
+		act   func() string
+		want  string
+		check func(storedMCPServer, bool) bool
+	}{
+		{func() string { return f.page.pause("docs") }, "docs-new paused",
+			func(e storedMCPServer, ok bool) bool { return ok && e.Paused != nil && *e.Paused }},
+		{func() string { return f.page.resume("docs") }, "docs-new resumed",
+			func(e storedMCPServer, ok bool) bool { return ok && e.Paused == nil }},
+		{func() string { return f.page.setModes("docs", []string{"plan"}) }, "docs-new modes saved",
+			func(e storedMCPServer, ok bool) bool { return ok && slices.Equal(e.Modes, []string{"plan"}) }},
+		{func() string { return f.page.revoke("docs") }, "docs-new approval revoked",
+			func(_ storedMCPServer, ok bool) bool { return !ok }},
+		{func() string { return f.page.answer("docs", approve("build")) }, "docs-new approved",
+			func(e storedMCPServer, ok bool) bool {
+				return ok && e.Decision == "approved" && slices.Equal(e.Modes, []string{"build"})
+			}},
+		{func() string { return f.page.remove("docs") }, "docs-new removed from " + f.shared,
+			func(_ storedMCPServer, ok bool) bool { return !ok }},
+	}
+	for i, step := range steps {
+		if got := step.act(); got != step.want {
+			t.Fatalf("step %d: notice = %q, want %q", i, got, step.want)
+		}
+		f.manager.Wait()
+		if e, ok := stored(); !step.check(e, ok) {
+			t.Fatalf("step %d: stored docs = %+v (present %v)", i, e, ok)
+		}
+		if i == 4 {
+			checkStoredUnderID(t, f.home, "docs")
+		}
+	}
+}
+
+func TestMCPManage_PageActionsAddressTheServerByID(t *testing.T) {
+	for _, name := range []string{"docs", "docs2"} {
+		t.Run(name, func(t *testing.T) { checkMCPPageActionsByID(t, name) })
+	}
+}
+
+func checkMCPPageActionsByID(t *testing.T, name string) {
+	as := newSignInAuthServer(t)
+	srv := newSignInMCPServer(t, as.URL, false)
+	docsURL, wikiURL := srv.URL+"/docs", srv.URL+"/wiki"
+	f := newMCPManageFixture(t)
+	f.globals = []string{filepath.Join(t.TempDir(), "settings.yaml")}
+	f.write(t, f.globals[0], "auth:\n  mcp_oauth:\n"+oauthLoginYAML(docsURL, as.URL, "old-docs")+oauthLoginYAML(wikiURL, as.URL, "old-wiki"))
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: d1\n    url: "+docsURL+"\n  - name: wiki\n    id: w1\n    url: "+wikiURL+"\n")
+	writeGrantSettings(t, f.local, "mcp__d1__echo", "mcp__w1__echo")
+	f.approve(t, "d1", docsURL, "build")
+	f.approve(t, "w1", wikiURL, "build")
+	f.begin(t)
+
+	logins := func() map[string]map[string]any {
+		out := map[string]map[string]any{}
+		for _, e := range storedLogins(t, f.globals[0]) {
+			out[e["server_url"].(string)] = e
+		}
+		return out
+	}
+	wikiStatus, wikiApproval, wikiLogin := mcpManageStatus(t, f.manager, "wiki"), readMCPStore(t, f.home)["w1"], logins()[wikiURL]
+	if wikiStatus.State != mcphost.StateConnected || !wikiStatus.SignedIn || wikiApproval.Decision != "approved" || wikiLogin == nil {
+		t.Fatalf("wiki = %+v, approval %+v, login %v; want connected, signed in and approved", wikiStatus, wikiApproval, wikiLogin)
+	}
+	if name != "docs" {
+		if got, want := f.page.rename("d1", name), "docs renamed to "+name+" in "+f.shared; got != want {
+			t.Fatalf("rename notice = %q, want %q", got, want)
+		}
+	}
+	settings := readFileString(t, f.shared)
+	if i := slices.IndexFunc(f.page.view().Rows, func(r tui.MCPServerRow) bool { return r.Name == name }); i < 0 || f.page.view().Rows[i].ID != "d1" {
+		t.Fatalf("view rows = %+v, want %s with id d1", f.page.view().Rows, name)
+	}
+	docs := func() mcphost.ServerStatus { return mcpManageStatus(t, f.manager, name) }
+	docsApproval := func() (storedMCPServer, bool) {
+		e, ok := readMCPStore(t, f.home)["d1"]
+		return e, ok
+	}
+	unchanged := func(step string, settingsToo bool) {
+		t.Helper()
+		f.manager.Wait()
+		if got := mcpManageStatus(t, f.manager, "wiki"); !reflect.DeepEqual(got, wikiStatus) {
+			t.Fatalf("%s: wiki = %+v, want %+v", step, got, wikiStatus)
+		}
+		if got := readMCPStore(t, f.home)["w1"]; !reflect.DeepEqual(got, wikiApproval) {
+			t.Fatalf("%s: wiki approval = %+v, want %+v", step, got, wikiApproval)
+		}
+		if got := logins()[wikiURL]; !reflect.DeepEqual(got, wikiLogin) {
+			t.Fatalf("%s: wiki login = %v, want %v", step, got, wikiLogin)
+		}
+		if got := readFileString(t, f.shared); settingsToo && got != settings {
+			t.Fatalf("%s: settings.yaml = %q, want %q", step, got, settings)
+		}
+	}
+
+	if got := f.page.setModes("d1", []string{"plan"}); got != name+" modes saved" {
+		t.Fatalf("modes notice = %q", got)
+	}
+	if e, _ := docsApproval(); !slices.Equal(e.Modes, []string{"plan"}) || !slices.Equal(docs().Modes, []string{"plan"}) {
+		t.Fatalf("after modes: docs approval %+v, docs %+v; want plan", e, docs())
+	}
+	unchanged("modes", true)
+
+	if got := f.page.pause("d1"); got != name+" paused" {
+		t.Fatalf("pause notice = %q", got)
+	}
+	if e, _ := docsApproval(); e.Paused == nil || !*e.Paused || docs().State != mcphost.StatePaused {
+		t.Fatalf("after pause: docs approval %+v, docs %+v; want paused", e, docs())
+	}
+	unchanged("pause", true)
+
+	if got := f.page.resume("d1"); got != name+" resumed" {
+		t.Fatalf("resume notice = %q", got)
+	}
+	f.manager.Wait()
+	if e, _ := docsApproval(); e.Paused != nil || docs().State != mcphost.StateConnected {
+		t.Fatalf("after resume: docs approval %+v, docs %+v; want connected and not paused", e, docs())
+	}
+	unchanged("resume", true)
+
+	if got := f.page.revoke("d1"); got != name+" approval revoked" {
+		t.Fatalf("revoke notice = %q", got)
+	}
+	if _, ok := docsApproval(); ok || docs().State != mcphost.StateNotApproved {
+		t.Fatalf("after revoke: docs approval present %v, docs %+v; want gone and not approved", ok, docs())
+	}
+	unchanged("revoke", true)
+
+	if req, notice := f.page.approvalRequest("d1", nil); notice != "" || req.Name != name || req.URL != docsURL {
+		t.Fatalf("approval request = %+v, notice %q; want %s at %s", req, notice, name, docsURL)
+	}
+	if got := f.page.answer("d1", approve("build")); got != name+" approved" {
+		t.Fatalf("approve notice = %q", got)
+	}
+	f.manager.Wait()
+	if e, _ := docsApproval(); e.Decision != "approved" || !slices.Equal(e.Modes, []string{"build"}) || docs().State != mcphost.StateConnected {
+		t.Fatalf("after approve: docs approval %+v, docs %+v; want approved for build and connected", e, docs())
+	}
+	unchanged("approve", true)
+
+	approved, _ := docsApproval()
+	if err := f.page.signOut("d1"); err != nil {
+		t.Fatalf("sign out: %v", err)
+	}
+	if _, ok := logins()[docsURL]; ok || docs().SignedIn {
+		t.Fatalf("after sign-out: docs login present %v, docs %+v; want gone and signed out", ok, docs())
+	}
+	if e, _ := docsApproval(); !reflect.DeepEqual(e, approved) {
+		t.Fatalf("after sign-out: docs approval %+v, want %+v", e, approved)
+	}
+	unchanged("sign out", true)
+
+	if err := f.page.signIn(t.Context(), "d1", func(p tui.MCPSignInPrompt) { go playBrowser(t, p.AuthorizationURL) }, func() bool { return true }); err != nil {
+		t.Fatalf("sign in: %v", err)
+	}
+	f.manager.Wait()
+	if e := logins()[docsURL]; e == nil || e["access_token"] != "access-1" || !docs().SignedIn {
+		t.Fatalf("after sign-in: docs login %v, docs %+v; want the new token and signed in", e, docs())
+	}
+	if e, _ := docsApproval(); !reflect.DeepEqual(e, approved) {
+		t.Fatalf("after sign-in: docs approval %+v, want %+v", e, approved)
+	}
+	unchanged("sign in", true)
+
+	docsLogin := logins()[docsURL]
+	if got, want := f.page.remove("d1"), name+" removed from "+f.shared+"; 1 saved tool permission deleted"; got != want {
+		t.Fatalf("remove notice = %q, want %q", got, want)
+	}
+	if _, ok := docsApproval(); ok || slices.ContainsFunc(f.manager.Snapshot(), func(s mcphost.ServerStatus) bool { return s.ID == "d1" }) {
+		t.Fatalf("after remove: docs approval present %v, manager %+v; want both gone", ok, f.manager.Snapshot())
+	}
+	if got := readMCPServers(t, f.shared); !reflect.DeepEqual(got, []map[string]any{{"name": "wiki", "id": "w1", "url": wikiURL}}) {
+		t.Fatalf("settings.yaml servers = %v, want only wiki", got)
+	}
+	if local := readFileString(t, f.local); strings.Contains(local, "mcp__d1__") || !strings.Contains(local, `"mcp__w1__echo"`) {
+		t.Fatalf("settings.local.yaml = %q, want the d1 grant gone and the w1 grant kept", local)
+	}
+	if got := logins()[docsURL]; !reflect.DeepEqual(got, docsLogin) {
+		t.Fatalf("after remove: docs login = %v, want kept as %v", got, docsLogin)
+	}
+	unchanged("remove", false)
 }
 
 func TestMCPManage_SetModesSavesAndChangesWhatIsOffered(t *testing.T) {
@@ -265,7 +466,7 @@ func TestMCPManage_PauseIsSavedAndResumeReconnects(t *testing.T) {
 func TestMCPManage_RemoveASharedServer(t *testing.T) {
 	docs := newMCPTestServer(t, mcpTestOptions{})
 	f := newMCPManageFixture(t)
-	f.write(t, f.shared, "# team servers\nmcp_servers:\n  - name: docs\n    url: "+docs.url()+"\n  - name: keep\n    url: https://keep.example.com/mcp\n")
+	f.write(t, f.shared, "# team servers\nmcp_servers:\n  - name: docs\n    id: docs\n    url: "+docs.url()+"\n  - name: keep\n    id: keep\n    url: https://keep.example.com/mcp\n")
 	writeGrantSettings(t, f.local, "mcp__docs__*")
 	f.write(t, SettingsPath(f.home), "# global\npermissions:\n  - {kind: tool, subject: \"mcp__docs__echo\", grant_kind: global}\n")
 	f.approve(t, "docs", docs.url(), "build")
@@ -276,7 +477,7 @@ func TestMCPManage_RemoveASharedServer(t *testing.T) {
 	if want := "docs removed from " + f.shared + "; 1 saved tool permission deleted"; notice != want {
 		t.Fatalf("notice = %q, want %q", notice, want)
 	}
-	if got := readMCPServers(t, f.shared); !reflect.DeepEqual(got, []map[string]any{{"name": "keep", "url": "https://keep.example.com/mcp"}}) {
+	if got := readMCPServers(t, f.shared); !reflect.DeepEqual(got, []map[string]any{{"name": "keep", "id": "keep", "url": "https://keep.example.com/mcp"}}) {
 		t.Fatalf("settings.yaml servers = %v, want only keep", got)
 	}
 	if _, ok := readMCPStore(t, f.home)["docs"]; ok {
@@ -293,49 +494,10 @@ func TestMCPManage_RemoveASharedServer(t *testing.T) {
 	}
 }
 
-func TestMCPManage_RemoveALocalEntryBringsBackTheSharedOne(t *testing.T) {
-	mine := newMCPTestServer(t, mcpTestOptions{})
-	team := newMCPTestServer(t, mcpTestOptions{})
-	f := newMCPManageFixture(t)
-	f.write(t, f.shared, docsSettings(team.url()))
-	f.write(t, f.local, docsSettings(mine.url()))
-	f.approve(t, "docs", mine.url(), "build")
-	f.begin(t)
-	if rows := f.page.view().Rows; len(rows) != 1 || !rows[0].Shadows || rows[0].Source != "settings.local.yaml" {
-		t.Fatalf("rows = %+v, want the local docs row marked as hiding the shared one", rows)
-	}
-	shared := readFileString(t, f.shared)
-
-	f.page.remove("docs")
-	if readFileString(t, f.shared) != shared {
-		t.Fatal("removing the local entry changed settings.yaml")
-	}
-	if got := readMCPServers(t, f.local); len(got) != 0 {
-		t.Fatalf("settings.local.yaml servers = %v, want none", got)
-	}
-	rows := f.page.view().Rows
-	if len(rows) != 1 || rows[0].Source != "settings.yaml" || rows[0].Target != team.url() || rows[0].State != "not approved" || rows[0].Shadows {
-		t.Fatalf("rows = %+v, want the shared docs, not approved", rows)
-	}
-	if _, found, err := mcpapproval.Previous(mcpapproval.StorePath(f.home), f.root, "docs"); found || err != nil {
-		t.Fatalf("store entry for docs: found=%v err=%v", found, err)
-	}
-	f.manager.Wait()
-	if got := team.seen(); len(got) != 0 {
-		t.Fatalf("shared server got %v before approval", got)
-	}
-
-	f.page.answer("docs", tui.MCPApprovalAnswer{Choice: "approve", Modes: []string{"build"}})
-	f.manager.Wait()
-	if s := mcpManageStatus(t, f.manager, "docs"); s.State != mcphost.StateConnected || len(team.seen()) == 0 {
-		t.Fatalf("after approving docs = %+v, shared requests %v; want connected to the shared server", s, team.seen())
-	}
-}
-
 func fooGrantProject(t *testing.T, url string) *mcpManageFixture {
 	t.Helper()
 	f := newMCPManageFixture(t)
-	f.write(t, f.shared, "mcp_servers:\n  - name: foo\n    url: "+url+"\n")
+	f.write(t, f.shared, "mcp_servers:\n  - name: foo\n    id: foo\n    url: "+url+"\n")
 	writeGrantSettings(t, f.local, "mcp__foo__search", "mcp__foo__*", "mcp__foo-bar__search")
 	f.write(t, f.local, readFileString(t, f.local)+`  - {kind: tool, subject: "read_file", path_scope: "`+f.root+`", grant_kind: folder}`+"\n")
 	f.approve(t, "foo", url, "build")
@@ -349,7 +511,7 @@ func TestMCPManage_RemoveDeletesTheServersToolPermissions(t *testing.T) {
 	f.auth.grants.AppendPermission(permissions.PermissionEntry{Kind: "tool", Subject: "mcp__foo__fetch", GrantKind: "session"})
 
 	notice := f.page.remove("foo")
-	if want := "foo removed from " + f.shared + "; 3 saved tool permissions deleted"; notice != want {
+	if want := "foo removed from " + f.shared + "; 2 saved tool permissions deleted; 1 session tool permission removed"; notice != want {
 		t.Fatalf("notice = %q, want %q", notice, want)
 	}
 	local := readFileString(t, f.local)
@@ -365,6 +527,47 @@ func TestMCPManage_RemoveDeletesTheServersToolPermissions(t *testing.T) {
 	}
 	for _, row := range f.auth.grants.LayeredPermissions() {
 		if strings.HasPrefix(row.Entry.Subject, "mcp__foo__") {
+			t.Fatalf("live rows still hold %+v", row)
+		}
+	}
+}
+
+func TestMCPManage_RemoveDeletesGrantsByServerID(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: srv\n    url: "+docs.url()+"\n")
+	writeGrantSettings(t, f.local, "mcp__srv__search", "mcp__srv__*", "mcp__docs__search")
+	f.approve(t, "srv", docs.url(), "build")
+	f.begin(t)
+	f.auth.grants.AppendPermission(permissions.PermissionEntry{Kind: "tool", Subject: "mcp__srv__fetch", GrantKind: "session"})
+
+	if notice, want := f.page.remove("srv"), "docs removed from "+f.shared+"; 2 saved tool permissions deleted; 1 session tool permission removed"; notice != want {
+		t.Fatalf("notice = %q, want %q", notice, want)
+	}
+	local := readFileString(t, f.local)
+	if strings.Contains(local, "mcp__srv__") || !strings.Contains(local, `"mcp__docs__search"`) {
+		t.Fatalf("settings.local.yaml = %q, want the mcp__srv__ grants gone and mcp__docs__search kept", local)
+	}
+	for _, row := range f.auth.grants.LayeredPermissions() {
+		if strings.HasPrefix(row.Entry.Subject, "mcp__srv__") {
+			t.Fatalf("live rows still hold %+v", row)
+		}
+	}
+}
+
+func TestMCPManage_RemoveCountsASessionOnlyGrantApart(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, docsSettings(docs.url()))
+	f.approve(t, "docs", docs.url(), "build")
+	f.begin(t)
+	f.auth.grants.AppendPermission(permissions.PermissionEntry{Kind: "tool", Subject: "mcp__docs__fetch", GrantKind: "session"})
+
+	if notice, want := f.page.remove("docs"), "docs removed from "+f.shared+"; 1 session tool permission removed"; notice != want {
+		t.Fatalf("notice = %q, want %q", notice, want)
+	}
+	for _, row := range f.auth.grants.LayeredPermissions() {
+		if strings.HasPrefix(row.Entry.Subject, "mcp__docs__") {
 			t.Fatalf("live rows still hold %+v", row)
 		}
 	}
@@ -401,9 +604,9 @@ func TestMCPManage_RemoveReportsAFailedPermissionDelete(t *testing.T) {
 	t.Cleanup(func() { beforeRevokeRowPersist = nil; _ = os.Chmod(dir, 0o755) })
 
 	notice := f.page.remove("docs")
-	want := "docs removed from " + f.shared + "; 1 saved tool permission deleted; revoke failed — could not remove the grant from " + f.local + ": "
-	if !strings.HasPrefix(notice, want) || len(notice) == len(want) {
-		t.Fatalf("notice = %q, want prefix %q and a reason", notice, want)
+	want := "docs removed from " + f.shared + "; revoke failed — could not remove the grant from " + f.local + ": "
+	if !strings.HasPrefix(notice, want) || len(notice) == len(want) || strings.Contains(notice, "deleted") {
+		t.Fatalf("notice = %q, want prefix %q, a reason and no deleted count", notice, want)
 	}
 	if got := readMCPServers(t, f.shared); len(got) != 0 {
 		t.Fatalf("settings.yaml servers = %v, want none", got)
@@ -413,6 +616,49 @@ func TestMCPManage_RemoveReportsAFailedPermissionDelete(t *testing.T) {
 	}
 	if !slices.ContainsFunc(f.auth.grants.LayeredPermissions(), func(r tui.PermissionRow) bool { return r.Entry.Subject == "mcp__docs__search" }) {
 		t.Fatal("the live grant was dropped")
+	}
+}
+
+func TestMCPManage_RemoveCountsOnlyTheDeletedPermission(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, docsSettings(docs.url()))
+	writeGrantSettings(t, f.local, "mcp__docs__search", "mcp__docs__*")
+	f.approve(t, "docs", docs.url(), "build")
+	f.begin(t)
+	dir := filepath.Dir(f.local)
+	calls := 0
+	beforeRevokeRowPersist = func() {
+		if calls++; calls == 2 {
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	t.Cleanup(func() { beforeRevokeRowPersist = nil; _ = os.Chmod(dir, 0o755) })
+
+	notice := f.page.remove("docs")
+	want := "docs removed from " + f.shared + "; 1 saved tool permission deleted; revoke failed — could not remove the grant from " + f.local + ": "
+	if !strings.HasPrefix(notice, want) || len(notice) == len(want) {
+		t.Fatalf("notice = %q, want prefix %q and a reason", notice, want)
+	}
+}
+
+func TestMCPManage_RemoveDoesNotCountASkippedPermission(t *testing.T) {
+	docs := newMCPTestServer(t, mcpTestOptions{})
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, docsSettings(docs.url()))
+	writeGrantSettings(t, f.local, "mcp__docs__search")
+	f.approve(t, "docs", docs.url(), "build")
+	f.begin(t)
+	f.write(t, f.local, "permissions: []\n")
+
+	notice := f.page.remove("docs")
+	if want := "docs removed from " + f.shared + "; " + tui.RenderRevokeSkipNotice(f.local, tui.PermissionRow{}); notice != want {
+		t.Fatalf("notice = %q, want %q", notice, want)
 	}
 }
 
@@ -427,7 +673,10 @@ func TestMCPManage_RemoveWithAReadOnlyFolderChangesNothing(t *testing.T) {
 	f.approve(t, "docs", docs.url(), "build")
 	f.begin(t)
 	local := readFileString(t, f.local)
-	f.page.revokeGrant = func(row tui.PermissionRow, _ tui.NoticeRenderer) { t.Errorf("revoked %+v after the settings write failed", row) }
+	f.page.revokeGrant = func(row tui.PermissionRow, _ tui.NoticeRenderer) bool {
+		t.Errorf("revoked %+v after the settings write failed", row)
+		return false
+	}
 	dir := filepath.Dir(f.shared)
 	if err := os.Chmod(dir, 0o500); err != nil {
 		t.Fatal(err)
@@ -500,7 +749,7 @@ func mcpUnsavedCases(url func() string) []mcpUnsavedCase {
 	startup := func(ans tui.MCPApprovalAnswer) func(*testing.T, *mcpManageFixture) *mcpUnsaved {
 		return func(t *testing.T, f *mcpManageFixture) *mcpUnsaved {
 			ask := &fakeMCPAsk{answers: map[string][]tui.MCPApprovalAnswer{"docs": {ans}}}
-			approvals, _ := runMCPApprovals(t, ask, []config.MCPServer{{Name: "docs", URL: url()}}, f.root, f.home)
+			approvals, _ := runMCPApprovals(t, ask, []config.MCPServer{{Name: "docs", ID: "docs", URL: url()}}, f.root, f.home)
 			return approvals.unsaved
 		}
 	}
@@ -566,7 +815,7 @@ func (c mcpUnsavedCase) setUp(t *testing.T, url string) (*mcpManageFixture, func
 		f.write(t, f.shared, docsSettings(url))
 	}
 	if c.seed {
-		seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: url, Paused: c.seedPaused})
+		seedMCPStore(t, f.home, mcpapproval.Entry{ProjectRoot: f.root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: url, Paused: c.seedPaused})
 	}
 	f.begin(t)
 	return f, lockMCPStoreFolder(t, f.home)
@@ -659,7 +908,7 @@ func TestMCPUnsaved_EachServerGetsOneLineNamingItsLastFailedChange(t *testing.T)
 	for _, retrySaves := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retry saves %v", retrySaves), func(t *testing.T) {
 			f := newMCPManageFixture(t)
-			f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    url: "+docs.url()+"\n  - name: wiki\n    url: "+wiki.url()+"\n")
+			f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: docs\n    url: "+docs.url()+"\n  - name: wiki\n    id: wiki\n    url: "+wiki.url()+"\n")
 			f.approve(t, "docs", docs.url(), "build")
 			f.approve(t, "wiki", wiki.url(), "build")
 			f.begin(t)
@@ -701,5 +950,137 @@ func TestMCPUnsaved_RefusedChangeOnAnUnapprovedServerIsNotRetried(t *testing.T) 
 	}
 	if got, found := readMCPStore(t, f.home)["docs"]; found {
 		t.Fatalf("store entry = %+v, want none for a server never approved", got)
+	}
+}
+
+func TestMCPManage_RenameRefusalsWriteNothing(t *testing.T) {
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example.com/mcp\n  - name: web\n    id: w1\n    url: https://web.example.com/mcp\n")
+	f.write(t, f.local, "mcp_servers:\n  - name: mine\n    id: m1\n    url: https://mine.example.com/mcp\n")
+	f.begin(t)
+	shared, local := readFileString(t, f.shared), readFileString(t, f.local)
+	const notAllowed = "This name is not allowed. Use lowercase letters, digits and dashes, up to 24 characters, starting with a letter or digit."
+	for _, tc := range []struct{ to, want string }{
+		{"docs_2", notAllowed},
+		{strings.Repeat("d", 25), notAllowed},
+		{"web", "`web` is already declared in " + f.shared},
+		{"w1", "`w1` is already the id of `web` in " + f.shared},
+		{"mine", "`mine` is already declared in " + f.local},
+		{"m1", "`m1` is already the id of `mine` in " + f.local},
+	} {
+		if got := f.page.rename("srv", tc.to); got != tc.want {
+			t.Fatalf("rename to %q = %q, want %q", tc.to, got, tc.want)
+		}
+		if readFileString(t, f.shared) != shared || readFileString(t, f.local) != local {
+			t.Fatalf("rename to %q changed a settings file", tc.to)
+		}
+		if s, _ := f.manager.Server("srv"); s.Name != "docs" {
+			t.Fatalf("rename to %q changed this session's name to %q", tc.to, s.Name)
+		}
+	}
+	if got, want := f.page.rename("srv", "srv"), "docs renamed to srv in "+f.shared; got != want {
+		t.Fatalf("rename to its own id = %q, want %q", got, want)
+	}
+	if got := readMCPServers(t, f.shared)[0]; got["name"] != "srv" || got["id"] != "srv" {
+		t.Fatalf("renamed entry = %v, want name srv and id srv", got)
+	}
+}
+
+func TestMCPManage_RemoveAfterARenameOnDiskRemovesTheEntryWithTheID(t *testing.T) {
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example.com/mcp\n")
+	f.begin(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs2\n    id: srv\n    url: https://docs.example.com/mcp\n  - name: docs\n    id: d2\n    url: https://other.example.com/mcp\n")
+
+	if got, want := f.page.remove("srv"), "docs removed from "+f.shared; got != want {
+		t.Fatalf("remove notice = %q, want %q", got, want)
+	}
+	if got := readMCPServers(t, f.shared); !reflect.DeepEqual(got, []map[string]any{{"name": "docs", "id": "d2", "url": "https://other.example.com/mcp"}}) {
+		t.Fatalf("settings.yaml servers = %v, want only docs with id d2", got)
+	}
+}
+
+func TestMCPManage_RenameWhoseDirectorySyncFailsKeepsTheSessionName(t *testing.T) {
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example.com/mcp\n")
+	f.begin(t)
+	t.Cleanup(fsutil.SetSyncDirForTest(func(*os.File) error { return errors.New("sync failed") }))
+
+	got := f.page.rename("srv", "docs2")
+	if want := "couldn't confirm the write to " + f.shared + ": parent_dir_error; this session's name was not changed; the file may have changed"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
+	}
+	if got := readMCPServers(t, f.shared); len(got) != 1 || got[0]["name"] != "docs2" || got[0]["id"] != "srv" {
+		t.Fatalf("settings.yaml servers = %v, want the renamed entry", got)
+	}
+	if s, _ := f.manager.Server("srv"); s.Name != "docs" {
+		t.Fatalf("session name = %q, want docs", s.Name)
+	}
+}
+
+func TestMCPManage_RenameAndAddRefuseANameStillUsedInThisSession(t *testing.T) {
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example.com/mcp\n  - name: web\n    id: w1\n    url: https://web.example.com/mcp\n")
+	f.begin(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs2\n    id: srv\n    url: https://docs.example.com/mcp\n  - name: web\n    id: w1\n    url: https://web.example.com/mcp\n")
+	shared := readFileString(t, f.shared)
+	const want = "`docs` is still used by a server in this session; restart codemeld to pick up the settings files"
+
+	if got := f.page.rename("w1", "docs"); got != want {
+		t.Fatalf("rename notice = %q, want %q", got, want)
+	}
+	if got := f.page.add(tui.MCPServerDraft{Name: "docs", URL: "https://other.example.com/mcp", Modes: []string{"build"}}); got != want {
+		t.Fatalf("add notice = %q, want %q", got, want)
+	}
+	if readFileString(t, f.shared) != shared {
+		t.Fatal("a refused rename or add changed settings.yaml")
+	}
+	if _, err := os.Stat(f.local); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused rename or add touched settings.local.yaml: %v", err)
+	}
+	for id, name := range map[string]string{"srv": "docs", "w1": "web"} {
+		if s, _ := f.manager.Server(id); s.Name != name {
+			t.Fatalf("session name of %s = %q, want %q", id, s.Name, name)
+		}
+	}
+	if len(f.manager.Snapshot()) != 2 {
+		t.Fatalf("servers = %+v, want only srv and w1", f.manager.Snapshot())
+	}
+}
+
+func TestMCPManage_RenameWaitsForAnotherMCPServerChange(t *testing.T) {
+	f := newMCPManageFixture(t)
+	f.write(t, f.shared, "mcp_servers:\n  - name: docs\n    id: srv\n    url: https://docs.example.com/mcp\n")
+	f.write(t, f.local, "mcp_servers:\n  - name: mine\n    id: m1\n    url: https://mine.example.com/mcp\n")
+	f.begin(t)
+	shared, local := readFileString(t, f.shared), readFileString(t, f.local)
+	orig := mcpNamesLockTimeout
+	mcpNamesLockTimeout = 50 * time.Millisecond
+	const busy = "another codemeld is changing the MCP servers of this project; nothing written"
+	t.Cleanup(func() { mcpNamesLockTimeout = orig })
+
+	holder, err := os.Open(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(holder.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.page.rename("m1", "docs2"); got != busy {
+		t.Fatalf("rename while another change holds the lock = %q", got)
+	}
+	if got := f.page.add(tui.MCPServerDraft{Name: "docs2", URL: "https://other.example.com/mcp", Modes: []string{"build"}}); got != busy {
+		t.Fatalf("add while another change holds the lock = %q", got)
+	}
+	if readFileString(t, f.shared) != shared || readFileString(t, f.local) != local {
+		t.Fatal("a rename or add waiting for the lock changed a settings file")
+	}
+	_ = holder.Close()
+
+	if got, want := f.page.rename("srv", "docs2"), "docs renamed to docs2 in "+f.shared; got != want {
+		t.Fatalf("rename after release = %q, want %q", got, want)
+	}
+	if readFileString(t, f.local) != local {
+		t.Fatal("renaming the shared entry changed settings.local.yaml")
 	}
 }

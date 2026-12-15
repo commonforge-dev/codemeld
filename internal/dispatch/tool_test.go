@@ -4125,6 +4125,27 @@ func TestPrepareToolMCPPromptAndEgress(t *testing.T) {
 	}
 }
 
+type fakeIDMCPTool struct {
+	fakeMCPTool
+	subject string
+}
+
+func (f *fakeIDMCPTool) PermissionSubject() string { return f.subject }
+
+func TestPrepareToolMCPRequestSubjectIsPermissionSubject(t *testing.T) {
+	tool := &fakeIDMCPTool{fakeMCPTool: fakeMCPTool{fakeTool: fakeTool{name: "mcp__docs__search"}, remote: true, target: "https://mcp.example.com"}, subject: "mcp__srv__search"}
+	got := prepareMCP(t, tool, nil)
+	if got.Req.Subject != "mcp__srv__search" {
+		t.Fatalf("request subject = %q, want mcp__srv__search", got.Req.Subject)
+	}
+	if got.Display.Subject != "mcp__docs__search" || !strings.HasPrefix(got.Display.Body, "Server: docs\n") {
+		t.Fatalf("display = %#v, want the tool name and server name", got.Display)
+	}
+	if sub := prepareMCP(t, &tool.fakeMCPTool, nil).Req.Subject; sub != "mcp__docs__search" {
+		t.Fatalf("request subject without PermissionSubject = %q, want the tool name", sub)
+	}
+}
+
 func TestPrepareToolMCPArgumentsBounded(t *testing.T) {
 	value := strings.Repeat("é", 10000)
 	tool := &fakeMCPTool{fakeTool: fakeTool{name: "mcp__docs__search"}, remote: true, target: "https://mcp.example.com"}

@@ -93,3 +93,27 @@ func TestOwnAddressFailureRefuses(t *testing.T) {
 		t.Fatalf("dials %q", dials)
 	}
 }
+
+func TestDialable(t *testing.T) {
+	none := func() ([]netip.Addr, error) { return nil, nil }
+	own := func() ([]netip.Addr, error) { return addrs("9.9.9.10"), nil }
+	failing := func() ([]netip.Addr, error) { return nil, errors.New("no interfaces") }
+	for _, tc := range []struct {
+		name     string
+		addr     string
+		ownAddrs func() ([]netip.Addr, error)
+		want     bool
+	}{
+		{"public, empty own list", "9.9.9.10", none, true},
+		{"public, in own list", "9.9.9.10", own, false},
+		{"public, reader error", "9.9.9.10", failing, false},
+		{"loopback, empty own list", "127.0.0.1", none, false},
+		{"unspecified, empty own list", "0.0.0.0", none, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Dialable(netip.MustParseAddr(tc.addr), tc.ownAddrs); got != tc.want {
+				t.Fatalf("Dialable(%s) = %v, want %v", tc.addr, got, tc.want)
+			}
+		})
+	}
+}

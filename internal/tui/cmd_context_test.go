@@ -1,6 +1,6 @@
 // Tests for /context: the renderer shows a context-window usage summary — active
-// provider/model, session token totals, the window size and percentage when known, an
-// explicit unknown fallback when not, and an incomplete-counts notice on anomalous
+// provider/model, session token totals, the window size and estimated free context, an
+// explicit unknown fallback when not known, and an incomplete-counts notice on anomalous
 // usage — never the system prompt, environment block, or advertised tools; the handler
 // records the slash_command event, flushes, and opens the panel; the production
 // registry wires /context to NewContextHandler; and /help describes the new behavior.
@@ -40,7 +40,8 @@ func modelRespRecord(t *testing.T, in, out int64, anomaly ...string) sessions.Re
 }
 
 // TestRenderContext_ShowsUsageSummary covers the known-window path: provider/model,
-// input/output totals, the total, the window size, and the percentage used.
+// input/output totals, the total, the window size, and an unknown free context when the
+// state cannot estimate it.
 func TestRenderContext_ShowsUsageSummary(t *testing.T) {
 	out := RenderContext(BuildContextSnapshot(fakeContextState{
 		provider: "anthropic",
@@ -55,7 +56,7 @@ func TestRenderContext_ShowsUsageSummary(t *testing.T) {
 		"Model: claude-opus-4-8",
 		"Token usage: 30000 input, 20000 output (50000 total)",
 		"Context window: 200000 tokens",
-		"Context used: 25% of window",
+		"Free context: unknown",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("RenderContext output missing %q\n--- output ---\n%s", want, out)
@@ -97,6 +98,45 @@ func TestRenderContext_IncompleteCounts(t *testing.T) {
 	// Available totals are still shown (100+40 input, 50+10 output).
 	if !strings.Contains(out, "Token usage: 140 input, 60 output (200 total)") {
 		t.Errorf("incomplete counts did not still show available totals\n--- output ---\n%s", out)
+	}
+}
+
+type freeContextFake struct {
+	fakeContextState
+	percent int
+	known   bool
+}
+
+func (s *freeContextFake) FreeContext() (int, bool) { return s.percent, s.known }
+
+func TestContextFreeSnapshot(t *testing.T) {
+	over := []sessions.Record{modelRespRecord(t, 900, 300)}
+	for _, tc := range []struct {
+		name    string
+		percent int
+		known   bool
+		want    string
+	}{
+		{"empty", 0, true, "Free context: 0%"},
+		{"full", 100, true, "Free context: 100%"},
+		{"unknown", 55, false, "Free context: unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &freeContextFake{fakeContextState: fakeContextState{provider: "openai", modelID: "gpt-5", window: 1000, records: over}, percent: tc.percent, known: tc.known}
+			snap := BuildContextSnapshot(state)
+			state.percent, state.known = 37, true
+			out := RenderContext(snap)
+			for _, want := range []string{tc.want, "Token usage: 900 input, 300 output (1200 total)", "Context window: 1000 tokens"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("RenderContext output missing %q\n--- output ---\n%s", want, out)
+				}
+			}
+			for _, unwanted := range []string{"Context used", "37%"} {
+				if strings.Contains(out, unwanted) {
+					t.Errorf("RenderContext output carries %q\n--- output ---\n%s", unwanted, out)
+				}
+			}
+		})
 	}
 }
 

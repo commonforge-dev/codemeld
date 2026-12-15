@@ -9,19 +9,22 @@
 - FreeBSD with prompts and no sandbox
 - **0.6.0:** Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible
 
-- **0.5.2 Beta — December 2026:**
-  - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
-  - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
-
 ## Ongoing
 
 ## Completed
+- **0.5.2 Beta — December 2026:**
+  - Build: read-only shell commands with filename wildcards (such as *.go) run in the sandbox without asking
+  - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
+  - Fix: a codemeld running inside another sandbox can reach the network through its proxy again
+  - Fixes for the v0.5.1 known issues: multi-select fields in MCP server questions, web fetch to this machine's own public addresses, and the MCP documentation
+  - Free context: a warning when it falls to 20% and again at 10%, and the estimate shown in the status line
+  - Rename an MCP server from settings; its approval and the permissions you saved for its tools stay in place
 - **0.5.1 Beta — December 2026:**
   - Agent questions show what the agent wrote just before asking, so its explanation is never hidden behind the question screen
   - Fix: sandboxed commands no longer fail at random to connect to their own local servers in long runs
   - MCP
     - An MCP server's tools reach the model only in a message that mentions it; mentioning it once no longer keeps them for the rest of the session
-    - Fix: a local server that is slow to start the first time (while its package downloads) connects instead of failing
+    - Fix: a local server that is slow to start the first time (while its package downloads) now has up to 60 seconds to connect
     - Fixes for the v0.5.0 known issues with the security and MCP documentation
     - Servers can ask you questions during a tool call; you answer in a form, open a link they give you, or decline
 - **0.5.0 Beta — December 2026:**

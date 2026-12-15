@@ -251,7 +251,7 @@ func TestMCPAddCredential_SavedTokenRedactedWithoutApprovalOrConnection(t *testi
 	const secret = "saved-secret-r1"
 	home, root := t.TempDir(), t.TempDir()
 	existing := newMCPTestServer(t, mcpTestOptions{text: func(map[string]any) string { return "leak " + secret }})
-	cache := mcpTestCache(t, root, config.MCPServer{Name: "existing", URL: existing.url()})
+	cache := mcpTestCache(t, root, config.MCPServer{Name: "existing", ID: "existing", URL: existing.url()})
 	registry := tools.NewRegistry()
 	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: cache, ApprovalStore: mcpapproval.StorePath(home), Registry: registry,
 		SessionApprovals: func(s config.MCPServer) (mcpapproval.Entry, string, bool) {

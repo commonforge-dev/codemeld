@@ -152,6 +152,13 @@ func statusField(t *testing.T, pid, field string) string {
 	return ""
 }
 
+func skipIfOuterSandboxRefused(t *testing.T, refused bool, what string) {
+	t.Helper()
+	if refused && statusField(t, "self", "NoNewPrivs") == "1" {
+		t.Skipf("the outer sandbox refused %s: this test process already runs confined (NoNewPrivs: 1)", what)
+	}
+}
+
 func hasCap(t *testing.T, bit uint) bool {
 	t.Helper()
 	eff, err := strconv.ParseUint(statusField(t, "self", "CapEff"), 16, 64)
@@ -420,6 +427,8 @@ func TestUnixConnectProbesReachAListeningSocket(t *testing.T) {
 		if err != nil {
 			_ = ln.SetDeadline(time.Now())
 			<-accepted
+			var ee *exec.ExitError
+			skipIfOuterSandboxRefused(t, errors.As(err, &ee) && ee.ExitCode() == probeDenied, p+"'s connect")
 			t.Fatalf("%s: %v\n%s", p, err, out)
 		}
 		if got := <-accepted; got != "payload-"+p {

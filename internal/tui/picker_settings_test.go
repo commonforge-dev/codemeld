@@ -168,7 +168,7 @@ func TestRenderPermissionEntry(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := renderPermissionEntry(tc.e); got != tc.want {
+			if got := renderPermissionEntry(PermissionRow{Entry: tc.e}); got != tc.want {
 				t.Errorf("renderPermissionEntry() = %q, want %q", got, tc.want)
 			}
 		})
@@ -253,7 +253,7 @@ func TestRenderPermissionEntry_HomeStateDirectGrants(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := permissions.PermissionEntry{Kind: "direct", Subject: tc.subject, PathScope: "/srv/app", GrantKind: "folder"}
-			if got, want := renderPermissionEntry(e), tc.want+" — in /srv/app"; got != want {
+			if got, want := renderPermissionEntry(PermissionRow{Entry: e}), tc.want+" — in /srv/app"; got != want {
 				t.Errorf("renderPermissionEntry() = %q, want %q", got, want)
 			}
 		})
@@ -288,7 +288,7 @@ func TestRenderPermissionEntry_HomeStateCompoundGrants(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := permissions.PermissionEntry{Kind: "literal", Subject: tc.subject, PathScope: "/srv/app", GrantKind: "folder"}
-			if got, want := renderPermissionEntry(e), tc.want+" — in /srv/app"; got != want {
+			if got, want := renderPermissionEntry(PermissionRow{Entry: e}), tc.want+" — in /srv/app"; got != want {
 				t.Errorf("renderPermissionEntry() = %q, want %q", got, want)
 			}
 		})
@@ -800,7 +800,7 @@ func TestSettingsPicker_RevokeKeepsNearestSelection(t *testing.T) {
 			if !ok {
 				t.Fatal("no highlighted grant after revoke")
 			}
-			if got := renderPermissionEntry(selected); got != tc.wantRow {
+			if got := renderPermissionEntry(PermissionRow{Entry: selected}); got != tc.wantRow {
 				t.Errorf("highlighted grant after revoke = %q, want %q", got, tc.wantRow)
 			}
 			if row, _ := pp.list.GetItemText(pp.list.GetCurrentItem()); row != tc.wantRow {
@@ -2651,9 +2651,92 @@ func TestSettingsPicker_ShareOfferedOnlyOnApprovedLocalRow(t *testing.T) {
 }
 
 func TestRenderPermissionEntry_MCPGrantReadsInThisProject(t *testing.T) {
-	got := renderPermissionEntry(localMCPRow.Entry)
+	got := renderPermissionEntry(localMCPRow)
 	if want := "allow the mcp__docs__* tool — in this project"; got != want {
 		t.Fatalf("renderPermissionEntry() = %q, want %q", got, want)
+	}
+}
+
+func TestRenderPermissionRow_MCPServerNameShownBesideID(t *testing.T) {
+	for _, tc := range []struct {
+		subject, name, want string
+	}{
+		{"mcp__srv__search", "docs", "allow the search tool of docs (srv) — in this project"},
+		{"mcp__srv__*", "docs", "allow every tool of docs (srv) — in this project"},
+		{"mcp__srv__search", "srv", "allow the mcp__srv__search tool — in this project"},
+		{"mcp__srv__*", "srv", "allow the mcp__srv__* tool — in this project"},
+		{"mcp__srv__search", "", "allow the mcp__srv__search tool — in this project"},
+		{"mcp__srv__*", "", "allow the mcp__srv__* tool — in this project"},
+	} {
+		t.Run(tc.subject+"/"+tc.name, func(t *testing.T) {
+			row := PermissionRow{Entry: permissions.PermissionEntry{Kind: "tool", Subject: tc.subject, GrantKind: "project"}, MCPServerName: tc.name}
+			if got := renderPermissionRow(row); got != tc.want {
+				t.Fatalf("renderPermissionRow() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSettingsPicker_MCPRowsSortAndConfirmByServerName(t *testing.T) {
+	zeta := PermissionRow{Entry: permissions.PermissionEntry{Kind: "tool", Subject: "mcp__aaa__*", GrantKind: "project"}, Layer: permissions.LayerLocal, Path: shareLocalPath, MCPServerName: "zeta"}
+	alpha := PermissionRow{Entry: permissions.PermissionEntry{Kind: "tool", Subject: "mcp__zzz__*", GrantKind: "project"}, Layer: permissions.LayerLocal, Path: shareLocalPath, MCPServerName: "alpha"}
+	rows := []PermissionRow{zeta, alpha}
+	sortPermissionRows(rows)
+	if rows[0].MCPServerName != "alpha" {
+		t.Fatalf("sorted rows = %+v, want alpha (zzz) first", rows)
+	}
+	if text, _ := revokeConfirmText(alpha); !strings.Contains(text, "allow every tool of alpha (zzz)") {
+		t.Fatalf("revoke confirmation = %q, want the server name and id", text)
+	}
+	if text := shareConfirmText(alpha, "/proj"); !strings.Contains(text, "allow every tool of alpha (zzz)") {
+		t.Fatalf("share confirmation = %q, want the server name and id", text)
+	}
+	alpha.Layer = permissions.LayerProject
+	if text, _ := revokeConfirmText(alpha); !strings.Contains(text, "allow every tool of alpha (zzz)") {
+		t.Fatalf("shared revoke confirmation = %q, want the server name and id", text)
+	}
+}
+
+func TestSettingsPicker_RenameOnMCPPageRefreshesPermissionRows(t *testing.T) {
+	a := New(nil)
+	name := "docs"
+	deps := mcpTestDeps(a, fixedMCPView(mcpKeysView()), false)
+	deps.Rows = func() []PermissionRow {
+		return []PermissionRow{{Entry: permissions.PermissionEntry{Kind: "tool", Subject: "mcp__d1__*", GrantKind: "project"}, Layer: permissions.LayerLocal, Path: shareLocalPath, MCPServerName: name}}
+	}
+	deps.MCP.Rename = func(_, newName string) string {
+		name = newName
+		return ""
+	}
+	openSettingsForMCP(t, a, deps)
+	if !a.OpenMCPRowForTest() {
+		t.Fatal("the MCP page did not open")
+	}
+	mcpKeysSelect(a, "docs")
+	mcpKeysPress(a, 'n')
+	a.settingsPicker.mcp.rename.SetText("docs2")
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	a.HandleEsc()
+
+	pp := a.settingsPicker
+	if pp == nil || pp.mcp != nil {
+		t.Fatal("Esc did not return from the MCP page to /settings")
+	}
+	pp.activeTab = 0
+	a.renderSettingsTab()
+	pp.list.SetCurrentItem(0)
+	if got, _ := pp.list.GetItemText(0); !strings.HasPrefix(got, "allow every tool of docs2 (d1) — in this project") {
+		t.Fatalf("permission row = %q, want docs2 (d1)", got)
+	}
+	row, ok := a.settingsHighlightedRow()
+	if !ok {
+		t.Fatal("no highlighted permission row")
+	}
+	if text, _ := revokeConfirmText(row); !strings.Contains(text, "docs2 (d1)") {
+		t.Fatalf("revoke confirmation = %q, want docs2 (d1)", text)
+	}
+	if text := shareConfirmText(row, "/proj"); !strings.Contains(text, "docs2 (d1)") {
+		t.Fatalf("share confirmation = %q, want docs2 (d1)", text)
 	}
 }
 
@@ -2711,7 +2794,7 @@ func TestShareConfirmText(t *testing.T) {
 		{name: "control runes are escaped", entry: newline, root: "/proj", want: []string{`It covers the folder /proj/a\x0Ab.`}, notWant: []string{"/proj/a\nb"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := shareConfirmText(tc.entry, tc.root)
+			got := shareConfirmText(PermissionRow{Entry: tc.entry}, tc.root)
 			for _, w := range tc.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("confirmation = %q, want it to contain %q", got, w)

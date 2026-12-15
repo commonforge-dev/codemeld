@@ -1181,7 +1181,8 @@ var (
 	_ runner.Runner         = (*confinedRunner)(nil)
 	_ runner.PipelineRunner = (*confinedRunner)(nil)
 
-	_ dispatch.OutsideEntryMatcher = (*confinedShellRunner)(nil)
+	_ dispatch.OutsideEntryMatcher  = (*confinedShellRunner)(nil)
+	_ dispatch.ShellSandboxReporter = (*confinedShellRunner)(nil)
 )
 
 func (r *confinedRunner) NewInvocationID() string { return r.inner.NewInvocationID() }
@@ -1508,6 +1509,11 @@ func (r *confinedShellRunner) Confined(ctx context.Context) (bool, error) {
 	if mode.Mode(current) == mode.Build {
 		return false, nil
 	}
+	return confined, err
+}
+
+func (r *confinedShellRunner) Sandboxed(ctx context.Context) (bool, error) {
+	_, _, confined, err := r.conf.resolve(ctx)
 	return confined, err
 }
 

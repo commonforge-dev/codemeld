@@ -25,16 +25,16 @@ var signInURL = "https://auth.example.com/authorize?response_type=code&client_id
 
 func signInRows() MCPPageView {
 	return MCPPageView{Rows: []MCPServerRow{
-		{Name: "docs", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "sign-in required"},
-		{Name: "keyed", Source: "settings.yaml", Target: "https://keyed.example.com", Remote: true, StaticToken: true, Modes: []string{"build"}, State: "connected"},
-		{Name: "git", Source: "settings.local.yaml", Target: "git-mcp", Modes: []string{"build"}, State: "failed"},
-		{Name: "work", Source: "settings.yaml", Target: "https://work.example.com", Remote: true, SignedIn: true, Modes: []string{"build"}, State: "connected"},
-		{Name: "slow", Source: "settings.yaml", Target: "https://slow.example.com", Remote: true, Modes: []string{"build"}, State: "connecting"},
-		{Name: "open", Source: "settings.yaml", Target: "https://open.example.com", Remote: true, Modes: []string{"build"}, State: "connected"},
-		{Name: "idle", Source: "settings.yaml", Target: "https://idle.example.com", Remote: true, Modes: []string{"build"}, State: "paused"},
-		{Name: "parked", Source: "settings.yaml", Target: "https://parked.example.com", Remote: true, SignedIn: true, Modes: []string{"build"}, State: "paused"},
-		{Name: "fresh", Source: "settings.yaml", Target: "https://fresh.example.com", Remote: true, Modes: []string{"build"}, State: "not approved"},
-		{Name: "broken", Source: "settings.yaml", Target: "https://broken.example.com", Remote: true, Modes: []string{"build"}, State: "failed"},
+		{Name: "docs", ID: "docs", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "sign-in required"},
+		{Name: "keyed", ID: "keyed", Source: "settings.yaml", Target: "https://keyed.example.com", Remote: true, StaticToken: true, Modes: []string{"build"}, State: "connected"},
+		{Name: "git", ID: "git", Source: "settings.local.yaml", Target: "git-mcp", Modes: []string{"build"}, State: "failed"},
+		{Name: "work", ID: "work", Source: "settings.yaml", Target: "https://work.example.com", Remote: true, SignedIn: true, Modes: []string{"build"}, State: "connected"},
+		{Name: "slow", ID: "slow", Source: "settings.yaml", Target: "https://slow.example.com", Remote: true, Modes: []string{"build"}, State: "connecting"},
+		{Name: "open", ID: "open", Source: "settings.yaml", Target: "https://open.example.com", Remote: true, Modes: []string{"build"}, State: "connected"},
+		{Name: "idle", ID: "idle", Source: "settings.yaml", Target: "https://idle.example.com", Remote: true, Modes: []string{"build"}, State: "paused"},
+		{Name: "parked", ID: "parked", Source: "settings.yaml", Target: "https://parked.example.com", Remote: true, SignedIn: true, Modes: []string{"build"}, State: "paused"},
+		{Name: "fresh", ID: "fresh", Source: "settings.yaml", Target: "https://fresh.example.com", Remote: true, Modes: []string{"build"}, State: "not approved"},
+		{Name: "broken", ID: "broken", Source: "settings.yaml", Target: "https://broken.example.com", Remote: true, Modes: []string{"build"}, State: "failed"},
 	}}
 }
 
@@ -148,6 +148,68 @@ func TestMCPSignInNotNeededClosesScreenWithNotice(t *testing.T) {
 		return h.a.settingsPicker.mcp.signIn == nil && !h.a.pages.HasPage(settingsMCPSignInPage) &&
 			h.a.app.GetFocus() == h.a.settingsPicker.mcp.list && h.a.NoticeText() == "docs connected without sign-in"
 	})
+}
+
+func TestMCPSignInFromPageUsesIDAndShowsName(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		notice string
+	}{
+		{"signed in", nil, ""},
+		{"not needed", ErrMCPSignInNotNeeded, "docs connected without sign-in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, release := make(chan string, 1), make(chan struct{})
+			a := New(nil)
+			deps := mcpTestDeps(a, fixedMCPView(MCPPageView{Rows: []MCPServerRow{
+				{Name: "docs", ID: "d1", Source: "settings.yaml", Target: "https://docs.example.com", Remote: true, Modes: []string{"build"}, State: "sign-in required"},
+				{Name: "wiki", ID: "w1", Source: "settings.yaml", Target: "https://wiki.example.com", Remote: true, Modes: []string{"build"}, State: "sign-in required"},
+			}}), false)
+			deps.MCP.SignIn = func(_ context.Context, id string, onReady func(MCPSignInPrompt), _ func() bool) error {
+				ids <- id
+				onReady(MCPSignInPrompt{AuthorizationURL: signInURL, AuthServerOrigin: "https://auth.example.com", Port: signInPort})
+				<-release
+				return tc.err
+			}
+			openSettingsForMCP(t, a, deps)
+			if !a.OpenMCPRowForTest() {
+				t.Fatal("the MCP page did not open")
+			}
+			h := newAppHarnessFor(t, a, 120, 40)
+			t.Cleanup(h.stop)
+			var starting string
+			h.runDraw(func() {
+				a.PressMCPKeyForTest("docs", 's')
+				starting = a.MCPSignInTextForTest()
+			})
+			if !strings.HasPrefix(starting, "Starting sign-in to docs…") || strings.Contains(starting, "d1") {
+				t.Errorf("starting text = %q, want the name docs and not the id d1", starting)
+			}
+			if id := <-ids; id != "d1" {
+				t.Fatalf("SignIn got %q, want the id d1", id)
+			}
+			awaitSignInText(t, h, "Waiting for the browser")
+			if text := a.MCPSignInTextForTest(); !strings.Contains(text, "Sign in to docs at ") || strings.Contains(text, "d1") {
+				t.Errorf("prompt text = %q, want the name docs and not the id d1", text)
+			}
+			h.runDraw(func() { a.settingsPicker.mcp.list.SetCurrentItem(1) })
+			close(release)
+			pg := a.settingsPicker.mcp
+			waitOnLoop(t, a, "sign-in screen closes", func() bool { return pg.signIn == nil })
+			var highlighted, notice string
+			h.runDraw(func() {
+				highlighted = pg.view.Rows[pg.list.GetCurrentItem()].Name
+				notice = a.NoticeText()
+			})
+			if highlighted != "docs" {
+				t.Errorf("highlighted row = %q, want docs", highlighted)
+			}
+			if tc.notice != "" && notice != tc.notice {
+				t.Errorf("notice = %q, want %q", notice, tc.notice)
+			}
+		})
+	}
 }
 
 func TestMCPSignInAndSignOutKeys(t *testing.T) {
@@ -265,7 +327,7 @@ func openHostileSignIn(t *testing.T, signIn func(context.Context, string, func(M
 	a := openSignInPage(t, signIn, nil)
 	h := newAppHarnessFor(t, a, 200, 40)
 	t.Cleanup(h.stop)
-	h.runDraw(func() { a.openMCPSignIn(hostileName) })
+	h.runDraw(func() { a.openMCPSignIn("h1", hostileName) })
 	return h
 }
 

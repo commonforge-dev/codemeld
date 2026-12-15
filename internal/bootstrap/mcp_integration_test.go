@@ -29,10 +29,13 @@ import (
 	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
+	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/tui"
+	"codemeld.dev/codemeld/internal/turn"
 )
 
 type mcpTestOptions struct {
@@ -168,7 +171,7 @@ func writeMCPProject(t *testing.T, dir string, servers map[string]string, order 
 	t.Helper()
 	settings := "mcp_servers:\n"
 	for _, name := range order {
-		settings += "  - name: " + name + "\n    url: " + servers[name] + "\n"
+		settings += "  - name: " + name + "\n    id: " + name + "\n    url: " + servers[name] + "\n"
 	}
 	path := filepath.Join(dir, ".codemeld", "settings.yaml")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -182,14 +185,14 @@ func writeMCPProject(t *testing.T, dir string, servers map[string]string, order 
 
 func approveMCPServer(t *testing.T, home, root, name, url string) {
 	t.Helper()
-	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: url})
+	seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "approved", Modes: []string{"build"}, URL: url})
 }
 
 func mcpTestCache(t *testing.T, root string, servers ...config.MCPServer) *config.Cache {
 	t.Helper()
 	list := make([]any, 0, len(servers))
 	for _, s := range servers {
-		list = append(list, map[string]any{"name": s.Name, "url": s.URL})
+		list = append(list, map[string]any{"name": s.Name, "id": s.Name, "url": s.URL})
 	}
 	composed, err := config.Compose(map[string]any{}, map[string]any{"mcp_servers": list})
 	if err != nil {
@@ -416,6 +419,185 @@ func TestRunHeadless_FailedMCPServerIsNamedOnceOnStderr(t *testing.T) {
 	}
 }
 
+type idMCPProject struct {
+	*mcpManageFixture
+	docs    *mcpTestServer
+	id      string
+	answer  func(tui.PromptRequest) tui.PromptDecision
+	prompts int
+}
+
+func newIDMCPProject(t *testing.T, grants ...string) *idMCPProject {
+	t.Helper()
+	return newIDMCPProjectFor(t, "srv", mcpTestOptions{tool: "search", extraTool: "other"}, grants...)
+}
+
+func newIDMCPProjectFor(t *testing.T, id string, o mcpTestOptions, grants ...string) *idMCPProject {
+	t.Helper()
+	p := &idMCPProject{mcpManageFixture: newMCPManageFixture(t), docs: newMCPTestServer(t, o), id: id}
+	if len(grants) > 0 {
+		writeGrantSettings(t, p.local, grants...)
+	}
+	p.approve(t, id, p.docs.url(), "build")
+	return p
+}
+
+func (p *idMCPProject) session(t *testing.T, name string) *productionToolDispatcher {
+	t.Helper()
+	p.write(t, p.shared, "mcp_servers:\n  - name: "+name+"\n    id: "+p.id+"\n    url: "+p.docs.url()+"\n")
+	registry := tools.NewRegistry()
+	manager, cache := p.start(t, registry)
+	p.manager, p.page = manager, newMCPPage(p.home, cache, true, manager)
+	app := tui.New(nil)
+	store := mkStore(t)
+	app.SetActiveStore(store)
+	show := func(req tui.PromptRequest) (tui.PromptDecision, error) {
+		p.prompts++
+		return p.answer(req), nil
+	}
+	auth := newProductionAuthorizer(app, cache, permissions.NewTurnCache(), newPromptGateBuilder(show), p.home, p.root, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	d := newProductionToolDispatcher(registry, &fakeDispatchRunner{}, auth, p.home, p.root, func() *sessions.Store { return store }, 65536, securitystate.Policy{})
+	d.mcp = manager
+	d.confinement = &confinement{mode: func() string { return "build" }}
+	return d
+}
+
+func (p *idMCPProject) call(t *testing.T, d *productionToolDispatcher, tool string) {
+	t.Helper()
+	if _, err := d.Dispatch(context.Background(), turn.AssembledToolCall{ID: "c1", Name: tool, Arguments: "{}"}); err != nil {
+		t.Fatalf("Dispatch %s: %v", tool, err)
+	}
+}
+
+func TestMCPToolGrants_SavedUnderTheServerIDAndKeptAcrossARename(t *testing.T) {
+	p := newIDMCPProject(t)
+	p.answer = func(req tui.PromptRequest) tui.PromptDecision {
+		if strings.HasSuffix(req.Subject, "__other") {
+			return tui.PromptDecision{Option: tui.OptionAllowServer, StoredSubject: "mcp__" + req.MCPServerID + "__*"}
+		}
+		return tui.PromptDecision{Option: tui.OptionAllowProject}
+	}
+	d := p.session(t, "docs")
+	for _, tool := range []string{"mcp__docs__search", "mcp__docs__search", "mcp__docs__other", "mcp__docs__other"} {
+		p.call(t, d, tool)
+	}
+	if p.prompts != 2 || p.docs.count("POST tools/call") != 4 {
+		t.Fatalf("prompts = %d, tools/call = %d; want 2 and 4", p.prompts, p.docs.count("POST tools/call"))
+	}
+	want := []any{
+		map[string]any{"kind": "tool", "subject": "mcp__srv__search", "grant_kind": "project"},
+		map[string]any{"kind": "tool", "subject": "mcp__srv__*", "grant_kind": "project"},
+	}
+	if got := localMCPEntries(t, p.root); !reflect.DeepEqual(got, want) {
+		t.Fatalf("settings.local.yaml permissions = %#v, want %#v", got, want)
+	}
+
+	writeGrantSettings(t, p.local, "mcp__srv__search")
+	renamed := p.session(t, "docs2")
+	p.call(t, renamed, "mcp__docs2__search")
+	if p.prompts != 2 || p.docs.count("POST tools/call") != 5 {
+		t.Fatalf("after the rename: prompts = %d, tools/call = %d; want 2 and 5", p.prompts, p.docs.count("POST tools/call"))
+	}
+}
+
+func TestMCPToolGrants_AnIDSubjectLongerThanTheToolNameIsMatchedAndSaved(t *testing.T) {
+	const tool = "abcdefghijklmnopqrstuvwxyzabcdefghijklmn"
+	for _, id := range []string{"abcdefghijklmnopq", "abcdefghijklmnopqrstuvwx"} {
+		subject := "mcp__" + id + "__" + tool
+		t.Run(fmt.Sprintf("%d-byte subject", len(subject)), func(t *testing.T) {
+			t.Run("a saved server wildcard covers the call", func(t *testing.T) {
+				p := newIDMCPProjectFor(t, id, mcpTestOptions{tool: tool}, "mcp__"+id+"__*")
+				p.answer = func(tui.PromptRequest) tui.PromptDecision { return tui.PromptDecision{Option: tui.OptionDeny} }
+				p.call(t, p.session(t, "a"), "mcp__a__"+tool)
+				if p.prompts != 0 || p.docs.count("POST tools/call") != 1 {
+					t.Fatalf("prompts = %d, tools/call = %d; want 0 and 1", p.prompts, p.docs.count("POST tools/call"))
+				}
+			})
+			t.Run("allow this tool saves the whole subject", func(t *testing.T) {
+				p := newIDMCPProjectFor(t, id, mcpTestOptions{tool: tool})
+				p.answer = func(tui.PromptRequest) tui.PromptDecision { return tui.PromptDecision{Option: tui.OptionAllowProject} }
+				p.call(t, p.session(t, "a"), "mcp__a__"+tool)
+				want := []any{map[string]any{"kind": "tool", "subject": subject, "grant_kind": "project"}}
+				if got := localMCPEntries(t, p.root); !reflect.DeepEqual(got, want) {
+					t.Fatalf("settings.local.yaml permissions = %#v, want %#v", got, want)
+				}
+				p.call(t, p.session(t, "a"), "mcp__a__"+tool)
+				if p.prompts != 1 || p.docs.count("POST tools/call") != 2 {
+					t.Fatalf("prompts = %d, tools/call = %d; want 1 and 2", p.prompts, p.docs.count("POST tools/call"))
+				}
+			})
+		})
+	}
+}
+
+func TestMCPToolGrants_ANameGrantDoesNotCoverAServerWithAnotherID(t *testing.T) {
+	t.Run("the TUI asks", func(t *testing.T) {
+		p := newIDMCPProject(t, "mcp__docs__*")
+		p.answer = func(tui.PromptRequest) tui.PromptDecision { return tui.PromptDecision{Option: tui.OptionDeny} }
+		p.call(t, p.session(t, "docs"), "mcp__docs__search")
+		if p.prompts != 1 || p.docs.count("POST tools/call") != 0 {
+			t.Fatalf("prompts = %d, tools/call = %d; want 1 and 0", p.prompts, p.docs.count("POST tools/call"))
+		}
+	})
+	t.Run("a headless run denies", func(t *testing.T) {
+		dir, home := t.TempDir(), t.TempDir()
+		docs := newMCPTestServer(t, mcpTestOptions{tool: "search"})
+		if err := os.MkdirAll(filepath.Join(dir, ".codemeld"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(projectSettingsPath(dir), []byte("mcp_servers:\n  - name: docs\n    id: srv\n    url: "+docs.url()+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeGrantSettings(t, config.LocalSettingsPath(dir), "mcp__docs__*")
+		approveMCPServer(t, home, dir, "srv", docs.url())
+		run := runMCPHeadlessIn(t, dir, home, nil, "", mode.Build, "mcp__docs__search", "{}")
+		if len(run.denied) != 1 || docs.count("POST tools/call") != 0 {
+			t.Fatalf("denied = %+v, tools/call = %d; want one denial and no call", run.denied, docs.count("POST tools/call"))
+		}
+	})
+}
+
+func TestMCPRename_KeepsTheApprovalGrantsAndConnectionInTheSameSession(t *testing.T) {
+	p := newIDMCPProject(t, "mcp__srv__*")
+	p.answer = func(tui.PromptRequest) tui.PromptDecision { return tui.PromptDecision{Option: tui.OptionDeny} }
+	d := p.session(t, "docs")
+	commented := "# team servers\nmcp_servers: # managed\n  # the docs server\n  - name: docs # renamed here\n    id: srv\n    url: " + p.docs.url() + "\n"
+	p.write(t, p.shared, commented)
+	approvals, local := readFileString(t, mcpapproval.StorePath(p.home)), readFileString(t, p.local)
+	initializes := p.docs.count("POST initialize")
+
+	if got, want := p.page.deps().Rename("srv", "docs2"), "docs renamed to docs2 in "+p.shared; got != want {
+		t.Fatalf("rename notice = %q, want %q", got, want)
+	}
+	if got, want := readFileString(t, p.shared), strings.Replace(commented, "name: docs #", "name: docs2 #", 1); got != want {
+		t.Fatalf("settings.yaml =\n%s\nwant\n%s", got, want)
+	}
+	if readFileString(t, mcpapproval.StorePath(p.home)) != approvals || readFileString(t, p.local) != local {
+		t.Fatal("the rename changed the approval file or settings.local.yaml")
+	}
+	p.manager.SetMentioned(p.manager.Mentioned([]string{"use @docs2"}))
+	if got := p.manager.Offered("build"); !slices.Equal(got, []string{"mcp__docs2__other", "mcp__docs2__search"}) {
+		t.Fatalf("Offered after mentioning @docs2 = %v", got)
+	}
+
+	res, err := d.Dispatch(context.Background(), turn.AssembledToolCall{ID: "old", Name: "mcp__docs__search", Arguments: "{}"})
+	if err != nil || res.Content != "tool mcp__docs__search is not available" {
+		t.Fatalf("old-name call = %q, %v; want not available", res.Content, err)
+	}
+	p.call(t, d, "mcp__docs2__search")
+	if p.prompts != 0 || p.docs.count("POST tools/call") != 1 || p.docs.count("POST initialize") != initializes {
+		t.Fatalf("prompts = %d, tools/call = %d, initialize %d -> %d; want no prompt, one call and no reconnect",
+			p.prompts, p.docs.count("POST tools/call"), initializes, p.docs.count("POST initialize"))
+	}
+	calls := readDiskMCPRecords(t, d.active()).calls
+	if len(calls) != 2 || calls[0].Server != "docs" || calls[0].Tool != "search" || calls[0].Outcome != "unavailable" || calls[1].Server != "docs2" || calls[1].Outcome != "ok" {
+		t.Fatalf("mcp_tool_call events = %+v, want docs/search unavailable then docs2/search ok", calls)
+	}
+	if st := mcpManageStatus(t, p.manager, "docs2"); st.ID != "srv" || st.State != mcphost.StateConnected {
+		t.Fatalf("docs2 = %+v, want connected with id srv", st)
+	}
+}
+
 func mcpTUIResult(t *testing.T, home, project string, servers map[string]string, order ...string) *BootstrapResult {
 	t.Helper()
 	path := writeMCPProject(t, project, servers, order...)
@@ -485,7 +667,7 @@ func TestToolAdvertiser_LateMCPServerJoinsTheNextList(t *testing.T) {
 	t.Cleanup(free)
 	approveMCPServer(t, home, root, "docs", docs.url())
 	registry := tools.NewRegistry()
-	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: mcpTestCache(t, root, config.MCPServer{Name: "docs", URL: docs.url()}),
+	m := mcphost.NewManager(mcphost.ManagerConfig{ProjectRoot: root, Cache: mcpTestCache(t, root, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()}),
 		ApprovalStore: mcpapproval.StorePath(home), Registry: registry})
 	m.SetMentioned([]string{"docs"})
 	defer m.Close()

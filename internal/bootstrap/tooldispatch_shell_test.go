@@ -1845,3 +1845,205 @@ func TestProductionDispatcher_FailedEndRecordForgetsTheRefusedSubject(t *testing
 	}
 	wantRuns(t, inner, 0, 2)
 }
+
+func newSandboxedWildcardHarness(t *testing.T, sandboxed bool) (pinShellHarness, string) {
+	t.Helper()
+	h := newPinShellHarness(t, mode.NewActiveState(mode.Build, mode.SourceDefault), nil, "sh", "ls", "grep", "head", "cat", "rm")
+	h.spy.executionConstrained = sandboxed
+	h.d.confinement.constrained = sandboxed
+	h.d.guard = mustProtectedStatePolicy(t, h.d.home, h.d.processCWD, nil)
+	t.Setenv("PATH", h.d.confinement.lookupPath+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	for _, file := range []string{".hg/x.lock", "a.sh", "a.md", "notes/b.md", "batch-b01/log.md"} {
+		path := filepath.Join(dir, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h, dir
+}
+
+func TestProductionDispatcher_SandboxedBuildRunsReadOnlyWildcardLinesWithoutAsking(t *testing.T) {
+	lines := func(dir string) []string {
+		return []string{
+			"ls -la " + dir + "/.hg/ | head -30; ls " + dir + "/.hg/*.lock 2>/dev/null",
+			"grep -rn -i -E 'sync-index|recover' " + dir + "/*.sh " + dir + "/*.md 2>/dev/null | head -15",
+			"grep -rn -i -E 'hg.*lock' " + dir + "/notes/*.md 2>/dev/null | head -20",
+			"cat " + dir + "/batch-b0*/log.md 2>/dev/null",
+		}
+	}
+	for i := range lines("") {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			h, dir := newSandboxedWildcardHarness(t, true)
+			command := lines(dir)[i]
+			if _, err := h.d.Dispatch(context.Background(), bashCall("c1", command)); err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if len(*h.shown) != 0 {
+				t.Fatalf("prompts = %+v, want none", *h.shown)
+			}
+			requireConfinedShellRun(t, h.inner, command)
+
+			h, dir = newSandboxedWildcardHarness(t, false)
+			if _, err := h.d.Dispatch(context.Background(), bashCall("c1", lines(dir)[i])); err != nil {
+				t.Fatalf("unsandboxed Dispatch: %v", err)
+			}
+			if len(*h.shown) != 1 {
+				t.Fatalf("unsandboxed prompts = %d, want 1", len(*h.shown))
+			}
+		})
+	}
+
+	t.Run("leading wildcard", func(t *testing.T) {
+		h, _ := newSandboxedWildcardHarness(t, true)
+		if _, err := h.d.Dispatch(context.Background(), bashCall("c1", "ls *.md 2>/dev/null")); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(*h.shown) != 1 {
+			t.Fatalf("prompts = %d, want 1", len(*h.shown))
+		}
+	})
+}
+
+func TestProductionDispatcher_SandboxedBuildWildcardLineNeverRunsOutsideTheSandbox(t *testing.T) {
+	for _, form := range []string{"ls %s/.hg/*.lock 2>/dev/null", "ls %s/.hg/*.lock 2>&1 | head"} {
+		t.Run("saved entry/"+form, func(t *testing.T) {
+			h, dir := newSandboxedWildcardHarness(t, true)
+			h.d.confinement.writable = savedOutsideReader(t, h.d.processCWD, "ls :*")
+			h.d.confinement.outside = &outsideSubjects{}
+			h.spy.outside = h.d.confinement.outside
+			res, err := h.d.Dispatch(context.Background(), bashCall("c1", fmt.Sprintf(form, dir)))
+			if err != nil || !strings.Contains(res.Content, "codemeld: not run:") || len(*h.shown) != 0 || h.inner.calls() != 0 {
+				t.Fatalf("err %v, content %q, prompts %d, runs %d; want only the refusal", err, res.Content, len(*h.shown), h.inner.calls())
+			}
+		})
+	}
+
+	t.Run("sandbox refusal", func(t *testing.T) {
+		h, dir := newSandboxedWildcardHarness(t, true)
+		h.d.confinement = proxyRouteUnitConfinement(t, h.d.processCWD, "sh", "ls")
+		h.d.confinement.mode = fixedMode(string(mode.Build))
+		h.d.confinement.outside = &outsideSubjects{}
+		h.spy.outside = h.d.confinement.outside
+		h.inner.exitCode = 1
+		swapInvocationRefusals(t, []refusal{{File: true, Path: dir + "/.hg/x.lock", Process: "ls"}})
+		if _, err := h.d.Dispatch(context.Background(), bashCall("c1", "ls "+dir+"/.hg/*.lock 2>/dev/null")); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(*h.shown) != 0 || len(h.inner.execs) != 0 || len(h.inner.bounded) != 1 {
+			t.Fatalf("prompts %+v, unsandboxed/sandboxed runs %d/%d; want no prompt and one sandboxed run", *h.shown, len(h.inner.execs), len(h.inner.bounded))
+		}
+	})
+}
+
+func TestProductionDispatcher_SandboxedBuildRoutesWildcardLinesThroughTheShell(t *testing.T) {
+	t.Run("read-only", func(t *testing.T) {
+		h, dir := newSandboxedWildcardHarness(t, true)
+		command := "ls " + dir + "/.hg/*.lock"
+		if _, err := h.d.Dispatch(context.Background(), bashCall("c1", command)); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(*h.shown) != 0 {
+			t.Fatalf("prompts = %+v, want none", *h.shown)
+		}
+		requireConfinedShellRun(t, h.inner, command)
+	})
+
+	t.Run("changes things", func(t *testing.T) {
+		h, dir := newSandboxedWildcardHarness(t, true)
+		command := "rm " + dir + "/*.o"
+		if _, err := h.d.Dispatch(context.Background(), bashCall("c1", command)); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(*h.shown) != 1 || (*h.shown)[0].Kind != tui.SubjectLiteralCommand || (*h.shown)[0].Subject != command {
+			t.Fatalf("prompts = %+v, want one literal prompt for %q", *h.shown, command)
+		}
+		requireConfinedShellRun(t, h.inner, command)
+	})
+
+	t.Run("unsandboxed", func(t *testing.T) {
+		h, dir := newSandboxedWildcardHarness(t, false)
+		if _, err := h.d.Dispatch(context.Background(), bashCall("c1", "rm "+dir+"/*.o")); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(h.inner.bounded) != 0 || len(h.inner.execs) != 1 || !slices.Equal(h.inner.execs[0].Argv[1:], []string{dir + "/*.o"}) {
+			t.Fatalf("bounded = %+v, execs = %+v; want one unsandboxed run with the literal wildcard", h.inner.bounded, h.inner.execs)
+		}
+	})
+}
+
+func TestProductionDispatcher_SandboxedBuildShellRoutedWildcardOutsideTheSandbox(t *testing.T) {
+	for _, form := range []string{"ls %s/.hg/*.lock", "ls %s/.hg/*.lock | head"} {
+		t.Run("saved entry/"+form, func(t *testing.T) {
+			h, dir := newSandboxedWildcardHarness(t, true)
+			h.d.confinement.writable = savedOutsideReader(t, h.d.processCWD, "ls :*")
+			h.d.confinement.outside = &outsideSubjects{}
+			h.spy.outside = h.d.confinement.outside
+			res, err := h.d.Dispatch(context.Background(), bashCall("c1", fmt.Sprintf(form, dir)))
+			if err != nil || !strings.Contains(res.Content, "codemeld: not run:") || !strings.Contains(res.Content, "the call needs the shell") ||
+				len(*h.shown) != 0 || h.inner.calls() != 0 {
+				t.Fatalf("err %v, content %q, prompts %d, runs %d; want only the refusal", err, res.Content, len(*h.shown), h.inner.calls())
+			}
+		})
+	}
+
+	refusedRun := func(t *testing.T, command string, outsideChoice tui.PromptOption) pinShellHarness {
+		t.Helper()
+		h := newPinShellHarness(t, mode.NewActiveState(mode.Build, mode.SourceDefault), func(pr tui.PromptRequest) tui.PromptDecision {
+			if pr.ExceptionalAuthority != "" {
+				return tui.PromptDecision{Option: outsideChoice}
+			}
+			return tui.PromptDecision{Option: tui.OptionAllowOnce}
+		})
+		h.d.guard = mustProtectedStatePolicy(t, h.d.home, h.d.processCWD, nil)
+		h.d.confinement = proxyRouteUnitConfinement(t, h.d.processCWD, "sh", "ls", "rm")
+		h.d.confinement.mode = fixedMode(string(mode.Build))
+		h.d.confinement.outside = &outsideSubjects{}
+		h.spy.outside = h.d.confinement.outside
+		t.Setenv("PATH", h.d.confinement.lookupPath+string(os.PathListSeparator)+os.Getenv("PATH"))
+		h.inner.exitCode = 1
+		swapInvocationRefusals(t, []refusal{{File: true, Path: h.d.processCWD + "/x", Process: "sh"}})
+		if _, err := h.d.Dispatch(context.Background(), bashCall("c1", command)); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		return h
+	}
+	outsidePrompts := func(h pinShellHarness) int {
+		n := 0
+		for _, pr := range *h.shown {
+			if pr.ExceptionalAuthority != "" {
+				n++
+			}
+		}
+		return n
+	}
+
+	for choice, runs := range map[tui.PromptOption]int{tui.OptionAllowOnce: 1, tui.OptionDeny: 0} {
+		t.Run(fmt.Sprintf("sandbox refusal/choice %d", choice), func(t *testing.T) {
+			command := "rm " + t.TempDir() + "/*.o"
+			h := refusedRun(t, command, choice)
+			if outsidePrompts(h) != 1 || len(h.inner.bounded) != 1 || len(h.inner.execs) != runs {
+				t.Fatalf("outside prompts %d, sandboxed/unsandboxed runs %d/%d; want 1, 1/%d", outsidePrompts(h), len(h.inner.bounded), len(h.inner.execs), runs)
+			}
+			if runs == 1 {
+				argv := h.inner.execs[0].Argv
+				if len(argv) != 3 || filepath.Base(argv[0]) != "sh" || argv[1] != "-c" || argv[2] != command {
+					t.Fatalf("unsandboxed argv = %q, want sh -c %q", argv, command)
+				}
+			}
+		})
+	}
+
+	t.Run("read-only sandbox refusal", func(t *testing.T) {
+		h := refusedRun(t, "ls "+t.TempDir()+"/*.lock", tui.OptionAllowOnce)
+		if len(*h.shown) != 0 || len(h.inner.bounded) != 1 || len(h.inner.execs) != 0 {
+			t.Fatalf("prompts %+v, sandboxed/unsandboxed runs %d/%d; want no prompt and one sandboxed run", *h.shown, len(h.inner.bounded), len(h.inner.execs))
+		}
+	})
+}

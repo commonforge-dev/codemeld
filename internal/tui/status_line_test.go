@@ -518,6 +518,108 @@ func TestInput_RendersTopBottomRulesTealPrompt(t *testing.T) {
 	}
 }
 
+type freeStatusFake struct {
+	*statusStateFake
+	percent int
+	known   bool
+}
+
+func (s *freeStatusFake) FreeContext() (int, bool) { return s.percent, s.known }
+
+func footerRow(h *appHarness) []tcell.SimCell {
+	h.t.Helper()
+	var row []tcell.SimCell
+	h.runDraw(func() {})
+	h.a.app.QueueUpdate(func() {
+		cells, width, height := h.screen.GetContents()
+		for y := range height {
+			line := cells[y*width : (y+1)*width]
+			if strings.Contains(cellsText(line), "sandbox:") {
+				row = append([]tcell.SimCell(nil), line...)
+			}
+		}
+	})
+	if row == nil {
+		h.t.Fatal("no footer row drawn")
+	}
+	return row
+}
+
+func cellsText(cells []tcell.SimCell) string {
+	var b strings.Builder
+	for _, c := range cells {
+		b.WriteString(string(c.Runes))
+	}
+	return b.String()
+}
+
+func usedCells(row []tcell.SimCell) int {
+	_, blank, _ := row[len(row)-1].Style.Decompose()
+	used := 0
+	for i, c := range row {
+		_, bg, _ := c.Style.Decompose()
+		if (len(c.Runes) > 0 && c.Runes[0] != ' ') || bg != blank {
+			used = i + 1
+		}
+	}
+	return used
+}
+
+func TestStatusLineFreeContextResize(t *testing.T) {
+	h := newAppHarness(t, 200, 12)
+	defer h.stop()
+	state := &freeStatusFake{statusStateFake: &statusStateFake{provider: "openai", modelID: "gpt-5", effort: "medium", launchDir: "/work/日本語", sandbox: "on"}, percent: 64}
+	h.runDraw(func() { h.a.SetStatusLineState(state) })
+	base := footerRow(h)
+	baseWidth := usedCells(base)
+	base = base[:baseWidth]
+	const suffix = " Free context: 64%"
+
+	h.runDraw(func() { state.known = true })
+	for _, step := range []struct {
+		name  string
+		width int
+		shown bool
+	}{
+		{"exact fit", baseWidth + len(suffix), true},
+		{"one cell narrower", baseWidth + len(suffix) - 1, false},
+		{"widened again", baseWidth + len(suffix), true},
+	} {
+		h.runDraw(func() { h.screen.SetSize(step.width, 12) })
+		row := footerRow(h)
+		for i, c := range base {
+			if row[i].Style != c.Style || string(row[i].Runes) != string(c.Runes) {
+				t.Fatalf("%s: footer cell %d changed: %q, want %q", step.name, i, cellsText(row), cellsText(base))
+			}
+		}
+		got := cellsText(row[baseWidth:])
+		if step.shown && got != suffix {
+			t.Errorf("%s: footer after the base = %q, want %q", step.name, got, suffix)
+		}
+		if !step.shown && strings.TrimSpace(got) != "" {
+			t.Errorf("%s: footer after the base = %q, want nothing", step.name, got)
+		}
+	}
+}
+
+func TestFreeContextUnavailable(t *testing.T) {
+	for name, state := range map[string]StatusState{
+		"no capability":    &statusStateFake{provider: "openai", modelID: "gpt-5", effort: "medium", launchDir: "/work", sandbox: "on"},
+		"unknown estimate": &freeStatusFake{statusStateFake: &statusStateFake{provider: "openai", modelID: "gpt-5", effort: "medium", launchDir: "/work", sandbox: "on"}, percent: 64},
+	} {
+		a := New(nil)
+		a.SetStatusLineState(state)
+		a.renderStatusLine(1000)
+		if got, want := a.StatusLineText(), visibleStatusLine(state); got != want {
+			t.Errorf("%s: footer = %q, want the base line %q alone", name, got, want)
+		}
+	}
+	out := RenderContext(BuildContextSnapshot(fakeContextState{provider: "openai", modelID: "gpt-5", window: 1000}))
+	if !strings.Contains(out, "Free context: unknown") {
+		t.Errorf("/context without the capability lacks Free context: unknown\n%s", out)
+	}
+}
+
 func TestRenderStatusLine_EndsWithSandboxPill(t *testing.T) {
 	for _, sandbox := range []string{"on", "off", "unavailable"} {
 		for name, state := range map[string]*statusStateFake{

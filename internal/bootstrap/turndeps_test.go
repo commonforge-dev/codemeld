@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gdamore/tcell/v2"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 
@@ -4384,7 +4383,13 @@ func TestTurnController_UnsentMessageReachesHookBeforeTurnEnded(t *testing.T) {
 	})
 }
 
-const configuredWindowAdvice = " This is not one request's size. If individual requests approach the limit, check the server/model limit and match `context_windows`; the declaration does not raise capacity. For Ollama, check `OLLAMA_CONTEXT_LENGTH` or model `num_ctx`."
+func advisoryNotice(percent string) string {
+	return "Free context: " + percent + "%. Use /compact to summarize this conversation and free up space."
+}
+
+func urgentNotice(percent string) string {
+	return "Free context: " + percent + "%. Run /compact now or start a new session."
+}
 
 func windowCache(t *testing.T, windows map[string]any) *config.Cache {
 	t.Helper()
@@ -4428,7 +4433,8 @@ func newWindowTurns(t *testing.T, cache *config.Cache, modelID string) *windowTu
 	app.SetActiveStore(store)
 	surface := &recordingSurface{}
 	ctl := newTurnController(context.Background(), surface, cache, turnSelection("openai", modelID, model.EffortDefault), nil, nil)
-	ctl.setResponseObserver(newContextWindowNotice(app, cache))
+	ctl.setContextEstimate(newContextEstimate(app, cache, ctl.active))
+	ctl.setToolDispatcher(&fakeTurnDispatcher{results: map[string]turn.ToolResult{"call_1": {Content: "done"}}})
 	return &windowTurns{ctl: ctl, app: app, store: store, surface: surface}
 }
 
@@ -4460,7 +4466,18 @@ func toolRoundThenReply(first []byte, second ...[]byte) *stubTurnClient {
 	}}
 }
 
-func TestContextWindowNotice_WarnsFromTheTurnsInputAtNinetyPercent(t *testing.T) {
+func toolRoundThen(first []byte, then func(ctx context.Context) (provider.Response, error)) *stubTurnClient {
+	var round int32
+	return &stubTurnClient{fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+		if atomic.AddInt32(&round, 1) == 1 {
+			return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_1", "bash", `{"command":"ls"}`)), first)}, nil
+		}
+		return then(ctx)
+	}}
+}
+
+func TestContextNotice_ThresholdsOnFreeContext(t *testing.T) {
+	const maxWindow = math.MaxInt64
 	cases := []struct {
 		name    string
 		window  int64
@@ -4468,14 +4485,22 @@ func TestContextWindowNotice_WarnsFromTheTurnsInputAtNinetyPercent(t *testing.T)
 		in, out int64
 		want    string
 	}{
-		{"exactly 90%", 1000, "gpt-5.5", 900, 1, "openai/gpt-5.5: 900 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice},
-		{"above 90%", 1000, "gpt-5.5", 999, 1, "openai/gpt-5.5: 999 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice},
-		{"just below 90%", 1000, "gpt-5.5", 899, 1, ""},
-		{"output tokens do not count", 1000, "gpt-5.5", 100, 5000, ""},
-		{"non-multiple of ten at the ceiling", 1005, "gpt-5.5", 905, 1, "openai/gpt-5.5: 905 recorded input tokens across rounds/retries; window 1005, 90% threshold 905." + configuredWindowAdvice},
-		{"non-multiple of ten below the ceiling", 1005, "gpt-5.5", 904, 1, ""},
-		{"maximum discovered window at the threshold", math.MaxInt64, "gpt-5.5", 8301034833169298227, 1, "openai/gpt-5.5: 8301034833169298227 recorded input tokens across rounds/retries; window 9223372036854775807, 90% threshold 8301034833169298227." + configuredWindowAdvice},
-		{"maximum discovered window below the threshold", math.MaxInt64, "gpt-5.5", 8301034833169298226, 1, ""},
+		{"399,999 of 500,000 used", 500000, "gpt-5.5", 399000, 999, ""},
+		{"400,000 of 500,000 used", 500000, "gpt-5.5", 399000, 1000, advisoryNotice("20")},
+		{"449,999 of 500,000 used", 500000, "gpt-5.5", 449000, 999, advisoryNotice("10")},
+		{"450,000 of 500,000 used", 500000, "gpt-5.5", 449000, 1000, urgentNotice("10")},
+		{"uneven window just above 20% free", 1003, "gpt-5.5", 802, 0, ""},
+		{"uneven window at 20% free", 1003, "gpt-5.5", 803, 0, advisoryNotice("20")},
+		{"uneven window just above 10% free", 1003, "gpt-5.5", 902, 0, advisoryNotice("10")},
+		{"uneven window at 10% free", 1003, "gpt-5.5", 903, 0, urgentNotice("10")},
+		{"half a percent rounds up", 1000, "gpt-5.5", 815, 0, advisoryNotice("19")},
+		{"under half a percent rounds down", 1000, "gpt-5.5", 816, 0, advisoryNotice("18")},
+		{"over the window", 1000, "gpt-5.5", 1200, 30, urgentNotice("0")},
+		{"maximum window just above 20% free", maxWindow, "gpt-5.5", maxWindow - maxWindow/5 - 1, 0, ""},
+		{"maximum window at 20% free", maxWindow, "gpt-5.5", maxWindow - maxWindow/5, 0, advisoryNotice("20")},
+		{"counts whose sum overflows", maxWindow, "gpt-5.5", math.MaxInt64, math.MaxInt64, urgentNotice("0")},
+		{"output alone over the window", 1000, "gpt-5.5", 1, math.MaxInt64, urgentNotice("0")},
+		{"counts whose sum overflows past a small window", 1000, "gpt-5.5", math.MaxInt64, math.MaxInt64, urgentNotice("0")},
 		{"unknown window", 1000, "gpt-unknown", 1 << 40, 1, ""},
 	}
 	for _, tc := range cases {
@@ -4494,32 +4519,33 @@ func TestContextWindowNotice_WarnsFromTheTurnsInputAtNinetyPercent(t *testing.T)
 	}
 }
 
-func TestContextWindowNotice_IgnoresPriorSessionUsage(t *testing.T) {
-	seed := func(t *testing.T) *windowTurns {
-		w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
-		if err := model.EmitModelResponse(w.store, "openai", "gpt-5.5", 950, 10, nil, false, nil, false, nil, ""); err != nil {
-			t.Fatalf("seed model_response: %v", err)
-		}
-		return w
+func TestContextNotice_UsesOnlyTheTurnsLatestRequest(t *testing.T) {
+	inputOnly := []byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":950}}`)
+	reply := func(usage ...[]byte) [][]byte {
+		return append([][]byte{contentChunk("ok"), finishChunk("stop")}, usage...)
 	}
-	t.Run("turn with no new response", func(t *testing.T) {
-		w := seed(t)
-		failing := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
-			return provider.Response{}, &provider.HTTPError{Status: 400, Body: "boom", Surface: "provider openai returned HTTP 400"}
-		}}
-		if got := w.run(t, failing); got != "" {
-			t.Fatalf("notice = %q, want none when the turn recorded no response", got)
-		}
-	})
-	t.Run("small turn after a large session total", func(t *testing.T) {
-		w := seed(t)
-		if got := w.run(t, usageReply(200, 10)); got != "" {
-			t.Fatalf("notice = %q, want none for a 200-token turn whatever the session total", got)
-		}
-	})
+	cases := []struct {
+		name   string
+		first  []byte
+		second [][]byte
+		want   string
+	}{
+		{"8% then 30% free", usageChunk(900, 20), reply(usageChunk(690, 10)), ""},
+		{"30% then 8% free", usageChunk(690, 10), reply(usageChunk(900, 20)), urgentNotice("8")},
+		{"latest request without usage", usageChunk(950, 0), reply(), ""},
+		{"latest request with partial usage", usageChunk(950, 0), reply(inputOnly), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
+			if got := w.run(t, toolRoundThenReply(tc.first, tc.second...)); got != tc.want {
+				t.Fatalf("notice = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
-func TestContextWindowNotice_LaterTurnWarnsAndTitleHookIsUnchanged(t *testing.T) {
+func TestContextNotice_LaterTurnWarnsAndTitleHookIsUnchanged(t *testing.T) {
 	w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
 	var titleCalls atomic.Int32
 	w.ctl.setTurnCompleteHook(func(context.Context, provider.Client, model.Selection, *sessions.Store, string, string) {
@@ -4527,11 +4553,10 @@ func TestContextWindowNotice_LaterTurnWarnsAndTitleHookIsUnchanged(t *testing.T)
 	})
 	w.store.Append(sessions.Message{Role: "user", Content: sessions.TextContent("first"), Timestamp: testStart})
 	if got := w.run(t, usageReply(100, 10)); got != "" {
-		t.Fatalf("first-turn notice = %q, want none below the threshold", got)
+		t.Fatalf("first-turn notice = %q, want none with 89%% free", got)
 	}
 	w.store.Append(sessions.Message{Role: "user", Content: sessions.TextContent("second"), Timestamp: testStart})
-	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice
-	if got := w.run(t, usageReply(950, 10)); got != want {
+	if got, want := w.run(t, usageReply(940, 10)), urgentNotice("5"); got != want {
 		t.Fatalf("second-turn notice = %q, want %q", got, want)
 	}
 	if got := titleCalls.Load(); got != 1 {
@@ -4539,14 +4564,14 @@ func TestContextWindowNotice_LaterTurnWarnsAndTitleHookIsUnchanged(t *testing.T)
 	}
 }
 
-func TestContextWindowNotice_ObservesInterruptedAndDeniedTurns(t *testing.T) {
-	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice
+func TestContextNotice_EvaluatesTheLastSuccessAfterInterruptDenialOrFailure(t *testing.T) {
+	want := urgentNotice("5")
 	t.Run("interrupted", func(t *testing.T) {
 		w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
 		ready := make(chan struct{})
-		client := &stubTurnClient{fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
-			return provider.Response{Stream: blockingStream(ctx, usageChunk(950, 1), ready)}, nil
-		}}
+		client := toolRoundThen(usageChunk(940, 10), func(ctx context.Context) (provider.Response, error) {
+			return provider.Response{Stream: blockingStream(ctx, contentChunk("partial"), ready)}, nil
+		})
 		go func() {
 			<-ready
 			w.ctl.Cancel()
@@ -4563,7 +4588,19 @@ func TestContextWindowNotice_ObservesInterruptedAndDeniedTurns(t *testing.T) {
 		w.ctl.setToolDispatcher(&fakeTurnDispatcher{results: map[string]turn.ToolResult{
 			"call_1": {Denied: true, Content: permissions.BuildDenyEnvelope("no")},
 		}})
-		if got := w.run(t, toolRoundThenReply(usageChunk(950, 1))); got != want {
+		if got := w.run(t, toolRoundThenReply(usageChunk(940, 10))); got != want {
+			t.Fatalf("notice = %q, want %q", got, want)
+		}
+		if got := w.surface.outcomeList(); !slices.Equal(got, []string{"turn_failed"}) {
+			t.Fatalf("outcomes = %v, want [turn_failed]", got)
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
+		client := toolRoundThen(usageChunk(940, 10), func(context.Context) (provider.Response, error) {
+			return provider.Response{}, &provider.HTTPError{Status: 400, Body: "boom", Surface: "provider openai returned HTTP 400"}
+		})
+		if got := w.run(t, client); got != want {
 			t.Fatalf("notice = %q, want %q", got, want)
 		}
 		if got := w.surface.outcomeList(); !slices.Equal(got, []string{"turn_failed"}) {
@@ -4572,37 +4609,12 @@ func TestContextWindowNotice_ObservesInterruptedAndDeniedTurns(t *testing.T) {
 	})
 }
 
-func TestContextWindowNotice_SumsRoundsAndLabelsPartialUsage(t *testing.T) {
-	cases := []struct {
-		name          string
-		first, second []byte
-		want          string
-	}{
-		{"rounds each below 90% sum above it", usageChunk(500, 1), usageChunk(450, 1), "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice},
-		{"usage missing from a round at the threshold", usageChunk(900, 1), nil, "openai/gpt-5.5: at least 900 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice},
-		{"usage missing from a round below the threshold", usageChunk(899, 1), nil, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
-			w.ctl.setToolDispatcher(&fakeTurnDispatcher{results: map[string]turn.ToolResult{"call_1": {Content: "done"}}})
-			second := [][]byte{contentChunk("ok"), finishChunk("stop")}
-			if tc.second != nil {
-				second = append(second, tc.second)
-			}
-			if got := w.run(t, toolRoundThenReply(tc.first, second...)); got != tc.want {
-				t.Fatalf("notice = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestContextWindowNotice_UsesTheCompletedResponsesModel(t *testing.T) {
+func TestContextNotice_ResponseAfterAModelSwitchIsDropped(t *testing.T) {
 	w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-small": 1000, "gpt-5.5": 100000}), "gpt-small")
 	switched := make(chan struct{})
 	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
 		<-switched
-		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"), usageChunk(950, 1))}, nil
+		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"), usageChunk(940, 10))}, nil
 	}}
 	var turns sync.WaitGroup
 	defer swapGoTurn(waitableGoTurn(&turns))()
@@ -4613,40 +4625,27 @@ func TestContextWindowNotice_UsesTheCompletedResponsesModel(t *testing.T) {
 	w.ctl.active.ApplyUserSelection(model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: model.EffortDefault}, false)
 	close(switched)
 	turns.Wait()
-	want := "openai/gpt-small: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice
-	if got := w.app.NoticeText(); got != want {
-		t.Fatalf("notice = %q, want %q", got, want)
+	if got := w.app.NoticeText(); got != "" {
+		t.Fatalf("notice = %q, want the switched-away request's sample dropped", got)
+	}
+	if free, known := w.ctl.contextUsage.freeContext(); known {
+		t.Fatalf("free context = %d%%, want unknown after the model switch", free)
+	}
+	w.ctl.active.ApplyUserSelection(model.Selection{Provider: "openai", ID: "gpt-small", Effort: model.EffortDefault}, false)
+	if free, known := w.ctl.contextUsage.freeContext(); known {
+		t.Fatalf("free context = %d%%, want unknown after switching back without a request", free)
+	}
+	if got, want := w.run(t, usageReply(940, 10)), urgentNotice("5"); got != want {
+		t.Fatalf("notice after a fresh request = %q, want %q (the dropped sample consumed no threshold)", got, want)
 	}
 }
 
-func TestContextWindowNotice_ChatGPTTemplate(t *testing.T) {
-	settingsPath := SettingsPath(t.TempDir())
-	if err := config.UpdateDiscoveredModelsProvider(config.DiscoveredModelsPath(settingsPath), "openai-chatgpt", config.DiscoveredProvider{
-		Models: []config.DiscoveredModel{{ID: "gpt-chat", ContextWindow: 1000}},
-	}); err != nil {
-		t.Fatalf("seed discovered models: %v", err)
-	}
-	cache, err := config.NewCache(map[string]any{}, t.TempDir(), []string{settingsPath})
-	if err != nil {
-		t.Fatalf("config.NewCache: %v", err)
-	}
-	app := tui.New(nil)
-	store := mkStore(t)
-	app.SetActiveStore(store)
-	newContextWindowNotice(app, cache)(store.SessionID(), events.ModelResponse{Provider: "openai-chatgpt", ModelID: "gpt-chat", InputTokens: 900, Anomaly: []string{"usage_missing"}})
-	want := "openai-chatgpt/gpt-chat: at least 900 recorded input tokens across rounds/retries; window 1000, 90% threshold 900. This is not one request's size. If individual requests approach the limit, start a shorter or new session, or switch to a larger-window model."
-	if got := app.NoticeText(); got != want {
-		t.Fatalf("notice = %q, want %q", got, want)
-	}
-}
-
-func TestContextWindowNotice_CapturedBeforeTheDrainReleases(t *testing.T) {
+func TestContextNotice_CapturedBeforeTheDrainReleases(t *testing.T) {
 	launched := make(chan func(), 1)
 	defer swapGoTurn(func(fn func()) { launched <- fn })()
-	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return usageReply(950, 1) })()
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return usageReply(940, 10) })()
 
-	cache := windowCache(t, map[string]any{"gpt-5.5": 1000})
-	w := newWindowTurns(t, cache, "gpt-5.5")
+	w := newWindowTurns(t, windowCache(t, map[string]any{"gpt-5.5": 1000}), "gpt-5.5")
 	w.surface.clearEntered = make(chan struct{})
 	w.surface.clearRelease = make(chan struct{})
 	if err := w.ctl.dispatch(w.store, time.Time{}); err != nil {
@@ -4658,70 +4657,113 @@ func TestContextWindowNotice_CapturedBeforeTheDrainReleases(t *testing.T) {
 
 	<-w.surface.clearEntered
 	w.ctl.WaitTurnDrained()
-	if err := model.EmitModelResponse(w.store, "openai", "gpt-5.5", 10, 1, nil, false, nil, false, nil, ""); err != nil {
-		t.Fatalf("append queued-turn response: %v", err)
-	}
+	w.ctl.contextUsage.record(&liveTurn{}, w.store, w.ctl.active.ModelGeneration(), model.Selection{Provider: "openai", ID: "gpt-5.5"}, 10, 1, true)
 	close(w.surface.clearRelease)
 	<-runDone
 
-	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice
-	if got := w.app.NoticeText(); got != want {
+	if got, want := w.app.NoticeText(), urgentNotice("5"); got != want {
 		t.Fatalf("notice = %q, want %q", got, want)
 	}
 }
 
-func TestContextWindowNotice_OwnershipCheckedAtDelivery(t *testing.T) {
-	var turns sync.WaitGroup
-	defer swapGoTurn(waitableGoTurn(&turns))()
-	ready := make(chan struct{})
-	client := &stubTurnClient{fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
-		return provider.Response{Stream: blockingStream(ctx, usageChunk(950, 1), ready)}, nil
-	}}
-	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+func TestContextEstimate_OwnershipOfSamplesAndDelivery(t *testing.T) {
+	sel := model.Selection{Provider: "openai", ID: "gpt-5.5"}
+	setup := func(t *testing.T) (*tui.App, *sessions.Store, *contextEstimate) {
+		app := tui.New(nil)
+		store := mkStore(t)
+		app.SetActiveStore(store)
+		return app, store, newContextEstimate(app, windowCache(t, map[string]any{"gpt-5.5": 1000, "gpt-small": 1000}), turnSelection("openai", "gpt-5.5", model.EffortDefault))
+	}
+	t.Run("a turn with no success ignores an earlier turn's sample", func(t *testing.T) {
+		app, store, e := setup(t)
+		e.record(&liveTurn{}, store, e.active.ModelGeneration(), sel, 950, 0, true)
+		e.endTurn(&liveTurn{})()
+		if got := app.NoticeText(); got != "" {
+			t.Fatalf("notice = %q, want none", got)
+		}
+	})
+	t.Run("a late update from a departed session is rejected", func(t *testing.T) {
+		app, store, e := setup(t)
+		current := &liveTurn{}
+		e.record(current, store, e.active.ModelGeneration(), sel, 950, 0, true)
+		e.record(&liveTurn{}, mkStore(t), e.active.ModelGeneration(), sel, 10, 0, true)
+		e.endTurn(current)()
+		if got, want := app.NoticeText(), urgentNotice("5"); got != want {
+			t.Fatalf("notice = %q, want %q", got, want)
+		}
+	})
+	t.Run("delivery is dropped after the session is swapped and the threshold stays unused", func(t *testing.T) {
+		app, store, e := setup(t)
+		current := &liveTurn{}
+		e.record(current, store, e.active.ModelGeneration(), sel, 950, 0, true)
+		deliver := e.endTurn(current)
+		resumed := storeAt(t, filepath.Join(t.TempDir(), "session.json"), store.SessionID(), "/proj")
+		app.SetActiveStore(resumed)
+		deliver()
+		if got := app.NoticeText(); got != "" {
+			t.Fatalf("notice = %q, want the swapped-away delivery dropped", got)
+		}
+		next := &liveTurn{}
+		e.record(next, resumed, e.active.ModelGeneration(), sel, 950, 0, true)
+		e.endTurn(next)()
+		if got, want := app.NoticeText(), urgentNotice("5"); got != want {
+			t.Fatalf("notice on the resumed session = %q, want %q", got, want)
+		}
+	})
+	t.Run("a queued warning is dropped after a model switch and back, and the threshold stays unused", func(t *testing.T) {
+		app, store, e := setup(t)
+		current := &liveTurn{}
+		e.record(current, store, e.active.ModelGeneration(), sel, 950, 0, true)
+		deliver := e.endTurn(current)
+		e.active.ApplyUserSelection(model.Selection{Provider: "openai", ID: "gpt-small"}, false)
+		e.active.ApplyUserSelection(sel, false)
+		deliver()
+		if got := app.NoticeText(); got != "" {
+			t.Fatalf("notice = %q, want the delivery from before the switch dropped", got)
+		}
+		if free, known := e.freeContext(); known {
+			t.Fatalf("free context = %d%%, want unknown until a request on the reselected model", free)
+		}
+		next := &liveTurn{}
+		e.record(next, store, e.active.ModelGeneration(), sel, 950, 0, true)
+		e.endTurn(next)()
+		if got, want := app.NoticeText(), urgentNotice("5"); got != want {
+			t.Fatalf("notice after a fresh request = %q, want %q", got, want)
+		}
+	})
+	t.Run("an effort-only change keeps the estimate", func(t *testing.T) {
+		_, store, e := setup(t)
+		e.record(&liveTurn{}, store, e.active.ModelGeneration(), sel, 600, 0, true)
+		e.active.ApplyUserSelection(model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: "high"}, false)
+		if free, known := e.freeContext(); !known || free != 40 {
+			t.Fatalf("free context = %d%% known=%v, want 40%% kept across an effort change", free, known)
+		}
+	})
+}
 
-	cache := windowCache(t, map[string]any{"gpt-5.5": 1000})
+func TestContextEstimate_UnknownSampleConsumesNoThreshold(t *testing.T) {
 	app := tui.New(nil)
-	app.SetScreenFactoryForTest(func() (tcell.Screen, error) { return tcell.NewSimulationScreen("UTF-8"), nil })
 	store := mkStore(t)
 	app.SetActiveStore(store)
-	errc := make(chan error, 1)
-	go func() { errc <- app.Run() }()
-	defer func() {
-		app.Stop()
-		<-errc
-	}()
-	onEventLoop(t, app, func() {})
+	e := newContextEstimate(app, windowCache(t, map[string]any{"gpt-5.5": 1000}), turnSelection("openai", "gpt-5.5", model.EffortDefault))
+	sel := model.Selection{Provider: "openai", ID: "gpt-5.5"}
 
-	notice := newContextWindowNotice(app, cache)
-	queued := make(chan struct{})
-	ctl := newTurnController(context.Background(), &recordingSurface{}, cache, turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
-	ctl.setResponseObserver(func(sessionID string, resp events.ModelResponse) {
-		notice(sessionID, resp)
-		close(queued)
-	})
-	if err := ctl.dispatch(store, time.Time{}); err != nil {
-		t.Fatalf("dispatch error = %v, want nil", err)
+	current := &liveTurn{}
+	e.record(current, store, e.active.ModelGeneration(), sel, 850, 0, true)
+	e.record(current, store, e.active.ModelGeneration(), sel, 850, 0, false)
+	e.endTurn(current)()
+	if got := app.NoticeText(); got != "" {
+		t.Fatalf("notice = %q, want none after an unknown latest sample", got)
 	}
-	<-ready
-	fresh := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-00000000b001", "/proj")
-	onEventLoop(t, app, func() {
-		ctl.Cancel()
-		ctl.WaitTurnDrained()
-		<-queued
-		app.SetActiveStore(fresh)
-	})
-	turns.Wait()
-	waitTitleBackgroundDone(t)
-	if got := noticeOnEventLoop(t, app); got != "" {
-		t.Fatalf("notice = %q, want the swapped-away session's warning dropped", got)
+	if free, known := e.freeContext(); known {
+		t.Fatalf("free context = %d%%, want unknown", free)
 	}
 
-	onEventLoop(t, app, func() { app.SetActiveStore(store) })
-	notice(store.SessionID(), events.ModelResponse{Provider: "openai", ModelID: "gpt-5.5", InputTokens: 950})
-	waitTitleBackgroundDone(t)
-	want := "openai/gpt-5.5: 950 recorded input tokens across rounds/retries; window 1000, 90% threshold 900." + configuredWindowAdvice
-	if got := noticeOnEventLoop(t, app); got != want {
-		t.Fatalf("notice on returning to the unwarned session = %q, want %q", got, want)
+	next := &liveTurn{}
+	e.record(next, store, e.active.ModelGeneration(), sel, 850, 0, true)
+	e.endTurn(next)()
+	if got, want := app.NoticeText(), advisoryNotice("15"); got != want {
+		t.Fatalf("later turn notice = %q, want %q", got, want)
 	}
 }
 
@@ -4790,8 +4832,8 @@ func refreshMCPManager(t *testing.T, modes map[string][]string) (*tools.Registry
 	var servers []config.MCPServer
 	for _, name := range slices.Sorted(maps.Keys(modes)) {
 		srv := newMCPTestServer(t, mcpTestOptions{})
-		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: modes[name], URL: srv.url()})
-		servers = append(servers, config.MCPServer{Name: name, URL: srv.url()})
+		seedMCPStore(t, home, mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "approved", Modes: modes[name], URL: srv.url()})
+		servers = append(servers, config.MCPServer{Name: name, ID: name, URL: srv.url()})
 	}
 	cache := mcpTestCache(t, root, servers...)
 	session := mkStore(t)

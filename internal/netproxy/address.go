@@ -1,8 +1,6 @@
 package netproxy
 
 import (
-	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 )
@@ -26,8 +24,13 @@ func normalize(a netip.Addr) netip.Addr {
 	return a.Unmap().WithZone("")
 }
 
-func Public(a netip.Addr) bool {
-	return public(a, nil)
+func OwnAddrs() ([]netip.Addr, error) {
+	return interfaceAddrs()
+}
+
+func Dialable(a netip.Addr, ownAddrs func() ([]netip.Addr, error)) bool {
+	_, reason := choose([]netip.Addr{a}, ownAddrs)
+	return reason == ""
 }
 
 func public(a netip.Addr, own []netip.Addr) bool {
@@ -60,27 +63,4 @@ func choose(addrs []netip.Addr, ownAddrs func() ([]netip.Addr, error)) (netip.Ad
 		}
 	}
 	return netip.Addr{}, "not public"
-}
-
-func interfaceAddrs() ([]netip.Addr, error) {
-	ifaddrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
-	own := make([]netip.Addr, 0, len(ifaddrs))
-	for _, ia := range ifaddrs {
-		var ip net.IP
-		switch v := ia.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		}
-		a, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			return nil, fmt.Errorf("unreadable interface address %q", ia.String())
-		}
-		own = append(own, a)
-	}
-	return own, nil
 }

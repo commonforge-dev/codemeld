@@ -329,7 +329,7 @@ type turnController struct {
 
 	onUnsent func(store *sessions.Store, unsent []turn.PendingUserMessage, outcome string) func()
 
-	onResponse func(sessionID string, resp events.ModelResponse)
+	contextUsage *contextEstimate
 
 	ignoredProviders      *turn.IgnoredProviders
 	ignoredProvidersStore *sessions.Store
@@ -443,8 +443,8 @@ func (c *turnController) setTurnCompleteHook(fn func(ctx context.Context, client
 	c.onTurnComplete = fn
 }
 
-func (c *turnController) setResponseObserver(fn func(sessionID string, resp events.ModelResponse)) {
-	c.onResponse = fn
+func (c *turnController) setContextEstimate(e *contextEstimate) {
+	c.contextUsage = e
 }
 
 func (c *turnController) setUnsentHook(fn func(*sessions.Store, []turn.PendingUserMessage, string) func()) {
@@ -795,6 +795,12 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 		IgnoredProviders:      c.ignoredProviders,
 		ProviderIgnoredNotice: c.surface.CommitProviderError,
 	}
+	if c.contextUsage != nil {
+		generation := c.active.ModelGeneration()
+		deps.RequestUsage = func(sel model.Selection, inputTokens, outputTokens int64, ok bool) {
+			c.contextUsage.record(live, store, generation, sel, inputTokens, outputTokens, ok)
+		}
+	}
 	if patchSurface, ok := c.surface.(editPatchSurface); ok {
 		deps.OnEditPatch = patchSurface.AppendEditPatch
 	}
@@ -830,7 +836,7 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 	}
 	c.surface.ShowIndicator(priorIn, priorOut)
 
-	goTurn(func() { c.run(turnCtx, loop, live, client, sel, store, len(prior)) })
+	goTurn(func() { c.run(turnCtx, loop, live, client, sel, store) })
 	return nil
 }
 
@@ -842,11 +848,13 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 // (and its context). The loop's error is otherwise already acted on inside the loop (or
 // is a context cancellation from Cancel()); run only inspects it to decide whether the
 // turn completed successfully, which gates the first-turn completion hook.
-func (c *turnController) run(ctx context.Context, loop *turn.ToolLoop, live *liveTurn, client provider.Client, sel model.Selection, store *sessions.Store, baseline int) {
+func (c *turnController) run(ctx context.Context, loop *turn.ToolLoop, live *liveTurn, client provider.Client, sel model.Selection, store *sessions.Store) {
 	err := loop.Run(ctx)
 	outcome := turnOutcome(err, loop.Denied())
-	sessionID := store.SessionID()
-	resp, responded := lastResponseAfter(store.Records(), baseline)
+	contextNotice := func() {}
+	if c.contextUsage != nil {
+		contextNotice = c.contextUsage.endTurn(live)
+	}
 	var firstUser, firstAssistant string
 	titleable := false
 	if err == nil && !loop.Denied() && c.onTurnComplete != nil {
@@ -899,27 +907,9 @@ func (c *turnController) run(ctx context.Context, loop *turn.ToolLoop, live *liv
 		}
 	}
 
-	if responded && c.onResponse != nil {
-		c.onResponse(sessionID, resp)
-	}
+	contextNotice()
 
 	ended()
-}
-
-func lastResponseAfter(records []sessions.Record, baseline int) (events.ModelResponse, bool) {
-	var last events.ModelResponse
-	found := false
-	for _, rec := range records[min(baseline, len(records)):] {
-		ev, ok := rec.(sessions.Event)
-		if !ok || ev.Kind != events.KindModelResponse {
-			continue
-		}
-		var p events.ModelResponse
-		if json.Unmarshal(ev.Payload, &p) == nil {
-			last, found = p, true
-		}
-	}
-	return last, found
 }
 
 func turnRecoveryLine(err error, sessionID string) string {

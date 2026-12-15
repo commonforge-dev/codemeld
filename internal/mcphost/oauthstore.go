@@ -312,12 +312,12 @@ func (m *Manager) persistLoginLocked(e OAuthEntry) {
 	}
 }
 
-func (m *Manager) SaveSignIn(name string, e OAuthEntry) {
+func (m *Manager) SaveSignIn(id string, e OAuthEntry) {
 	m.learn(e.AccessToken, e.RefreshToken, e.ClientSecret)
 	m.loginWriteMu.Lock()
 	defer m.loginWriteMu.Unlock()
 	m.mu.Lock()
-	ms := m.findLocked(name)
+	ms := m.findLocked(id)
 	if ms == nil {
 		m.mu.Unlock()
 		return
@@ -334,12 +334,12 @@ func (m *Manager) SaveSignIn(name string, e OAuthEntry) {
 	m.persistLoginLocked(e)
 }
 
-func (m *Manager) SignOut(name string) error {
+func (m *Manager) SignOut(id string) error {
 	m.mu.Lock()
-	ms := m.findLocked(name)
+	ms := m.findLocked(id)
 	m.mu.Unlock()
 	if ms == nil {
-		return fmt.Errorf("mcphost: no MCP server %q", name)
+		return fmt.Errorf("mcphost: no MCP server with id %q", id)
 	}
 	m.loginWriteMu.Lock()
 	defer m.loginWriteMu.Unlock()

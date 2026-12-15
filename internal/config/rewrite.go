@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -294,8 +295,10 @@ func rewriteKey(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWrit
 			return addMCPServer(r, v)
 		case mcpServerRemove:
 			return removeMCPServer(r, string(v))
+		case mcpServerRename:
+			return renameMCPServer(r, v)
 		}
-		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an MCPServerAdd or MCPServerRemove payload, got %T", key, newValue)
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an MCPServerAdd, MCPServerRename or MCPServerRemove payload, got %T", key, newValue)
 	case KeyMCPCredentials:
 		v, ok := newValue.(MCPCredentialSet)
 		if !ok {
@@ -3915,6 +3918,9 @@ func MCPServerAdd(s MCPServer) any { return s }
 
 func addMCPServer(r *settingsRewrite, s MCPServer) (fsutil.AtomicWriteStep, fserrors.Category, error) {
 	fields := yaml.MapSlice{{Key: "name", Value: s.Name}}
+	if s.ID != "" {
+		fields = append(fields, yaml.MapItem{Key: "id", Value: s.ID})
+	}
 	if s.URL != "" {
 		fields = append(fields, yaml.MapItem{Key: "url", Value: s.URL})
 	} else {
@@ -3965,7 +3971,7 @@ func addMCPServer(r *settingsRewrite, s MCPServer) (fsutil.AtomicWriteStep, fser
 	if len(list) > 0 {
 		last, _ = list[len(list)-1].(map[string]any)
 	}
-	if last["name"] != s.Name {
+	if id, _ := last["id"].(string); last["name"] != s.Name || id != s.ID {
 		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_servers edit did not append the entry")
 	}
 	return r.publish(body)
@@ -3973,9 +3979,9 @@ func addMCPServer(r *settingsRewrite, s MCPServer) (fsutil.AtomicWriteStep, fser
 
 type mcpServerRemove string
 
-func MCPServerRemove(name string) any { return mcpServerRemove(name) }
+func MCPServerRemove(id string) any { return mcpServerRemove(id) }
 
-func removeMCPServer(r *settingsRewrite, name string) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+func removeMCPServer(r *settingsRewrite, id string) (fsutil.AtomicWriteStep, fserrors.Category, error) {
 	data, exists, step, cat, err := r.read()
 	if err != nil {
 		return step, cat, err
@@ -3990,7 +3996,7 @@ func removeMCPServer(r *settingsRewrite, name string) (fsutil.AtomicWriteStep, f
 	list, _ := raw[KeyMCPServers].([]any)
 	j := slices.IndexFunc(list, func(item any) bool {
 		m, _ := item.(map[string]any)
-		return m["name"] == name
+		return m["id"] == id
 	})
 	if j < 0 {
 		return "", "", nil
@@ -4032,6 +4038,72 @@ func removeMCPServer(r *settingsRewrite, name string) (fsutil.AtomicWriteStep, f
 	}
 	if err := Validate(body, r.path); err != nil {
 		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %s failed schema validation: %w", KeyMCPServers, err)
+	}
+	return r.publish(body)
+}
+
+type mcpServerRename struct{ id, name string }
+
+func MCPServerRename(id, name string) any { return mcpServerRename{id: id, name: name} }
+
+func renameMCPServer(r *settingsRewrite, v mcpServerRename) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+	data, _, step, cat, err := r.read()
+	if err != nil {
+		return step, cat, err
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: re-decode for %s: %w", KeyMCPServers, err)
+	}
+	list, _ := raw[KeyMCPServers].([]any)
+	j := slices.IndexFunc(list, func(item any) bool {
+		m, _ := item.(map[string]any)
+		return m["id"] == v.id
+	})
+	if j < 0 {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: no %s entry has id %q", KeyMCPServers, v.id)
+	}
+	doc, err := parser.ParseBytes(data, parser.ParseComments)
+	if err != nil {
+		return fsutil.LoadStep, fserrors.IOError, err
+	}
+	vals, err := rootValues(doc)
+	if err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	var seq *ast.SequenceNode
+	if mv := findMV(vals, KeyMCPServers); mv != nil {
+		seq, _ = mv.Value.(*ast.SequenceNode)
+	}
+	if seq == nil || len(seq.Values) != len(list) {
+		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_servers is not a plain list; rename the entry by hand")
+	}
+	entry, ok := asYAMLMapping(seq.Values[j])
+	if !ok {
+		return fsutil.LoadStep, "", errors.New("config.RewriteKey: mcp_servers entry is not a mapping; rename the entry by hand")
+	}
+	rendered, err := flowYAML(v.name, KeyMCPServers)
+	if err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	body, err := setMCPCredentialField(data, entry, "name", rendered)
+	if err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	var after map[string]any
+	if err := yaml.Unmarshal(body, &after); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: re-decode renamed %s: %w", KeyMCPServers, err)
+	}
+	list[j].(map[string]any)["name"] = v.name
+	if !reflect.DeepEqual(after, raw) {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: renaming %s entry %q would change more than its name; rename the entry by hand", KeyMCPServers, v.id)
+	}
+	validate := ValidateProjectSettingsBytes
+	if filepath.Base(r.path) == localSettingsName {
+		validate = ValidateLocalSettingsBytes
+	}
+	if _, loaded, err := validate(body, r.path); loaded != LoadOK {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: mcp_servers edit failed validation: %w", err)
 	}
 	return r.publish(body)
 }

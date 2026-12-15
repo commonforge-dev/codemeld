@@ -146,6 +146,7 @@ const (
 const (
 	modePlan      = "plan"
 	modeAutoEdits = "auto_edits"
+	modeBuild     = "build"
 )
 
 const (
@@ -222,6 +223,7 @@ type ModeContext struct {
 	OpenRead            bool
 	ExternalRead        bool
 	ShellPathAsk        bool
+	WildcardOnlyAsk     bool
 	NetworkEgress       bool
 	// ExecutionConstrained is the launch self-test result, not the displayed capability label.
 	ExecutionConstrained bool
@@ -868,7 +870,8 @@ func modePosture(ctx context.Context, req MatchRequest, mc ModeContext, deps Aut
 			return autoEditsPosture(req, mc, deps)
 		}
 	}
-	if mc.ExternalRead || mc.ShellPathAsk {
+	sandboxedWildcard := mc.WildcardOnlyAsk && mc.Mode == modeBuild && req.Kind == subjectKindLiteral && confinedShell(req, mc) && !mc.SettingsBroken
+	if mc.ExternalRead || (mc.ShellPathAsk && !sandboxedWildcard) {
 		return Decision{}, false, nil
 	}
 	if mc.NetworkEgress {

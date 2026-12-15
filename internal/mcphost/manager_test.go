@@ -24,7 +24,9 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"codemeld.dev/codemeld/internal/config"
+	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/mcpapproval"
+	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tools"
 )
 
@@ -128,7 +130,7 @@ func mgrCache(t *testing.T, root string, extra map[string]any, servers ...config
 	t.Helper()
 	list := make([]any, 0, len(servers))
 	for _, s := range servers {
-		m := map[string]any{"name": s.Name}
+		m := map[string]any{"name": s.Name, "id": s.Name}
 		if s.URL != "" {
 			m["url"] = s.URL
 		}
@@ -170,7 +172,7 @@ func mgrRecord(t *testing.T, store string, entries ...mcpapproval.Entry) {
 	t.Helper()
 	for _, e := range entries {
 		if err := mcpapproval.Record(store, e); err != nil {
-			t.Fatalf("record %s: %v", e.Name, err)
+			t.Fatalf("record %s: %v", e.ID, err)
 		}
 	}
 }
@@ -221,7 +223,7 @@ func mgrReceive(t *testing.T, c <-chan struct{}, what string) {
 
 func TestManagerStartingStates(t *testing.T) {
 	approved := func(root, name, url string) mcpapproval.Entry {
-		return mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: url}
+		return mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "approved", Modes: []string{"build"}, URL: url}
 	}
 	type row struct {
 		name     string
@@ -240,17 +242,17 @@ func TestManagerStartingStates(t *testing.T) {
 			name:    "no entry",
 			handler: toolsHandler,
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateNotApproved}
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateNotApproved}
 			},
 		},
 		{
 			name:    "declined",
 			handler: toolsHandler,
 			entry: func(root, url, _ string) *mcpapproval.Entry {
-				return &mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "declined", URL: url}
+				return &mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "declined", URL: url}
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateDeclined}
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateDeclined}
 			},
 		},
 		{
@@ -262,7 +264,7 @@ func TestManagerStartingStates(t *testing.T) {
 				return &e
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"}, State: StatePaused}
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"}, State: StatePaused}
 			},
 		},
 		{
@@ -270,10 +272,10 @@ func TestManagerStartingStates(t *testing.T) {
 			handler: toolsHandler,
 			local:   true,
 			entry: func(root, _, script string) *mcpapproval.Entry {
-				return &mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, Command: script}
+				return &mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, Command: script}
 			},
 			want: func(_ mgrServer, script string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: script, Modes: []string{"build"},
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: script, Modes: []string{"build"},
 					State: StateFailed, Reason: "program exited: exit status 0"}
 			},
 		},
@@ -285,7 +287,7 @@ func TestManagerStartingStates(t *testing.T) {
 				return &e
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"},
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"},
 					State: StateConnected, ToolCount: 2, Skipped: 1, Tools: []string{"a_tool", "b_tool"}}
 			},
 			requests: true,
@@ -298,7 +300,7 @@ func TestManagerStartingStates(t *testing.T) {
 				return &e
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateNotApproved}
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateNotApproved}
 			},
 		},
 		{
@@ -309,7 +311,7 @@ func TestManagerStartingStates(t *testing.T) {
 				return &e
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateNotApproved}
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, State: StateNotApproved}
 			},
 		},
 		{
@@ -319,10 +321,10 @@ func TestManagerStartingStates(t *testing.T) {
 				if s.Name != "docs" {
 					return mcpapproval.Entry{}, "", false
 				}
-				return mcpapproval.Entry{Name: "docs", Decision: "approved", Modes: []string{"build", "plan"}, URL: s.URL}, "lock timeout", true
+				return mcpapproval.Entry{ID: "docs", Decision: "approved", Modes: []string{"build", "plan"}, URL: s.URL}, "lock timeout", true
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build", "plan"},
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build", "plan"},
 					State: StateConnected, Warnings: []string{"approval not saved: lock timeout"}, ToolCount: 2, Skipped: 1, Tools: []string{"a_tool", "b_tool"}}
 			},
 			requests: true,
@@ -337,7 +339,7 @@ func TestManagerStartingStates(t *testing.T) {
 				return &e
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"},
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"},
 					State: StateFailed, Reason: "HTTP 500"}
 			},
 			requests: true,
@@ -355,7 +357,7 @@ func TestManagerStartingStates(t *testing.T) {
 				return &e
 			},
 			want: func(srv mgrServer, _ string) ServerStatus {
-				return ServerStatus{Name: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"},
+				return ServerStatus{Name: "docs", ID: "docs", Source: "settings.yaml", Target: srv.url(), Remote: true, Modes: []string{"build"},
 					State: StateSignInRequired}
 			},
 			requests: true,
@@ -371,9 +373,9 @@ func TestManagerStartingStates(t *testing.T) {
 			if err := os.WriteFile(script, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			declared := config.MCPServer{Name: "docs", URL: srv.url()}
+			declared := config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()}
 			if tc.local {
-				declared = config.MCPServer{Name: "docs", Command: script}
+				declared = config.MCPServer{Name: "docs", ID: "docs", Command: script}
 			}
 			if tc.entry != nil {
 				mgrRecord(t, store, *tc.entry(root, srv.url(), script))
@@ -419,11 +421,11 @@ func TestManagerConnectsInBackgroundAndInParallel(t *testing.T) {
 	one := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("t")), mgrBlockOnce(entered, release, nil))
 	two := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("t")), mgrBlockOnce(entered, release, nil))
 	mgrRecord(t, store,
-		mcpapproval.Entry{ProjectRoot: root, Name: "one", Decision: "approved", Modes: []string{"build"}, URL: one.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "two", Decision: "approved", Modes: []string{"build"}, URL: two.url()})
+		mcpapproval.Entry{ProjectRoot: root, ID: "one", Decision: "approved", Modes: []string{"build"}, URL: one.url()},
+		mcpapproval.Entry{ProjectRoot: root, ID: "two", Decision: "approved", Modes: []string{"build"}, URL: two.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "one", URL: one.url()}, config.MCPServer{Name: "two", URL: two.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "one", ID: "one", URL: one.url()}, config.MCPServer{Name: "two", ID: "two", URL: two.url()})})
 	defer m.Close()
 
 	started := make(chan struct{})
@@ -462,10 +464,10 @@ func TestManagerSuccessAfterCloseIsClosedAndNotRegistered(t *testing.T) {
 	release := make(chan struct{})
 	inner, legacy := mgrSessionHandler(mgrToolServer("t"))
 	srv := mgrServe(t, inner, mgrBlockOnce(entered, release, legacy))
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: srv.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})})
 	m.Start(context.Background())
 	mgrReceive(t, entered, "the handshake")
 
@@ -494,10 +496,10 @@ func TestManagerCloseCancelsHandshakeAndClosesConnections(t *testing.T) {
 	defer close(release)
 	stuck := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("t")), mgrBlockOnce(entered, release, nil))
 	mgrRecord(t, store,
-		mcpapproval.Entry{ProjectRoot: root, Name: "live", Decision: "approved", Modes: []string{"build"}, URL: live.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "stuck", Decision: "approved", Modes: []string{"build"}, URL: stuck.url()})
+		mcpapproval.Entry{ProjectRoot: root, ID: "live", Decision: "approved", Modes: []string{"build"}, URL: live.url()},
+		mcpapproval.Entry{ProjectRoot: root, ID: "stuck", Decision: "approved", Modes: []string{"build"}, URL: stuck.url()})
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(),
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "live", URL: live.url()}, config.MCPServer{Name: "stuck", URL: stuck.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "live", ID: "live", URL: live.url()}, config.MCPServer{Name: "stuck", ID: "stuck", URL: stuck.url()})})
 	m.Start(context.Background())
 	mgrReceive(t, entered, "the stuck handshake")
 	mgrAwaitState(t, m, "live", StateConnected)
@@ -534,10 +536,10 @@ func TestManagerCloseCancelsReconnectAndWaitsForCleanup(t *testing.T) {
 		}
 		return legacy(w, r, method, id)
 	})
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: srv.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})})
 	m.Start(context.Background())
 	m.Wait()
 	tool, ok := registry.Lookup("mcp__docs__t")
@@ -583,8 +585,8 @@ func TestManagerStartRacesWithRegistryList(t *testing.T) {
 	var servers []config.MCPServer
 	for _, name := range []string{"a", "b", "c"} {
 		srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("x", "y")), nil)
-		servers = append(servers, config.MCPServer{Name: name, URL: srv.url()})
-		mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: name, Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+		servers = append(servers, config.MCPServer{Name: name, ID: name, URL: srv.url()})
+		mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: name, Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	}
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry, Cache: mgrCache(t, root, nil, servers...)})
@@ -616,10 +618,10 @@ func TestManagerStartRacesWithRegistryList(t *testing.T) {
 func TestManagerRegistersAdmittedToolsUnderMCPSource(t *testing.T) {
 	root, store := t.TempDir(), mgrStorePath(t)
 	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("zeta", "alpha")), nil)
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: srv.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})})
 	m.Start(context.Background())
 	m.Wait()
 	defer m.Close()
@@ -640,7 +642,7 @@ func TestManagerRegistersAdmittedToolsUnderMCPSource(t *testing.T) {
 	}
 
 	before := srv.rec.count()
-	m.Connect(config.MCPServer{Name: "docs", URL: srv.url(), Source: "settings.yaml"}, nil)
+	m.Connect(config.MCPServer{Name: "docs", ID: "docs", URL: srv.url(), Source: "settings.yaml"}, nil)
 	m.Wait()
 	if after := srv.rec.count(); after != before {
 		t.Fatalf("second Connect sent %d requests: %v", after-before, srv.rec.all()[before:])
@@ -661,8 +663,8 @@ func TestManagerAdmitsConnectedServersInDeclaredOrder(t *testing.T) {
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{Registry: registry})
 	m.servers = []*managedServer{
-		{server: config.MCPServer{Name: "zeta", URL: "http://127.0.0.1:1/mcp"}, conn: &Conn{Tools: big("zeta")}},
-		{server: config.MCPServer{Name: "alpha", URL: "http://127.0.0.1:2/mcp"}, conn: &Conn{Tools: big("alpha")}},
+		{server: config.MCPServer{Name: "zeta", ID: "zeta", URL: "http://127.0.0.1:1/mcp"}, conn: &Conn{Tools: big("zeta")}},
+		{server: config.MCPServer{Name: "alpha", ID: "alpha", URL: "http://127.0.0.1:2/mcp"}, conn: &Conn{Tools: big("alpha")}},
 	}
 	m.mu.Lock()
 	m.admitLocked()
@@ -683,11 +685,11 @@ func TestManagerEarlierConnectionGetsBudgetFirst(t *testing.T) {
 	first := mgrServe(t, server.NewStreamableHTTPServer(mgrBigToolServer("f", 5, 30000)), mgrBlockOnce(enteredFirst, releaseFirst, nil))
 	second := mgrServe(t, server.NewStreamableHTTPServer(mgrBigToolServer("s", 5, 30000)), mgrBlockOnce(enteredSecond, releaseSecond, nil))
 	mgrRecord(t, store,
-		mcpapproval.Entry{ProjectRoot: root, Name: "first", Decision: "approved", Modes: []string{"build"}, URL: first.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "second", Decision: "approved", Modes: []string{"build"}, URL: second.url()})
+		mcpapproval.Entry{ProjectRoot: root, ID: "first", Decision: "approved", Modes: []string{"build"}, URL: first.url()},
+		mcpapproval.Entry{ProjectRoot: root, ID: "second", Decision: "approved", Modes: []string{"build"}, URL: second.url()})
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(),
 		Cache: mgrCache(t, root, map[string]any{"sessions": map[string]any{"max_tool_output_bytes": 1 << 20}},
-			config.MCPServer{Name: "first", URL: first.url()}, config.MCPServer{Name: "second", URL: second.url()})})
+			config.MCPServer{Name: "first", ID: "first", URL: first.url()}, config.MCPServer{Name: "second", ID: "second", URL: second.url()})})
 	m.Start(context.Background())
 	defer m.Close()
 	mgrReceive(t, enteredFirst, "first handshake")
@@ -713,18 +715,18 @@ func TestManagerAddAddsAndReplacesServers(t *testing.T) {
 	unapproved := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("t")), nil)
 	paused := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("t")), nil)
 	mgrRecord(t, store,
-		mcpapproval.Entry{ProjectRoot: root, Name: "added", Decision: "approved", Modes: []string{"build"}, URL: added.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "paused", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: paused.url()})
+		mcpapproval.Entry{ProjectRoot: root, ID: "added", Decision: "approved", Modes: []string{"build"}, URL: added.url()},
+		mcpapproval.Entry{ProjectRoot: root, ID: "paused", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: paused.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: declared.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: declared.url()})})
 	m.Start(context.Background())
 	defer m.Close()
 
-	m.Add(config.MCPServer{Name: "added", URL: added.url(), Source: "settings.local.yaml"})
-	m.Add(config.MCPServer{Name: "docs", URL: moved.url(), Source: "settings.yaml"})
-	m.Add(config.MCPServer{Name: "unapproved", URL: unapproved.url()})
-	m.Add(config.MCPServer{Name: "paused", URL: paused.url()})
+	m.Add(config.MCPServer{Name: "added", ID: "added", URL: added.url(), Source: "settings.local.yaml"})
+	m.Add(config.MCPServer{Name: "docs", ID: "docs", URL: moved.url(), Source: "settings.yaml"})
+	m.Add(config.MCPServer{Name: "unapproved", ID: "unapproved", URL: unapproved.url()})
+	m.Add(config.MCPServer{Name: "paused", ID: "paused", URL: paused.url()})
 	m.Wait()
 
 	got := m.Snapshot()
@@ -738,7 +740,7 @@ func TestManagerAddAddsAndReplacesServers(t *testing.T) {
 	if got[0].Target != moved.url() || got[0].State != StateNotApproved {
 		t.Fatalf("docs = %+v, want the replaced target %s, not approved", got[0], moved.url())
 	}
-	if want := (ServerStatus{Name: "added", Source: "settings.local.yaml", Target: added.url(), Remote: true, Modes: []string{"build"},
+	if want := (ServerStatus{Name: "added", ID: "added", Source: "settings.local.yaml", Target: added.url(), Remote: true, Modes: []string{"build"},
 		State: StateConnected, ToolCount: 1, Tools: []string{"echo"}}); !reflect.DeepEqual(got[1], want) {
 		t.Fatalf("added = %+v, want %+v", got[1], want)
 	}
@@ -761,14 +763,14 @@ func TestManagerOfferedAndAvailabilityFollowTheApprovalNow(t *testing.T) {
 	broken := mgrServe(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }), nil)
 	shut := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
 	entry := func(modes ...string) mcpapproval.Entry {
-		return mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: modes, URL: docs.url()}
+		return mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: modes, URL: docs.url()}
 	}
 	mgrRecord(t, store, entry("build"),
-		mcpapproval.Entry{ProjectRoot: root, Name: "broken", Decision: "approved", Modes: []string{"plan", "build", "auto_edits"}, URL: broken.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "shut", Decision: "declined", URL: shut.url()})
+		mcpapproval.Entry{ProjectRoot: root, ID: "broken", Decision: "approved", Modes: []string{"plan", "build", "auto_edits"}, URL: broken.url()},
+		mcpapproval.Entry{ProjectRoot: root, ID: "shut", Decision: "declined", URL: shut.url()})
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(),
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: docs.url()},
-			config.MCPServer{Name: "broken", URL: broken.url()}, config.MCPServer{Name: "shut", URL: shut.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()},
+			config.MCPServer{Name: "broken", ID: "broken", URL: broken.url()}, config.MCPServer{Name: "shut", ID: "shut", URL: shut.url()})})
 	m.SetMentioned([]string{"docs", "broken", "shut"})
 	m.Start(context.Background())
 	m.Wait()
@@ -799,7 +801,7 @@ func TestManagerOfferedAndAvailabilityFollowTheApprovalNow(t *testing.T) {
 	mgrRecord(t, store, paused)
 	check("paused", "plan", nil, "tool mcp__docs__search is not available")
 
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "declined", URL: docs.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "declined", URL: docs.url()})
 	check("declined", "plan", nil, "tool mcp__docs__search is not available")
 
 	if err := os.Remove(store); err != nil {
@@ -832,10 +834,10 @@ func TestManagerFailedServerKeepsItsToolsOffered(t *testing.T) {
 		}
 		return false
 	})
-	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"plan"}, URL: docs.url()})
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"plan"}, URL: docs.url()})
 	registry := tools.NewRegistry()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: registry,
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: docs.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()})})
 	m.SetMentioned([]string{"docs"})
 	m.Start(context.Background())
 	m.Wait()
@@ -862,7 +864,7 @@ func TestManagerWithoutMatchingCredentialSendsNoAuthorizationAndAsksForSignIn(t 
 		credUnauthorized(w, r)
 		return true
 	})
-	m, _ := credStart(t, tokenEntry("http://127.0.0.1:1"), config.MCPServer{Name: "docs", URL: srv.url()})
+	m, _ := credStart(t, tokenEntry("http://127.0.0.1:1"), config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
 
 	if s := mgrStatus(t, m, "docs"); s.State != StateSignInRequired || s.Reason != "" || s.StaticToken {
 		t.Fatalf("docs = %+v, want sign-in required without a static token", s)
@@ -890,7 +892,7 @@ func mentionServers(m *Manager, servers ...config.MCPServer) {
 func TestManagerMentionedMatchesOnlyAtSignedWholeNames(t *testing.T) {
 	root := t.TempDir()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: mgrStorePath(t),
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "cloudflare", URL: "http://127.0.0.1:1/mcp"})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "cloudflare", ID: "cloudflare", URL: "http://127.0.0.1:1/mcp"})})
 	m.Start(context.Background())
 	defer m.Close()
 	for _, tc := range []struct {
@@ -932,10 +934,10 @@ func TestManagerOffersAndDispatchesOnlyMentionedServers(t *testing.T) {
 	docs := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), nil)
 	other := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("fetch")), nil)
 	mgrRecord(t, store,
-		mcpapproval.Entry{ProjectRoot: root, Name: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()},
-		mcpapproval.Entry{ProjectRoot: root, Name: "other", Decision: "approved", Modes: []string{"build"}, URL: other.url()})
+		mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: docs.url()},
+		mcpapproval.Entry{ProjectRoot: root, ID: "other", Decision: "approved", Modes: []string{"build"}, URL: other.url()})
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(),
-		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: docs.url()}, config.MCPServer{Name: "other", URL: other.url()})})
+		Cache: mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: docs.url()}, config.MCPServer{Name: "other", ID: "other", URL: other.url()})})
 	m.Start(context.Background())
 	m.Wait()
 	defer m.Close()
@@ -969,8 +971,8 @@ func TestManagerSnapshotRemoteTargetKeepsPathDropsQueryAndFragment(t *testing.T)
 	root := t.TempDir()
 	m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: mgrStorePath(t), Registry: tools.NewRegistry(),
 		Cache: mgrCache(t, root, nil,
-			config.MCPServer{Name: "docs", URL: "https://mcp.example.com/v1/mcp?key=secret#frag"},
-			config.MCPServer{Name: "local", Command: "markdown-navigator-mcp"})})
+			config.MCPServer{Name: "docs", ID: "docs", URL: "https://mcp.example.com/v1/mcp?key=secret#frag"},
+			config.MCPServer{Name: "local", ID: "local", Command: "markdown-navigator-mcp"})})
 	m.Start(context.Background())
 	defer m.Close()
 	m.Wait()
@@ -996,9 +998,9 @@ func TestManagerSnapshotRemoteTargetRedactsSavedCredentialBeforeAnyConnection(t 
 		{name: "not approved, token", cred: config.MCPCredential{Origin: "https://mcp.example.com", Token: secret}, state: StateNotApproved},
 		{name: "not approved, token_env", cred: config.MCPCredential{Origin: "https://mcp.example.com", TokenEnv: "CODEMELD_TEST_MCP_TOKEN"}, state: StateNotApproved},
 		{name: "declined", cred: config.MCPCredential{Origin: "https://mcp.example.com", Token: secret},
-			entry: &mcpapproval.Entry{Name: "docs", Decision: "declined", URL: serverURL}, state: StateDeclined},
+			entry: &mcpapproval.Entry{ID: "docs", Decision: "declined", URL: serverURL}, state: StateDeclined},
 		{name: "paused, token_env", cred: config.MCPCredential{Origin: "https://mcp.example.com", TokenEnv: "CODEMELD_TEST_MCP_TOKEN"},
-			entry: &mcpapproval.Entry{Name: "docs", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: serverURL}, state: StatePaused},
+			entry: &mcpapproval.Entry{ID: "docs", Decision: "approved", Modes: []string{"build"}, Paused: true, URL: serverURL}, state: StatePaused},
 		{name: "not approved, percent-encoded token", cred: config.MCPCredential{Origin: "https://mcp.example.com", Token: secret}, state: StateNotApproved,
 			url:  "https://mcp.example.com/v1/a%20b/saved%2Dsecret-123/x" + secret + "y/mcp?key=query-secret#frag",
 			want: "https://mcp.example.com/v1/a%20b/[redacted]/x[redacted]y/mcp"},
@@ -1020,7 +1022,7 @@ func TestManagerSnapshotRemoteTargetRedactsSavedCredentialBeforeAnyConnection(t 
 				e.ProjectRoot = root
 				mgrRecord(t, store, e)
 			}
-			cache := mgrCache(t, root, nil, config.MCPServer{Name: "docs", URL: u})
+			cache := mgrCache(t, root, nil, config.MCPServer{Name: "docs", ID: "docs", URL: u})
 			cache.SetMCPCredential(tc.cred)
 			m := NewManager(ManagerConfig{ProjectRoot: root, ApprovalStore: store, Registry: tools.NewRegistry(), Cache: cache})
 			m.Start(context.Background())
@@ -1035,6 +1037,176 @@ func TestManagerSnapshotRemoteTargetRedactsSavedCredentialBeforeAnyConnection(t 
 			}
 			if strings.Contains(s.Target, "secret") {
 				t.Fatalf("Target %q exposes the credential", s.Target)
+			}
+		})
+	}
+}
+
+func TestManagerRenameReadmitsTheToolsUnderTheNewNameWithTheirBudget(t *testing.T) {
+	var defs []mcp.Tool
+	for i := range 5 {
+		defs = append(defs, admitSizedTool(t, "docs", fmt.Sprintf("t%d", i), 30000))
+	}
+	registry := tools.NewRegistry()
+	m := NewManager(ManagerConfig{Registry: registry})
+	m.servers = []*managedServer{{server: config.MCPServer{Name: "docs", ID: "srv", URL: "http://127.0.0.1:1/mcp"}, conn: &Conn{Tools: defs}}}
+	m.mu.Lock()
+	m.admitLocked()
+	m.mu.Unlock()
+	for _, name := range []string{"docs2", "docs3", "docs"} {
+		m.Rename("srv", name)
+		var want []string
+		for i := range 5 {
+			want = append(want, fmt.Sprintf("mcp__%s__t%d", name, i))
+		}
+		if got := mgrToolNames(registry); !slices.Equal(got, want) {
+			t.Fatalf("after renaming to %s: registry = %v, want %v", name, got, want)
+		}
+		if ms := m.servers[0]; ms.server.ID != "srv" || len(ms.tools) != 5 || ms.skipped != 0 || ms.state != StateConnected {
+			t.Fatalf("after renaming to %s: id %s, tools %v, skipped %d, state %s; want id srv, connected with all 5 tools", name, ms.server.ID, ms.tools, ms.skipped, ms.state)
+		}
+	}
+}
+
+func TestManagerRenameKeepsARunningCallAndTheConnection(t *testing.T) {
+	root, store := t.TempDir(), pauseStore(t)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	s := server.NewMCPServer("test", "1.0")
+	s.AddTool(mcp.NewTool("slow"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		entered <- struct{}{}
+		<-release
+		return mcp.NewToolResultText("slow result"), nil
+	})
+	inner, legacy := mgrSessionHandler(s)
+	srv := mgrServe(t, inner, legacy)
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	registry := tools.NewRegistry()
+	m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+	m.Wait()
+	tool, _ := registry.Lookup("mcp__docs__slow")
+	done := make(chan tools.Result, 1)
+	go func() {
+		res, _ := tool.Invoke(context.Background(), nil)
+		done <- res
+	}()
+	mgrReceive(t, entered, "the slow call")
+
+	m.Rename("docs", "docs2")
+	m.SetMentioned([]string{"docs2"})
+	if got := mgrToolNames(registry); !slices.Equal(got, []string{"mcp__docs2__slow"}) {
+		t.Fatalf("registry after the rename = %v, want only mcp__docs2__slow", got)
+	}
+	if got := m.Offered("build"); !slices.Equal(got, []string{"mcp__docs2__slow"}) {
+		t.Fatalf("Offered after the rename = %v", got)
+	}
+	if ok, refusal := m.Availability("mcp__docs__slow", "build"); ok || refusal != "tool mcp__docs__slow is not available" {
+		t.Fatalf("Availability of the old name = %v, %q; want not available", ok, refusal)
+	}
+	releaseOnce()
+	select {
+	case res := <-done:
+		if res.ExitCode != 0 || string(res.Stdout) != "slow result" {
+			t.Fatalf("running call = %+v; want the server's result", res)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("running call never returned")
+	}
+	m.Wait()
+	initializes := slices.DeleteFunc(srv.rec.all(), func(r string) bool { return !strings.HasSuffix(r, " initialize") })
+	if len(initializes) != 1 || pauseHasDelete(srv) {
+		t.Fatalf("requests = %v, want one initialize and no session DELETE", srv.rec.all())
+	}
+	if st := mgrStatus(t, m, "docs2"); st.ID != "docs" || st.State != StateConnected {
+		t.Fatalf("docs2 = %+v, want connected with id docs", st)
+	}
+}
+
+func TestManagerRenameWhileConnectingAdmitsUnderTheNewName(t *testing.T) {
+	root, store := t.TempDir(), pauseStore(t)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	srv := mgrServe(t, server.NewStreamableHTTPServer(mgrToolServer("search")), mgrBlockOnce(entered, release, nil))
+	mgrRecord(t, store, mcpapproval.Entry{ProjectRoot: root, ID: "docs", Decision: "approved", Modes: []string{"build"}, URL: srv.url()})
+	registry := tools.NewRegistry()
+	m := pauseManager(t, root, store, registry, config.MCPServer{Name: "docs", ID: "docs", URL: srv.url()})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+	mgrReceive(t, entered, "the handshake")
+
+	m.Rename("docs", "docs2")
+	if st := mgrStatus(t, m, "docs2"); st.State != StateConnecting {
+		t.Fatalf("docs2 during the handshake = %+v, want connecting", st)
+	}
+	releaseOnce()
+	mgrAwaitState(t, m, "docs2", StateConnected)
+	if got := mgrToolNames(registry); !slices.Equal(got, []string{"mcp__docs2__search"}) {
+		t.Fatalf("registry = %v, want only mcp__docs2__search", got)
+	}
+}
+
+func TestManagerRenameDuringAConnectionStateChangeRecordsIt(t *testing.T) {
+	store := evStore(t)
+	conn := &Conn{state: StateConnected}
+	ms := &managedServer{server: config.MCPServer{Name: "docs", ID: "srv", URL: "http://127.0.0.1:1/mcp"}, conn: conn}
+	m := NewManager(ManagerConfig{Registry: tools.NewRegistry(), SessionStore: func() *sessions.Store { return store }})
+	m.servers = []*managedServer{ms}
+	m.mu.Lock()
+	m.admitLocked()
+	m.attachLocked(ms, conn)
+	m.mu.Unlock()
+
+	changed := make(chan struct{})
+	go func() {
+		defer close(changed)
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		conn.setStateLocked(StateFailed, "token rejected")
+	}()
+	m.Rename("srv", "docs2")
+	<-changed
+
+	evs := evOnDisk(t, store)
+	if last := evs[len(evs)-1]; last.Server != "docs2" || last.State != "failed" || last.Reason != "token rejected" {
+		t.Fatalf("events = %+v, want the last one docs2 failed with token rejected", evs)
+	}
+	if st, _ := conn.State(); st != StateFailed || ms.conn != conn || ms.state != StateConnected {
+		t.Fatalf("docs2 connection %s, manager state %s; want failed on the same connection", st, ms.state)
+	}
+}
+
+func TestManagerRenameAfterTheConnectionLeftConnectedRecordsItsState(t *testing.T) {
+	for _, tc := range []struct {
+		state  State
+		reason string
+	}{{StateFailed, "token rejected"}, {StateSignInRequired, ""}} {
+		t.Run(string(tc.state), func(t *testing.T) {
+			store := evStore(t)
+			conn := &Conn{state: StateConnected}
+			ms := &managedServer{server: config.MCPServer{Name: "docs", ID: "srv", URL: "http://127.0.0.1:1/mcp"}, conn: conn}
+			m := NewManager(ManagerConfig{Registry: tools.NewRegistry(), SessionStore: func() *sessions.Store { return store }})
+			m.servers = []*managedServer{ms}
+			m.mu.Lock()
+			m.admitLocked()
+			m.attachLocked(ms, conn)
+			m.mu.Unlock()
+			conn.mu.Lock()
+			conn.setStateLocked(tc.state, tc.reason)
+			conn.mu.Unlock()
+
+			m.Rename("srv", "docs2")
+
+			var renamed []events.MCPServerState
+			for _, ev := range evOnDisk(t, store) {
+				if ev.Server == "docs2" {
+					renamed = append(renamed, ev)
+				}
+			}
+			if len(renamed) != 1 || renamed[0].State != string(tc.state) || renamed[0].Reason != tc.reason {
+				t.Fatalf("docs2 events = %+v, want only %s %q", renamed, tc.state, tc.reason)
+			}
+			if st, _ := conn.State(); st != tc.state || ms.conn != conn || ms.state != StateConnected || ms.gen != 0 {
+				t.Fatalf("docs2 connection %s, manager state %s, gen %d; want %s on the same connection with no reconnect", st, ms.state, ms.gen, tc.state)
 			}
 		})
 	}

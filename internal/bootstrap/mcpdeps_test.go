@@ -22,13 +22,13 @@ func mcpPageResult(t *testing.T, trusted bool) (*BootstrapResult, *mcpTestServer
 	home, project := t.TempDir(), t.TempDir()
 	docs := newMCPTestServer(t, mcpTestOptions{extraTool: "lookup"})
 	seedMCPStore(t, home,
-		mcpapproval.Entry{ProjectRoot: project, Name: "docs", Decision: "approved", Modes: []string{"plan", "build"}, URL: docs.url()},
-		mcpapproval.Entry{ProjectRoot: project, Name: "nope", Decision: "declined", URL: "https://nope.example.com/mcp"})
+		mcpapproval.Entry{ProjectRoot: project, ID: "docs", Decision: "approved", Modes: []string{"plan", "build"}, URL: docs.url()},
+		mcpapproval.Entry{ProjectRoot: project, ID: "nope", Decision: "declined", URL: "https://nope.example.com/mcp"})
 	result := mcpTUIResult(t, home, project, map[string]string{
 		"docs": docs.url(), "other": "https://other.example.com/mcp", "nope": "https://nope.example.com/mcp",
 	}, "docs", "other", "nope")
 	local := config.LocalSettingsPath(project)
-	if err := os.WriteFile(local, []byte("mcp_servers:\n  - name: mine\n    url: https://mine.example.com/mcp\n"), 0o644); err != nil {
+	if err := os.WriteFile(local, []byte("mcp_servers:\n  - name: mine\n    id: mine\n    url: https://mine.example.com/mcp\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	global := map[string]any{"permissions": []any{
@@ -72,7 +72,7 @@ func TestMCPCommand_OpensPageWithLiveServerState(t *testing.T) {
 		"other   not approved",
 		"nope    declined",
 		"mine    not approved",
-		"add a   modes m   revoke y   pause p   remove r   details enter   esc close",
+		"add a   modes m   revoke y   pause p   rename n   remove r   details enter   esc close",
 	}, "\n")
 
 	t.Cleanup(swapRunApp(func(app *tui.App) error {
@@ -80,6 +80,7 @@ func TestMCPCommand_OpensPageWithLiveServerState(t *testing.T) {
 
 		wantDetail := strings.Join([]string{
 			"docs",
+			"id: docs",
 			"status: connected",
 			"declared in: settings.yaml",
 			"url: " + docs.URL + "/mcp",
