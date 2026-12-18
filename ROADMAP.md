@@ -10,6 +10,22 @@
 - **0.6.0:** Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible
 
 ## Ongoing
+- **0.5.4 Beta — December 2026:**
+  - A prompt is still sent when an image can't be attached, with a notice naming each file left out
+  - Clearer messages: a missing folder in a file tool names the folder and cause, and a refused /tmp write points the agent at its own temp folder
+  - Documentation corrections found by the v0.5.3 release review
+  - Fix: built-in version-control commands accept file names with characters the version-control program reads literally
+  - Fix: exiting, clearing or resuming a session no longer hangs while an approval, question or MCP request is open; an open approval closes as a deny
+  - Fix: grep include patterns with {a,b} alternatives match files instead of finding nothing
+  - Model picker: favorites sorted by provider and model, and a searchable chooser to show only favorites or a single provider
+  - Plan mode: the agent counts gathered data itself and can filter approved command output through plain text tools
+  - Projects you told codemeld to stop asking about are listed in settings, where you can remove one; the launch notice points there
+  - Sandboxed commands can connect to a local socket they created themselves without asking
+  - Security fix: Plan mode without the sandbox refuses a chained shell command when any part of it changes files
+  - Security fix: a blocked file is never attached as an image, including one picked before it was blocked, and a picked file reference never becomes a command
+  - Set how many child agents run at once from settings
+  - Show codemeld's version from the command line
+  - The agent can read the reports on a past session by its ID, in every mode
 
 ## Completed
 - **0.5.3 Beta — December 2026:**
