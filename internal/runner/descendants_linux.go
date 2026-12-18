@@ -13,10 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// RunMarkerEnv carries a command's invocation id into its environment. It correlates processes
-// that left the command's process tree; it is not proof of ancestry and not a secret.
-const RunMarkerEnv = "CODEMELD_RUN_ID"
-
 const rescanPasses = 4
 
 const observesRootExit = true

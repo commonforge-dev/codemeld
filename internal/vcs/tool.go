@@ -208,13 +208,13 @@ func actionParamSchema(actionName string) map[string]any {
 // Invoke decodes args into the action's placeholder params and runs the action.
 func (t *ActionTool) Invoke(ctx context.Context, args map[string]any) (tools.Result, error) {
 	resolvedCwd, cwdErr := t.EffectiveCWD()
-	return t.InvokeWithEffectiveCWD(ctx, args, resolvedCwd, cwdErr)
+	return t.InvokeWithEffectiveCWD(ctx, args, resolvedCwd, cwdErr, true)
 }
 
 // InvokeWithEffectiveCWD runs the action using a cwd result that was already resolved by
 // EffectiveCWD. Structured dispatch uses this after authorizing that same cwd so authorization and
 // execution cannot drift if symlinks change between the two steps.
-func (t *ActionTool) InvokeWithEffectiveCWD(ctx context.Context, args map[string]any, resolvedCwd string, cwdErr error) (tools.Result, error) {
+func (t *ActionTool) InvokeWithEffectiveCWD(ctx context.Context, args map[string]any, resolvedCwd string, cwdErr error, withoutAsking bool) (tools.Result, error) {
 	params, err := t.decodeOperands(ctx, args)
 	if err != nil {
 		return tools.Result{}, err
@@ -222,7 +222,7 @@ func (t *ActionTool) InvokeWithEffectiveCWD(ctx context.Context, args map[string
 	if err := t.checkAmend(ctx, resolvedCwd, cwdErr); err != nil {
 		return tools.Result{}, err
 	}
-	return invokeResolvedCWD(ctx, t.actionName, &t.action, params, t.runner, t.emit, resolvedCwd, cwdErr, t.cap)
+	return invokeResolvedCWD(ctx, t.actionName, &t.action, params, t.runner, t.emit, resolvedCwd, cwdErr, t.cap, withoutAsking)
 }
 
 // EffectiveCWD returns the resolved cwd (or the same cwd error) the action will
@@ -649,14 +649,16 @@ func (t *ActionTool) execProtectQuery(ctx context.Context, argv []string) (cmdru
 
 func (t *ActionTool) execQueryIn(ctx context.Context, argv []string, cwd string) (cmdrunner.RunResult, error) {
 	res, err := t.runner.Exec(ctx, cmdrunner.RunSpec{
-		InvocationID: t.runner.NewInvocationID(),
-		Argv:         argv,
-		Cwd:          cwd,
+		InvocationID:  t.runner.NewInvocationID(),
+		Argv:          argv,
+		Cwd:           cwd,
+		Env:           cmdrunner.WithoutSecrets(os.Environ()),
+		StdoutCapture: maxProtectQueryBytes + 1,
 	})
 	if err != nil || res.LaunchErrCategory != "" {
 		return cmdrunner.RunResult{}, errProtectQuery
 	}
-	if len(res.Stdout) > maxProtectQueryBytes || bytes.IndexByte(res.Stdout, 0) >= 0 {
+	if len(res.Stdout) > maxProtectQueryBytes || res.StdoutTotal > int64(len(res.Stdout)) || bytes.IndexByte(res.Stdout, 0) >= 0 {
 		return cmdrunner.RunResult{}, errProtectQuery
 	}
 	return res, nil

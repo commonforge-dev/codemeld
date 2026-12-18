@@ -1148,6 +1148,65 @@ func TestBuildPromptRequest_CarriesProjectUntrustedToBothPromptKinds(t *testing.
 	}
 }
 
+func TestBuildPromptRequest_MarksDeleteAndMoveAllowOnceNotKept(t *testing.T) {
+	notKept := permissions.ScopeEscalation{AllowOnceNotKept: true}
+	for _, tc := range []struct {
+		req  permissions.MatchRequest
+		esc  permissions.ScopeEscalation
+		want bool
+	}{
+		{permissions.MatchRequest{Kind: "tool", Subject: "delete", PathScope: "/work/proj"}, permissions.ScopeEscalation{}, true},
+		{permissions.MatchRequest{Kind: "tool", Subject: "move", PathScope: "/work/proj"}, permissions.ScopeEscalation{}, true},
+		{permissions.MatchRequest{Kind: "tool", Subject: "edit", PathScope: "/work/proj"}, permissions.ScopeEscalation{}, false},
+		{permissions.MatchRequest{Kind: "direct", Subject: "rm x", PathScope: "/work/proj", SubjectTokens: []string{"rm", "x"}}, permissions.ScopeEscalation{}, false},
+		{permissions.MatchRequest{Kind: "tool", Subject: "edit", PathScope: "/work/proj"}, notKept, true},
+		{permissions.MatchRequest{Kind: "direct", Subject: "make test", PathScope: "/work/proj", SubjectTokens: []string{"make", "test"}}, notKept, true},
+	} {
+		got, err := buildPromptRequest(tc.req, PromptDisplay{Action: "Run tool", Subject: tc.req.Subject}, tc.esc)
+		if err != nil {
+			t.Fatalf("buildPromptRequest(%s %s): %v", tc.req.Kind, tc.req.Subject, err)
+		}
+		if got.AllowOnceNotKept != tc.want {
+			t.Errorf("%s %s AllowOnceNotKept = %v, want %v", tc.req.Kind, tc.req.Subject, got.AllowOnceNotKept, tc.want)
+		}
+	}
+}
+
+func TestGroupedAndPipelinePromptsCarryAllowOnceNotKept(t *testing.T) {
+	edit := permissions.MatchRequest{Kind: "tool", Subject: "edit", PathScope: "/work/proj"}
+	disp := PromptDisplay{Action: "Edit file", Subject: "edit"}
+	prompts := []permissions.BatchPromptRequest{
+		{Req: edit, Index: 0},
+		{Req: edit, Escalation: permissions.ScopeEscalation{AllowOnceNotKept: true}, Index: 1},
+	}
+	displays := []PromptDisplay{disp, disp}
+
+	questions := independentQuestions(prompts, displays)
+	if len(questions) != 2 {
+		t.Fatalf("questions = %v, want a kept and a not-kept member asked apart", questions)
+	}
+	for i, want := range []bool{false, true} {
+		pr, err := buildIndependentPromptRequest(prompts, displays, []string{"/work/proj/a", "/work/proj/b"}, questions[i])
+		if err != nil {
+			t.Fatalf("buildIndependentPromptRequest: %v", err)
+		}
+		if pr.AllowOnceNotKept != want {
+			t.Errorf("grouped question %d AllowOnceNotKept = %v, want %v", i, pr.AllowOnceNotKept, want)
+		}
+	}
+
+	stages, stageDisplays, modeCtxs := constrainedAutoBatch("sort data.txt", "make test")
+	pr, err := buildBatchPromptRequest(stages, stageDisplays, modeCtxs)
+	if err != nil || pr.AllowOnceNotKept {
+		t.Fatalf("kept pipeline AllowOnceNotKept = %v, %v; want false", pr.AllowOnceNotKept, err)
+	}
+	stages[1].Escalation.AllowOnceNotKept = true
+	pr, err = buildBatchPromptRequest(stages, stageDisplays, modeCtxs)
+	if err != nil || !pr.AllowOnceNotKept {
+		t.Fatalf("pipeline with a not-kept stage AllowOnceNotKept = %v, %v; want true", pr.AllowOnceNotKept, err)
+	}
+}
+
 func TestBuildPromptRequest_HostCarrierEmptyOnPathPrompts(t *testing.T) {
 	req := permissions.MatchRequest{Kind: "tool", Subject: "read_file", PathScope: "/work/proj"}
 	disp := PromptDisplay{Action: "Run tool", Subject: "read_file", HostRequest: "https://example.com", DirectHTTPFallback: true}
@@ -1444,7 +1503,7 @@ func TestBuildBatchPromptRequest_ExceptionalBatchNamesThePrecedenceAuthority(t *
 	}
 }
 
-func TestExceptionalAuthority_OnlyConstrainedAutoEditsShell(t *testing.T) {
+func TestExceptionalAuthority_OnlyConstrainedPlanAndAutoEditsShell(t *testing.T) {
 	stage := []permissions.StageNormalization{{Tokens: []string{"curl", "https://example.com"}}}
 	direct := permissions.MatchRequest{Kind: matchKindDirect, Subject: "curl https://example.com"}
 	literal := permissions.MatchRequest{Kind: matchKindLiteral, Subject: "sh -c 'curl https://example.com'"}
@@ -1461,6 +1520,8 @@ func TestExceptionalAuthority_OnlyConstrainedAutoEditsShell(t *testing.T) {
 		{"unconstrained auto", direct, permissions.ModeContext{Mode: "auto_edits", Stages: stage}, ""},
 		{"build", direct, permissions.ModeContext{Mode: "build", ExecutionConstrained: true, Stages: stage}, ""},
 		{"plan", direct, permissions.ModeContext{Mode: "plan", ExecutionConstrained: true, Stages: stage}, ""},
+		{"broken settings plan direct", direct, permissions.ModeContext{Mode: "plan", ExecutionConstrained: true, SettingsBroken: true, Stages: stage}, "network access"},
+		{"broken settings plan literal", literal, permissions.ModeContext{Mode: "plan", ExecutionConstrained: true, SettingsBroken: true}, "network access"},
 		{"unset mode", direct, permissions.ModeContext{ExecutionConstrained: true, Stages: stage}, ""},
 		{"host", hostRequest("web_fetch", "example.com"), permissions.ModeContext{Mode: "auto_edits", ExecutionConstrained: true}, ""},
 		{"tool", permissions.MatchRequest{Kind: matchKindTool, Subject: "create"}, permissions.ModeContext{Mode: "auto_edits", ExecutionConstrained: true}, ""},
@@ -1572,8 +1633,13 @@ func TestExceptionalAuthority_SandboxedAutoEditsNamesWhatStillAsks(t *testing.T)
 }
 
 func brokenSettingsAutoBatch(sources ...string) ([]permissions.BatchPromptRequest, []PromptDisplay, []permissions.ModeContext) {
+	return brokenSettingsBatch("auto_edits", sources...)
+}
+
+func brokenSettingsBatch(modeName string, sources ...string) ([]permissions.BatchPromptRequest, []PromptDisplay, []permissions.ModeContext) {
 	prompts, displays, modeCtxs := constrainedAutoBatch(sources...)
 	for i := range modeCtxs {
+		modeCtxs[i].Mode = modeName
 		modeCtxs[i].SettingsBroken = true
 		disp := markExceptional(dispatch.PromptDisplay{Action: dispatch.ActionRunCommand, Subject: sources[i], Pipeline: "p"}, prompts[i].Req, modeCtxs[i])
 		displays[i].Action, displays[i].ExceptionalAuthority = disp.Action, disp.ExceptionalAuthority
@@ -1630,6 +1696,57 @@ func TestPromptGate_BrokenSettingsDeletionKeepsAllowOnceOrDeny(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPromptGate_BrokenSettingsPlanDeletionKeepsAllowOnceOrDeny(t *testing.T) {
+	prompts, displays, modeCtxs := brokenSettingsBatch("plan", "rm ./x")
+	if displays[0].ExceptionalAuthority != "file deletion" || displays[0].Action != "Allow file deletion" {
+		t.Fatalf("broken-settings plan display = %+v, want the file deletion marker", displays[0])
+	}
+	routes := map[string]func(promptShower) error{
+		"single": func(show promptShower) error {
+			_, err := newPromptGateBuilder(show).Build(prompts[0].Req, displays[0])(context.Background(), permissions.ScopeEscalation{})
+			return err
+		},
+		"batched": func(show promptShower) error {
+			auth := &productionAuthorizer{prompts: newPromptGateBuilder(show)}
+			_, err := auth.buildBatchPrompt(displays, modeCtxs)(context.Background(), prompts)
+			return err
+		},
+		"independent": func(show promptShower) error {
+			auth := &productionAuthorizer{prompts: newPromptGateBuilder(show)}
+			_, err := auth.buildIndependentPrompt(displays, []string{"/work/x"})(context.Background(), prompts)
+			return err
+		},
+	}
+	for name, run := range routes {
+		t.Run(name, func(t *testing.T) {
+			for _, option := range []tui.PromptOption{tui.OptionAllowSession, tui.OptionAllowFolder, tui.OptionAllowGlobal, tui.OptionAllowProject, tui.OptionAllowOnce, tui.OptionDeny} {
+				var shown []tui.PromptRequest
+				err := run(func(pr tui.PromptRequest) (tui.PromptDecision, error) {
+					shown = append(shown, pr)
+					return tui.PromptDecision{Option: option, StoredSubject: "rm :*"}, nil
+				})
+				refused := option != tui.OptionAllowOnce && option != tui.OptionDeny
+				if (err != nil) != refused {
+					t.Fatalf("option %d err = %v, want refused=%v", option, err, refused)
+				}
+				if len(shown) != 1 || shown[0].ExceptionalAuthority != "file deletion" {
+					t.Fatalf("shown = %+v, want one prompt marked file deletion", shown)
+				}
+			}
+		})
+	}
+	for _, sources := range [][]string{{"rm ./x"}, {"sort data.txt", "rm ./x"}} {
+		prompts, displays, modeCtxs := brokenSettingsBatch("plan", sources...)
+		pr, err := buildBatchPromptRequest(prompts, displays, modeCtxs)
+		if err != nil {
+			t.Fatalf("buildBatchPromptRequest(%q): %v", sources, err)
+		}
+		if pr.Action != "Allow file deletion" || pr.ExceptionalAuthority != "file deletion" {
+			t.Fatalf("whole-command plan request %q = %+v, want the file deletion authority", sources, pr)
+		}
 	}
 }
 

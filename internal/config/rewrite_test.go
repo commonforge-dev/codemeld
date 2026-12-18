@@ -4160,7 +4160,7 @@ func TestRewriteKey_DomainGrants_AppendPreservesBytes(t *testing.T) {
 			name:  "file without the key ending in a bare-CR document-end marker",
 			input: "blocked_paths: []\r...\r# after\r",
 			value: grant,
-			want:  "blocked_paths: []\r\n" + newBlock + "...\r# after\r",
+			want:  "blocked_paths: []\r" + newBlock + "...\r# after\r",
 		},
 		{
 			name:  "final block list ending in a bare-CR document-end marker",
@@ -4419,5 +4419,385 @@ func TestRewriteKey_OutsideSandboxCommands_KeepsListComments(t *testing.T) {
 				t.Fatalf("rewritten file fails validation: %v", err)
 			}
 		})
+	}
+}
+
+func TestRewriteKey_HiddenEnvList(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, key string
+		absent           bool
+		value            any
+		want             string
+		hide, show       []string
+	}{
+		{
+			name: "absent file is created", absent: true,
+			key: KeyHiddenEnvHide, value: WritableFolderAdd("FOO"),
+			want: "confinement:\n  hidden_env:\n    hide: [FOO]\n",
+			hide: []string{"FOO"},
+		},
+		{
+			name:  "absent confinement is appended",
+			input: "# top\nattribution: true # keep\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("FOO"),
+			want: "# top\nattribution: true # keep\nconfinement:\n  hidden_env:\n    hide: [FOO]\n",
+			hide: []string{"FOO"},
+		},
+		{
+			name:  "confinement without hidden_env",
+			input: "confinement:\n  # lookup\n  program_lookup: strict # pinned\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("GH_HOST"),
+			want: "confinement:\n  # lookup\n  program_lookup: strict # pinned\n  hidden_env:\n    show: [GH_HOST]\nattribution: false\n",
+			show: []string{"GH_HOST"},
+		},
+		{
+			name:  "hidden_env with only hide gains show",
+			input: "confinement:\n  hidden_env:\n    hide: [MYAPP_PW2] # mine\n# tail\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("GH_HOST"),
+			want: "confinement:\n  hidden_env:\n    hide: [MYAPP_PW2] # mine\n    show: [GH_HOST]\n# tail\n",
+			hide: []string{"MYAPP_PW2"}, show: []string{"GH_HOST"},
+		},
+		{
+			name:  "block list becomes a flow list",
+			input: "# head\nconfinement:\n  hidden_env:\n    hide:\n      - A # first\n      - B\n    show: [C] # keep\n# end\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("D"),
+			want: "# head\nconfinement:\n  hidden_env:\n    hide: [A, B, D]\n    show: [C] # keep\n# end\n",
+			hide: []string{"A", "B", "D"}, show: []string{"C"},
+		},
+		{
+			name:  "flow list in a block file",
+			input: "confinement:\n  hidden_env:\n    show: [GH_HOST, 'GH_*'] # mine\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("FOO"),
+			want: "confinement:\n  hidden_env:\n    show: [GH_HOST, GH_*, FOO] # mine\n",
+			show: []string{"GH_HOST", "GH_*", "FOO"},
+		},
+		{
+			name:  "flow file",
+			input: "confinement: {hidden_env: {hide: [A], show: [B]}} # c\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("X"),
+			want: "confinement: {hidden_env: {hide: [A, X], show: [B]}} # c\n",
+			hide: []string{"A", "X"}, show: []string{"B"},
+		},
+		{
+			name:  "flow file without hidden_env",
+			input: "confinement: {vcs_user_config: allow} # c\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("X"),
+			want: "confinement: {vcs_user_config: allow, hidden_env: {hide: [X]}} # c\n",
+			hide: []string{"X"},
+		},
+		{
+			name:  "flow root without confinement",
+			input: "{attribution: true}\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("X"),
+			want: "{attribution: true, confinement: {hidden_env: {show: [X]}}}\n",
+			show: []string{"X"},
+		},
+		{
+			name:  "flow hidden_env gains show",
+			input: "confinement:\n  hidden_env: {hide: [A]} # c\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("B"),
+			want: "confinement:\n  hidden_env: {hide: [A], show: [B]} # c\n",
+			hide: []string{"A"}, show: []string{"B"},
+		},
+		{
+			name:  "removing the last entry leaves an empty list",
+			input: "confinement:\n  hidden_env:\n    show:\n      - GH_HOST # mine\n    hide: [A]\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderRemove("gh_host"),
+			want: "confinement:\n  hidden_env:\n    show: []\n    hide: [A]\n",
+			hide: []string{"A"}, show: []string{},
+		},
+		{
+			name:  "remove drops every entry equal ignoring case",
+			input: "confinement:\n  hidden_env:\n    show: [GH_HOST, gh_host, 'GH_*']\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderRemove("GH_HOST"),
+			want: "confinement:\n  hidden_env:\n    show: [GH_*]\n",
+			show: []string{"GH_*"},
+		},
+		{
+			name:  "block list at end of file",
+			input: "confinement:\n  hidden_env:\n    hide:\n      - FOO\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: [FOO, BAR]\n",
+			hide: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "block list at end of file without final newline",
+			input: "confinement:\n  hidden_env:\n    hide:\n      - FOO",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: [FOO, BAR]",
+			hide: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "CRLF block list before a sibling",
+			input: "confinement:\r\n  hidden_env:\r\n    hide:\r\n      - FOO\r\n    show: [X]\r\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\r\n  hidden_env:\r\n    hide: [FOO, BAR]\r\n    show: [X]\r\n",
+			hide: []string{"FOO", "BAR"}, show: []string{"X"},
+		},
+		{
+			name:  "CRLF block list at end of file",
+			input: "confinement:\r\n  hidden_env:\r\n    hide:\r\n      - FOO\r\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\r\n  hidden_env:\r\n    hide: [FOO, BAR]\r\n",
+			hide: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "CR block list before a sibling and a top-level setting",
+			input: "confinement:\r  hidden_env:\r    hide:\r      - FOO\r    show: [BAZ]\rattribution: false\r",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\r  hidden_env:\r    hide: [FOO, BAR]\r    show: [BAZ]\rattribution: false\r",
+			hide: []string{"FOO", "BAR"}, show: []string{"BAZ"},
+		},
+		{
+			name:  "CR block list at end of file",
+			input: "confinement:\r  hidden_env:\r    hide:\r      - FOO\r",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\r  hidden_env:\r    hide: [FOO, BAR]\r",
+			hide: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "anchored block list keeps its anchor",
+			input: "confinement:\n  hidden_env:\n    hide: &names\n      - FOO\n    show: *names\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: &names [FOO, BAR]\n    show: *names\n",
+			hide: []string{"FOO", "BAR"}, show: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "anchored flow list keeps its anchor",
+			input: "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: *names\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: &names [FOO, BAR]\n    show: *names\n",
+			hide: []string{"FOO", "BAR"}, show: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "alias target becomes a flow list",
+			input: "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: *names\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: [FOO, BAR]\n",
+			hide: []string{"FOO"}, show: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "LF alias before a sibling and a top-level setting",
+			input: "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: *names\n  program_lookup: strict\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: [FOO, BAR]\n  program_lookup: strict\nattribution: false\n",
+			hide: []string{"FOO"}, show: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "CRLF alias before a sibling and a top-level setting",
+			input: "confinement:\r\n  hidden_env:\r\n    hide: &names [FOO]\r\n    show: *names\r\n  program_lookup: strict\r\nattribution: false\r\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("BAR"),
+			want: "confinement:\r\n  hidden_env:\r\n    hide: &names [FOO]\r\n    show: [FOO, BAR]\r\n  program_lookup: strict\r\nattribution: false\r\n",
+			hide: []string{"FOO"}, show: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "CR alias before a sibling and a top-level setting",
+			input: "confinement:\r  hidden_env:\r    hide: &names [FOO]\r    show: *names\r  program_lookup: strict\rattribution: false\r",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("BAR"),
+			want: "confinement:\r  hidden_env:\r    hide: &names [FOO]\r    show: [FOO, BAR]\r  program_lookup: strict\rattribution: false\r",
+			hide: []string{"FOO"}, show: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "flow entry anchor kept on add",
+			input: "confinement: {hidden_env: {hide: [&name FOO], show: [*name]}} # c\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement: {hidden_env: {hide: [&name FOO, BAR], show: [*name]}} # c\nattribution: false\n",
+			hide: []string{"FOO", "BAR"}, show: []string{"FOO"},
+		},
+		{
+			name:  "block entry anchor kept on add",
+			input: "confinement:\n  hidden_env:\n    hide:\n      - &name FOO # mine\n    show: [*name]\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "confinement:\n  hidden_env:\n    hide: [&name FOO, BAR]\n    show: [*name]\nattribution: false\n",
+			hide: []string{"FOO", "BAR"}, show: []string{"FOO"},
+		},
+		{
+			name:  "flow entry anchor kept when another entry is removed",
+			input: "confinement:\n  hidden_env:\n    hide: [OLD, &name FOO]\n    show: [*name]\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderRemove("old"),
+			want: "confinement:\n  hidden_env:\n    hide: [&name FOO]\n    show: [*name]\n",
+			hide: []string{"FOO"}, show: []string{"FOO"},
+		},
+		{
+			name:  "block entry anchor kept when another entry is removed",
+			input: "confinement:\n  hidden_env:\n    hide:\n      - OLD\n      - &name FOO\n    show: [*name]\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderRemove("OLD"),
+			want: "confinement:\n  hidden_env:\n    hide: [&name FOO]\n    show: [*name]\n",
+			hide: []string{"FOO"}, show: []string{"FOO"},
+		},
+		{
+			name:  "alias hidden_env list replaced in its anchor",
+			input: "model: {active: &env {hide: [FOO]}} # m\nconfinement: {hidden_env: *env}\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "model: {active: &env {hide: [FOO, BAR]}} # m\nconfinement: {hidden_env: *env}\nattribution: false\n",
+			hide: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "alias hidden_env gains a sibling list in its anchor",
+			input: "model: {active: &env {hide: [FOO]}} # m\nconfinement: {hidden_env: *env}\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("BAR"),
+			want: "model: {active: &env {hide: [FOO], show: [BAR]}} # m\nconfinement: {hidden_env: *env}\nattribution: false\n",
+			hide: []string{"FOO"}, show: []string{"BAR"},
+		},
+		{
+			name:  "alias confinement list replaced in its anchor",
+			input: "model:\n  active: &conf\n    hidden_env:\n      hide: [FOO]\nconfinement: *conf\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("BAR"),
+			want: "model:\n  active: &conf\n    hidden_env:\n      hide: [FOO, BAR]\nconfinement: *conf\nattribution: false\n",
+			hide: []string{"FOO", "BAR"},
+		},
+		{
+			name:  "alias confinement gains a sibling list in its anchor",
+			input: "model:\n  active: &conf\n    hidden_env:\n      hide: [FOO]\nconfinement: *conf\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("BAR"),
+			want: "model:\n  active: &conf\n    hidden_env:\n      hide: [FOO]\n      show: [BAR]\nconfinement: *conf\nattribution: false\n",
+			hide: []string{"FOO"}, show: []string{"BAR"},
+		},
+		{
+			name:  "merged confinement hide replaced in its source",
+			input: "model: {active: &conf {hidden_env: {hide: [A], show: [GITHUB_TOKEN]}}} # m\nconfinement: {<<: *conf, program_lookup: strict}\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("B"),
+			want: "model: {active: &conf {hidden_env: {hide: [A, B], show: [GITHUB_TOKEN]}}} # m\nconfinement: {<<: *conf, program_lookup: strict}\nattribution: false\n",
+			hide: []string{"A", "B"}, show: []string{"GITHUB_TOKEN"},
+		},
+		{
+			name:  "merged confinement show replaced in its source",
+			input: "model: {active: &conf {hidden_env: {hide: [A], show: [GITHUB_TOKEN]}}} # m\nconfinement: {<<: *conf, program_lookup: strict}\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderRemove("github_token"),
+			want: "model: {active: &conf {hidden_env: {hide: [A], show: []}}} # m\nconfinement: {<<: *conf, program_lookup: strict}\nattribution: false\n",
+			hide: []string{"A"}, show: []string{},
+		},
+		{
+			name:  "merged confinement gains show in its source",
+			input: "model:\n  active: &conf\n    hidden_env:\n      hide: [A]\nconfinement:\n  <<: *conf\n  program_lookup: strict\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("B"),
+			want: "model:\n  active: &conf\n    hidden_env:\n      hide: [A]\n      show: [B]\nconfinement:\n  <<: *conf\n  program_lookup: strict\nattribution: false\n",
+			hide: []string{"A"}, show: []string{"B"},
+		},
+		{
+			name:  "merged confinement gains hide in its source",
+			input: "model:\n  active: &conf\n    hidden_env:\n      show: [S]\nconfinement:\n  <<: *conf\n  program_lookup: strict\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("B"),
+			want: "model:\n  active: &conf\n    hidden_env:\n      show: [S]\n      hide: [B]\nconfinement:\n  <<: *conf\n  program_lookup: strict\nattribution: false\n",
+			hide: []string{"B"}, show: []string{"S"},
+		},
+		{
+			name:  "root merge hide replaced in its source",
+			input: "<<: {confinement: {hidden_env: {hide: [A], show: [S]}, program_lookup: strict}} # r\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("B"),
+			want: "<<: {confinement: {hidden_env: {hide: [A, B], show: [S]}, program_lookup: strict}} # r\nattribution: false\n",
+			hide: []string{"A", "B"}, show: []string{"S"},
+		},
+		{
+			name:  "root merge show replaced in its source",
+			input: "<<: {confinement: {hidden_env: {hide: [A], show: [S]}, program_lookup: strict}} # r\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("B"),
+			want: "<<: {confinement: {hidden_env: {hide: [A], show: [S, B]}, program_lookup: strict}} # r\nattribution: false\n",
+			hide: []string{"A"}, show: []string{"S", "B"},
+		},
+		{
+			name:  "root merge gains show in its source",
+			input: "<<:\n  confinement:\n    hidden_env:\n      hide: [A]\n    program_lookup: strict\nattribution: false\n",
+			key:   KeyHiddenEnvShow, value: WritableFolderAdd("B"),
+			want: "<<:\n  confinement:\n    hidden_env:\n      hide: [A]\n      show: [B]\n    program_lookup: strict\nattribution: false\n",
+			hide: []string{"A"}, show: []string{"B"},
+		},
+		{
+			name:  "root merge gains hide in its source",
+			input: "<<:\n  confinement:\n    hidden_env:\n      show: [S]\n    program_lookup: strict\nattribution: false\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("B"),
+			want: "<<:\n  confinement:\n    hidden_env:\n      show: [S]\n      hide: [B]\n    program_lookup: strict\nattribution: false\n",
+			hide: []string{"B"}, show: []string{"S"},
+		},
+		{
+			name:  "sequence merge edits the source that supplies hidden_env",
+			input: "model: {active: &conf {hidden_env: {hide: [A], show: [S]}}}\nconfinement: {<<: [{program_lookup: strict}, *conf]}\n",
+			key:   KeyHiddenEnvHide, value: WritableFolderAdd("B"),
+			want: "model: {active: &conf {hidden_env: {hide: [A, B], show: [S]}}}\nconfinement: {<<: [{program_lookup: strict}, *conf]}\n",
+			hide: []string{"A", "B"}, show: []string{"S"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.yaml")
+			if !tc.absent {
+				writeAt(t, path, tc.input)
+			}
+			if step, cat, err := RewriteKey(path, tc.key, tc.value); step != "" || cat != "" || err != nil {
+				t.Fatalf("RewriteKey = (%q, %q, %v), want success", step, cat, err)
+			}
+			got := readAt(t, path)
+			if got != tc.want {
+				t.Fatalf("output mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, tc.want)
+			}
+			raw, cat, err := ValidateGlobalSettingsBytes([]byte(got), path)
+			if err != nil {
+				t.Fatalf("written settings do not validate: (%q, %v)", cat, err)
+			}
+			for _, list := range []struct {
+				field string
+				want  []string
+			}{{"hide", tc.hide}, {"show", tc.show}} {
+				if got := hiddenEnvList(raw, list.field); !reflect.DeepEqual(got, list.want) {
+					t.Errorf("%s = %#v, want %#v", list.field, got, list.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRewriteKey_HiddenEnvList_NoChangeWritesNothing(t *testing.T) {
+	const seed = "confinement:\n  hidden_env:\n    hide: [myapp_pw2] # mine\n"
+	for _, tc := range []struct {
+		name, key string
+		value     any
+	}{
+		{"add present in another case", KeyHiddenEnvHide, WritableFolderAdd("MYAPP_PW2")},
+		{"remove absent name", KeyHiddenEnvHide, WritableFolderRemove("OTHER")},
+		{"remove from an absent list", KeyHiddenEnvShow, WritableFolderRemove("MYAPP_PW2")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.yaml")
+			writeAt(t, path, seed)
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if step, cat, err := RewriteKey(path, tc.key, tc.value); step != "" || cat != "" || err != nil {
+				t.Fatalf("RewriteKey = (%q, %q, %v), want a no-op", step, cat, err)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(before, after) || readAt(t, path) != seed {
+				t.Fatalf("a no-op edit replaced the file: %q", readAt(t, path))
+			}
+		})
+	}
+	path := filepath.Join(t.TempDir(), "settings.yaml")
+	if _, _, err := RewriteKey(path, KeyHiddenEnvShow, WritableFolderRemove("X")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("removing from an absent file created it: %v", err)
+	}
+}
+
+func TestRewriteKey_HiddenEnvList_RejectsOtherPayloads(t *testing.T) {
+	const seed = "confinement:\n  hidden_env:\n    hide: [A] # mine\n"
+	for _, key := range []string{KeyHiddenEnvHide, KeyHiddenEnvShow} {
+		for i, value := range []any{"B", []string{"B"}, true, nil, WritableFolderAdd("A.B")} {
+			t.Run(fmt.Sprintf("%s %d %T", key, i, value), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "settings.yaml")
+				writeAt(t, path, seed)
+				step, _, err := RewriteKey(path, key, value)
+				if err == nil || step != fsutil.LoadStep {
+					t.Fatalf("RewriteKey(%#v) = (%q, %v), want a LoadStep refusal", value, step, err)
+				}
+				if got := readAt(t, path); got != seed {
+					t.Fatalf("refused write changed bytes: %q", got)
+				}
+			})
+		}
 	}
 }

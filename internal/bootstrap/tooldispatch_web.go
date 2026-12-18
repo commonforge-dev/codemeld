@@ -210,9 +210,7 @@ func (d *productionToolDispatcher) dispatchWebSearch(ctx context.Context, backen
 	if err != nil {
 		// The backend's error text is fixed and provider-free, so the same string is safe as
 		// both the model's tool result and the user's notice.
-		result := inbandToolError(err)
-		result.Notice = result.Content
-		return result, nil
+		return turn.ToolResult{Content: err.Error(), Notice: err.Error()}, nil
 	}
 	return d.encodeSearchCandidates(candidates)
 }

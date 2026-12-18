@@ -43,7 +43,7 @@ safely.
     run attempts to remove that folder when it returns and reports a failure;
     a normal interactive exit, even a clean `/exit`, skips that cleanup, so the
     folder can remain. The next Linux launch attempts to remove a recorded
-    folder whose process is gone only when the recorded device, inode and
+    folder whose process is gone only when the recorded inode and
     birth time prove codemeld created it, and reports a failure or a folder it
     cannot prove; a missing record or birth time, a mismatch or a failed
     removal leaves the folder behind. Auto

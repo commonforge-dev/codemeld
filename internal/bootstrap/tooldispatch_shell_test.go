@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"codemeld.dev/codemeld/internal/dispatch"
+	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/ids"
@@ -340,6 +341,10 @@ func (f *stagedResultsRunner) Exec(context.Context, cmdrunner.RunSpec) (cmdrunne
 	return f.results[i], nil
 }
 
+func (f *stagedResultsRunner) ExecBounded(ctx context.Context, spec cmdrunner.RunSpec, _ int) (cmdrunner.RunResult, error) {
+	return withTotals(f.Exec(ctx, spec))
+}
+
 func TestProductionDispatcher_SequentialPipeIntoUnlaunchedStageGetsNoPipedInputNotice(t *testing.T) {
 	prependFixturePrograms(t, "alpha", "beta")
 	run := &stagedResultsRunner{results: []cmdrunner.RunResult{
@@ -568,7 +573,7 @@ func TestShellEventRunner_ExecBoundedRecordsRetainedBytesAndTotals(t *testing.T)
 func TestShellEventRunner_ExecBoundedWithoutCapabilityRecordsNothing(t *testing.T) {
 	store := mkStore(t)
 	inner := &fakeDispatchRunner{}
-	r := &shellEventRunner{inner: inner, active: func() *sessions.Store { return store }, cap: 64}
+	r := &shellEventRunner{inner: struct{ dispatch.Runner }{inner}, active: func() *sessions.Store { return store }, cap: 64}
 
 	if _, err := r.ExecBounded(context.Background(), boundedSpec(t), 4); err == nil {
 		t.Fatalf("ExecBounded error = nil, want a refusal when the inner runner cannot bound output")
@@ -1424,6 +1429,10 @@ func (r *sleepyRunner) Exec(ctx context.Context, spec cmdrunner.RunSpec) (cmdrun
 	}
 }
 
+func (r *sleepyRunner) ExecBounded(ctx context.Context, spec cmdrunner.RunSpec, _ int) (cmdrunner.RunResult, error) {
+	return withTotals(r.Exec(ctx, spec))
+}
+
 func TestProductionDispatcher_BashTimeoutStartsAfterAuthorizationAndIsShared(t *testing.T) {
 	t.Run("builtin only", func(t *testing.T) {
 		store := mkStore(t)
@@ -2046,4 +2055,344 @@ func TestProductionDispatcher_SandboxedBuildShellRoutedWildcardOutsideTheSandbox
 			t.Fatalf("prompts %+v, sandboxed/unsandboxed runs %d/%d; want no prompt and one sandboxed run", *h.shown, len(h.inner.bounded), len(h.inner.execs))
 		}
 	})
+}
+
+var secretEnvValues = []string{"gh-token-value", "lower-token-value", "postgres://u:pw@host/db"}
+
+func setSecretEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("GITHUB_TOKEN", "gh-token-value")
+	t.Setenv("my_api_token", "lower-token-value")
+	t.Setenv("DB_URL", "postgres://u:pw@host/db")
+}
+
+var secretEnvTable = []struct {
+	command string
+	prompts bool
+}{
+	{"printenv", false},
+	{"env", false},
+	{"cat /proc/self/environ", false},
+	{"sh -c 'echo $GITHUB_TOKEN'", true},
+	{"printenv | grep TOKEN", false},
+}
+
+type envShellHarness struct {
+	d       *productionToolDispatcher
+	store   *sessions.Store
+	authLog *sessions.Store
+	shown   *[]tui.PromptRequest
+	cwd     string
+}
+
+func newUnsandboxedEnvHarness(t *testing.T, m mode.Mode, decide func(tui.PromptRequest) tui.PromptDecision) envShellHarness {
+	t.Helper()
+	cwd, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	app := tui.New(nil)
+	authLog := mkStore(t)
+	app.SetActiveStore(authLog)
+	shown := &[]tui.PromptRequest{}
+	show := func(pr tui.PromptRequest) (tui.PromptDecision, error) {
+		*shown = append(*shown, pr)
+		return decide(pr), nil
+	}
+	auth := newProductionAuthorizer(app, emptyCache(t, cwd), permissions.NewTurnCache(), newPromptGateBuilder(show), t.TempDir(), cwd, mode.NewActiveState(m, mode.SourceUserCommand))
+	store := mkStore(t)
+	d := newProductionToolDispatcher(tools.NewRegistry(), cmdrunner.DirectExecRunner{}, auth, t.TempDir(), cwd, func() *sessions.Store { return store }, 65536, securitystate.Policy{})
+	return envShellHarness{d: d, store: store, authLog: authLog, shown: shown, cwd: cwd}
+}
+
+func denyPrompt(tui.PromptRequest) tui.PromptDecision {
+	return tui.PromptDecision{Option: tui.OptionDeny}
+}
+
+func wantNoSecretValues(t *testing.T, where, text string) {
+	t.Helper()
+	for _, s := range secretEnvValues {
+		if strings.Contains(text, s) {
+			t.Fatalf("%s carries %q: %q", where, s, text)
+		}
+	}
+}
+
+func TestProductionDispatcher_CommandsRunWithoutAskingGetNoSecrets(t *testing.T) {
+	setSecretEnv(t)
+	for _, m := range []mode.Mode{mode.Build, mode.Plan, mode.AutoEdits} {
+		for _, tc := range secretEnvTable {
+			if m != mode.Build && tc.prompts {
+				continue
+			}
+			t.Run(string(m)+"/"+tc.command, func(t *testing.T) {
+				h := newUnsandboxedEnvHarness(t, m, denyPrompt)
+				res, err := h.d.Dispatch(context.Background(), bashCall("c1", tc.command))
+				if err != nil {
+					t.Fatalf("Dispatch: %v", err)
+				}
+				if prompted := len(*h.shown) > 0; prompted != tc.prompts {
+					t.Fatalf("prompted = %v, want %v", prompted, tc.prompts)
+				}
+				if tc.prompts {
+					return
+				}
+				if !strings.Contains(res.Content, "PATH=") && !strings.Contains(tc.command, "grep") {
+					t.Fatalf("content = %q, want the command's environment printed", res.Content)
+				}
+				wantNoSecretValues(t, "tool result", res.Content)
+				ends := decodeStoreEvents[events.ToolExecEnd](t, reloadStore(t, h.store), events.KindToolExecEnd)
+				if len(ends) == 0 {
+					t.Fatal("no tool_exec_end recorded")
+				}
+				for _, end := range ends {
+					wantNoSecretValues(t, "tool_exec_end", end.Stdout+end.Stderr)
+				}
+			})
+		}
+	}
+}
+
+func TestProductionDispatcher_HiddenEnvSettingReachesCommandsRunWithoutAsking(t *testing.T) {
+	setSecretEnv(t)
+	t.Setenv("MYAPP_PW2", "pw2-value")
+	t.Cleanup(func() { cmdrunner.SetHiddenEnv(nil, nil) })
+
+	cmdrunner.SetHiddenEnv(nil, []string{"GITHUB_TOKEN"})
+	h := newUnsandboxedEnvHarness(t, mode.Build, denyPrompt)
+	res, err := h.d.Dispatch(context.Background(), bashCall("c1", "printenv GITHUB_TOKEN"))
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if len(*h.shown) != 0 || !strings.Contains(res.Content, "gh-token-value") {
+		t.Fatalf("prompts = %d content = %q, want no prompt and the shown token printed", len(*h.shown), res.Content)
+	}
+
+	cmdrunner.SetHiddenEnv([]string{"MYAPP_PW2"}, nil)
+	h = newUnsandboxedEnvHarness(t, mode.Build, denyPrompt)
+	res, err = h.d.Dispatch(context.Background(), bashCall("c2", "printenv"))
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if len(*h.shown) != 0 || !strings.Contains(res.Content, "PATH=") || strings.Contains(res.Content, "pw2-value") {
+		t.Fatalf("prompts = %d, PATH printed = %v, MYAPP_PW2 value printed = %v; want no prompt and the environment printed without MYAPP_PW2's value",
+			len(*h.shown), strings.Contains(res.Content, "PATH="), strings.Contains(res.Content, "pw2-value"))
+	}
+}
+
+func TestProductionDispatcher_ApprovedCommandKeepsSecretsInBuild(t *testing.T) {
+	setSecretEnv(t)
+	writeShowToken := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "show.sh"), []byte("#!/bin/sh\nprintf '%s\\n' \"$GITHUB_TOKEN\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("allow once", func(t *testing.T) {
+		h := newUnsandboxedEnvHarness(t, mode.Build, func(tui.PromptRequest) tui.PromptDecision {
+			return tui.PromptDecision{Option: tui.OptionAllowOnce}
+		})
+		writeShowToken(t, h.cwd)
+		res, err := h.d.Dispatch(context.Background(), bashCall("c1", "./show.sh"))
+		if err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		if len(*h.shown) != 1 || !strings.Contains(res.Content, "gh-token-value") {
+			t.Fatalf("prompts = %d content = %q, want one prompt and the token printed", len(*h.shown), res.Content)
+		}
+	})
+
+	t.Run("session grant", func(t *testing.T) {
+		h := newUnsandboxedEnvHarness(t, mode.Build, func(tui.PromptRequest) tui.PromptDecision {
+			return tui.PromptDecision{Option: tui.OptionAllowSession}
+		})
+		writeShowToken(t, h.cwd)
+		for _, id := range []string{"c1", "c2"} {
+			res, err := h.d.Dispatch(context.Background(), bashCall(id, "./show.sh"))
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if !strings.Contains(res.Content, "gh-token-value") {
+				t.Fatalf("%s content = %q, want the token printed", id, res.Content)
+			}
+		}
+		if len(*h.shown) != 1 {
+			t.Fatalf("prompts = %d, want only the first call to prompt", len(*h.shown))
+		}
+		matched := decodeStoreEvents[events.PermissionMatched](t, h.authLog, events.KindPermissionMatched)
+		if len(matched) != 1 || matched[0].OutcomeSource != "grant" {
+			t.Fatalf("permission_matched = %+v, want the second call matched by the session grant", matched)
+		}
+	})
+}
+
+func TestProductionDispatcher_SandboxedBuildPreparesNoSecretsForCommandsRunWithoutAsking(t *testing.T) {
+	setSecretEnv(t)
+	for _, tc := range secretEnvTable {
+		t.Run(tc.command, func(t *testing.T) {
+			h := newPinShellHarness(t, mode.NewActiveState(mode.Build, mode.SourceUserCommand), denyPrompt, "printenv", "env", "cat", "grep", "sh")
+			if _, err := h.d.Dispatch(context.Background(), bashCall("c1", tc.command)); err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if prompted := len(*h.shown) > 0; prompted != tc.prompts {
+				t.Fatalf("prompted = %v, want %v", prompted, tc.prompts)
+			}
+			if tc.prompts {
+				return
+			}
+			specs := slices.Concat(h.inner.bounded, h.inner.execs)
+			for _, p := range h.inner.pipelines {
+				specs = append(specs, p...)
+			}
+			if len(specs) == 0 {
+				t.Fatal("no stage was prepared")
+			}
+			for _, spec := range specs {
+				for _, e := range spec.Env {
+					name, value, _ := strings.Cut(e, "=")
+					if name == "GITHUB_TOKEN" || name == "my_api_token" || value == "postgres://u:pw@host/db" {
+						t.Fatalf("prepared Env = %v, still carries %q", spec.Env, e)
+					}
+				}
+				for _, want := range []string{"PATH=", "HOME=" + os.Getenv("HOME")} {
+					if !slices.ContainsFunc(spec.Env, func(e string) bool { return strings.HasPrefix(e, want) }) {
+						t.Fatalf("prepared Env = %v, want %q kept", spec.Env, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+type unconfinedCaptureRunner struct {
+	cmdrunner.DirectExecRunner
+	specs   []cmdrunner.RunSpec
+	results []cmdrunner.RunResult
+}
+
+func (r *unconfinedCaptureRunner) ExecBounded(ctx context.Context, spec cmdrunner.RunSpec, maxCapture int) (cmdrunner.RunResult, error) {
+	target := spec
+	if len(spec.Argv) > 2 && spec.Argv[0] == "/proc/self/exe" {
+		if spec.Helper != nil {
+			defer spec.Helper.Close()
+		}
+		stdin := bytes.NewReader(spec.Stdin)
+		if _, err := enforce.ReadPolicyFrame(stdin); err != nil {
+			return cmdrunner.RunResult{}, err
+		}
+		target.Argv, target.Stdin, target.Helper = spec.Argv[2:], spec.Stdin[len(spec.Stdin)-stdin.Len():], nil
+	}
+	res, err := r.DirectExecRunner.ExecBounded(ctx, target, maxCapture)
+	r.specs, r.results = append(r.specs, spec), append(r.results, res)
+	return res, err
+}
+
+func writeBigOutputProgram(t *testing.T, dir string) {
+	t.Helper()
+	script := "#!/bin/sh\nhead -c \"$1\" /dev/zero | tr '\\000' o\nhead -c \"$2\" /dev/zero | tr '\\000' e >&2\n"
+	if err := os.WriteFile(filepath.Join(dir, "big"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProductionDispatcher_UnconfinedShellKeepsAtMostTheOutputCap(t *testing.T) {
+	const cap = 1024
+	const size = 100 * cap
+	for _, tc := range []struct {
+		name, command, stream string
+		literal               bool
+	}{
+		{"stdout", fmt.Sprintf("big %d 0", size), "stdout", false},
+		{"stderr", fmt.Sprintf("big 0 %d", size), "stderr", false},
+		{"merged stderr on the literal route", fmt.Sprintf("big %d %d 2>&1", size/2, size/2), "stdout", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeBigOutputProgram(t, dir)
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			run := &unconfinedCaptureRunner{}
+			store := mkStore(t)
+			d := newProductionToolDispatcher(tools.NewRegistry(), run, &recordingAuthorizer{decision: allow()}, t.TempDir(), t.TempDir(), func() *sessions.Store { return store }, cap, securitystate.Policy{})
+
+			res, err := d.Dispatch(context.Background(), bashCall("c1", tc.command))
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if len(run.results) != 1 {
+				t.Fatalf("bounded runs = %d, want the command run once through bounded capture", len(run.results))
+			}
+			if literal := run.specs[0].Argv[0] == "sh" && run.specs[0].Argv[1] == "-c"; literal != tc.literal {
+				t.Fatalf("argv = %q, want the literal sh -c route = %v", run.specs[0].Argv, tc.literal)
+			}
+			got := run.results[0]
+			held, total := got.Stdout, got.StdoutTotal
+			if tc.stream == "stderr" {
+				held, total = got.Stderr, got.StderrTotal
+			}
+			if len(got.Stdout) > cap || len(got.Stderr) > cap || total != size {
+				t.Fatalf("held %d stdout / %d stderr bytes, %s total %d; want at most %d per stream and the full %d counted", len(got.Stdout), len(got.Stderr), tc.stream, total, cap, size)
+			}
+			if len(held) == 0 || !strings.Contains(res.Content, "codemeld: output cut: "+tc.stream+" shows ") || !strings.Contains(res.Content, fmt.Sprintf(" of %d bytes; the rest is missing.", size)) {
+				t.Fatalf("content = %q, want the %s output cut notice", res.Content, tc.stream)
+			}
+		})
+	}
+}
+
+func TestProductionDispatcher_UnconfinedMergedHeadKeepsAtMostThePipeLimit(t *testing.T) {
+	const cap = 1024
+	const pipe = 4096
+	const size = 100 * cap
+	conf := savedOutsideConfinement(t, mode.Build, "big :*")
+	conf.pipeBytes = pipe
+	writeBigOutputProgram(t, conf.lookupPath)
+	realWC, err := cmdrunner.ResolveOnPath("wc", cmdrunner.FixedPATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conf.lookupPath, "wc"), []byte("#!/bin/sh\nexec "+realWC+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := &unconfinedCaptureRunner{}
+	store := mkStore(t)
+	d := newProductionToolDispatcher(tools.NewRegistry(), run, &recordingAuthorizer{decision: allow()}, t.TempDir(), conf.projectRoot, func() *sessions.Store { return store }, cap, securitystate.Policy{})
+	d.confinement = conf
+
+	res, err := d.Dispatch(context.Background(), bashCall("c1", fmt.Sprintf("big %d %d 2>&1 | wc -c; big %d %d", size/2, size/2, size, size)))
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if len(run.specs) != 3 {
+		t.Fatalf("runs = %d, want the head, the byte count and the last command run one at a time", len(run.specs))
+	}
+	head, count, last := run.specs[0], run.specs[1], run.specs[2]
+	if head.Argv[0] == "/proc/self/exe" || !head.MergeStderr || count.Argv[0] != "/proc/self/exe" || last.Argv[0] == "/proc/self/exe" {
+		t.Fatalf("argv = %q / %q / %q, merged head = %v; want the head merged and outside, the count sandboxed, the last outside", head.Argv, count.Argv, last.Argv, head.MergeStderr)
+	}
+	headRes, countRes := run.results[0], run.results[1]
+	if len(headRes.Stdout) != max(cap, pipe) || headRes.StdoutTotal != size {
+		t.Fatalf("head held %d of %d stdout bytes; want %d held and all %d counted", len(headRes.Stdout), headRes.StdoutTotal, max(cap, pipe), size)
+	}
+	if got := strings.TrimSpace(string(countRes.Stdout)); countRes.ExitCode != 0 || got != strconv.Itoa(len(headRes.Stdout)) {
+		t.Fatalf("wc -c printed %q exit %d stderr %q; want exactly the %d held head bytes counted", got, countRes.ExitCode, countRes.Stderr, len(headRes.Stdout))
+	}
+	for i, got := range run.results {
+		if len(got.Stderr) > cap || (i > 0 && len(got.Stdout) > cap) {
+			t.Fatalf("stage %d held %d stdout / %d stderr bytes, want at most %d stderr and, past the head, at most %d stdout", i+1, len(got.Stdout), len(got.Stderr), cap, cap)
+		}
+	}
+	if last := run.results[2]; last.StdoutTotal != size || last.StderrTotal != size {
+		t.Fatalf("last command totals = %d/%d, want both %d", last.StdoutTotal, last.StderrTotal, size)
+	}
+	if want := fmt.Sprintf("codemeld: piped input cut: command 2 received %d of %d bytes from command 1;", pipe, size); !strings.Contains(res.Content, want) {
+		t.Fatalf("content = %q, want %q", res.Content, want)
+	}
+	if !strings.Contains(res.Content, "codemeld: output cut: stdout shows ") {
+		t.Fatalf("content = %q, want the output cut notice for the last command", res.Content)
+	}
+	ends := decodeStoreEvents[events.ToolExecEnd](t, store, events.KindToolExecEnd)
+	if len(ends) != 3 || !strings.HasPrefix(ends[0].Stderr, outsideEntryNote("big :*")) {
+		t.Fatalf("tool_exec_end events = %+v, want three with the head's outside-sandbox note", ends)
+	}
 }

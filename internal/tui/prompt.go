@@ -78,8 +78,12 @@ const (
 	OptionAllowServer
 )
 
+const allowThisOnceLabel = "allow this once"
+
+const allowFolderTurnLabel = "allow in this folder for this turn only"
+
 var promptOptionsInOrder = []promptOptionRow{
-	{OptionAllowOnce, "allow this once"},
+	{OptionAllowOnce, allowFolderTurnLabel},
 	{OptionDeny, "deny"},
 	{OptionAllowSession, "allow for this session"},
 	{OptionAllowFolder, "allow in this folder permanently"},
@@ -87,7 +91,7 @@ var promptOptionsInOrder = []promptOptionRow{
 }
 
 var hostOptionsInOrder = []promptOptionRow{
-	{OptionAllowOnce, "allow this once"},
+	{OptionAllowOnce, "allow this host for this turn only"},
 	{OptionDeny, "deny"},
 	{OptionAllowSession, "allow for this session"},
 	{OptionAllowProject, "allow in this project"},
@@ -251,6 +255,8 @@ type PromptRequest struct {
 
 	MCPServer   string
 	MCPServerID string
+
+	AllowOnceNotKept bool
 }
 
 func (r PromptRequest) isHost() bool { return r.Kind == SubjectHost }
@@ -402,7 +408,12 @@ func promptOptionsFor(req PromptRequest) []promptOptionRow {
 			}
 			return hostFreshOptionsInOrder
 		}
-		return displayedPromptOptions(req)
+		opts := displayedPromptOptions(req)
+		if req.AllowOnceNotKept {
+			opts = slices.Clone(opts)
+			opts[0].Label = allowThisOnceLabel
+		}
+		return opts
 	}
 	if req.FreshConfirmation {
 		return hostFreshOptionsInOrder
@@ -684,6 +695,9 @@ func promptFactLines(req PromptRequest) []string {
 	}
 
 	lines = append(lines, "")
+	if !req.AllowOnceNotKept {
+		lines = append(lines, allowFolderTurnLabel+" — this tool (or this exact command) is not asked again in this folder until your next message; nothing is saved.")
+	}
 	omission := req.folderOmission()
 	if !omission.Hidden() && req.FolderSettingsPath != "" {
 		folder := "allow in this folder permanently — saved to " + permissions.BoundPromptFact(req.FolderSettingsPath) + " so it survives restart."

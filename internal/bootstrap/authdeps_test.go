@@ -5993,7 +5993,7 @@ func TestProductionAuthorizer_ExceptionalShellPromptNamesTheAuthority(t *testing
 				if ordinary.Action != dispatch.ActionRunCommand || ordinary.ExceptionalAuthority != "" {
 					t.Fatalf("%s constrained %v prompt = %+v, want today's action", posture.m, posture.constrained, ordinary)
 				}
-				ordinary.Action, ordinary.ExceptionalAuthority = marked.Action, marked.ExceptionalAuthority
+				ordinary.Action, ordinary.ExceptionalAuthority, ordinary.AllowOnceNotKept = marked.Action, marked.ExceptionalAuthority, marked.AllowOnceNotKept
 				if !reflect.DeepEqual(ordinary, marked) {
 					t.Fatalf("marked prompt %+v differs from the %s prompt %+v beyond its header", marked, posture.m, ordinary)
 				}

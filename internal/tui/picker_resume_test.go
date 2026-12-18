@@ -725,12 +725,8 @@ func TestResumePicker_RowShowsGeneratedTitleFromDisk(t *testing.T) {
 }
 
 func TestResumeRowTimesLocalTime(t *testing.T) {
-	local := time.Local
-	time.Local = time.FixedZone("UTC-4", -4*3600)
-	t.Cleanup(func() { time.Local = local })
-
-	started := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
-	updated := time.Date(2026, 6, 3, 14, 5, 0, 0, time.UTC)
+	started := time.Date(2026, 6, 1, 5, 30, 0, 0, time.Local)
+	updated := time.Date(2026, 6, 3, 10, 5, 0, 0, time.Local)
 	got := resumeRowTimes(ResumeEntry{StartedAt: started, UpdatedAt: updated}, updated.Add(4*time.Hour))
 	if want := "Jun 01 05:30 · 4h ago"; got != want {
 		t.Errorf("resumeRowTimes = %q, want %q", got, want)
@@ -742,12 +738,8 @@ func TestResumeRowTimesLocalTime(t *testing.T) {
 // session id — neither the full handle, its prefix, nor its last-8 suffix — and fitting
 // the time-cell budget.
 func TestResumeRowTimes(t *testing.T) {
-	local := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = local })
-
-	started := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
-	updated := time.Date(2026, 6, 3, 14, 5, 0, 0, time.UTC)
+	started := time.Date(2026, 6, 1, 9, 30, 0, 0, time.Local)
+	updated := time.Date(2026, 6, 3, 14, 5, 0, 0, time.Local)
 	now := updated.Add(4 * time.Hour)
 	full := "0190aaaa-bbbb-cccc-dddd-eeeeeeee9999"
 

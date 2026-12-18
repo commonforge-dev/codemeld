@@ -16,6 +16,7 @@ import (
 
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/permissions"
 	cmdrunner "codemeld.dev/codemeld/internal/runner"
 	"codemeld.dev/codemeld/internal/securitystate"
@@ -101,6 +102,7 @@ type fakeGeneralAgentTool struct {
 	remove          map[string]bool
 	moves           map[permissions.MovePair]bool
 	dirs            map[string]bool
+	sel             *model.Selection
 	targets         []string
 	prepareErr      error
 	result          tools.Result
@@ -111,6 +113,7 @@ type fakeGeneralAgentTool struct {
 	invokedRemove   map[string]bool
 	invokedMoves    map[permissions.MovePair]bool
 	invokedDirs     map[string]bool
+	invokedSel      *model.Selection
 }
 
 var _ tools.Tool = (*fakeGeneralAgentTool)(nil)
@@ -119,20 +122,21 @@ func (f *fakeGeneralAgentTool) Name() string              { return f.name }
 func (f *fakeGeneralAgentTool) SubjectKind() string       { return "tool" }
 func (f *fakeGeneralAgentTool) Advertise() tools.Metadata { return tools.Metadata{} }
 
-func (f *fakeGeneralAgentTool) PrepareGeneralAgent(context.Context, map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, []string, error) {
+func (f *fakeGeneralAgentTool) PrepareGeneralAgent(context.Context, map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *model.Selection, []string, error) {
 	if f.prepareErr != nil {
-		return "", nil, nil, nil, nil, nil, f.prepareErr
+		return "", nil, nil, nil, nil, nil, nil, f.prepareErr
 	}
-	return f.instruction, f.declared, f.remove, f.moves, f.dirs, f.targets, nil
+	return f.instruction, f.declared, f.remove, f.moves, f.dirs, f.sel, f.targets, nil
 }
 
-func (f *fakeGeneralAgentTool) InvokeWithPreparedGeneralAgent(_ context.Context, instruction string, declared, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool) (tools.Result, error) {
+func (f *fakeGeneralAgentTool) InvokeWithPreparedGeneralAgent(_ context.Context, instruction string, declared, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, sel *model.Selection) (tools.Result, error) {
 	f.invoked = true
 	f.invokedInstr = instruction
 	f.invokedDeclared = declared
 	f.invokedRemove = remove
 	f.invokedMoves = moves
 	f.invokedDirs = dirs
+	f.invokedSel = sel
 	return f.result, nil
 }
 
@@ -3796,6 +3800,47 @@ func TestDispatchPreparedGeneralAgent_ChildCeilingKeepsTheSingleGeneralAgentDeci
 	}
 	if len(auth.requests) != 1 || auth.requests[0].Subject != "general_agent" || !fd.invoked {
 		t.Fatalf("requests = %+v, invoked = %v, want one delegate decision and the child started", auth.requests, fd.invoked)
+	}
+}
+
+func TestDispatchPreparedGeneralAgent_PassesThePreparedModelSelectionUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sel  *model.Selection
+	}{
+		{"model given", &model.Selection{Provider: "openai-chatgpt", ID: "gpt-6.1-sol", Effort: "xhigh"}},
+		{"model omitted", nil},
+	} {
+		for ceilingName, childCeiling := range map[string]bool{"top-level": false, "under a child ceiling": true} {
+			t.Run(tc.name+" "+ceilingName, func(t *testing.T) {
+				home := t.TempDir()
+				project := launchDir(t)
+				fd := &fakeGeneralAgentTool{name: "general_agent", instruction: "do it", declared: map[string]bool{filepath.Join(project, "a.txt"): true}, sel: tc.sel}
+				reg := launchRegistry(t, home, project, fd)
+				prepared, err := PrepareTool(context.Background(), "general_agent", generalAgentArgs(), home, project, reg)
+				if err != nil {
+					t.Fatalf("PrepareTool: %v", err)
+				}
+				auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+
+				if _, err := DispatchPreparedGeneralAgent(context.Background(), prepared, auth, childCeiling); err != nil {
+					t.Fatalf("DispatchPreparedGeneralAgent: %v", err)
+				}
+				if !fd.invoked {
+					t.Fatal("the child was not started")
+				}
+				if tc.sel == nil {
+					if fd.invokedSel != nil {
+						t.Fatalf("invoked selection = %+v, want nil when model was omitted", *fd.invokedSel)
+					}
+					return
+				}
+				want := model.Selection{Provider: "openai-chatgpt", ID: "gpt-6.1-sol", Effort: "xhigh"}
+				if fd.invokedSel == nil || *fd.invokedSel != want {
+					t.Fatalf("invoked selection = %v, want %+v", fd.invokedSel, want)
+				}
+			})
+		}
 	}
 }
 

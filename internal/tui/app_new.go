@@ -49,7 +49,8 @@ func applyTheme() {
 // without changing the terminal-default appearance, even where the current root
 // happens to clear on its own. The wrapper owns only the background: sizing,
 // focus, and key/mouse/paste routing all delegate to inner, so the overlay's
-// existing focused child and handlers are unaffected.
+// existing focused child and handlers are unaffected; mouse events inside the page
+// are also kept from the page underneath.
 type overlayBackground struct {
 	*tview.Box
 	inner tview.Primitive
@@ -87,8 +88,13 @@ func (o *overlayBackground) InputHandler() func(*tcell.EventKey, func(tview.Prim
 	return o.inner.InputHandler()
 }
 
+// Every event inside the page is kept even when inner ignores it, so a click never reaches the
+// hidden page underneath and moves keyboard focus there.
 func (o *overlayBackground) MouseHandler() func(tview.MouseAction, *tcell.EventMouse, func(tview.Primitive)) (bool, tview.Primitive) {
-	return o.inner.MouseHandler()
+	return func(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
+		consumed, capture := o.inner.MouseHandler()(action, event, setFocus)
+		return consumed || (event != nil && o.InRect(event.Position())), capture
+	}
 }
 
 func (o *overlayBackground) PasteHandler() func(string, func(tview.Primitive)) {

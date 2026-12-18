@@ -40,6 +40,8 @@ const (
 	KeySystemOne              = "system_one"
 	KeyRetentionDays          = "sessions.retention_days"
 	KeyVCSUserConfig          = "confinement.vcs_user_config"
+	KeyHiddenEnvHide          = "confinement.hidden_env.hide"
+	KeyHiddenEnvShow          = "confinement.hidden_env.show"
 	KeyDomainGrants           = domainGrantsKey
 	KeyWritableFolders        = writableFoldersKey
 	KeyOutsideSandboxCommands = "outside_sandbox_commands"
@@ -279,6 +281,8 @@ func rewriteKey(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWrit
 			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires \"allow\" or \"block\", got %T %v", key, newValue, newValue)
 		}
 		return setNestedScalar(r, "confinement", "vcs_user_config", v)
+	case KeyHiddenEnvHide, KeyHiddenEnvShow:
+		return rewriteHiddenEnvList(r, key, newValue)
 	case blockedPathsKey:
 		return rewriteBlockedPaths(r, newValue)
 	case KeyDomainGrants:
@@ -724,11 +728,7 @@ func lineAfterKey(data []byte, mv *ast.MappingValueNode) int {
 	if keyTok == nil || keyTok.Position == nil {
 		return 0
 	}
-	lineStart := startOfLine(data, tokenOffset(data, keyTok))
-	if nl := bytes.IndexByte(data[lineStart:], '\n'); nl >= 0 {
-		return lineStart + nl + 1
-	}
-	return len(data)
+	return lineEndAfter(data, startOfLine(data, tokenOffset(data, keyTok)))
 }
 
 // seqEntryLeadingEdge returns the start-of-line offset of block-sequence entry k's
@@ -872,7 +872,7 @@ func writeSequenceEntry(b *strings.Builder, entryLines []string, dashIndent int)
 func appendBlockAtEnd(data []byte, block string) []byte {
 	var b bytes.Buffer
 	b.Write(data)
-	if len(data) > 0 && data[len(data)-1] != '\n' {
+	if len(data) > 0 && !isLineBreak(data[len(data)-1]) {
 		b.WriteByte('\n')
 	}
 	b.WriteString(block)
@@ -1060,7 +1060,7 @@ func valueRangeAfterColon(data []byte, mv *ast.MappingValueNode, siblings []*ast
 // returned offset sits immediately after the last non-newline byte. It never
 // crosses below start-of-data.
 func trimBackToContent(data []byte, end int) int {
-	for end > 0 && data[end-1] == '\n' {
+	for end > 0 && isLineBreak(data[end-1]) {
 		end--
 	}
 	return end
@@ -1371,9 +1371,7 @@ func flowValueStart(data []byte, start, bound int) int {
 		if start >= bound || data[start] != '#' {
 			return start
 		}
-		for start < bound && data[start] != '\n' {
-			start++
-		}
+		start = nextLineBreak(data, start, bound)
 	}
 	return start
 }
@@ -1449,9 +1447,7 @@ func flowValueEnd(data []byte, start, bound int) int {
 			if depth == 0 {
 				return trimTrailingFlowSpace(data, start, i)
 			}
-			for i+1 < bound && data[i+1] != '\n' {
-				i++
-			}
+			i = nextLineBreak(data, i+1, bound) - 1
 		default:
 			node = flowNodeAfter(data, i, bound, node)
 		}
@@ -1493,6 +1489,17 @@ func trimTrailingFlowSpace(data []byte, start, end int) int {
 		end--
 	}
 	return end
+}
+
+func isLineBreak(c byte) bool {
+	return c == '\n' || c == '\r'
+}
+
+func nextLineBreak(data []byte, from, bound int) int {
+	for from < bound && !isLineBreak(data[from]) {
+		from++
+	}
+	return from
 }
 
 func isFlowSpace(c byte) bool {
@@ -1984,6 +1991,223 @@ func rewriteWritableFolders(r *settingsRewrite, key string, newValue any) (fsuti
 	return setWritableFolders(r, key, data, folders, next)
 }
 
+type hiddenEnvEdit struct {
+	name       string
+	add        bool
+	allow      func(hide, show []string) bool
+	hide, show []string
+}
+
+func rewriteHiddenEnvList(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWriteStep, fserrors.Category, error) {
+	var op *hiddenEnvEdit
+	switch v := newValue.(type) {
+	case writableFolderAddValue:
+		op = &hiddenEnvEdit{name: v.entry, add: true}
+	case writableFolderRemoveValue:
+		op = &hiddenEnvEdit{name: v.entry}
+	case *hiddenEnvEdit:
+		op = v
+	default:
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires a WritableFolderAdd or WritableFolderRemove payload, got %T", key, newValue)
+	}
+	data, _, step, cat, err := r.read()
+	if err != nil {
+		return step, cat, err
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: re-decode for %s: %w", key, err)
+	}
+	op.hide, op.show = hiddenEnvList(raw, "hide"), hiddenEnvList(raw, "show")
+	if op.allow != nil && !op.allow(slices.Clone(op.hide), slices.Clone(op.show)) {
+		return "", "", nil
+	}
+	field := key[strings.LastIndexByte(key, '.')+1:]
+	list := op.hide
+	if field == "show" {
+		list = op.show
+	}
+	var kept []int
+	for i, s := range list {
+		if !strings.EqualFold(s, op.name) {
+			kept = append(kept, i)
+		}
+	}
+	if op.add {
+		if len(kept) < len(list) {
+			return "", "", nil
+		}
+	} else if len(kept) == len(list) {
+		return "", "", nil
+	}
+	body, err := setHiddenEnvList(data, field, list, kept, op.add, op.name)
+	if err != nil {
+		return fsutil.LoadStep, "", err
+	}
+	var saved map[string]any
+	if err := yaml.Unmarshal(body, &saved); err != nil {
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: re-decode rewritten %s: %w", key, err)
+	}
+	op.hide, op.show = hiddenEnvList(saved, "hide"), hiddenEnvList(saved, "show")
+	return validateAndPublish(r, body)
+}
+
+func setHiddenEnvList(data []byte, field string, list []string, kept []int, add bool, name string) ([]byte, error) {
+	doc, err := parser.ParseBytes(data, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	root := rootMapping(doc)
+	var conf, env yamlMapping
+	var envMV, listMV *ast.MappingValueNode
+	var seq *ast.SequenceNode
+	confMV, confOwner := effectiveMV(data, doc, root, "confinement")
+	if confMV != nil {
+		var ok bool
+		if conf, ok = aliasedChildMapping(data, doc, confOwner, confMV.Value); !ok {
+			return nil, fmt.Errorf("config.RewriteKey: confinement is not a mapping (got %T)", confMV.Value)
+		}
+		var envOwner yamlMapping
+		if envMV, envOwner = effectiveMV(data, doc, conf, "hidden_env"); envMV != nil {
+			conf = envOwner
+		}
+	}
+	if envMV != nil {
+		var ok bool
+		if env, ok = aliasedChildMapping(data, doc, conf, envMV.Value); !ok {
+			return nil, fmt.Errorf("config.RewriteKey: confinement.hidden_env is not a mapping (got %T)", envMV.Value)
+		}
+		var listOwner yamlMapping
+		if listMV, listOwner = effectiveMV(data, doc, env, field); listMV != nil {
+			env = listOwner
+			seq, _ = yamlNodeValue(listMV.Value).(*ast.SequenceNode)
+		}
+	}
+	values := make([]string, 0, len(kept)+1)
+	for _, i := range kept {
+		values = append(values, list[i])
+	}
+	if add {
+		values = append(values, name)
+	}
+	entries := make([]string, len(values))
+	for k, v := range values {
+		r, err := renderFlowValue([]string{v})
+		if err != nil {
+			return nil, err
+		}
+		entries[k] = strings.TrimSuffix(strings.TrimPrefix(r, "["), "]")
+		if k < len(kept) && seq != nil && len(seq.Values) == len(list) {
+			if _, props, _ := nodeProperties(data, seq.Values[kept[k]]); props != "" {
+				entries[k] = props + " " + entries[k]
+			}
+		}
+	}
+	rendered := "[" + strings.Join(entries, ", ") + "]"
+	entry := field + ": " + rendered
+	switch {
+	case confMV == nil:
+		return insertTopLevelEntry(data, doc, "confinement:\n  hidden_env:\n    "+entry+"\n", "confinement: {hidden_env: {"+entry+"}}")
+	case envMV == nil:
+		return insertMappingEntry(data, conf, []string{"hidden_env:", "  " + entry}, "hidden_env: {"+entry+"}")
+	case listMV == nil:
+		return insertMappingEntry(data, env, []string{entry}, entry)
+	}
+	switch {
+	case env.flow != nil || seq == nil:
+		return setMappingScalar(data, env, field, rendered)
+	case seq.IsFlowStyle:
+		return spliceBytes(data, tokenOffset(data, seq.Start), tokenOffset(data, seq.End)+len("]"), rendered), nil
+	}
+	end := lineEndAfter(data, subtreeEnd(data, seq))
+	if data[end-1] == '\n' {
+		end--
+	}
+	if end > 0 && data[end-1] == '\r' {
+		end--
+	}
+	start := tokenOffset(data, listMV.Start) + len(":")
+	if _, _, propsEnd := nodeProperties(data, listMV.Value); propsEnd >= 0 {
+		start = propsEnd
+	}
+	return spliceBytes(data, start, end, " "+rendered), nil
+}
+
+// effectiveMV returns key's entry and the mapping that holds it, following merge keys with the
+// last-wins document order goccy uses for nested mappings.
+func effectiveMV(data []byte, doc *ast.File, m yamlMapping, key string) (*ast.MappingValueNode, yamlMapping) {
+	for i := len(m.values) - 1; i >= 0; i-- {
+		mv := m.values[i]
+		if !mv.Key.IsMergeKey() {
+			if mappingKeyString(mv) == key {
+				return mv, m
+			}
+			continue
+		}
+		sources := []ast.Node{mv.Value}
+		if seq, ok := yamlNodeValue(resolveAlias(data, doc, mv.Value)).(*ast.SequenceNode); ok {
+			sources = seq.Values
+		}
+		for j := len(sources) - 1; j >= 0; j-- {
+			if src, ok := aliasedChildMapping(data, doc, m, sources[j]); ok {
+				if found, owner := effectiveMV(data, doc, src, key); found != nil {
+					return found, owner
+				}
+			}
+		}
+	}
+	return nil, m
+}
+
+func aliasedChildMapping(data []byte, doc *ast.File, parent yamlMapping, n ast.Node) (yamlMapping, bool) {
+	if _, ok := n.(*ast.AliasNode); !ok {
+		m, ok := asYAMLMapping(n)
+		m.wrapped = m.wrapped || parent.wrapped
+		return m, ok
+	}
+	target := resolveAlias(data, doc, n)
+	if target == nil {
+		return yamlMapping{}, false
+	}
+	return asYAMLMapping(target)
+}
+
+func resolveAlias(data []byte, doc *ast.File, n ast.Node) ast.Node {
+	alias, ok := n.(*ast.AliasNode)
+	if !ok {
+		return n
+	}
+	if alias.Value == nil || len(doc.Docs) == 0 {
+		return nil
+	}
+	tok := alias.Value.GetToken()
+	if tok == nil || tok.Position == nil {
+		return nil
+	}
+	f := &anchorFinder{data: data, name: tok.Value, before: tokenOffset(data, tok)}
+	ast.Walk(f, doc.Docs[0])
+	if f.found == nil {
+		return nil
+	}
+	return f.found
+}
+
+type anchorFinder struct {
+	data   []byte
+	name   string
+	before int
+	found  *ast.AnchorNode
+}
+
+func (f *anchorFinder) Visit(n ast.Node) ast.Visitor {
+	if a, ok := n.(*ast.AnchorNode); ok && a.Name != nil {
+		if tok := a.Name.GetToken(); tok != nil && tok.Value == f.name && tokenOffset(f.data, tok) < f.before {
+			f.found = a
+		}
+	}
+	return f
+}
+
 func setWritableFolders(r *settingsRewrite, key string, data []byte, source, folders []string) (fsutil.AtomicWriteStep, fserrors.Category, error) {
 	var doc *ast.File
 	var root yamlMapping
@@ -2104,7 +2328,7 @@ func setWritableFolders(r *settingsRewrite, key string, data []byte, source, fol
 				b.WriteByte('\n')
 			}
 			rep := b.String()
-			if data[end-1] != '\n' {
+			if !isLineBreak(data[end-1]) {
 				rep = strings.TrimSuffix(rep, "\n")
 			}
 			body = spliceBytes(data, start, end, rep)
@@ -2265,7 +2489,7 @@ func setNestedScalar(r *settingsRewrite, container, field, value string) (fsutil
 			}
 		}
 		at := lineEndAfter(data, end)
-		if at > end && data[at-1] == '\n' {
+		if at > end && isLineBreak(data[at-1]) {
 			at--
 		}
 		indent := strings.Repeat(" ", keyTok.Position.Column+1)
@@ -2784,7 +3008,7 @@ func setQuantizationFields(data []byte, model, mode, flowLevels string, levels [
 			to = seqEntryLeadingEdge(data, seq, i+1)
 		}
 		entries[i] = string(data[from:to])
-		if !strings.HasSuffix(entries[i], "\n") {
+		if e := entries[i]; e == "" || !isLineBreak(e[len(e)-1]) {
 			entries[i] += "\n"
 		}
 	}
@@ -2807,7 +3031,7 @@ func setQuantizationFields(data []byte, model, mode, flowLevels string, levels [
 		}
 	}
 	rep := kept.String() + b.String()
-	if data[end-1] != '\n' {
+	if !isLineBreak(data[end-1]) {
 		rep = strings.TrimSuffix(rep, "\n")
 	}
 	return spliceBytes(data, start, end, rep), nil
@@ -3004,7 +3228,7 @@ func setContextWindows(data []byte, m yamlMapping, value any) ([]byte, error) {
 		b.WriteByte('\n')
 	}
 	rep := b.String()
-	if data[end-1] != '\n' {
+	if !isLineBreak(data[end-1]) {
 		rep = strings.TrimSuffix(rep, "\n")
 	}
 	return spliceBytes(data, start, end, rep), nil
@@ -3060,10 +3284,7 @@ func setMappingScalar(data []byte, m yamlMapping, key, rendered string) ([]byte,
 	if properties != "" {
 		start = exactTokenOffset(data, tok)
 	}
-	end := len(data)
-	if i := bytes.IndexByte(data[start:], '\n'); i >= 0 {
-		end = start + i
-	}
+	end := nextLineBreak(data, start, len(data))
 	if c, _, ok := inlineKeyComment(data, start, end); ok {
 		end = c
 	}
@@ -3102,7 +3323,7 @@ func insertMappingEntry(data []byte, m yamlMapping, blockLines []string, flowTex
 	indent := strings.Repeat(" ", keyTok.Position.Column-1)
 	at := lineEndAfter(data, subtreeEnd(data, m.values[len(m.values)-1]))
 	var b strings.Builder
-	if at > 0 && data[at-1] != '\n' {
+	if at > 0 && !isLineBreak(data[at-1]) {
 		b.WriteByte('\n')
 	}
 	for _, ln := range blockLines {
@@ -3371,10 +3592,14 @@ func replaceBlockScalar(data []byte, mv *ast.MappingValueNode, rendered string) 
 }
 
 func lineEndAfter(data []byte, offset int) int {
-	if i := bytes.IndexByte(data[offset:], '\n'); i >= 0 {
-		return offset + i + 1
+	end := nextLineBreak(data, offset, len(data))
+	if end == len(data) {
+		return end
 	}
-	return len(data)
+	if data[end] == '\r' && end+1 < len(data) && data[end+1] == '\n' {
+		end++
+	}
+	return end + 1
 }
 
 func rewriteModelFavorites(r *settingsRewrite, op *favoriteToggleValue) (fsutil.AtomicWriteStep, fserrors.Category, error) {
@@ -3578,10 +3803,7 @@ func inlineKeyComment(data []byte, start, end int) (int, int, bool) {
 	if start < 0 || end > len(data) || start >= end {
 		return 0, 0, false
 	}
-	lineEnd := end
-	if i := bytes.IndexByte(data[start:end], '\n'); i >= 0 {
-		lineEnd = start + i
-	}
+	lineEnd := nextLineBreak(data, start, end)
 	var quote byte
 	for i := start; i < lineEnd; i++ {
 		c := data[i]

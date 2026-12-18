@@ -241,7 +241,7 @@ var _ editPatchSurface = (*tui.App)(nil)
 
 type queuedMessageSurface interface {
 	UserMessageAdded(abort <-chan struct{}, store *sessions.Store, text string, parts []sessions.ContentPart)
-	UserMessagesUnsent(store *sessions.Store, n, recorded int, outcome string) func()
+	UserMessagesUnsent(store *sessions.Store, unsent []tui.PendingReceipt, recorded int, outcome string) func()
 	DiscardHeldPrompts()
 }
 
@@ -451,11 +451,14 @@ func (c *turnController) setUnsentHook(fn func(*sessions.Store, []turn.PendingUs
 	c.onUnsent = fn
 }
 
-func (c *turnController) addUserMessage(text string, parts []sessions.ContentPart) bool {
+func (c *turnController) addUserMessage(text string, parts []sessions.ContentPart) *turn.UserMessageReceipt {
 	c.mu.Lock()
 	live := c.live
 	c.mu.Unlock()
-	return live != nil && live.loop != nil && live.loop.AddUserMessage(text, parts)
+	if live == nil || live.loop == nil {
+		return nil
+	}
+	return live.loop.AddUserMessage(text, parts)
 }
 
 // newTurnController builds the run-scoped provider-turn controller over the running
@@ -917,7 +920,7 @@ func turnRecoveryLine(err error, sessionID string) string {
 	if errors.As(err, &failure) {
 		return failure.Error()
 	}
-	return fmt.Sprintf("the turn did not finish cleanly; session %s — run `codemeld sessions doctor %s` to see what was recorded", sessionID, sessionID)
+	return fmt.Sprintf("the turn did not finish cleanly: %v; session %s — run `codemeld sessions doctor %s` to see what was recorded", err, sessionID, sessionID)
 }
 
 func turnOutcome(err error, denied bool) string {

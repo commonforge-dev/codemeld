@@ -922,10 +922,7 @@ func TestOAuthLegacyReconnectKeepsSignInRequired(t *testing.T) {
 				asURL.Store(&other.URL)
 			}
 			changed.Store(true)
-			res := credInvoke(t, registry, name)
-			if !strings.Contains(string(res.Stderr), "unavailable: sign-in required") {
-				t.Fatalf("call after reconnect = %+v (%s), want unavailable: sign-in required", res, res.Stderr)
-			}
+			credInvokeUnavailable(t, registry, name, StateSignInRequired, "server work unavailable: sign-in required")
 			if s := mgrStatus(t, m, "work"); s.State != StateSignInRequired {
 				t.Fatalf("status = %+v, want sign-in required", s)
 			}

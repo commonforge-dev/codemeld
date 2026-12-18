@@ -129,6 +129,11 @@ func TestEnforceGlobalOnly_Rejects(t *testing.T) {
 			"confinement.shared_temp_folders",
 		},
 		{
+			"confinement.hidden_env",
+			map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{"show": []any{"X"}}}},
+			"confinement.hidden_env",
+		},
+		{
 			"both confinement keys",
 			map[string]any{"confinement": map[string]any{"program_lookup": "friendly", "shared_temp_folders": "deny"}},
 			"confinement.program_lookup",

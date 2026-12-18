@@ -78,6 +78,7 @@ type ToolResult struct {
 	Terminal bool
 	WrapUp   bool
 	Notice   string
+	Refused  string
 
 	ModelContextImage string
 	DisplayPatch      string
@@ -214,8 +215,39 @@ type ToolLoop struct {
 }
 
 type PendingUserMessage struct {
-	Text  string
-	Parts []sessions.ContentPart
+	Text    string
+	Parts   []sessions.ContentPart
+	Receipt *UserMessageReceipt
+}
+
+type UserMessageReceipt struct {
+	loop      *ToolLoop
+	discarded bool
+}
+
+// Withdraw ignores closed because a closed loop never takes pending again.
+func (r *UserMessageReceipt) Withdraw() bool { return r.remove(false) }
+
+// Discard claims a message for the turn-end discard record, so a later Withdraw cannot also succeed.
+func (r *UserMessageReceipt) Discard() bool { return r.remove(true) }
+
+func (r *UserMessageReceipt) Discarded() bool {
+	r.loop.mu.Lock()
+	defer r.loop.mu.Unlock()
+	return r.discarded
+}
+
+func (r *UserMessageReceipt) remove(discard bool) bool {
+	l := r.loop
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i := slices.IndexFunc(l.pending, func(m PendingUserMessage) bool { return m.Receipt == r })
+	if i < 0 {
+		return false
+	}
+	l.pending = slices.Delete(l.pending, i, i+1)
+	r.discarded = discard
+	return true
 }
 
 const wrapUpInstruction = "For this assistant turn only, tools are no longer available. Write your final answer now, using only the information you already have. If your final answer reports why work stopped, state this cause. This restriction ends when the next user message starts a new turn; follow the tools and instructions supplied for that new turn."
@@ -395,14 +427,15 @@ func (l *ToolLoop) InFlight() bool {
 	return runner != nil && runner.InFlight()
 }
 
-func (l *ToolLoop) AddUserMessage(text string, parts []sessions.ContentPart) bool {
+func (l *ToolLoop) AddUserMessage(text string, parts []sessions.ContentPart) *UserMessageReceipt {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return false
+		return nil
 	}
-	l.pending = append(l.pending, PendingUserMessage{Text: text, Parts: parts})
-	return true
+	r := &UserMessageReceipt{loop: l}
+	l.pending = append(l.pending, PendingUserMessage{Text: text, Parts: parts, Receipt: r})
+	return r
 }
 
 func (l *ToolLoop) Unsent() []PendingUserMessage {
@@ -780,6 +813,7 @@ func (l *ToolLoop) onToolCalls(ctx context.Context, h ToolCallHandoff) error {
 	for i := range realCalls {
 		if !results[i].Denied {
 			l.deps.Store.Append(toolResultRecord(realCalls[i].ID, results[i].Content))
+			l.emitRefusalNotice(realCalls[i], results[i].Refused)
 			if results[i].Terminal {
 				terminalResult = true
 				l.emitResultNotice(results[i].Content)
@@ -1001,6 +1035,13 @@ func (l *ToolLoop) emitDenialNotice(call AssembledToolCall, info denyEnvelopeInf
 		reason = "permission denied"
 	}
 	l.deps.ToolNotice("Denied " + formatToolActivity(call) + ": " + reason)
+}
+
+func (l *ToolLoop) emitRefusalNotice(call AssembledToolCall, reason string) {
+	if l.deps.ToolNotice == nil || reason == "" {
+		return
+	}
+	l.deps.ToolNotice("Refused " + formatToolActivity(call) + ": " + reason)
 }
 
 // The text is already bounded and redacted by the dispatcher.

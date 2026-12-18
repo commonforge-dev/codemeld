@@ -138,6 +138,43 @@ func TestEmitChildAgentPair_DurableRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEmitChildAgentStart_ChosenModelAndEffortRoundTrip(t *testing.T) {
+	sess := newSession()
+	store := sessions.New("unused-in-tests", sess)
+	start := validChildStart(ids.NewV7())
+	start.Effort = "no-reasoning"
+	start.ModelChosen = true
+	if err := EmitChildAgentStart(store, childRoot, start); err != nil {
+		t.Fatalf("EmitChildAgentStart() error = %v", err)
+	}
+	evs := reloadAll(t, sess)
+	if len(evs) != 1 {
+		t.Fatalf("persisted records = %d, want 1", len(evs))
+	}
+	if err := ValidatePayload(evs[0].Kind, evs[0].Payload); err != nil {
+		t.Fatalf("ValidatePayload() rejected the start: %v", err)
+	}
+	fields := rawFields(t, evs[0].Payload)
+	if string(fields["effort"]) != `"no-reasoning"` || string(fields["model_chosen"]) != "true" {
+		t.Errorf("persisted effort/model_chosen = %s/%s, want \"no-reasoning\"/true: %s", fields["effort"], fields["model_chosen"], evs[0].Payload)
+	}
+	var got ChildAgentStart
+	mustUnmarshal(t, evs[0].Payload, &got)
+	if got.Effort != "no-reasoning" || !got.ModelChosen {
+		t.Errorf("decoded effort/model_chosen = %q/%v, want no-reasoning/true", got.Effort, got.ModelChosen)
+	}
+
+	legacy := json.RawMessage(`{"invocation_id":"` + ids.NewV7() + `","provider_id":"openai","model_id":"m","declared_paths":["/home/u/proj/a.txt"],"step_cap":12,"instruction_bytes":4,"instruction_digest":"` + hex64 + `"}`)
+	if err := ValidatePayload(KindChildAgentStart, legacy); err != nil {
+		t.Fatalf("ValidatePayload(start without effort or model_chosen) error = %v, want accepted", err)
+	}
+	var old ChildAgentStart
+	mustUnmarshal(t, legacy, &old)
+	if old.Effort != "" || old.ModelChosen {
+		t.Errorf("legacy start decoded effort/model_chosen = %q/%v, want empty/false", old.Effort, old.ModelChosen)
+	}
+}
+
 func TestChildAgentPayloads_RejectMalformed(t *testing.T) {
 	invocation := ids.NewV7()
 	overDeclared := make([]string, maxChildDeclaredPaths+1)

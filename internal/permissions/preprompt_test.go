@@ -117,8 +117,8 @@ func TestPrePromptCheck_AutoEditsAllowSkipsThePromptAndAsksAgain(t *testing.T) {
 
 			for round := 1; round <= 2; round++ {
 				decs := p.mustRun(t, path, r)
-				if d := decs[0]; !reflect.DeepEqual(d, Decision{Outcome: "once"}) {
-					t.Fatalf("round %d decision = %+v, want a bare allow once", round, d)
+				if d := decs[0]; !reflect.DeepEqual(d, Decision{Outcome: "once", WithoutAsking: true}) {
+					t.Fatalf("round %d decision = %+v, want an allow once without asking", round, d)
 				}
 				if len(p.check.calls) != round {
 					t.Fatalf("round %d check calls = %v, want one per request", round, p.check.calls)
@@ -135,6 +135,33 @@ func TestPrePromptCheck_AutoEditsAllowSkipsThePromptAndAsksAgain(t *testing.T) {
 				t.Fatalf("records = %v appends = %v, want no turn-cache entry or grant", p.cap.records, p.cap.appends)
 			}
 		})
+	}
+}
+
+func TestPrePromptCheck_OnlyTheCheckAllowIsWithoutAsking(t *testing.T) {
+	for _, path := range authorizePaths {
+		for _, tc := range []struct {
+			name  string
+			setup func(*preFixture, MatchRequest)
+			want  bool
+		}{
+			{"check allow", func(p *preFixture, _ MatchRequest) { p.check.results = map[string]PrePromptResult{"touch a": allow()} }, true},
+			{"prompt answer", func(*preFixture, MatchRequest) {}, false},
+			{"grant", func(p *preFixture, req MatchRequest) {
+				p.grants.entries = []PermissionEntry{directGrant(req.Subject, scopeProj, grantKindFolder)}
+			}, false},
+			{"turn cache", func(p *preFixture, req MatchRequest) { p.cache.hits[turnCacheKeyOf(req)] = outcomeOnce }, false},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				p := newPreFixture(PromptAllowOnce, nil)
+				r := shellBatchReq(t, modeAutoEdits, "touch a")
+				tc.setup(p, r.Req)
+				d := p.mustRun(t, path, r)[0]
+				if d.Outcome == "deny" || d.DenyEnvelope != "" || d.WithoutAsking != tc.want {
+					t.Fatalf("decision = %+v, want an allow with WithoutAsking=%v", d, tc.want)
+				}
+			})
+		}
 	}
 }
 
@@ -267,7 +294,7 @@ func TestPrePromptCheck_GroupedPlanChecksRunInInputOrder(t *testing.T) {
 			if len(p.groups) != 1 || len(p.groups[0]) != 1 || p.groups[0][0].Index != 0 || p.groups[0][0].Escalation.Note != "n" {
 				t.Fatalf("groups = %+v, want only the prompt-point member prompted with its note", p.groups)
 			}
-			if decs[0].Outcome != "once" || !reflect.DeepEqual(decs[1], Decision{Outcome: "once"}) {
+			if decs[0].Outcome != "once" || decs[0].WithoutAsking || !reflect.DeepEqual(decs[1], Decision{Outcome: "once", WithoutAsking: true}) {
 				t.Fatalf("decisions = %+v, want the prompted allow and the check's allow", decs)
 			}
 		})
@@ -598,5 +625,14 @@ func TestPrePromptCheck_MatchedAppendFailure(t *testing.T) {
 				t.Fatalf("prompts = %d records = %v appends = %v, want no fallback", p.cap.prompts+len(p.escs), p.cap.records, p.cap.appends)
 			}
 		})
+	}
+}
+
+func TestPrePromptCheck_AssignmentBearingLiteralIsEligible(t *testing.T) {
+	f := newSystemOneFixture(t)
+	for _, command := range []string{"FOO_KEY=1 ls 2>/dev/null", "env FOO_KEY=1 ls 2>/dev/null"} {
+		if reason := SystemOneEligible(f.request(t, command), f.mode(), f.blocked, command); reason != "" {
+			t.Errorf("SystemOneEligible(%q) = %q, want eligible so the dispatcher must refuse its hidden assignment", command, reason)
+		}
 	}
 }

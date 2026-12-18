@@ -361,6 +361,16 @@ func lpCall(t *testing.T, reg *tools.Registry, args map[string]any) tools.Result
 	return res
 }
 
+func lpCallUnavailable(t *testing.T, reg *tools.Registry, args map[string]any) {
+	t.Helper()
+	tool, ok := reg.Lookup("mcp__lp__probe")
+	if !ok {
+		t.Fatalf("mcp__lp__probe not registered: %v", mgrToolNames(reg))
+	}
+	res, err := tool.Invoke(context.Background(), args)
+	assertUnavailable(t, res, err, StateFailed, "server lp unavailable: failed")
+}
+
 func lpProbe(t *testing.T, reg *tools.Registry) lpReport {
 	t.Helper()
 	res := lpCall(t, reg, nil)
@@ -616,9 +626,7 @@ func TestLocalServerCrashStaysFailed(t *testing.T) {
 	if len(tail) > 2048 || !strings.Contains(tail, "key=[redacted]\n") || strings.Contains(tail, lpSecret) {
 		t.Fatalf("StderrTail (%d bytes) = %q", len(tail), tail)
 	}
-	if res := lpCall(t, reg, map[string]any{}); string(res.Stderr) != "server lp unavailable: failed\n" {
-		t.Fatalf("second call = %+v", res)
-	}
+	lpCallUnavailable(t, reg, map[string]any{})
 	starts := 0
 	for _, l := range lpLogLines(t, logPath) {
 		if strings.HasPrefix(l, "start ") {
@@ -720,9 +728,7 @@ func TestLocalServerLostPipeFailsAndStops(t *testing.T) {
 				t.Fatalf("process group already gone (%v): failure waited for cleanup", err)
 			}
 			calls := slices.Index(lpLogLines(t, logPath), "closed")
-			if res := lpCall(t, reg, nil); string(res.Stderr) != "server lp unavailable: failed\n" {
-				t.Fatalf("call after failure = %+v", res)
-			}
+			lpCallUnavailable(t, reg, nil)
 			if got, want := lpLastEvent(t, store), (events.MCPServerState{Server: "lp", Transport: "local", State: "failed", Reason: tc.reason}); got != want {
 				t.Fatalf("last event = %+v, want %+v", got, want)
 			}
@@ -960,9 +966,7 @@ func TestLocalServerBlockedCallWriteFailsTheServer(t *testing.T) {
 				t.Fatalf("last event = %+v, want %+v", got, want)
 			}
 			lpAwait(t, "the process group to stop", func() bool { return errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH) })
-			if res := lpCall(t, reg, nil); string(res.Stderr) != "server lp unavailable: failed\n" {
-				t.Fatalf("call after failure = %+v", res)
-			}
+			lpCallUnavailable(t, reg, nil)
 			within(t, "Manager.Close", 5*time.Second, m.Close)
 			starts := 0
 			for _, l := range lpLogLines(t, logPath) {

@@ -150,9 +150,12 @@ func TestManagerPauseOrRevokeFinishesRunningCallThenDisconnects(t *testing.T) {
 				}
 			}
 			before := srv.rec.count()
-			if res, err := tool.Invoke(context.Background(), nil); err != nil || res.ExitCode == 0 {
-				t.Fatalf("call after stopping = %+v, %v; want a failure", res, err)
+			stopped, stoppedText := StatePaused, "server docs unavailable: paused"
+			if revoke {
+				stopped, stoppedText = StateNotApproved, "server docs unavailable: not approved"
 			}
+			res, err := tool.Invoke(context.Background(), nil)
+			assertUnavailable(t, res, err, stopped, stoppedText)
 			if after := srv.rec.count(); after != before {
 				t.Fatalf("server got requests after close: %v", srv.rec.all()[before:])
 			}

@@ -69,6 +69,9 @@ func (a *App) overlays() []overlay {
 			name:   "settingsPicker",
 			isOpen: func() bool { return a.settingsPickerOpen },
 			dismiss: func() {
+				if a.dismissHiddenEnvPage() {
+					return
+				}
 				if a.dismissOpenRouterModelsLayer() {
 					return
 				}

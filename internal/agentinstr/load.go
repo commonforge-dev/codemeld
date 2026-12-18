@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"codemeld.dev/codemeld/internal/fserrors"
+	"codemeld.dev/codemeld/internal/fsutil"
+	"codemeld.dev/codemeld/internal/permissions"
 )
 
 // Layer values for a LoadEntry: the global file vs. an upward-walked
@@ -51,24 +53,20 @@ func GlobalPath(home string) string {
 // not-exist outcomes deterministically without chmod (whose effect is
 // environment-dependent), matching the seam style in internal/config/discovery.go.
 var (
-	readDir  = os.ReadDir
-	stat     = os.Stat
-	lstat    = os.Lstat
-	readFile = readRegular
+	readDir      = os.ReadDir
+	stat         = os.Stat
+	lstat        = os.Lstat
+	evalSymlinks = filepath.EvalSymlinks
+	readFile     = readRegular
 )
 
 var (
-	// O_NONBLOCK is what keeps a candidate replaced by a FIFO from parking the walk in
-	// open(2) instead of skipping the file.
 	openCandidate = func(path string) (*os.File, error) {
-		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return nil, &os.PathError{Op: "open", Path: path, Err: err}
-		}
-		return os.NewFile(uintptr(fd), path), nil
+		return openNoFollowAt(path, func(string) {})
 	}
-	statOpened  = (*os.File).Stat
-	readLimited = func(f *os.File, limit int64) ([]byte, error) {
+	beforeWalkedOpenat = func(string) {}
+	statOpened         = (*os.File).Stat
+	readLimited        = func(f *os.File, limit int64) ([]byte, error) {
 		return io.ReadAll(io.LimitReader(f, limit))
 	}
 )
@@ -78,12 +76,36 @@ var (
 // skip rather than an unbounded read.
 var errSizeLimit = errors.New("agentinstr: file exceeds max_file_bytes")
 
-// readRegular bounds the read so no candidate can block or unbound the walk: only an
+// O_NONBLOCK is what keeps a candidate replaced by a FIFO from parking the walk in
+// open(2) instead of skipping the file.
+func openNoFollowAt(path string, beforeOpenat func(string)) (*os.File, error) {
+	dir, err := fsutil.OpenDirNoFollow(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	beforeOpenat(path)
+	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+func openWalkedCandidate(path string) (*os.File, error) {
+	return openNoFollowAt(path, beforeWalkedOpenat)
+}
+
+func readRegular(path string, maxFileBytes int) ([]byte, error) {
+	return readOpened(path, maxFileBytes, openCandidate)
+}
+
+// readOpened bounds the read so no candidate can block or unbound the walk: only an
 // opened regular target is read, only when its own size snapshot is within maxFileBytes,
 // and only to that snapshot plus one probe byte, which turns a target that changes type
 // or length under the descriptor into an error.
-func readRegular(path string, maxFileBytes int) ([]byte, error) {
-	f, err := openCandidate(path)
+func readOpened(path string, maxFileBytes int, open func(string) (*os.File, error)) ([]byte, error) {
+	f, err := open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +147,14 @@ type LoadEntry struct {
 	Content       []byte            // file bytes when loaded; nil when skipped
 }
 
+type LinkRefusedError struct {
+	Path string
+}
+
+func (e *LinkRefusedError) Error() string {
+	return e.Path + " is a symbolic link"
+}
+
 type SelectionMode int
 
 const (
@@ -152,7 +182,7 @@ type Selection struct {
 // halting the walk. The walk is independent of discovery.boundary: it
 // always proceeds to the filesystem root and this function never consults that
 // setting. home is the absolute home directory ("" disables the global file).
-func LoadAgentInstructions(home, launchDir string, maxFileBytes int, sel Selection) ([]LoadEntry, error) {
+func LoadAgentInstructions(home, launchDir string, maxFileBytes int, sel Selection, blocked *permissions.BlockedPaths, followLinks bool) ([]LoadEntry, error) {
 	switch sel.Mode {
 	case DiscoverAll, DiscoverAllButLaunchDir:
 	case DiscoverNone:
@@ -161,7 +191,7 @@ func LoadAgentInstructions(home, launchDir string, maxFileBytes int, sel Selecti
 		if !filepath.IsAbs(sel.Path) {
 			return nil, fmt.Errorf("agentinstr: explicit AGENTS.md path %q is not absolute", sel.Path)
 		}
-		if e, ok := loadCandidate(filepath.Clean(sel.Path), LayerWalked, 2, maxFileBytes); ok {
+		if e, ok := loadCandidate(filepath.Clean(sel.Path), LayerWalked, 2, maxFileBytes, nil, true); ok {
 			return []LoadEntry{e}, nil
 		}
 		return nil, nil
@@ -178,7 +208,7 @@ func LoadAgentInstructions(home, launchDir string, maxFileBytes int, sel Selecti
 	seen := make(map[string]bool)
 
 	if globalPath := GlobalPath(home); globalPath != "" {
-		if e, ok := loadCandidate(globalPath, LayerGlobal, 1, maxFileBytes); ok {
+		if e, ok := loadCandidate(globalPath, LayerGlobal, 1, maxFileBytes, nil, true); ok {
 			entries = append(entries, e)
 			seen[globalPath] = true
 		}
@@ -211,7 +241,12 @@ func LoadAgentInstructions(home, launchDir string, maxFileBytes int, sel Selecti
 		if seen[candidate] {
 			continue // already loaded via the global slot — dedup by absolute path
 		}
-		if e, ok := loadCandidate(candidate, LayerWalked, order, maxFileBytes); ok {
+		if !followLinks {
+			if info, lerr := lstat(candidate); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+				return nil, &LinkRefusedError{Path: candidate}
+			}
+		}
+		if e, ok := loadCandidate(candidate, LayerWalked, order, maxFileBytes, blocked, followLinks); ok {
 			entries = append(entries, e)
 			seen[candidate] = true
 			order++
@@ -225,7 +260,7 @@ func LoadAgentInstructions(home, launchDir string, maxFileBytes int, sel Selecti
 // not exist (silently absent: no entry, and order is left unconsumed). Otherwise
 // it returns a LoadEntry that is loaded (Content set) or skipped (size_limit or
 // unreadable). order is the load_order the entry occupies when present.
-func loadCandidate(path, layer string, order, maxFileBytes int) (LoadEntry, bool) {
+func loadCandidate(path, layer string, order, maxFileBytes int, blocked *permissions.BlockedPaths, followLinks bool) (LoadEntry, bool) {
 	info, err := stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -235,11 +270,34 @@ func loadCandidate(path, layer string, order, maxFileBytes int) (LoadEntry, bool
 		}
 		return unreadable(path, layer, order, err), true
 	}
+	resolve, read := evalSymlinks, readFile
+	if !followLinks {
+		resolve = func(p string) (string, error) {
+			parent, err := evalSymlinks(filepath.Dir(p))
+			return filepath.Join(parent, filepath.Base(p)), err
+		}
+		read = func(p string, limit int) ([]byte, error) { return readOpened(p, limit, openWalkedCandidate) }
+	}
+	resolved, err := resolve(path)
+	if err != nil {
+		return unreadable(path, layer, order, err), true
+	}
+	if _, hit := blocked.Blocking(resolved); hit {
+		return LoadEntry{
+			Path:          path,
+			Layer:         layer,
+			LoadOrder:     order,
+			Skipped:       true,
+			SkipReason:    SkipUnreadable,
+			ErrorCategory: fserrors.PermissionDenied,
+			ErrorDetail:   path + " resolves into a blocked path",
+		}, true
+	}
 	// size > cap skips; a file exactly at the cap is allowed.
 	if info.Size() > int64(maxFileBytes) {
 		return sizeLimited(path, layer, order), true
 	}
-	content, rerr := readFile(path, maxFileBytes)
+	content, rerr := read(resolved, maxFileBytes)
 	if rerr != nil {
 		if errors.Is(rerr, errSizeLimit) {
 			return sizeLimited(path, layer, order), true

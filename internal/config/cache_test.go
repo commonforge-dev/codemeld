@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2734,5 +2735,235 @@ func TestNewCache_MCPServersMalformedShapeFails(t *testing.T) {
 		if _, err := NewCache(map[string]any{"mcp_servers": value}, "", nil); err == nil {
 			t.Errorf("NewCache(mcp_servers: %#v) succeeded, want an error", value)
 		}
+	}
+}
+
+func TestNewCache_HiddenEnv(t *testing.T) {
+	c, err := NewCache(map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{
+		"hide": []any{"MYAPP_PW2", "*_SEAL"},
+		"show": []any{"GH_HOST"},
+	}}}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hide, show := c.HiddenEnv(); !reflect.DeepEqual(hide, []string{"MYAPP_PW2", "*_SEAL"}) || !reflect.DeepEqual(show, []string{"GH_HOST"}) {
+		t.Errorf("HiddenEnv() = %v, %v; want [MYAPP_PW2 *_SEAL], [GH_HOST]", hide, show)
+	}
+
+	for _, composed := range []map[string]any{{}, {"confinement": map[string]any{"vcs_user_config": "allow"}}} {
+		c, err := NewCache(composed, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hide, show := c.HiddenEnv(); len(hide) != 0 || len(show) != 0 {
+			t.Errorf("HiddenEnv() for %v = %v, %v; want both empty", composed, hide, show)
+		}
+	}
+}
+
+func TestCacheEditHiddenEnv_WritesGlobalLayerThenAccessor(t *testing.T) {
+	global := filepath.Join(t.TempDir(), "settings.yaml")
+	writeAt(t, global, "# mine\nconfinement:\n  hidden_env:\n    hide: [myapp_pw2]\n")
+	c := newCacheOrFatal(t, map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{"hide": []any{"myapp_pw2"}}}}, "/r", []string{global})
+
+	for _, step := range []struct {
+		key, name  string
+		add        bool
+		file       string
+		hide, show []string
+	}{
+		{KeyHiddenEnvShow, "GITHUB_TOKEN", true, "# mine\nconfinement:\n  hidden_env:\n    hide: [myapp_pw2]\n    show: [GITHUB_TOKEN]\n", []string{"myapp_pw2"}, []string{"GITHUB_TOKEN"}},
+		{KeyHiddenEnvHide, "MYAPP_PW2", true, "# mine\nconfinement:\n  hidden_env:\n    hide: [myapp_pw2]\n    show: [GITHUB_TOKEN]\n", []string{"myapp_pw2"}, []string{"GITHUB_TOKEN"}},
+		{KeyHiddenEnvHide, "MYAPP_PW2", false, "# mine\nconfinement:\n  hidden_env:\n    hide: []\n    show: [GITHUB_TOKEN]\n", []string{}, []string{"GITHUB_TOKEN"}},
+	} {
+		if reason, cat, err := c.EditHiddenEnv(step.key, step.name, step.add, nil); reason != ReasonNone || cat != "" || err != nil {
+			t.Fatalf("EditHiddenEnv(%s, %s, %t) = (%q, %q, %v), want success", step.key, step.name, step.add, reason, cat, err)
+		}
+		if got := readAt(t, global); got != step.file {
+			t.Fatalf("after EditHiddenEnv(%s, %s, %t) global = %q, want %q", step.key, step.name, step.add, got, step.file)
+		}
+		if hide, show := c.HiddenEnv(); !reflect.DeepEqual(hide, step.hide) || !reflect.DeepEqual(show, step.show) {
+			t.Fatalf("after EditHiddenEnv(%s, %s, %t) HiddenEnv() = %#v, %#v; want %#v, %#v", step.key, step.name, step.add, hide, show, step.hide, step.show)
+		}
+	}
+}
+
+func TestCacheEditHiddenEnv_ExternalChangeWins(t *testing.T) {
+	hideAB := map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{"hide": []any{"A", "B"}}}}
+	var allowHide, allowShow []string
+	for _, tc := range []struct {
+		name, seed, external string
+		composed             map[string]any
+		key, entry           string
+		add                  bool
+		allow                func(hide, show []string) bool
+		file                 string
+		hide, show           []string
+	}{
+		{
+			name: "no-op remove adopts the saved list", seed: "attribution: true\n",
+			external: "confinement:\n  hidden_env:\n    show: [GH_*]\n",
+			key:      KeyHiddenEnvShow, entry: "GH_HOST",
+			file: "confinement:\n  hidden_env:\n    show: [GH_*]\n",
+			show: []string{"GH_*"},
+		},
+		{
+			name: "external addition is kept", seed: "attribution: true\n",
+			external: "confinement:\n  hidden_env:\n    hide: [A]\n",
+			key:      KeyHiddenEnvHide, entry: "B", add: true,
+			file: "confinement:\n  hidden_env:\n    hide: [A, B]\n",
+			hide: []string{"A", "B"},
+		},
+		{
+			name: "external removal is kept", seed: "confinement:\n  hidden_env:\n    hide: [A, B]\n", composed: hideAB,
+			external: "confinement:\n  hidden_env:\n    hide: [A]\n",
+			key:      KeyHiddenEnvHide, entry: "C", add: true,
+			file: "confinement:\n  hidden_env:\n    hide: [A, C]\n",
+			hide: []string{"A", "C"},
+		},
+		{
+			name: "refused edit writes nothing but adopts the saved lists", seed: "attribution: true\n",
+			external: "confinement:\n  hidden_env:\n    hide: [A]\n    show: [S]\n",
+			key:      KeyHiddenEnvHide, entry: "B", add: true,
+			allow: func(hide, show []string) bool {
+				allowHide, allowShow = hide, show
+				return false
+			},
+			file: "confinement:\n  hidden_env:\n    hide: [A]\n    show: [S]\n",
+			hide: []string{"A"}, show: []string{"S"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allowHide, allowShow = nil, nil
+			global := filepath.Join(t.TempDir(), "settings.yaml")
+			writeAt(t, global, tc.seed)
+			c := newCacheOrFatal(t, tc.composed, "/r", []string{global})
+			writeAt(t, global, tc.external)
+			if reason, cat, err := c.EditHiddenEnv(tc.key, tc.entry, tc.add, tc.allow); reason != ReasonNone || cat != "" || err != nil {
+				t.Fatalf("EditHiddenEnv = (%q, %q, %v), want success", reason, cat, err)
+			}
+			if got := readAt(t, global); got != tc.file {
+				t.Fatalf("global = %q, want %q", got, tc.file)
+			}
+			if hide, show := c.HiddenEnv(); !slices.Equal(hide, tc.hide) || !slices.Equal(show, tc.show) {
+				t.Fatalf("HiddenEnv() = %#v, %#v; want %#v, %#v", hide, show, tc.hide, tc.show)
+			}
+			if tc.allow != nil && (!slices.Equal(allowHide, []string{"A"}) || !slices.Equal(allowShow, []string{"S"})) {
+				t.Fatalf("allow got %#v, %#v; want the saved lists [A], [S]", allowHide, allowShow)
+			}
+		})
+	}
+}
+
+func TestCacheEditHiddenEnv_MergedContainerKeepsInheritedLists(t *testing.T) {
+	for name, seed := range map[string]string{
+		"confinement merge": "model: {active: &conf {hidden_env: {hide: [A], show: [GITHUB_TOKEN]}}}\nconfinement: {<<: *conf}\n",
+		"root merge":        "<<: {confinement: {hidden_env: {hide: [A], show: [GITHUB_TOKEN]}}}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			global := filepath.Join(t.TempDir(), "settings.yaml")
+			writeAt(t, global, seed)
+			_, composed, _, err := LoadYAML(global)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := newCacheOrFatal(t, composed, "/r", []string{global})
+			if reason, cat, err := c.EditHiddenEnv(KeyHiddenEnvHide, "B", true, nil); reason != ReasonNone || cat != "" || err != nil {
+				t.Fatalf("EditHiddenEnv = (%q, %q, %v), want success", reason, cat, err)
+			}
+			_, raw, _, err := LoadYAML(global)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := NewCache(raw, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantHide, wantShow := saved.HiddenEnv()
+			if !slices.Equal(wantHide, []string{"A", "B"}) || !slices.Equal(wantShow, []string{"GITHUB_TOKEN"}) {
+				t.Fatalf("saved lists = %#v, %#v; want [A B], [GITHUB_TOKEN]", wantHide, wantShow)
+			}
+			if hide, show := c.HiddenEnv(); !slices.Equal(hide, wantHide) || !slices.Equal(show, wantShow) {
+				t.Fatalf("HiddenEnv() = %#v, %#v; want the saved lists %#v, %#v", hide, show, wantHide, wantShow)
+			}
+		})
+	}
+}
+
+func TestCacheEditHiddenEnv_AliasedListAdoptsBothSavedLists(t *testing.T) {
+	composed := map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{"hide": []any{"FOO"}, "show": []any{"FOO"}}}}
+	for name, seed := range map[string]string{
+		"block": "confinement:\n  hidden_env:\n    hide: &names\n      - FOO\n    show: *names\n",
+		"flow":  "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: *names\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			global := filepath.Join(t.TempDir(), "settings.yaml")
+			writeAt(t, global, seed)
+			c := newCacheOrFatal(t, composed, "/r", []string{global})
+			if reason, cat, err := c.EditHiddenEnv(KeyHiddenEnvHide, "BAR", true, nil); reason != ReasonNone || cat != "" || err != nil {
+				t.Fatalf("EditHiddenEnv = (%q, %q, %v), want success", reason, cat, err)
+			}
+			_, raw, _, err := LoadYAML(global)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, err := NewCache(raw, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantHide, wantShow := saved.HiddenEnv()
+			if !slices.Equal(wantShow, []string{"FOO", "BAR"}) {
+				t.Fatalf("saved show = %#v, want the alias to carry [FOO BAR]", wantShow)
+			}
+			if hide, show := c.HiddenEnv(); !slices.Equal(hide, wantHide) || !slices.Equal(show, wantShow) {
+				t.Fatalf("HiddenEnv() = %#v, %#v; want the saved lists %#v, %#v", hide, show, wantHide, wantShow)
+			}
+		})
+	}
+}
+
+func TestCacheEditHiddenEnv_FailureLeavesAccessor(t *testing.T) {
+	dir := t.TempDir()
+	global := filepath.Join(dir, "settings.yaml")
+	const seed = "confinement:\n  hidden_env:\n    hide: [A]\n"
+	writeAt(t, global, seed)
+	composed := map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{"hide": []any{"A"}}}}
+	check := func(t *testing.T, c *Cache) {
+		t.Helper()
+		if hide, show := c.HiddenEnv(); !reflect.DeepEqual(hide, []string{"A"}) || len(show) != 0 {
+			t.Errorf("HiddenEnv() = %#v, %#v after a failed edit; want [A], []", hide, show)
+		}
+		if got := readAt(t, global); got != seed {
+			t.Errorf("failed edit changed bytes: %q", got)
+		}
+	}
+
+	t.Run("write failure", func(t *testing.T) {
+		c := newCacheOrFatal(t, composed, "/r", []string{global})
+		sentinel := errors.New("forced temp-file sync failure")
+		restore := fsutil.SetSyncFileForTest(func(*os.File) error { return sentinel })
+		reason, _, err := c.EditHiddenEnv(KeyHiddenEnvShow, "B", true, nil)
+		restore()
+		if reason != ReasonWriteError || !errors.Is(err, sentinel) {
+			t.Fatalf("= (%q, %v), want write_error wrapping the sentinel", reason, err)
+		}
+		check(t, c)
+	})
+	for _, tc := range []struct {
+		name   string
+		layers []string
+		key    string
+	}{
+		{"no global layer", nil, KeyHiddenEnvShow},
+		{"empty global layer", []string{""}, KeyHiddenEnvShow},
+		{"other key", []string{global}, KeyRetentionDays},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCacheOrFatal(t, composed, "/r", tc.layers)
+			if reason, cat, err := c.EditHiddenEnv(tc.key, "B", true, nil); reason != ReasonRereadParseError || cat != "" || err == nil {
+				t.Fatalf("= (%q, %q, %v), want (reread_parse_error, \"\", error)", reason, cat, err)
+			}
+			check(t, c)
+		})
 	}
 }

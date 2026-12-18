@@ -3,6 +3,8 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -37,6 +39,11 @@ func dispatchLiteral(ctx context.Context, literalInput string, scope string, aut
 	if err := ctx.Err(); err != nil {
 		return tools.Result{}, err
 	}
+	if decision.WithoutAsking {
+		if err := refuseHiddenLiteralAssignment(canonical); err != nil {
+			return tools.Result{}, err
+		}
+	}
 	setShellRequests(ctx, []permissions.MatchRequest{req})
 
 	// The shell decides what this text runs, so an `rg` anywhere in it — including behind a
@@ -49,8 +56,13 @@ func dispatchLiteral(ctx context.Context, literalInput string, scope string, aut
 	}
 	// One `sh -c` shares one environment, so a literal that reaches hg at all takes the isolated
 	// one; the read-only programs that may share it need nothing beyond PATH.
+	var controls []string
 	if decision.ReadOnlyAuto && permissions.LiteralRunsHg(canonical) {
 		env = hgAutoEnv()
+		controls = env
+	}
+	if decision.WithoutAsking {
+		env = withoutSecretsKeeping(env, controls)
 	}
 
 	authority, _ := permissions.ClassifyExceptional(req, modeCtx)
@@ -102,13 +114,13 @@ func dispatchDirect(ctx context.Context, stages []permissions.StageNormalization
 	}
 
 	// Pass 1: authorize every stage before any runs. A denied stage denies the whole pipeline.
-	auto, err := authorizeStages(ctx, stages, scope, home, batch, modeCtx, pipeline, mergedFrom, asks)
+	auto, unasked, err := authorizeStages(ctx, stages, scope, home, batch, modeCtx, pipeline, mergedFrom, asks)
 	if err != nil {
 		return tools.Result{}, err
 	}
 
 	// Pass 2: every stage authorized — run the pipe group.
-	group, err := runPipeGroup(ctx, stages, auto, scope, home, run, mergedFrom != "")
+	group, err := runPipeGroup(ctx, stages, auto, unasked, scope, home, run, mergedFrom != "")
 	if err != nil {
 		return tools.Result{}, err
 	}
@@ -116,13 +128,13 @@ func dispatchDirect(ctx context.Context, stages []permissions.StageNormalization
 }
 
 // authorizeStages returns, per stage, whether the active mode allowed it because it classified
-// read-only.
-func authorizeStages(ctx context.Context, stages []permissions.StageNormalization, scope string, home string, batch BatchAuthorizer, modeCtx permissions.ModeContext, pipeline string, mergedFrom string, asks []bool) ([]bool, error) {
+// read-only, and whether it was allowed without asking the user.
+func authorizeStages(ctx context.Context, stages []permissions.StageNormalization, scope string, home string, batch BatchAuthorizer, modeCtx permissions.ModeContext, pipeline string, mergedFrom string, asks []bool) ([]bool, []bool, error) {
 	reqs := make([]BatchAuthRequest, len(stages))
 	for i, stage := range stages {
 		req, err := stageRequest(stage, scope, home, modeCtx, pipeline)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		req.ModeCtx.ShellPathAsk = i < len(asks) && asks[i]
 		if mergedFrom != "" {
@@ -132,26 +144,28 @@ func authorizeStages(ctx context.Context, stages []permissions.StageNormalizatio
 	}
 	decisions, err := batch.AuthorizeBatch(ctx, reqs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	auto := make([]bool, len(stages))
+	unasked := make([]bool, len(stages))
 	for i, decision := range decisions {
 		if decision.DenyEnvelope != "" {
-			return nil, &DeniedError{Envelope: decision.DenyEnvelope, WrapUp: decision.WrapUp}
+			return nil, nil, &DeniedError{Envelope: decision.DenyEnvelope, WrapUp: decision.WrapUp}
 		}
 		if i < len(auto) {
 			auto[i] = decision.ReadOnlyAuto
+			unasked[i] = decision.WithoutAsking
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	matchReqs := make([]permissions.MatchRequest, len(reqs))
 	for i, r := range reqs {
 		matchReqs[i] = r.Req
 	}
 	setShellRequests(ctx, matchReqs)
-	return auto, nil
+	return auto, unasked, nil
 }
 
 func stageRequest(stage permissions.StageNormalization, scope string, home string, modeCtx permissions.ModeContext, pipeline string) (BatchAuthRequest, error) {
@@ -188,7 +202,7 @@ func dispatchStaged(ctx context.Context, stages []permissions.StageNormalization
 	if err != nil {
 		return tools.Result{}, err
 	}
-	auto, err := authorizeStages(ctx, stages, scope, home, batch, modeCtx, "", mergedFrom, asks)
+	auto, unasked, err := authorizeStages(ctx, stages, scope, home, batch, modeCtx, "", mergedFrom, asks)
 	if err != nil {
 		return tools.Result{}, err
 	}
@@ -209,7 +223,7 @@ func dispatchStaged(ctx context.Context, stages []permissions.StageNormalization
 			all.exitCode = -1
 			return toResult(all), nil
 		}
-		group, err := runPipeGroup(ctx, stages[start:end], auto[start:end], scope, home, run, start == 0 && mergedFrom != "")
+		group, err := runPipeGroup(ctx, stages[start:end], auto[start:end], unasked[start:end], scope, home, run, start == 0 && mergedFrom != "")
 		if err != nil {
 			return tools.Result{}, err
 		}
@@ -246,8 +260,8 @@ type stagePlan struct {
 // ErrPipelineUnsupported from the preflight falls back to the sequential loop; every other preflight
 // error returns before any process or event, and a post-launch error returns without retrying, so no
 // stage can execute twice.
-func runPipeGroup(ctx context.Context, stages []permissions.StageNormalization, autoAllowed []bool, scope string, home string, run Runner, mergeHeadStderr bool) (pipeGroupResult, error) {
-	plans, err := planStages(stages, autoAllowed, scope, home, run)
+func runPipeGroup(ctx context.Context, stages []permissions.StageNormalization, autoAllowed []bool, unasked []bool, scope string, home string, run Runner, mergeHeadStderr bool) (pipeGroupResult, error) {
+	plans, err := planStages(stages, autoAllowed, unasked, scope, home, run)
 	if err != nil {
 		return pipeGroupResult{}, err
 	}
@@ -278,7 +292,7 @@ func runPipeGroup(ctx context.Context, stages []permissions.StageNormalization, 
 	return runStagesSequentially(ctx, plans, run)
 }
 
-func planStages(stages []permissions.StageNormalization, autoAllowed []bool, scope string, home string, run Runner) ([]stagePlan, error) {
+func planStages(stages []permissions.StageNormalization, autoAllowed []bool, unasked []bool, scope string, home string, run Runner) ([]stagePlan, error) {
 	plans := make([]stagePlan, len(stages))
 	for i, stage := range stages {
 		if res, answered := builtinLookupResult(stage); answered {
@@ -300,6 +314,10 @@ func planStages(stages []permissions.StageNormalization, autoAllowed []bool, sco
 		// An `env -i` stage instead takes its assignments as the whole environment. A stage with no
 		// assignments and no clear state leaves Env nil so the runner inherits the parent environment.
 		pinName, pin := probeEnvPin(stage)
+		var controls []string
+		if pin != "" {
+			controls = []string{pin}
+		}
 		switch {
 		case stage.ClearEnvironment && pin != "":
 			spec.Env = append(slices.Clone(stage.Assignments), pin)
@@ -307,9 +325,11 @@ func planStages(stages []permissions.StageNormalization, autoAllowed []bool, sco
 			spec.Env = stage.Assignments
 		case i < len(autoAllowed) && autoAllowed[i] && stageRunsHg(stage):
 			spec.Env = hgAutoEnv()
+			controls = spec.Env
 		case i < len(autoAllowed) && autoAllowed[i] && stageRunsJJ(stage):
 			spec.Argv = jjAutoArgv(spec.Argv)
 			spec.Env = jjAutoEnv()
+			controls = spec.Env
 		case i < len(autoAllowed) && autoAllowed[i] && stageRunsPS(stage):
 			spec.Env = execEnvWithout(nil, psEncoderPathEnv)
 		case pin != "" && len(stage.Assignments) > 0:
@@ -318,6 +338,13 @@ func planStages(stages []permissions.StageNormalization, autoAllowed []bool, sco
 			spec.Env = execEnvWithout([]string{pin}, pinName)
 		case len(stage.Assignments) > 0 || stageRunsRipgrep(stage):
 			spec.Env = execEnvWithout(stage.Assignments, ripgrepConfigEnv)
+		}
+		if i < len(unasked) && unasked[i] {
+			if spec.Env == nil {
+				spec.Env = os.Environ()
+			}
+			spec.Env = withoutSecretsKeeping(spec.Env, controls)
+			spec.Assignments = runner.WithoutSecrets(spec.Assignments)
 		}
 		if i < len(autoAllowed) && autoAllowed[i] && stageRunsGit(stage) {
 			spec.Argv = gitAutoArgv(spec.Argv)
@@ -332,6 +359,40 @@ func planStages(stages []permissions.StageNormalization, autoAllowed []bool, sco
 		plans[i] = stagePlan{spec: spec, subject: req.Req.Subject}
 	}
 	return plans, nil
+}
+
+// withoutSecretsKeeping puts back codemeld's own isolation entries, because a user hide pattern
+// such as "*" would otherwise strip them and reopen the configuration they shut out.
+func withoutSecretsKeeping(env, controls []string) []string {
+	kept := runner.WithoutSecrets(env)
+	for _, c := range controls {
+		if !slices.Contains(kept, c) {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+// refuseHiddenLiteralAssignment exists because `sh -c` sets the text's own assignments after the
+// environment is filtered.
+func refuseHiddenLiteralAssignment(canonical string) error {
+	stages := permissions.LiteralStages(canonical)
+	opaque := &MalformedCommandError{Err: errors.New("a command run without asking must show every variable it sets; run it as separate commands")}
+	if len(stages) == 0 {
+		return opaque
+	}
+	for _, stage := range stages {
+		if stage.Route != permissions.RouteDirect {
+			return opaque
+		}
+		for _, a := range stage.Assignments {
+			if len(runner.WithoutSecrets([]string{a})) == 0 {
+				name, _, _ := strings.Cut(a, "=")
+				return &MalformedCommandError{Err: fmt.Errorf("%s is a hidden environment variable, so a command run without asking cannot set it; drop the assignment", name)}
+			}
+		}
+	}
+	return nil
 }
 
 func pipelineSpecs(plans []stagePlan) ([]runner.RunSpec, bool) {

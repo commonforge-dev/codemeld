@@ -226,7 +226,7 @@ func TestRegisterActions_ThreadsCapToPersistedEnd(t *testing.T) {
 			t.Fatalf("registered vcs_status is %T, want *ActionTool", got)
 		}
 		cwd, cwdErr := at.EffectiveCWD()
-		if _, err := at.InvokeWithEffectiveCWD(context.Background(), nil, cwd, cwdErr); err != nil {
+		if _, err := at.InvokeWithEffectiveCWD(context.Background(), nil, cwd, cwdErr, false); err != nil {
 			t.Fatalf("InvokeWithEffectiveCWD: %v", err)
 		}
 		assertCapped(t, c.persistedEnd(t))
@@ -1635,7 +1635,7 @@ func invokeBothWays(t *testing.T, reg *tools.Registry, run *operandRunner, actio
 	out = append(out, invocation{err, run.gotSpec.Argv})
 	run.gotSpec = cmdrunner.RunSpec{}
 	cwd, cwdErr := at.EffectiveCWD()
-	_, err = at.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr)
+	_, err = at.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr, false)
 	return append(out, invocation{err, run.gotSpec.Argv})
 }
 
@@ -1732,7 +1732,7 @@ func TestActionTool_RestoreFileRefusesADeletedDirectoryThroughTheRealBackend(t *
 				"Invoke": func(args map[string]any) error { _, err := tool.Invoke(context.Background(), args); return err },
 				"InvokeWithEffectiveCWD": func(args map[string]any) error {
 					cwd, cwdErr := tool.EffectiveCWD()
-					_, err := tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr)
+					_, err := tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr, false)
 					return err
 				},
 			}
@@ -1809,7 +1809,7 @@ func TestActionTool_BranchSwitchRefusesRevisionExpressionsThroughTheRealBackend(
 				"Invoke": func(args map[string]any) error { _, err := tool.Invoke(context.Background(), args); return err },
 				"InvokeWithEffectiveCWD": func(args map[string]any) error {
 					cwd, cwdErr := tool.EffectiveCWD()
-					_, err := tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr)
+					_, err := tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr, false)
 					return err
 				},
 			}
@@ -1980,7 +1980,7 @@ func TestActionTool_AmendRefusesUnlessTheLastCommitIsLocal(t *testing.T) {
 					_, err = tool.Invoke(context.Background(), args)
 				} else {
 					cwd, cwdErr := tool.EffectiveCWD()
-					_, err = tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr)
+					_, err = tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr, false)
 				}
 				var want [][]string
 				if tc.query != nil {
@@ -2101,7 +2101,7 @@ func TestActionTool_AmendChecksTheRepositoryItRunsIn(t *testing.T) {
 					_, err = tool.Invoke(context.Background(), args)
 				} else {
 					cwd, cwdErr := tool.EffectiveCWD()
-					_, err = tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr)
+					_, err = tool.InvokeWithEffectiveCWD(context.Background(), args, cwd, cwdErr, false)
 				}
 
 				wantCwd, cwdErr := tool.EffectiveCWD()
@@ -2233,5 +2233,128 @@ func TestBuiltinGitReadOnlyActions_RunNoRepositoryConfiguredProgram(t *testing.T
 				t.Fatalf("read-only tools = %v, want %v", ran, wantReadOnly)
 			}
 		})
+	}
+}
+
+func setSecretEnv(t *testing.T) []string {
+	t.Helper()
+	t.Setenv("GITHUB_TOKEN", "gh-secret-value")
+	t.Setenv("my_api_token", "lower-secret-value")
+	t.Setenv("DB_URL", "postgres://u:pw@host/db")
+	return []string{"gh-secret-value", "lower-secret-value", "postgres://u:pw@host/db"}
+}
+
+func assertFilteredEnv(t *testing.T, label string, env, secrets []string) {
+	t.Helper()
+	if !slices.ContainsFunc(env, func(e string) bool { return strings.HasPrefix(e, "PATH=") }) {
+		t.Fatalf("%s: Env = %v, want a filtered environment keeping PATH", label, env)
+	}
+	for _, e := range env {
+		for _, s := range secrets {
+			if strings.Contains(e, s) {
+				t.Fatalf("%s: Env entry %q carries a secret", label, e)
+			}
+		}
+	}
+}
+
+func TestActionTool_ActionEnvFollowsWithoutAsking(t *testing.T) {
+	secrets := setSecretEnv(t)
+	for _, withoutAsking := range []bool{true, false} {
+		run := &scriptRunner{results: []cmdrunner.RunResult{{}}}
+		tool := builtinAction(t, "git", "status", t.TempDir(), run)
+		cwd, cwdErr := tool.EffectiveCWD()
+		if _, err := tool.InvokeWithEffectiveCWD(context.Background(), nil, cwd, cwdErr, withoutAsking); err != nil {
+			t.Fatalf("InvokeWithEffectiveCWD(%v): %v", withoutAsking, err)
+		}
+		if len(run.specs) != 1 {
+			t.Fatalf("execs = %v, want the action alone", run.argvs())
+		}
+		if withoutAsking {
+			assertFilteredEnv(t, "unasked action", run.specs[0].Env, secrets)
+		} else if run.specs[0].Env != nil {
+			t.Fatalf("approved action Env = %v, want nil so the runner inherits", run.specs[0].Env)
+		}
+	}
+}
+
+func TestActionTool_OwnQueriesGetFilteredEnv(t *testing.T) {
+	secrets := setSecretEnv(t)
+	root := t.TempDir()
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	cases := []struct {
+		name    string
+		results []cmdrunner.RunResult
+		run     func(*scriptRunner) error
+		queries int
+	}{
+		{"protected-file check", []cmdrunner.RunResult{{Stdout: []byte(sha + "\n")}, {ExitCode: 1}}, func(r *scriptRunner) error {
+			builtinAction(t, "git", "branch-switch", root, r).ProtectedStateRisk(context.Background(), map[string]any{"branch": "other"}, fixedProtected(filepath.Join(root, "settings.yaml")))
+			return nil
+		}, 2},
+		{"branch-switch operand check", []cmdrunner.RunResult{{Stdout: []byte("other\n")}, {}}, func(r *scriptRunner) error {
+			tool := builtinAction(t, "hg", "branch-switch", root, r)
+			cwd, cwdErr := tool.EffectiveCWD()
+			_, err := tool.InvokeWithEffectiveCWD(context.Background(), map[string]any{"branch": "other"}, cwd, cwdErr, false)
+			return err
+		}, 1},
+		{"restore operand check", []cmdrunner.RunResult{{Stdout: []byte("gone.txt\n")}, {}}, func(r *scriptRunner) error {
+			tool := builtinAction(t, "git", "restore-file", root, r)
+			cwd, cwdErr := tool.EffectiveCWD()
+			_, err := tool.InvokeWithEffectiveCWD(context.Background(), map[string]any{"path": "gone.txt"}, cwd, cwdErr, false)
+			return err
+		}, 1},
+		{"amend check", []cmdrunner.RunResult{{}, {}}, func(r *scriptRunner) error {
+			tool := amendTool("git", root, []string{"git", "commit", "--amend", "-m", "{message}"}, r)
+			cwd, cwdErr := tool.EffectiveCWD()
+			_, err := tool.InvokeWithEffectiveCWD(context.Background(), map[string]any{"message": "m"}, cwd, cwdErr, false)
+			return err
+		}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := &scriptRunner{results: tc.results}
+			if err := tc.run(run); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if len(run.specs) < tc.queries {
+				t.Fatalf("execs = %v, want at least %d own queries", run.argvs(), tc.queries)
+			}
+			for i, spec := range run.specs[:tc.queries] {
+				assertFilteredEnv(t, fmt.Sprintf("query %d %v", i, spec.Argv), spec.Env, secrets)
+			}
+		})
+	}
+}
+
+type cappingRunner struct {
+	stdout []byte
+	cap    int
+}
+
+func (r *cappingRunner) NewInvocationID() string { return ids.NewV7() }
+
+func (r *cappingRunner) Exec(_ context.Context, spec cmdrunner.RunSpec) (cmdrunner.RunResult, error) {
+	keep := min(len(r.stdout), max(spec.StdoutCapture, r.cap))
+	return cmdrunner.RunResult{InvocationID: spec.InvocationID, Stdout: r.stdout[:keep], StdoutTotal: int64(len(r.stdout))}, nil
+}
+
+func TestActionTool_ProtectQueryReadsAResultAboveTheOutputCapInFull(t *testing.T) {
+	out := bytes.Repeat([]byte("a"), 4096)
+	tool := builtinAction(t, "git", "restore-file", t.TempDir(), &cappingRunner{stdout: out, cap: 256})
+	res, err := tool.execProtectQuery(context.Background(), []string{"git", "status"})
+	if err != nil {
+		t.Fatalf("execProtectQuery error = %v, want the 4096-byte result read in full under a 256-byte cap", err)
+	}
+	if !bytes.Equal(res.Stdout, out) {
+		t.Fatalf("stdout = %d bytes, want all 4096", len(res.Stdout))
+	}
+}
+
+func TestActionTool_ProtectQueryRejectsACutResult(t *testing.T) {
+	run := &scriptRunner{results: []cmdrunner.RunResult{{Stdout: bytes.Repeat([]byte("a"), 4096), StdoutTotal: 8192}}}
+	tool := builtinAction(t, "git", "restore-file", t.TempDir(), run)
+	if _, err := tool.execProtectQuery(context.Background(), []string{"git", "status"}); !errors.Is(err, errProtectQuery) {
+		t.Fatalf("execProtectQuery error = %v, want errProtectQuery for a result whose total exceeds what was kept", err)
 	}
 }

@@ -17,7 +17,7 @@
 - **UUIDv7 generation**: https://github.com/google/uuid (pure Go, no CGO; `uuid.NewV7()` per RFC 9562 — used for session ids and per-record ids). Migrate to Go stdlib `uuid.NewV7()` when Go 1.27 is the project's minimum supported version.
 - **Landlock**: https://github.com/landlock-lsm/go-landlock (pure Go, no CGO) — used only by `internal/enforce` to restrict confined commands; always through the ABI 3 ruleset, never `BestEffort`
 - **seccomp**: https://github.com/elastic/go-seccomp-bpf (pure Go, no CGO) — used only by `internal/enforce`, for its amd64/arm64 syscall tables; the deny filter is assembled with `golang.org/x/net/bpf` and installed with `TSYNC`
-- **MCP client**: https://github.com/mark3labs/mcp-go (pure Go, no CGO) — used in two places. The private Exa web-search adapter in `internal/webresearch/exa` speaks Streamable HTTP to the single fixed endpoint `https://mcp.exa.ai/mcp` and calls only the `web_search_exa` tool; the library surfaces no typed HTTP status, so the adapter wraps its injected HTTP client in a bounded status-preserving transport. `internal/mcphost` connects to project-declared servers the user approved (`Manager` in `manager.go`, `ConnectRemote` in `remote.go`), admits their tools under fixed limits (`Admit` in `tools.go`), and bounds each message with `transport.WithHTTPMaxMessageBytes`. Only those admitted tools are offered to the model; server prompts and resources are not exposed. During a tool call a server can ask the user a question, as a form or a link (`answerElicitation` in `internal/mcphost/call.go`, shown by `internal/tui/mcp_elicit.go`; see [Questions from a server during a call](mcp.md#questions-from-a-server-during-a-call)). See [MCP servers](mcp.md).
+- **MCP client**: https://github.com/mark3labs/mcp-go (pure Go, no CGO) — used in two places. The private Exa web-search adapter in `internal/webresearch/exa` speaks Streamable HTTP to the single fixed endpoint `https://mcp.exa.ai/mcp` and calls only the `web_search_exa` tool; the library surfaces no typed HTTP status, so the adapter wraps its injected HTTP client in a bounded status-preserving transport. `internal/mcphost` connects to project-declared servers the user approved (`Manager` in `manager.go`, `ConnectRemote` in `remote.go`), admits their tools under fixed limits (`Admit` in `tools.go`), and bounds each message with `transport.WithHTTPMaxMessageBytes`. Only those admitted tools are offered to the model; codemeld does not use the MCP prompt or resource APIs, and the text of an embedded resource in a tool's result is passed on as part of the tool's output (`contentText` in `internal/mcphost/call.go`). During a tool call a server can ask the user a question, as a form or a link (`answerElicitation` in `internal/mcphost/call.go`, shown by `internal/tui/mcp_elicit.go`; see [Questions from a server during a call](mcp.md#questions-from-a-server-during-a-call)). See [MCP servers](mcp.md).
 
 ## Constraints
 
@@ -40,7 +40,7 @@ strictly optional: the feature degrades to a friendly notice when none is instal
 
 ## Development
 
-- **Tooling manager**: mise (pins Go and `govulncheck`; `golangci-lint` and `deadcode` are installed separately — see `contributing/setup.md`)
+- **Tooling manager**: mise (pins Go, `govulncheck`, `dupl` and `gopls` (gopls for editors and agents; not needed to build or test); `golangci-lint` and `deadcode` are installed separately — see `contributing/setup.md`)
 - **Package manager**: go mod
 - **Linting**: golangci-lint (configured in `.golangci.yml`)
 - **Formatting**: gofmt
@@ -91,7 +91,7 @@ The shipped binary stays cgo-free via `build` (`CGO_ENABLED=0`); the race detect
 
 An adapter carries connection defaults only — provider name, default base URL, and default auth header. Adapters declare no model lists and no reasoning-effort data.
 
-Selectable reasoning efforts come solely from provider-discovered capability metadata held in the system-owned `models.yaml` store; a model with no usable cached metadata resolves to `no-reasoning`. Assert effort levels in the cache-driven catalog tests, not in a per-adapter table.
+Selectable reasoning efforts come solely from provider-discovered capability metadata held in the system-owned `models.yaml` store; a model with no usable cached metadata resolves to `no-reasoning`. The ChatGPT catalog keeps only the levels its backend accepts in `reasoning.effort` (`chatGPTAcceptedEfforts` in `internal/provider/catalog.go`). Assert effort levels in the cache-driven catalog tests, not in a per-adapter table.
 
 ## Deferred
 

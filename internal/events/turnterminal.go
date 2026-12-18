@@ -99,7 +99,7 @@ func (p TurnTerminal) validate() error {
 			return fmt.Errorf("%s: failure_phase is only present when outcome is %q", k, TurnOutcomeProviderFailed)
 		}
 		if _, ok := providerReasons[p.FailurePhase]; !ok {
-			return fmt.Errorf("%s.failure_phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response", k, p.FailurePhase)
+			return fmt.Errorf("%s.failure_phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/request", k, p.FailurePhase)
 		}
 	}
 	if err := p.validateDispatchDiagnostic(k); err != nil {

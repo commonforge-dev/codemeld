@@ -73,9 +73,8 @@ func revokeNotApproved(t *testing.T, m *Manager, registry *tools.Registry, serve
 	if !ok {
 		t.Fatalf("%s not registered", name)
 	}
-	if res, err := registered.Invoke(context.Background(), nil); err != nil || string(res.Stderr) != want+"\n" {
-		t.Fatalf("call to %s = %+v (%s), %v; want the not approved refusal", name, res, res.Stderr, err)
-	}
+	res, err := registered.Invoke(context.Background(), nil)
+	assertUnavailable(t, res, err, StateNotApproved, want)
 }
 
 func TestManagerRevokeDisconnectsAndApprovedReconnects(t *testing.T) {
@@ -320,9 +319,8 @@ func TestManagerAddAfterRemoveUsesTheNewDeclaration(t *testing.T) {
 		}
 	}
 	revokeNotApproved(t, m, registry, "docs", "old")
-	if res, err := oldSearch.Invoke(context.Background(), nil); err != nil || string(res.Stderr) != "server docs unavailable: not approved\n" {
-		t.Fatalf("call through the retired search = %+v (%s), %v; want the not approved refusal", res, res.Stderr, err)
-	}
+	res, err := oldSearch.Invoke(context.Background(), nil)
+	assertUnavailable(t, res, err, StateNotApproved, "server docs unavailable: not approved")
 	if b, a := revokeCalls(before), revokeCalls(after); b != 0 || a != 2 {
 		t.Fatalf("old server got %d calls, new server %d; want 0 and 2", b, a)
 	}

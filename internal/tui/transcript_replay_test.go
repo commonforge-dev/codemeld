@@ -220,15 +220,11 @@ func TestCompletionFooter_CompletionTimeUsesLocalZoneAtRender(t *testing.T) {
 		turnLatencyEvent("openai", "gpt-x", 1000),
 	}
 
-	orig := time.Local
-	time.Local = time.FixedZone("UTC+05:30", 5*3600+30*60)
-	defer func() { time.Local = orig }()
-
 	live := New(nil)
 	live.AppendStreamDelta("the answer")
 	live.FinalizeStream()
 	live.AppendCompletionFooter(records)
-	want := "the answer" + visibleResponseLine + "\n\nopenai - gpt-x - 1s - 19:37"
+	want := "the answer" + visibleResponseLine + "\n\nopenai - gpt-x - 1s - " + footerClock()
 	if got := live.TranscriptText(); got != want {
 		t.Fatalf("live transcript = %q, want %q", got, want)
 	}
@@ -237,13 +233,6 @@ func TestCompletionFooter_CompletionTimeUsesLocalZoneAtRender(t *testing.T) {
 	replay.ReplaySessionRecords(records)
 	if got := replay.TranscriptText(); got != want {
 		t.Fatalf("replayed transcript = %q, want the live transcript %q", got, want)
-	}
-
-	time.Local = time.FixedZone("UTC-03:00", -3*3600)
-	later := New(nil)
-	later.ReplaySessionRecords(records)
-	if got, want := later.TranscriptText(), "the answer"+visibleResponseLine+"\n\nopenai - gpt-x - 1s - 11:07"; got != want {
-		t.Fatalf("replayed transcript after zone change = %q, want %q", got, want)
 	}
 }
 

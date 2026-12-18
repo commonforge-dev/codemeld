@@ -64,7 +64,7 @@ func renderPrompt(req PromptRequest) string {
 
 func TestPromptOptions_FixedOrderAndDefaultHighlight(t *testing.T) {
 	wantLabels := []string{
-		"allow this once",
+		"allow in this folder for this turn only",
 		"deny",
 		"allow for this session",
 		"allow in this folder permanently",
@@ -772,7 +772,7 @@ func TestPromptOverlay_LongLiteralCommandReachableInNarrowTerminal(t *testing.T)
 		a.app.Stop()
 		t.Fatalf("test premise broken: command tail %q fits without scrolling; widen the literal or shrink the terminal", tail)
 	}
-	for _, w := range []string{"Summary:", "Request: shell command", "Run folder", "allow globally permanently", "allow this [o]nce"} {
+	for _, w := range []string{"Summary:", "Request: shell command", "Run folder", "allow [g]lobally permanently", "[o]nly"} {
 		if !strings.Contains(atOpen, w) {
 			a.app.Stop()
 			t.Fatalf("fixed row %q not visible at open while the preview overflows\n%s", w, atOpen)
@@ -793,7 +793,7 @@ func TestPromptOverlay_LongLiteralCommandReachableInNarrowTerminal(t *testing.T)
 	}
 
 	afterScroll := readScreen()
-	for _, w := range []string{"Summary:", "Run folder", "allow globally permanently"} {
+	for _, w := range []string{"Summary:", "Run folder", "allow [g]lobally permanently"} {
 		if !strings.Contains(afterScroll, w) {
 			a.app.Stop()
 			t.Fatalf("fixed row %q scrolled off screen with the preview\n%s", w, afterScroll)
@@ -2394,7 +2394,7 @@ func TestPromptOverlay_FolderOptionOmittedOutsideProject(t *testing.T) {
 	_, list := a.buildPromptOverlay(outsideProjectToolRequest(), make(chan PromptDecision, 1))
 
 	wantRows := []promptOptionRow{
-		{OptionAllowOnce, "allow this once"},
+		{OptionAllowOnce, "allow in this folder for this turn only"},
 		{OptionDeny, "deny"},
 		{OptionAllowSession, "allow for this session"},
 		{OptionAllowGlobal, "allow globally permanently"},
@@ -2510,7 +2510,7 @@ func TestPromptOverlay_DividerAboveFactsAndOptions(t *testing.T) {
 }
 
 var promptDrawnOptionLabels = []string{
-	"allow this [o]nce",
+	"allow in this folder for this turn [o]nly",
 	"[d]eny",
 	"allow for this [s]ession",
 	"allow in this [f]older permanently",
@@ -2549,7 +2549,7 @@ func TestPromptOverlay_OptionLabelsBold(t *testing.T) {
 }
 
 var hostDrawnOptionLabels = []string{
-	"allow this [o]nce",
+	"allow this host for this turn [o]nly",
 	"[d]eny",
 	"allow for this [s]ession",
 	"allow in this [p]roject",
@@ -2563,7 +2563,7 @@ func TestPromptOverlay_MnemonicLabelsAccented(t *testing.T) {
 	}{
 		{"direct command", fullPromptRequest(), promptDrawnOptionLabels},
 		{"host", hostPromptRequest(), hostDrawnOptionLabels},
-		{"host fresh confirmation", hostFreshConfirmationRequest(), hostDrawnOptionLabels[:2]},
+		{"host fresh confirmation", hostFreshConfirmationRequest(), []string{"allow this [o]nce", "[d]eny"}},
 	}
 	accent := tcell.NewHexColor(0x1f9e8f)
 	for _, tc := range cases {
@@ -2877,7 +2877,7 @@ func hostFreshConfirmationRequest() PromptRequest {
 
 func TestPromptOptions_HostFormOrderAndRestriction(t *testing.T) {
 	hostRows := []promptOptionRow{
-		{OptionAllowOnce, "allow this once"},
+		{OptionAllowOnce, "allow this host for this turn only"},
 		{OptionDeny, "deny"},
 		{OptionAllowSession, "allow for this session"},
 		{OptionAllowProject, "allow in this project"},
@@ -2904,7 +2904,7 @@ func TestPromptOptions_HostFormOrderAndRestriction(t *testing.T) {
 			name:     "fresh confirmation",
 			req:      hostFreshConfirmationRequest(),
 			wantOpts: []PromptOption{OptionAllowOnce, OptionDeny},
-			wantRows: hostRows[:2],
+			wantRows: []promptOptionRow{{OptionAllowOnce, "allow this once"}, {OptionDeny, "deny"}},
 		},
 	}
 	for _, tc := range cases {
@@ -3988,17 +3988,17 @@ func TestPromptOverlay_ShortTerminalReservesChoicesAndSummary(t *testing.T) {
 	h := startPrompt(t, a, req)
 	readScreen := func() string { return readScreenSync(t, a, h.screen) }
 
-	// wantMarker is false only at 40x10, where the fixed block gets two rows: one for each
+	// wantMarker is false only at 40x11, where the fixed block gets two rows: one for each
 	// required row, leaving none for the two-row inspection marker.
 	for _, size := range []struct {
 		w, h       int
 		wantMarker bool
-	}{{40, 16, true}, {60, 14, true}, {40, 10, false}} {
+	}{{40, 16, true}, {60, 14, true}, {40, 11, false}} {
 		h.screen.SetSize(size.w, size.h)
 		got := readScreen()
 		// "Create file" is the preview's first row and appears nowhere in the fixed block, so
 		// it proves a scrollable-preview row survived the budget alongside the required rows.
-		want := []string{"allow this [o]nce", "[d]eny", "allow for this [s]ession", "allow [g]lobally permanently",
+		want := []string{"[o]nly", "[d]eny", "allow for this [s]ession", "allow [g]lobally permanently",
 			"Summary:", "Request: file create", "Create file"}
 		for _, w := range want {
 			if !strings.Contains(got, w) {
@@ -4017,7 +4017,7 @@ func TestPromptOverlay_ShortTerminalReservesChoicesAndSummary(t *testing.T) {
 
 	// Page to the tail at the shortest covered size, where the preview is one row: the tail
 	// must stay reachable there, not only once the terminal grows back.
-	h.screen.SetSize(40, 10)
+	h.screen.SetSize(40, 11)
 	var preview *tview.TextView
 	a.app.QueueUpdate(func() {
 		bg, ok := a.pages.GetPage(promptBasePage).(*overlayBackground)
@@ -4067,13 +4067,13 @@ func TestPromptOverlay_ShortTerminalReservesChoicesAndSummary(t *testing.T) {
 		maxRow, _ := scrollState()
 		a.app.Stop()
 		if maxRow != row {
-			t.Fatalf("acknowledged PgDn stopped the preview at offset %d, but it scrolls to %d at 40x10 (inner height %d, %d wrapped rows)",
+			t.Fatalf("acknowledged PgDn stopped the preview at offset %d, but it scrolls to %d at 40x11 (inner height %d, %d wrapped rows)",
 				row, maxRow, height, maxRow+height)
 		}
-		t.Fatalf("raw body tail not reachable by scrolling at 40x10, where the preview is one row (offset %d, inner height %d, %d wrapped rows)\n%s",
+		t.Fatalf("raw body tail not reachable by scrolling at 40x11, where the preview is one row (offset %d, inner height %d, %d wrapped rows)\n%s",
 			row, height, maxRow+height, atEnd)
 	}
-	if after := readScreen(); !strings.Contains(after, "Summary:") || !strings.Contains(after, "Request: file create") || !strings.Contains(after, "allow this [o]nce") {
+	if after := readScreen(); !strings.Contains(after, "Summary:") || !strings.Contains(after, "Request: file create") || !strings.Contains(after, "[o]nly") {
 		a.app.Stop()
 		t.Fatalf("summary, shape line, or choices scrolled away with the preview\n%s", after)
 	}
@@ -6295,5 +6295,99 @@ func TestPromptOverlay_MCPUntrustedOffersNoProjectChoice(t *testing.T) {
 	h.key(tcell.KeyEnter)
 	if d := h.await(); d.Option != OptionAllowOnce {
 		t.Fatalf("Enter chose %d, want allow once", d.Option)
+	}
+}
+
+func TestPromptOverlay_FirstOptionSaysWhatItKeeps(t *testing.T) {
+	const turnExplanation = "allow in this folder for this turn only — this tool (or this exact command) is not asked again in this folder until your next message; nothing is saved."
+	edit := PromptRequest{
+		Action:             "Edit file",
+		Subject:            "/work/project/a.go",
+		Body:               "new text",
+		Kind:               SubjectStructuredTool,
+		RunFolder:          "/work/project",
+		ProjectRoot:        "/work/project",
+		FolderSettingsPath: "/work/project/.codemeld/settings.yaml",
+	}
+	deleteReq := edit
+	deleteReq.Action = "Delete file"
+	deleteReq.Body = ""
+	deleteReq.AllowOnceNotKept = true
+	move := deleteReq
+	move.Action = "Move file"
+	exceptional := fullPromptRequest()
+	exceptional.ExceptionalAuthority = "file deletion"
+	outside := fullPromptRequest()
+	outside.ExceptionalAuthority = "running outside the sandbox"
+
+	for _, tc := range []struct {
+		name            string
+		req             PromptRequest
+		wantRow         string
+		wantExplanation bool
+	}{
+		{"edit", edit, "allow in this folder for this turn [o]nly", true},
+		{"command", fullPromptRequest(), "allow in this folder for this turn [o]nly", true},
+		{"host", hostPromptRequest(), "allow this host for this turn [o]nly", false},
+		{"delete", deleteReq, "allow this [o]nce", false},
+		{"move", move, "allow this [o]nce", false},
+		{"exceptional", exceptional, "allow this [o]nce", false},
+		{"outside sandbox", outside, "allow this [o]nce", false},
+		{"host fresh confirmation", hostFreshConfirmationRequest(), "allow this [o]nce", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startPrompt(t, New(nil), tc.req)
+			h.screen.SetSize(240, 60)
+			screen := readScreenSync(t, h.a, h.screen)
+			if !strings.Contains(screen, tc.wantRow) {
+				h.a.app.Stop()
+				t.Fatalf("screen lacks first option %q\n%s", tc.wantRow, screen)
+			}
+			if tc.wantRow == "allow this [o]nce" && strings.Contains(screen, "for this turn") {
+				h.a.app.Stop()
+				t.Fatalf("a prompt that keeps nothing mentions the turn\n%s", screen)
+			}
+			if got := strings.Contains(screen, turnExplanation); got != tc.wantExplanation {
+				h.a.app.Stop()
+				t.Fatalf("turn explanation shown = %v, want %v\n%s", got, tc.wantExplanation, screen)
+			}
+			h.typeText("o")
+			if d := h.await(); d.Option != OptionAllowOnce {
+				t.Fatalf("o chose %+v, want the first option", d)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		ask  func(a *App) (PromptOption, error)
+	}{
+		{"network", func(a *App) (PromptOption, error) {
+			return a.PromptNetwork(context.Background(), "one.example", "443", true)
+		}},
+		{"connect", func(a *App) (PromptOption, error) { return a.PromptConnect(context.Background(), "/run/app/db.sock") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			h := startPromptLoop(t, a)
+			defer func() {
+				a.app.Stop()
+				<-h.errc
+			}()
+			call := make(chan networkCall, 1)
+			go func() {
+				opt, err := tc.ask(a)
+				call <- networkCall{opt, err}
+			}()
+			waitOnLoop(t, a, tc.name+" prompt", func() bool { return a.network != nil && a.pages.HasPage(promptBasePage) })
+			text := screenTextSync(a, h.screen)
+			if !strings.Contains(text, "allow this [o]nce") || strings.Contains(text, "for this turn") {
+				t.Fatalf("%s prompt first option is not allow this once:\n%s", tc.name, text)
+			}
+			h.typeText("o")
+			if got := awaitNetworkCall(t, a, call); got.err != nil || got.opt != OptionAllowOnce {
+				t.Fatalf("o = %+v, want allow once", got)
+			}
+		})
 	}
 }

@@ -85,6 +85,7 @@ const (
 	settingsRowRetention
 	settingsRowWritable
 	settingsRowMCP
+	settingsRowHiddenEnv
 )
 
 const (
@@ -114,6 +115,7 @@ type settingsPickerSession struct {
 	writableList *wrapList
 	outside      WritableFoldersView
 	mcp          *mcpPage
+	hiddenEnv    *hiddenEnvPage
 }
 
 type maxPriceEditor struct {
@@ -154,6 +156,7 @@ type OpenRouterSettings struct {
 type SessionSettings struct {
 	RetentionDays    func() int
 	SetRetentionDays func(int) error
+	HiddenEnv        HiddenEnvSettings
 }
 
 type settingsPicker struct {
@@ -293,6 +296,9 @@ func (a *App) settingsTabRows(tab int) []string {
 		if pp != nil && pp.deps.MCP.View != nil {
 			rows = append(rows, renderSettingsRow(mcpRowLabel, strconv.Itoa(len(pp.deps.MCP.View().Rows))+" configured ›"))
 		}
+		if pp != nil && pp.session.HiddenEnv.Rows != nil {
+			rows = append(rows, renderSettingsRow(hiddenEnvRowLabel, hiddenEnvRowValue(pp.session.HiddenEnv.Rows())))
+		}
 		return rows
 	}
 	return nil
@@ -316,12 +322,19 @@ func settingsRowPlace(deps SettingsDeps, id int) (tab, index int) {
 			return permTabIndexSettings, 2
 		}
 		return permTabIndexSettings, 1
+	case settingsRowHiddenEnv:
+		_, i := settingsRowPlace(deps, settingsRowMCP)
+		if deps.MCP.View != nil {
+			i++
+		}
+		return permTabIndexSettings, i
 	}
 	return permTabIndexOpenRouter, id
 }
 
 func settingsRowID(deps SettingsDeps, tab, index int) (int, bool) {
 	_, mcpIndex := settingsRowPlace(deps, settingsRowMCP)
+	_, hiddenEnvIndex := settingsRowPlace(deps, settingsRowHiddenEnv)
 	switch {
 	case tab == permTabIndexOpenRouter && index >= settingsRowAttribution && index <= settingsRowModels:
 		return index, true
@@ -331,6 +344,8 @@ func settingsRowID(deps SettingsDeps, tab, index int) (int, bool) {
 		return settingsRowWritable, true
 	case tab == permTabIndexSettings && index == mcpIndex && deps.MCP.View != nil:
 		return settingsRowMCP, true
+	case tab == permTabIndexSettings && index == hiddenEnvIndex:
+		return settingsRowHiddenEnv, true
 	}
 	return 0, false
 }
@@ -413,6 +428,9 @@ func (a *App) actOnSettingsRow(row int) {
 		return
 	case settingsRowMCP:
 		a.openMCPPage()
+		return
+	case settingsRowHiddenEnv:
+		a.openHiddenEnv()
 		return
 	default:
 		return
@@ -883,6 +901,8 @@ func (a *App) settingsRowHelp(id int) string {
 		return "Folders outside the project that sandboxed commands may write; Enter manages them"
 	case settingsRowMCP:
 		return "Servers this project declares, their state and tools; Enter opens the MCP page"
+	case settingsRowHiddenEnv:
+		return "Names codemeld hides from commands that run without asking; Enter lists them"
 	}
 	return ""
 }
@@ -954,6 +974,7 @@ func (a *App) dismissSettingsPicker() {
 	a.pages.RemovePage(settingsWritablePage)
 	a.pages.RemovePage(settingsMCPPage)
 	a.pages.RemovePage(settingsMCPDetailPage)
+	a.pages.RemovePage(settingsHiddenEnvPage)
 	for _, page := range openRouterModelsPages {
 		a.pages.RemovePage(page)
 	}

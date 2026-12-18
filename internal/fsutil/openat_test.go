@@ -231,3 +231,49 @@ func TestSnapshotFileAt_RejectsNegativeCap(t *testing.T) {
 		t.Fatalf("err = %v, want EINVAL for a negative cap", err)
 	}
 }
+
+func TestOpenDirNoFollow(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	nested := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(nested, filepath.Join(root, "lastlink")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "a"), filepath.Join(root, "midlink")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	d, err := OpenDirNoFollow(nested)
+	if err != nil {
+		t.Fatalf("OpenDirNoFollow(%q): %v", nested, err)
+	}
+	got, err := d.Stat()
+	_ = d.Close()
+	if err != nil {
+		t.Fatalf("stat opened dir: %v", err)
+	}
+	want, err := os.Stat(nested)
+	if err != nil {
+		t.Fatalf("stat %q: %v", nested, err)
+	}
+	if !os.SameFile(got, want) {
+		t.Fatalf("OpenDirNoFollow(%q) opened a different directory", nested)
+	}
+
+	for name, path := range map[string]string{
+		"last component is a link":   filepath.Join(root, "lastlink"),
+		"middle component is a link": filepath.Join(root, "midlink", "b"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if d, err := OpenDirNoFollow(path); err == nil {
+				_ = d.Close()
+				t.Fatalf("OpenDirNoFollow(%q) succeeded, want a refusal", path)
+			}
+		})
+	}
+}

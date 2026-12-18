@@ -246,7 +246,10 @@ type Decision struct {
 	// read-only. A prompt, a grant, a cache hit, a declared-scope allow, and every other mode
 	// posture leave it false.
 	ReadOnlyAuto bool
-	PersistErr   error
+	// WithoutAsking marks an allow that no user answer, grant, declared command or turn-cache hit
+	// stands behind, so the command must not receive secret-looking environment variables.
+	WithoutAsking bool
+	PersistErr    error
 	// WrapUp is never set by Authorize: a caller's authorizer sets it on a refusal after which the
 	// turn must end with one tool-less answer round.
 	WrapUp bool
@@ -322,7 +325,7 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 		return Decision{Outcome: outcomeOnce}, true, nil
 	}
 
-	if modeCtx.SettingsBroken && confinedShell(req, modeCtx) && (modeCtx.Mode == modePlan || modeCtx.Mode == modeAutoEdits) {
+	if settingsBrokenConfinedShell(req, modeCtx) {
 		if outcome, hit := deps.Cache.Lookup(req); hit && outcome == outcomeDeny {
 			dec, err := cacheHit(req, outcome, deps)
 			return dec, true, err
@@ -511,10 +514,11 @@ func resolveMember(ctx context.Context, r BatchRequest, idx int, deps AuthorizeD
 	}
 	allowed, note, err := prePromptCheck(ctx, r.Req, r.ModeCtx, deps)
 	if err != nil || allowed {
-		return Decision{Outcome: outcomeOnce}, nil, err
+		return Decision{Outcome: outcomeOnce, WithoutAsking: allowed}, nil, err
 	}
 	esc := FindScopeEscalation(r.Req, grantsFor(r.Req, deps))
 	esc.Note = note
+	esc.AllowOnceNotKept = allowOnceNotKept(r.Req, r.ModeCtx)
 	return Decision{}, &BatchPromptRequest{Req: r.Req, Escalation: esc, Index: idx}, nil
 }
 
@@ -586,7 +590,7 @@ func promptFlow(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps
 		return Decision{}, err
 	}
 	if allowed {
-		return Decision{Outcome: outcomeOnce}, nil
+		return Decision{Outcome: outcomeOnce, WithoutAsking: true}, nil
 	}
 	if err := deps.EmitPromptShown(req.Kind, eventSubject(req), eventScope(req), req.SubjectTokens, directIdentityOf(req)); err != nil {
 		return Decision{}, err
@@ -596,6 +600,7 @@ func promptFlow(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps
 		esc = FindScopeEscalation(req, grantsFor(req, deps))
 	}
 	esc.Note = note
+	esc.AllowOnceNotKept = allowOnceNotKept(req, modeCtx)
 	start := time.Now()
 	outcome, err := deps.Prompt(ctx, esc)
 	if err := finishPromptCall(ctx, start, 1, err, deps); err != nil {
@@ -663,12 +668,17 @@ func isConcreteTargetMutation(req MatchRequest) bool {
 	return req.Kind == subjectKindTool && (req.Subject == toolNameDelete || req.Subject == toolNameMove)
 }
 
-func isCacheableOutcome(req MatchRequest) bool {
+func IsCacheableOutcome(req MatchRequest) bool {
 	return !req.FreshConfirmation && !isConcreteTargetMutation(req)
 }
 
+// allowOnceNotKept must stay in step with the cache bypasses in resolveWithoutPrompt.
+func allowOnceNotKept(req MatchRequest, mc ModeContext) bool {
+	return !IsCacheableOutcome(req) || settingsBrokenConfinedShell(req, mc) || historyStoreWrite(req, mc)
+}
+
 func allowOnce(req MatchRequest, deps AuthorizeDeps) (Decision, error) {
-	if isCacheableOutcome(req) && !isMCPRequest(req) {
+	if IsCacheableOutcome(req) && !isMCPRequest(req) {
 		deps.Cache.Record(req, outcomeOnce)
 	}
 	if err := deps.EmitDecision(req.Kind, eventSubject(req), eventScope(req), decisionGranted, "", "", directIdentityOf(req)); err != nil {
@@ -678,7 +688,7 @@ func allowOnce(req MatchRequest, deps AuthorizeDeps) (Decision, error) {
 }
 
 func deny(req MatchRequest, outcome PromptOutcome, deps AuthorizeDeps) (Decision, error) {
-	if isCacheableOutcome(req) {
+	if IsCacheableOutcome(req) {
 		deps.Cache.Record(req, outcomeDeny)
 	}
 	if err := deps.EmitDecision(req.Kind, eventSubject(req), eventScope(req), decisionDenied, "", "", directIdentityOf(req)); err != nil {
@@ -881,7 +891,7 @@ func modePosture(ctx context.Context, req MatchRequest, mc ModeContext, deps Aut
 		if err := emitModeAuto(req, deps, outcomeOnce); err != nil {
 			return Decision{}, true, err
 		}
-		return Decision{Outcome: outcomeOnce, ReadOnlyAuto: true}, true, nil
+		return Decision{Outcome: outcomeOnce, ReadOnlyAuto: true, WithoutAsking: true}, true, nil
 	}
 	switch mc.Mode {
 	case modePlan:
@@ -905,7 +915,7 @@ func planPosture(ctx context.Context, req MatchRequest, mc ModeContext, deps Aut
 		return Decision{}, true, err
 	}
 	if allowed {
-		return Decision{Outcome: outcomeOnce}, true, nil
+		return Decision{Outcome: outcomeOnce, WithoutAsking: true}, true, nil
 	}
 	if err := emitModeAuto(req, deps, outcomeDeny); err != nil {
 		return Decision{}, true, err
@@ -1107,7 +1117,7 @@ func autoEditsPosture(req MatchRequest, mc ModeContext, deps AuthorizeDeps) (Dec
 		if err := emitModeAuto(req, deps, outcomeOnce); err != nil {
 			return Decision{}, true, err
 		}
-		return Decision{Outcome: outcomeOnce}, true, nil
+		return Decision{Outcome: outcomeOnce, WithoutAsking: true}, true, nil
 	}
 	if confinedShell(req, mc) {
 		if err := emitConfined(req, deps); err != nil {
@@ -1238,6 +1248,10 @@ func isAutoEditsTool(name string) bool {
 
 func confinedShell(req MatchRequest, mc ModeContext) bool {
 	return mc.ExecutionConstrained && (req.Kind == subjectKindDirect || req.Kind == subjectKindLiteral)
+}
+
+func settingsBrokenConfinedShell(req MatchRequest, mc ModeContext) bool {
+	return mc.SettingsBroken && confinedShell(req, mc) && (mc.Mode == modePlan || mc.Mode == modeAutoEdits)
 }
 
 func emitConfined(req MatchRequest, deps AuthorizeDeps) error {

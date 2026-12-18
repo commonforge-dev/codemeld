@@ -76,7 +76,16 @@ environment would give. A command's `TERM` reaches it through the sandbox helper
 because the helper's startup looks `TERM` up with `infocmp` before the sandbox applies
 (`confinement.confine`, `enforce.RunHelper`). An inherited value that
 resolves to the same folder as codemeld's own temp folder (`os.TempDir()`) is replaced with the
-session temp folder (`namesFolder`). A Build command instead keeps codemeld's full environment,
+session temp folder (`namesFolder`), and this holds whatever allowed the command. In Build, and in
+Plan or Auto edits without a working sandbox, a command allowed without asking (read-only, or by
+the System One check) gets its environment without secret-looking names and URL-credential values
+(`runner.WithoutSecrets`, applied per process by `planStages` and `dispatchLiteral` in
+`internal/dispatch/shell_stages.go` when `permissions.Decision.WithoutAsking` is set). Both
+filters use one secret-looking name test (`runner.HiddenEnvRule`): the built-in list
+(`defaultHiddenEnv`) plus `confinement.hidden_env` from the global settings file, installed at
+launch by `newLaunchCache` (`runner.SetHiddenEnv`). A Build
+command allowed by a prompt answer, a saved grant, `declared_commands` or an earlier answer in the
+same turn instead keeps codemeld's full environment,
 secret-looking names, `PATH` and `GOCACHE` included: only `TERM=dumb`, the proxy variables, the
 `GIT_CONFIG_GLOBAL=/dev/null` override and the temp folder rewrite apply, and an unset or empty
 `TMPDIR` becomes the session temp folder (`confinement.prepareBuild`); dispatch still removes
@@ -95,7 +104,7 @@ environment), and gives automatically allowed `hg`, `jj` and `ps` their own envi
   itself, into `.codemeld`, or nowhere), the session's private temp folder (given to the command
   as `TMPDIR`; a headless run attempts to remove it when it returns and reports a failure, a
   normal interactive exit, even a clean `/exit`, skips that cleanup, and the next Linux launch
-  attempts to remove a recorded folder whose process is gone only when the recorded device, inode
+  attempts to remove a recorded folder whose process is gone only when the recorded inode
   and birth time prove codemeld created it, reporting a failure or a folder it cannot prove, so the
   folder can remain), and declared `writable_folders`. Blocked
   paths, the `.codemeld` folders and, for shell commands, the version history stores below are

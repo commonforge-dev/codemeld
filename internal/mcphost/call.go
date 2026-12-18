@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/url"
 	"slices"
@@ -53,6 +54,27 @@ func (t *Tool) PermissionSubject() string {
 func (t *Tool) SubjectKind() string { return "tool" }
 
 func (t *Tool) Server() string { return t.server }
+
+func (t *Tool) Unavailable() error {
+	c, ok := t.caller.(interface{ State() (State, string) })
+	if !ok {
+		return nil
+	}
+	if state, _ := c.State(); state != StateConnected {
+		return fmt.Errorf("server %s %w", t.server, &UnavailableError{State: state})
+	}
+	return nil
+}
+
+func (c serverCaller) State() (State, string) {
+	c.m.mu.Lock()
+	conn, state, reason := c.ms.conn, c.ms.state, c.ms.reason
+	c.m.mu.Unlock()
+	if conn != nil {
+		return conn.State()
+	}
+	return state, reason
+}
 
 func (t *Tool) MCPServerTarget() (remote bool, target string) { return t.remote, t.target }
 
@@ -161,7 +183,7 @@ func (t *Tool) invoke(ctx context.Context, report *CallReport, args map[string]a
 			var unavailable *UnavailableError
 			if errors.As(err, &unavailable) {
 				report.Outcome, report.Duration = "unavailable", 0
-				return t.fail("server " + name + " unavailable: " + string(unavailable.State))
+				return tools.Result{}, fmt.Errorf("server %s %w", name, unavailable)
 			}
 			if timedOut {
 				report.Outcome = "timeout"

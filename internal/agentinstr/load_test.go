@@ -5,14 +5,20 @@ package agentinstr
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/fserrors"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
@@ -33,8 +39,10 @@ type fakeFS struct {
 
 func (f *fakeFS) install(t *testing.T) {
 	t.Helper()
-	origStat, origLstat, origRead, origDir := stat, lstat, readFile, readDir
-	t.Cleanup(func() { stat, lstat, readFile, readDir = origStat, origLstat, origRead, origDir })
+	origStat, origLstat, origEval, origRead, origDir := stat, lstat, evalSymlinks, readFile, readDir
+	t.Cleanup(func() {
+		stat, lstat, evalSymlinks, readFile, readDir = origStat, origLstat, origEval, origRead, origDir
+	})
 
 	stat = func(path string) (os.FileInfo, error) {
 		fl, ok := f.files[path]
@@ -47,6 +55,12 @@ func (f *fakeFS) install(t *testing.T) {
 		return fakeInfo{name: filepath.Base(path), size: fl.size}, nil
 	}
 	lstat = stat
+	evalSymlinks = func(path string) (string, error) {
+		if _, err := stat(path); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
 	readFile = func(path string, _ int) ([]byte, error) {
 		fl, ok := f.files[path]
 		if !ok {
@@ -85,7 +99,7 @@ func loaded(content string) fakeFile {
 
 func load(t *testing.T, home, launchDir string, maxBytes int) []LoadEntry {
 	t.Helper()
-	got, err := LoadAgentInstructions(home, launchDir, maxBytes, Selection{})
+	got, err := LoadAgentInstructions(home, launchDir, maxBytes, Selection{}, nil, true)
 	if err != nil {
 		t.Fatalf("LoadAgentInstructions() error = %v", err)
 	}
@@ -430,7 +444,7 @@ func TestLoadAgentInstructions_NonRegularCandidateIsABoundedUnreadableSkip(t *te
 			}
 			done := make(chan result, 1)
 			go func() {
-				entries, err := LoadAgentInstructions("", launchDir, 1<<20, Selection{})
+				entries, err := LoadAgentInstructions("", launchDir, 1<<20, Selection{}, nil, true)
 				done <- result{entries, err}
 			}()
 
@@ -557,9 +571,9 @@ func TestLoadAgentInstructions_RegularCandidateStillLoadsThroughTheBoundedReader
 
 func forbidIO(t *testing.T) {
 	t.Helper()
-	origStat, origLstat, origRead, origDir, origOpen := stat, lstat, readFile, readDir, openCandidate
+	origStat, origLstat, origEval, origRead, origDir, origOpen := stat, lstat, evalSymlinks, readFile, readDir, openCandidate
 	t.Cleanup(func() {
-		stat, lstat, readFile, readDir, openCandidate = origStat, origLstat, origRead, origDir, origOpen
+		stat, lstat, evalSymlinks, readFile, readDir, openCandidate = origStat, origLstat, origEval, origRead, origDir, origOpen
 	})
 	fail := func(path string) error {
 		t.Errorf("unexpected filesystem access to %s", path)
@@ -567,6 +581,7 @@ func forbidIO(t *testing.T) {
 	}
 	stat = func(p string) (os.FileInfo, error) { return nil, fail(p) }
 	lstat = stat
+	evalSymlinks = func(p string) (string, error) { return "", fail(p) }
 	readFile = func(p string, _ int) ([]byte, error) { return nil, fail(p) }
 	readDir = func(p string) ([]os.DirEntry, error) { return nil, fail(p) }
 	openCandidate = func(p string) (*os.File, error) { return nil, fail(p) }
@@ -574,7 +589,7 @@ func forbidIO(t *testing.T) {
 
 func loadSel(t *testing.T, home, launchDir string, maxBytes int, sel Selection) []LoadEntry {
 	t.Helper()
-	got, err := LoadAgentInstructions(home, launchDir, maxBytes, sel)
+	got, err := LoadAgentInstructions(home, launchDir, maxBytes, sel, nil, true)
 	if err != nil {
 		t.Fatalf("LoadAgentInstructions(%+v) error = %v", sel, err)
 	}
@@ -590,7 +605,7 @@ func TestLoadAgentInstructions_InvalidSelectionErrorsBeforeAnyIO(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			forbidIO(t)
-			got, err := LoadAgentInstructions("/home/u", "/home/u/proj", 65536, sel)
+			got, err := LoadAgentInstructions("/home/u", "/home/u/proj", 65536, sel, nil, true)
 			if err == nil || got != nil {
 				t.Fatalf("got %+v, %v; want nil entries and an error", got, err)
 			}
@@ -746,7 +761,7 @@ func TestLoadAgentInstructions_ExplicitFileKeepsSymlinkAndNonRegularSemantics(t 
 		t.Run(name, func(t *testing.T) {
 			done := make(chan []LoadEntry, 1)
 			go func() {
-				entries, _ := LoadAgentInstructions("", dir, 1<<20, Selection{Mode: ExplicitFile, Path: path})
+				entries, _ := LoadAgentInstructions("", dir, 1<<20, Selection{Mode: ExplicitFile, Path: path}, nil, true)
 				done <- entries
 			}()
 			select {
@@ -759,5 +774,399 @@ func TestLoadAgentInstructions_ExplicitFileKeepsSymlinkAndNonRegularSemantics(t 
 				t.Fatal("explicit non-regular candidate blocked the load")
 			}
 		})
+	}
+}
+
+const blockedMarker = "BLOCKED-MARKER-7f3a"
+
+type blockedFixture struct {
+	base, home, secret, launch string
+	blocked                    *permissions.BlockedPaths
+}
+
+func newBlockedFixture(t *testing.T) blockedFixture {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	f := blockedFixture{
+		base:   base,
+		home:   filepath.Join(base, "home"),
+		secret: filepath.Join(base, "secret"),
+		launch: filepath.Join(base, "proj"),
+	}
+	for _, d := range []string{f.home, f.secret, f.launch} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+	mustWrite(t, filepath.Join(f.secret, FileName), blockedMarker)
+	f.blocked = permissions.NewBlockedPaths(f.home, []permissions.BlockedEntry{{Path: f.secret, Source: "test"}})
+	return f
+}
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", link, target, err)
+	}
+}
+
+func (f blockedFixture) load(t *testing.T, maxBytes int) []LoadEntry {
+	t.Helper()
+	got, err := LoadAgentInstructions(f.home, f.launch, maxBytes, Selection{}, f.blocked, true)
+	if err != nil {
+		t.Fatalf("LoadAgentInstructions() error = %v", err)
+	}
+	return got
+}
+
+func TestLoadAgentInstructions_LinkIntoBlockedPathIsSkipped(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, f blockedFixture, candidate string)
+	}{
+		{"link to a blocked file", func(t *testing.T, f blockedFixture, c string) {
+			mustSymlink(t, filepath.Join(f.secret, FileName), c)
+		}},
+		{"chain of two links", func(t *testing.T, f blockedFixture, c string) {
+			hop := filepath.Join(f.base, "hop")
+			mustSymlink(t, filepath.Join(f.secret, FileName), hop)
+			mustSymlink(t, hop, c)
+		}},
+		{"relative link", func(t *testing.T, f blockedFixture, c string) {
+			mustSymlink(t, "../secret/"+FileName, c)
+		}},
+		{"link through a linked parent folder", func(t *testing.T, f blockedFixture, c string) {
+			via := filepath.Join(f.base, "via")
+			mustSymlink(t, f.secret, via)
+			mustSymlink(t, filepath.Join(via, FileName), c)
+		}},
+		{"link to a blocked folder", func(t *testing.T, f blockedFixture, c string) {
+			mustSymlink(t, f.secret, c)
+		}},
+		{"link to a fifo in the blocked folder", func(t *testing.T, f blockedFixture, c string) {
+			fifo := filepath.Join(f.secret, "pipe")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			mustSymlink(t, fifo, c)
+		}},
+		{"link to an oversized blocked file", func(t *testing.T, f blockedFixture, c string) {
+			big := filepath.Join(f.secret, "big.md")
+			mustWrite(t, big, blockedMarker+strings.Repeat("x", 4096))
+			mustSymlink(t, big, c)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBlockedFixture(t)
+			candidate := filepath.Join(f.launch, FileName)
+			tc.setup(t, f, candidate)
+
+			entries := f.load(t, 1024)
+			e := findByPath(t, entries, candidate)
+			if !e.Skipped || e.SkipReason != SkipUnreadable || e.ErrorCategory != fserrors.PermissionDenied {
+				t.Fatalf("entry = %+v, want an unreadable skip with category %q", e, fserrors.PermissionDenied)
+			}
+			if !strings.Contains(e.ErrorDetail, candidate) || strings.Contains(e.ErrorDetail, f.secret) {
+				t.Errorf("ErrorDetail = %q, want it to name the candidate and not the target", e.ErrorDetail)
+			}
+			if strings.Contains(SystemPrompt(entries), blockedMarker) {
+				t.Fatal("blocked marker reached the system prompt")
+			}
+		})
+	}
+}
+
+func TestLoadAgentInstructions_FolderSwappedForLinkAfterCheckIsNotRead(t *testing.T) {
+	f := newBlockedFixture(t)
+	allowedDir := filepath.Join(f.base, "allowed", "sub")
+	mustWrite(t, filepath.Join(allowedDir, FileName), "allowed")
+	candidate := filepath.Join(f.launch, FileName)
+	mustSymlink(t, filepath.Join(allowedDir, FileName), candidate)
+
+	origOpen := openCandidate
+	t.Cleanup(func() { openCandidate = origOpen })
+	openCandidate = func(path string) (*os.File, error) {
+		if path == filepath.Join(allowedDir, FileName) {
+			if err := os.Rename(allowedDir, allowedDir+".orig"); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+			mustSymlink(t, f.secret, allowedDir)
+		}
+		return origOpen(path)
+	}
+	reads := 0
+	origRead := readLimited
+	t.Cleanup(func() { readLimited = origRead })
+	readLimited = func(fl *os.File, limit int64) ([]byte, error) {
+		reads++
+		return origRead(fl, limit)
+	}
+
+	entries := f.load(t, 1<<20)
+	e := findByPath(t, entries, candidate)
+
+	_, openErr := unix.Open(allowedDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if openErr == nil {
+		t.Fatal("expected the swapped folder to refuse a no-follow open")
+	}
+	if !e.Skipped || e.SkipReason != SkipUnreadable || e.ErrorCategory != fserrors.CategorizeErrno(openErr) {
+		t.Fatalf("entry = %+v, want an unreadable skip with category %q", e, fserrors.CategorizeErrno(openErr))
+	}
+	if reads != 0 {
+		t.Fatalf("readLimited called %d times, want the swap refused before any read", reads)
+	}
+	if strings.Contains(SystemPrompt(entries), blockedMarker) {
+		t.Fatal("blocked marker reached the system prompt")
+	}
+}
+
+func TestLoadAgentInstructions_AllowedLinksAndGlobalStillLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, f blockedFixture, candidate string) string
+	}{
+		{"link inside the project", func(t *testing.T, f blockedFixture, c string) string {
+			mustWrite(t, filepath.Join(f.launch, "RULES.md"), "project rules")
+			mustSymlink(t, "RULES.md", c)
+			return "project rules"
+		}},
+		{"link to an unblocked outside file", func(t *testing.T, f blockedFixture, c string) string {
+			outside := filepath.Join(f.base, "other", "notes.md")
+			mustWrite(t, outside, "outside rules")
+			mustSymlink(t, outside, c)
+			return "outside rules"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBlockedFixture(t)
+			candidate := filepath.Join(f.launch, FileName)
+			want := tc.setup(t, f, candidate)
+			e := findByPath(t, f.load(t, 1<<20), candidate)
+			if e.Skipped || string(e.Content) != want {
+				t.Fatalf("entry = %+v, want %q loaded", e, want)
+			}
+		})
+	}
+
+	t.Run("global file inside the floor", func(t *testing.T) {
+		f := newBlockedFixture(t)
+		global := filepath.Join(f.home, ".codemeld", "global", FileName)
+		mustWrite(t, global, "global rules")
+		e := findByPath(t, f.load(t, 1<<20), global)
+		if e.Skipped || e.Layer != LayerGlobal || string(e.Content) != "global rules" {
+			t.Fatalf("entry = %+v, want the global file loaded", e)
+		}
+	})
+}
+
+const linkMarker = "LINK-TARGET-MARKER-41c9"
+
+func TestLoadAgentInstructions_WalkedLinksUnderBothValues(t *testing.T) {
+	const (
+		refused = "refused"
+		loads   = "loads"
+		denied  = "blocked skip"
+		skipped = "unreadable skip"
+	)
+	outside := func(t *testing.T, f blockedFixture) string {
+		p := filepath.Join(f.base, "other", "notes.md")
+		mustWrite(t, p, "outside "+linkMarker)
+		return p
+	}
+	for _, tc := range []struct {
+		name           string
+		setup          func(t *testing.T, f blockedFixture) (launch string)
+		refuse, follow string
+	}{
+		{"link to an allowed file", func(t *testing.T, f blockedFixture) string {
+			mustSymlink(t, outside(t, f), filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, loads},
+		{"link to a blocked file", func(t *testing.T, f blockedFixture) string {
+			mustSymlink(t, filepath.Join(f.secret, FileName), filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, denied},
+		{"chain of two links", func(t *testing.T, f blockedFixture) string {
+			hop := filepath.Join(f.base, "hop")
+			mustSymlink(t, outside(t, f), hop)
+			mustSymlink(t, hop, filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, loads},
+		{"relative link", func(t *testing.T, f blockedFixture) string {
+			outside(t, f)
+			mustSymlink(t, "../other/notes.md", filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, loads},
+		{"link to a folder", func(t *testing.T, f blockedFixture) string {
+			dir := filepath.Join(f.base, "folder")
+			mustWrite(t, filepath.Join(dir, "x.md"), linkMarker)
+			mustSymlink(t, dir, filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, skipped},
+		{"dangling link", func(t *testing.T, f blockedFixture) string {
+			mustSymlink(t, filepath.Join(f.base, "missing.md"), filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, skipped},
+		{"link to a fifo", func(t *testing.T, f blockedFixture) string {
+			fifo := filepath.Join(f.base, "pipe")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			mustSymlink(t, fifo, filepath.Join(f.launch, FileName))
+			return f.launch
+		}, refused, skipped},
+		{"regular file under a launch folder reached through a linked folder", func(t *testing.T, f blockedFixture) string {
+			real := filepath.Join(f.base, "real")
+			mustWrite(t, filepath.Join(real, FileName), "real "+linkMarker)
+			via := filepath.Join(f.base, "via")
+			mustSymlink(t, real, via)
+			return via
+		}, loads, loads},
+		{"hard link to an outside file", func(t *testing.T, f blockedFixture) string {
+			if err := os.Link(outside(t, f), filepath.Join(f.launch, FileName)); err != nil {
+				t.Fatalf("link: %v", err)
+			}
+			return f.launch
+		}, loads, loads},
+	} {
+		for _, follow := range []bool{false, true} {
+			want := tc.refuse
+			if follow {
+				want = tc.follow
+			}
+			t.Run(tc.name+"/follow="+strconv.FormatBool(follow), func(t *testing.T) {
+				f := newBlockedFixture(t)
+				launch := tc.setup(t, f)
+				candidate := filepath.Join(launch, FileName)
+
+				type result struct {
+					entries []LoadEntry
+					err     error
+				}
+				done := make(chan result, 1)
+				go func() {
+					entries, err := LoadAgentInstructions(f.home, launch, 1<<20, Selection{}, f.blocked, follow)
+					done <- result{entries, err}
+				}()
+				var got result
+				select {
+				case got = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the walk blocked")
+				}
+
+				if want == refused {
+					var linkErr *LinkRefusedError
+					if !errors.As(got.err, &linkErr) || linkErr.Path != candidate || got.entries != nil {
+						t.Fatalf("got %+v, %v; want a *LinkRefusedError naming %s", got.entries, got.err, candidate)
+					}
+					return
+				}
+				if got.err != nil {
+					t.Fatalf("LoadAgentInstructions: %v", got.err)
+				}
+				e := findByPath(t, got.entries, candidate)
+				switch want {
+				case loads:
+					if e.Skipped || !strings.Contains(string(e.Content), linkMarker) {
+						t.Fatalf("entry = %+v, want the target loaded", e)
+					}
+					return
+				case denied:
+					if !e.Skipped || e.SkipReason != SkipUnreadable || e.ErrorCategory != fserrors.PermissionDenied {
+						t.Fatalf("entry = %+v, want an unreadable skip with category %q", e, fserrors.PermissionDenied)
+					}
+				case skipped:
+					if !e.Skipped || e.SkipReason != SkipUnreadable {
+						t.Fatalf("entry = %+v, want an unreadable skip", e)
+					}
+				}
+				if p := SystemPrompt(got.entries); strings.Contains(p, linkMarker) || strings.Contains(p, blockedMarker) {
+					t.Fatal("a skipped target's marker reached the system prompt")
+				}
+			})
+		}
+	}
+}
+
+func TestLoadAgentInstructions_LinkedGlobalAndExplicitFileLoadUnderBothValues(t *testing.T) {
+	for _, follow := range []bool{false, true} {
+		t.Run("follow="+strconv.FormatBool(follow), func(t *testing.T) {
+			f := newBlockedFixture(t)
+			target := filepath.Join(f.base, "dotfiles", "rules.md")
+			mustWrite(t, target, "shared "+linkMarker)
+			global := filepath.Join(f.home, ".codemeld", "global", FileName)
+			if err := os.MkdirAll(filepath.Dir(global), 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			mustSymlink(t, target, global)
+			explicit := filepath.Join(f.base, "explicit.md")
+			mustSymlink(t, target, explicit)
+
+			for _, sel := range []Selection{{}, {Mode: ExplicitFile, Path: explicit}} {
+				entries, err := LoadAgentInstructions(f.home, f.launch, 1<<20, sel, f.blocked, follow)
+				if err != nil {
+					t.Fatalf("LoadAgentInstructions(%+v): %v", sel, err)
+				}
+				if len(entries) != 1 || entries[0].Skipped || !strings.Contains(SystemPrompt(entries), linkMarker) {
+					t.Fatalf("LoadAgentInstructions(%+v) = %+v, want the linked file loaded", sel, entries)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadAgentInstructions_RefuseCandidateSwappedForLinkBeforeOpenIsNotRead(t *testing.T) {
+	f := newBlockedFixture(t)
+	candidate := filepath.Join(f.launch, FileName)
+	mustWrite(t, candidate, "regular")
+
+	swapped := false
+	orig := beforeWalkedOpenat
+	t.Cleanup(func() { beforeWalkedOpenat = orig })
+	beforeWalkedOpenat = func(path string) {
+		if path != candidate {
+			return
+		}
+		if err := os.Remove(candidate); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+		mustSymlink(t, filepath.Join(f.secret, FileName), candidate)
+		swapped = true
+	}
+	reads := 0
+	origRead := readLimited
+	t.Cleanup(func() { readLimited = origRead })
+	readLimited = func(fl *os.File, limit int64) ([]byte, error) {
+		reads++
+		return origRead(fl, limit)
+	}
+
+	entries, err := LoadAgentInstructions(f.home, f.launch, 1<<20, Selection{}, f.blocked, false)
+	if err != nil {
+		t.Fatalf("LoadAgentInstructions: %v", err)
+	}
+	if !swapped {
+		t.Fatal("the swap seam was not reached")
+	}
+	e := findByPath(t, entries, candidate)
+	if !e.Skipped || e.SkipReason != SkipUnreadable || e.ErrorCategory != fserrors.CategorizeErrno(syscall.ELOOP) {
+		t.Fatalf("entry = %+v, want an unreadable skip from the no-follow open", e)
+	}
+	if reads != 0 || strings.Contains(SystemPrompt(entries), blockedMarker) {
+		t.Fatalf("readLimited called %d times; want the link refused before any read", reads)
 	}
 }

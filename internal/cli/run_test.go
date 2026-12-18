@@ -715,8 +715,10 @@ func TestRun_PromptForApproval_HelpDocuments(t *testing.T) {
 			out := stdout.String()
 			for _, want := range []string{
 				"--prompt-for-approval",
-				"allow once",
-				"an identical repeat in the same run is not re-asked",
+				"allow in this folder for this run (run this call; the same tool or command in the same",
+				"or the same tool on the same web host, offered as allow this host for this run,",
+				"A delete or move instead offers",
+				"allow this once and asks every time.",
 				"deny",
 				"allow for this session",
 				"allow in this project",
@@ -746,6 +748,7 @@ func TestRun_PromptForApproval_HelpDocuments(t *testing.T) {
 				}
 			}
 			for _, stale := range []string{
+				"an identical repeat in the same run is not re-asked",
 				"settings.yaml is never written",
 				"never persists a grant",
 				"three options",

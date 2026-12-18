@@ -2,6 +2,7 @@
 go = "1.26.12"
 "go:golang.org/x/vuln/cmd/govulncheck" = "v1.6.0"
 "go:github.com/mibk/dupl" = "v1.1.0"
+"go:golang.org/x/tools/gopls" = "v0.24.0"
 
 [env]
 # Go's VCS stamping runs `hg pull` against the remote on every build in a Mercurial checkout.

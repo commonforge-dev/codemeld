@@ -427,7 +427,11 @@ func (p *terminalPrompter) render(req permissions.MatchRequest, disp dispatch.Pr
 		_, _ = fmt.Fprint(p.out, "codemeld: choose 1-2: ")
 		return
 	}
-	_, _ = fmt.Fprintln(p.out, "  [1] allow once          — run this call; an identical repeat in this run is not re-asked")
+	if permissions.IsCacheableOutcome(req) && !esc.AllowOnceNotKept {
+		_, _ = fmt.Fprintln(p.out, "  [1] allow in this folder for this run — run this call; the same tool, or the same command, in this folder is not asked again this run")
+	} else {
+		_, _ = fmt.Fprintln(p.out, "  [1] allow this once     — run this call only; nothing is remembered and a repeat asks again")
+	}
 	_, _ = fmt.Fprintln(p.out, "  [2] deny                — refuse this call")
 	_, _ = fmt.Fprintln(p.out, "  [3] allow this session  — allow this and matching calls for the rest of the run")
 	if p.projectUntrusted {
@@ -496,7 +500,7 @@ func (p *terminalPrompter) renderHost(req permissions.MatchRequest, disp dispatc
 		_, _ = fmt.Fprint(p.out, "codemeld: choose 1-2: ")
 		return
 	}
-	_, _ = fmt.Fprintln(p.out, "  [1] allow this once     — run this call; an identical repeat in this run is not re-asked")
+	_, _ = fmt.Fprintln(p.out, "  [1] allow this host for this run — run this call; this tool is not asked again for this host this run")
 	_, _ = fmt.Fprintln(p.out, "  [2] deny                — refuse this call")
 	_, _ = fmt.Fprintln(p.out, "  [3] allow for this session — applies to this exact host until codemeld exits")
 	if p.projectUntrusted {

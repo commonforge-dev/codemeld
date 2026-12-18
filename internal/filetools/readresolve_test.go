@@ -940,3 +940,107 @@ func TestOpenNoFollowUnder_SymlinkSwapReportEscapesControlCharacters(t *testing.
 		t.Fatalf("report %q carries raw control characters", (*reports)[0])
 	}
 }
+
+func symlinkedPrivateFixture(t *testing.T) (root, out string) {
+	t.Helper()
+	root = eval(t, t.TempDir())
+	out = eval(t, t.TempDir())
+	writeFile(t, filepath.Join(out, "create-task.md"), "task")
+	if err := os.Mkdir(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	symlink(t, out, filepath.Join(root, "linked"))
+	symlink(t, out, filepath.Join(root, "docs", "linked"))
+	symlink(t, filepath.Join(out, "create-task.md"), filepath.Join(root, "link.txt"))
+	return root, out
+}
+
+func TestResolveReadTarget_SymlinkOutsideRootNamesLinkAndTarget(t *testing.T) {
+	root, out := symlinkedPrivateFixture(t)
+	home := t.TempDir()
+	symlink(t, out, filepath.Join(filepath.Dir(root), "outlink"))
+	read := NewReadTool(home, root, root, 1<<20)
+	grep := NewGrepTool(home, root, root, 1<<20)
+
+	cases := []struct {
+		name    string
+		resolve func(map[string]any) (string, string, error)
+		path    string
+		want    string
+	}{
+		{"parent symlink", read.ResolveTarget, "linked/create-task.md", "read target rejected: linked is a symlink to " + out + ", outside the project root; use the absolute path to request access"},
+		{"nested parent symlink", read.ResolveTarget, "docs/linked/create-task.md", "read target rejected: docs/linked is a symlink to " + out + ", outside the project root; use the absolute path to request access"},
+		{"final file symlink", read.ResolveTarget, "link.txt", "read target rejected: link.txt is a symlink to " + out + "/create-task.md, outside the project root; use that absolute path to request access"},
+		{"final directory symlink for grep", grep.ResolveTarget, "linked", "grep target rejected: linked is a symlink to " + out + ", outside the project root; use that absolute path to request access"},
+		{"dotdot escape keeps its reason", read.ResolveTarget, "../" + filepath.Base(out) + "/create-task.md", "read target rejected: target's parent directory is outside the project root"},
+		{"dotdot escape through an outside symlink keeps its reason", read.ResolveTarget, "../outlink/create-task.md", "read target rejected: target's parent directory is outside the project root"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := tc.resolve(map[string]any{"path": tc.path})
+			var te *TargetError
+			if !errors.As(err, &te) {
+				t.Fatalf("error = %v, want *TargetError", err)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("error = %q\nwant      %q", err.Error(), tc.want)
+			}
+		})
+	}
+
+	t.Run("without AllowExternal the access hint is left out", func(t *testing.T) {
+		_, _, err := ResolveReadTarget(home, root, root, map[string]any{"path": "linked/create-task.md"}, readOpts)
+		want := "read target rejected: linked is a symlink to " + out + ", outside the project root"
+		if err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("absolute path through a symlinked project root spelling", func(t *testing.T) {
+		linkRoot := filepath.Join(t.TempDir(), "proj")
+		symlink(t, root, linkRoot)
+		_, _, err := ResolveReadTarget(home, linkRoot, linkRoot, map[string]any{"path": filepath.Join(linkRoot, "linked", "create-task.md")}, readOpts)
+		want := "read target rejected: linked is a symlink to " + out + ", outside the project root"
+		if err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	})
+
+	for name, p := range map[string]string{
+		"absolute outside path":          filepath.Join(out, "create-task.md"),
+		"absolute path through the link": filepath.Join(root, "linked", "create-task.md"),
+	} {
+		t.Run(name+" resolves outside", func(t *testing.T) {
+			_, scope, err := read.ResolveTarget(map[string]any{"path": p})
+			if err != nil {
+				t.Fatalf("error = %v, want nil", err)
+			}
+			if !isExternalReadScope(scope, root) {
+				t.Fatalf("scope %q is inside the project root, want outside", scope)
+			}
+		})
+	}
+}
+
+func TestWriteTools_SymlinkOutsideRootStillPromptable(t *testing.T) {
+	root, _ := symlinkedPrivateFixture(t)
+	home := t.TempDir()
+
+	edit := NewEditTool(home, root, root)
+	_, scope, err := edit.ResolveTarget(map[string]any{"path": "linked/create-task.md"})
+	if err != nil {
+		t.Fatalf("edit error = %v, want nil", err)
+	}
+	if !edit.OutOfRootScope(scope) {
+		t.Fatalf("edit scope %q not out of root", scope)
+	}
+
+	create := NewCreateTool(home, root, root)
+	_, scope, err = create.ResolveTarget(map[string]any{"path": "linked/new.md"})
+	if err != nil {
+		t.Fatalf("create error = %v, want nil", err)
+	}
+	if !create.OutOfRootScope(scope) {
+		t.Fatalf("create scope %q not out of root", scope)
+	}
+}

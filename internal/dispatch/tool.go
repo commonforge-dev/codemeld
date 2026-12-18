@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/tools"
@@ -49,7 +50,7 @@ type effectiveCWDTool interface {
 }
 
 type effectiveCWDInvoker interface {
-	InvokeWithEffectiveCWD(ctx context.Context, args map[string]any, resolvedCwd string, cwdErr error) (tools.Result, error)
+	InvokeWithEffectiveCWD(ctx context.Context, args map[string]any, resolvedCwd string, cwdErr error, withoutAsking bool) (tools.Result, error)
 }
 
 // protectedStateTool is the package-local seam a VCS action tool implements to report, before
@@ -141,8 +142,8 @@ type preparedGeneralAgentTool interface {
 	// schedulerTargets adds the missing directories the child's authorized creates would make to
 	// the declared write and delete leaves, move endpoints, and directories. It is ordering data and never
 	// part of the child's ceiling.
-	PrepareGeneralAgent(ctx context.Context, args map[string]any) (instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, schedulerTargets []string, err error)
-	InvokeWithPreparedGeneralAgent(ctx context.Context, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool) (tools.Result, error)
+	PrepareGeneralAgent(ctx context.Context, args map[string]any) (instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, sel *model.Selection, schedulerTargets []string, err error)
+	InvokeWithPreparedGeneralAgent(ctx context.Context, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, sel *model.Selection) (tools.Result, error)
 }
 
 // multiScopeFileTool is the package-local seam for a mutating structured file tool whose authorization
@@ -212,6 +213,7 @@ type PreparedTool struct {
 	generalAgentDelete      map[string]bool
 	generalAgentMoves       map[permissions.MovePair]bool
 	generalAgentDirs        map[string]bool
+	generalAgentModel       *model.Selection
 	generalAgentTargets     []string
 	generalAgentRefusal     error
 
@@ -474,7 +476,7 @@ func prepareTool(ctx context.Context, name string, args map[string]any, home str
 	}
 
 	if generalAgentTool, ok := tool.(preparedGeneralAgentTool); ok {
-		instruction, write, remove, moves, dirs, schedulerTargets, err := generalAgentTool.PrepareGeneralAgent(ctx, args)
+		instruction, write, remove, moves, dirs, sel, schedulerTargets, err := generalAgentTool.PrepareGeneralAgent(ctx, args)
 		if err != nil {
 			// A declaration that does not resolve leaves the call with no candidate, which is an
 			// unbounded child rather than a subset of anything. Whether a ceiling is judging the call is
@@ -491,6 +493,7 @@ func prepareTool(ctx context.Context, name string, args map[string]any, home str
 			prepared.generalAgentDelete = copyDeclared(remove)
 			prepared.generalAgentMoves = copyDeclared(moves)
 			prepared.generalAgentDirs = copyDeclared(dirs)
+			prepared.generalAgentModel = sel
 			prepared.generalAgentTargets = slices.Clone(schedulerTargets)
 			prepared.modeCtx.GeneralAgentResolved = true
 			if len(write)+len(remove)+len(moves)+len(dirs) == 0 {
@@ -573,7 +576,7 @@ func DispatchPreparedGeneralAgent(ctx context.Context, prepared PreparedTool, au
 		return tools.Result{}, err
 	}
 	return prepared.generalAgent.InvokeWithPreparedGeneralAgent(ctx, prepared.generalAgentInstruction, prepared.GeneralAgentDeclaredWrite(), prepared.GeneralAgentDeclaredDelete(),
-		copyDeclared(prepared.generalAgentMoves), copyDeclared(prepared.generalAgentDirs))
+		copyDeclared(prepared.generalAgentMoves), copyDeclared(prepared.generalAgentDirs), prepared.generalAgentModel)
 }
 
 func (p PreparedTool) launchOperations(ctx context.Context) ([]PreparedTool, error) {
@@ -665,7 +668,7 @@ func InvokeDecided(ctx context.Context, prepared PreparedTool, decision permissi
 
 	if prepared.generalAgent != nil {
 		return prepared.generalAgent.InvokeWithPreparedGeneralAgent(ctx, prepared.generalAgentInstruction, prepared.GeneralAgentDeclaredWrite(), prepared.GeneralAgentDeclaredDelete(),
-			copyDeclared(prepared.generalAgentMoves), copyDeclared(prepared.generalAgentDirs))
+			copyDeclared(prepared.generalAgentMoves), copyDeclared(prepared.generalAgentDirs), prepared.generalAgentModel)
 	}
 
 	// This assertion runs before the path-only seam below so the four mutating file tools can never fall
@@ -680,7 +683,7 @@ func InvokeDecided(ctx context.Context, prepared PreparedTool, decision permissi
 		return targetInvoker.InvokeWithResolvedTarget(ctx, prepared.args, prepared.resolvedTarget)
 	}
 	if effInvoker, ok := prepared.tool.(effectiveCWDInvoker); ok {
-		return effInvoker.InvokeWithEffectiveCWD(ctx, prepared.args, prepared.resolvedCwd, prepared.cwdErr)
+		return effInvoker.InvokeWithEffectiveCWD(ctx, prepared.args, prepared.resolvedCwd, prepared.cwdErr, decision.WithoutAsking)
 	}
 	return prepared.tool.Invoke(ctx, prepared.args)
 }

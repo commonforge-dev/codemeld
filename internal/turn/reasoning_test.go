@@ -246,3 +246,51 @@ func TestReasoningWireEncoding(t *testing.T) {
 		t.Fatalf("assistant wire = %+v, want reasoning_details only", asst)
 	}
 }
+
+func TestNonOpenRouterStreamedReasoningIsRecorded(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, delta1, delta2 string
+	}{
+		{"venice reasoning_content", "venice", `{"reasoning_content":"Plan: "}`, `{"reasoning_content":"ünï"}`},
+		{"custom provider reasoning", "local-vllm", `{"reasoning":"Plan: "}`, `{"reasoning":"ünï"}`},
+		{"both fields once", "venice", `{"reasoning":"Plan: ","reasoning_content":"Plan: "}`, `{"reasoning":"ünï","reasoning_content":"ünï"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, sseBody(
+					deltaChunk(tc.delta1),
+					deltaChunk(tc.delta2),
+					string(contentChunk("answer")),
+					string(finishChunk("stop")),
+					string(usageChunk(10, 5)),
+				))
+			}))
+			defer hs.Close()
+			client := provider.NewClient(provider.ClientConfig{Name: tc.provider, BaseURL: hs.URL, AuthHeader: "Authorization", AuthValue: "Bearer sk-test", HTTPClient: hs.Client()})
+			store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+			store.Append(textMsg("user", "q"))
+			loop := NewToolLoop(Deps{
+				Active: selectedState(tc.provider, "qwen-4-35b-a3b", "medium"),
+				Store:  store,
+				Client: client,
+				Sink:   func(string) {},
+			}, &fakeDispatcher{}, 1)
+			if err := loop.Run(context.Background()); err != nil {
+				t.Fatalf("loop.Run() error = %v, want nil", err)
+			}
+			if _, _, err := store.Flush(context.Background()); err != nil {
+				t.Fatalf("store.Flush() error = %v", err)
+			}
+			recs := diskRecords(t, store)
+			msgs := assistantMessages(recs)
+			want := sessions.Reasoning{Provider: tc.provider, ModelID: "qwen-4-35b-a3b", Text: "Plan: ünï"}
+			if len(msgs) != 1 || msgs[0].Reasoning == nil || !reflect.DeepEqual(*msgs[0].Reasoning, want) {
+				t.Fatalf("assistant messages = %+v, want one with reasoning %+v", msgs, want)
+			}
+			if rounds := providerRoundTripEvents(t, recs); len(rounds) != 1 || rounds[0].ReasoningChars != 9 {
+				t.Fatalf("provider_round_trip = %+v, want reasoning_chars 9", rounds)
+			}
+		})
+	}
+}

@@ -1,6 +1,6 @@
 # Development setup
 
-_Last updated: 2026-11-24_
+_Last updated: 2026-12-17_
 
 This page is the whole "get building" story: the toolchain, the commands, and how to run the
 binary. The dependency list itself is [`go.mod`](../go.mod).
@@ -29,6 +29,10 @@ go install golang.org/x/tools/cmd/deadcode@latest                          # for
 
 `govulncheck`, used by the release-only `mise run release-check`, is **not** installed this way —
 mise pins it at `v1.6.0` through its Go backend, so `mise install` provides it.
+
+mise also pins gopls (the Go language server, for editors and agent code navigation) in
+[`mise.toml`](../mise.toml) through its Go backend, so `mise install` provides it; do not install
+it by hand with `go install`. Building and testing do not need it.
 
 The release gate also needs `jq` on your `PATH`. mise does not install it; install it with your
 system package manager. Without it, `scripts/govulncheck-gate.sh` stops with

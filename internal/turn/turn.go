@@ -747,7 +747,18 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 			commit := func(attempts int) { emit(r.deps.OnFailureWrite, attempts) }
 			return r.deferOrCommit(class, 0, false, 0, false, err, commit), err
 		}
-		return nil, errors.Join(err, r.recordTerminal(ctx, roundID, events.TurnOutcomeProviderFailed, "", false))
+		detail := err.Error()
+		emit := func(onWriteFailure events.WriteFailureHandler) {
+			_ = events.EmitProviderRequestFailed(ctx, r.deps.Store, sel.Provider, sel.ID,
+				"request", "request_invalid", detail, nil, 0, onWriteFailure)
+			r.deps.Notice(fmt.Sprintf("provider %s request to model %s was not sent: %s", sel.Provider, sel.ID, detail))
+		}
+		if terminalErr := r.recordTerminal(ctx, roundID, events.TurnOutcomeProviderFailed, "request", false); terminalErr != nil {
+			emit(nil)
+			return nil, errors.Join(err, terminalErr)
+		}
+		emit(r.deps.OnFailureWrite)
+		return nil, err
 	}
 	stream := resp.Stream
 	if stream == nil {
@@ -833,10 +844,8 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 		cancel()
 		if read != nil && <-read {
 			chunks++
-			if sel.Provider == "openrouter" {
-				for _, choice := range stream.Current().Choices {
-					reasoning.add(choice.Delta.JSON.ExtraFields)
-				}
+			for _, choice := range stream.Current().Choices {
+				reasoning.add(choice.Delta.JSON.ExtraFields)
 			}
 		}
 		return true
@@ -941,9 +950,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 			upstream = upstreamProvider(chunk)
 		}
 		for _, choice := range chunk.Choices {
-			if sel.Provider == "openrouter" {
-				reasoning.add(choice.Delta.JSON.ExtraFields)
-			}
+			reasoning.add(choice.Delta.JSON.ExtraFields)
 			if delta := choice.Delta.Content; delta != "" {
 				reply.WriteString(delta)
 				r.mu.Lock()

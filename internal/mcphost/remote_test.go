@@ -1363,12 +1363,12 @@ func TestConnFailedReconnectMarksServerFailed(t *testing.T) {
 
 	f.answerNext("initialize", withStatus(http.StatusInternalServerError))
 	got, methods, err := f.invoke(t, context.Background(), conn)
-	assertResult(t, got, err, toolErr("server docs unavailable: failed"))
+	assertUnavailable(t, got, err, StateFailed, "server docs unavailable: failed")
 	assertMethods(t, methods, "initialize")
 	assertState(t, conn, StateFailed, "HTTP 500")
 
 	got, methods, err = f.invoke(t, context.Background(), conn)
-	assertResult(t, got, err, toolErr("server docs unavailable: failed"))
+	assertUnavailable(t, got, err, StateFailed, "server docs unavailable: failed")
 	assertMethods(t, methods)
 }
 
@@ -1567,7 +1567,7 @@ func TestConnReconnectPastCallerDeadlineMarksServerFailed(t *testing.T) {
 	assertState(t, conn, StateFailed, "timed out after 15 seconds")
 
 	got, methods, err := f.invoke(t, context.Background(), conn)
-	assertResult(t, got, err, toolErr("server docs unavailable: failed"))
+	assertUnavailable(t, got, err, StateFailed, "server docs unavailable: failed")
 	assertMethods(t, methods)
 }
 
@@ -1642,7 +1642,7 @@ func TestConnStatelessFailsAfterThreeConsecutiveTransportFailures(t *testing.T) 
 			}
 			assertState(t, conn, StateFailed, "3 consecutive transport failures")
 			got, methods, err := f.invoke(t, context.Background(), conn)
-			assertResult(t, got, err, toolErr("server docs unavailable: failed"))
+			assertUnavailable(t, got, err, StateFailed, "server docs unavailable: failed")
 			assertMethods(t, methods)
 		})
 	}

@@ -15,6 +15,22 @@ import (
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
+func emitToolExecEnd(store *sessions.Store, invocationID, subjectKind, subject string, exitCode int, durationMs int64, stdout, stderr []byte, cap int, childInvocationID string) error {
+	_, err := Append(store, ToolExecEndFromBounded(BoundedToolExec{
+		InvocationID:      invocationID,
+		ChildInvocationID: childInvocationID,
+		SubjectKind:       subjectKind,
+		Subject:           subject,
+		ExitCode:          exitCode,
+		DurationMs:        durationMs,
+		Stdout:            stdout,
+		Stderr:            stderr,
+		StdoutTotal:       int64(len(stdout)),
+		StderrTotal:       int64(len(stderr)),
+	}, cap))
+	return err
+}
+
 // reloadAll marshals sess through the production session codec, reloads it, and
 // returns every persisted event, asserting each survives the load-time validator.
 // Unlike reloadOnly it does not pin the record count, so it can read a start/end
@@ -171,8 +187,8 @@ func TestEmitToolExecEnd_Truncation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sess, store := emitFixture()
-			if err := EmitToolExecEnd(store, goodV7, "direct", "ls -la", 0, 12, tc.stdout, tc.stderr, tc.cap, ""); err != nil {
-				t.Fatalf("EmitToolExecEnd() error = %v", err)
+			if err := emitToolExecEnd(store, goodV7, "direct", "ls -la", 0, 12, tc.stdout, tc.stderr, tc.cap, ""); err != nil {
+				t.Fatalf("emitToolExecEnd() error = %v", err)
 			}
 			ev := reloadOnly(t, sess)
 			got := decodeEnd(t, ev)
@@ -274,8 +290,8 @@ func TestTruncateToolOutput(t *testing.T) {
 
 		// The shared helper must yield exactly what EmitToolExecEnd persists.
 		sess, store := emitFixture()
-		if e := EmitToolExecEnd(store, goodV7, "direct", "cmd", 0, 1, out, err, cap, ""); e != nil {
-			t.Fatalf("EmitToolExecEnd: %v", e)
+		if e := emitToolExecEnd(store, goodV7, "direct", "cmd", 0, 1, out, err, cap, ""); e != nil {
+			t.Fatalf("emitToolExecEnd: %v", e)
 		}
 		end := decodeEnd(t, reloadOnly(t, sess))
 		if end.Stdout != string(keptOut) || end.Stderr != string(keptErr) {
@@ -297,8 +313,8 @@ func TestTruncateToolOutput(t *testing.T) {
 // nested stdout/stderr subkeys.
 func TestEmitToolExecEnd_OmitsEmptyKeptStreams(t *testing.T) {
 	sess, store := emitFixture()
-	if err := EmitToolExecEnd(store, goodV7, "direct", "x", 0, 1, []byte("x"), nil, 0, ""); err != nil {
-		t.Fatalf("EmitToolExecEnd() error = %v", err)
+	if err := emitToolExecEnd(store, goodV7, "direct", "x", 0, 1, []byte("x"), nil, 0, ""); err != nil {
+		t.Fatalf("emitToolExecEnd() error = %v", err)
 	}
 	ev := reloadOnly(t, sess)
 	var top map[string]json.RawMessage
@@ -338,8 +354,8 @@ func TestBuildModelInputBytes_RoundTrip(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sess, store := emitFixture()
-			if err := EmitToolExecEnd(store, goodV7, "direct", "cmd", 0, 1, tc.stdout, tc.stderr, tc.cap, ""); err != nil {
-				t.Fatalf("EmitToolExecEnd() error = %v", err)
+			if err := emitToolExecEnd(store, goodV7, "direct", "cmd", 0, 1, tc.stdout, tc.stderr, tc.cap, ""); err != nil {
+				t.Fatalf("emitToolExecEnd() error = %v", err)
 			}
 			got := decodeEnd(t, reloadOnly(t, sess))
 
@@ -377,8 +393,8 @@ func TestToolExec_InvocationIDPairing(t *testing.T) {
 	if err := EmitToolExecStart(store, id, "tool", "Read", "/home/u/proj", ""); err != nil {
 		t.Fatalf("EmitToolExecStart() error = %v", err)
 	}
-	if err := EmitToolExecEnd(store, id, "tool", "Read", 0, 7, []byte("contents"), nil, 64, ""); err != nil {
-		t.Fatalf("EmitToolExecEnd() error = %v", err)
+	if err := emitToolExecEnd(store, id, "tool", "Read", 0, 7, []byte("contents"), nil, 64, ""); err != nil {
+		t.Fatalf("emitToolExecEnd() error = %v", err)
 	}
 
 	evs := reloadAll(t, sess)
@@ -432,8 +448,8 @@ func TestEmitToolExecStart_RejectsBadInvocationID(t *testing.T) {
 // TestEmitToolExecEnd_RejectsBadInvocationID confirms the same for the end event.
 func TestEmitToolExecEnd_RejectsBadInvocationID(t *testing.T) {
 	store := newStore()
-	if err := EmitToolExecEnd(store, "not-a-v7", "tool", "Read", 0, 1, nil, nil, 64, ""); err == nil {
-		t.Fatal("EmitToolExecEnd() accepted a non-UUIDv7 invocation id")
+	if err := emitToolExecEnd(store, "not-a-v7", "tool", "Read", 0, 1, nil, nil, 64, ""); err == nil {
+		t.Fatal("emitToolExecEnd() accepted a non-UUIDv7 invocation id")
 	}
 	if got := len(store.Records()); got != 0 {
 		t.Errorf("rejected emit still appended %d record(s)", got)
@@ -599,8 +615,8 @@ func TestToolExec_ChildAttributionRoundTrip(t *testing.T) {
 	if err := EmitToolExecStart(store, invocation, "literal", "ls", "/home/u/proj", child); err != nil {
 		t.Fatalf("EmitToolExecStart() error = %v", err)
 	}
-	if err := EmitToolExecEnd(store, invocation, "literal", "ls", 0, 4, nil, nil, 1024, child); err != nil {
-		t.Fatalf("EmitToolExecEnd() error = %v", err)
+	if err := emitToolExecEnd(store, invocation, "literal", "ls", 0, 4, nil, nil, 1024, child); err != nil {
+		t.Fatalf("emitToolExecEnd() error = %v", err)
 	}
 	evs := reloadAll(t, sess)
 	if len(evs) != 2 {
@@ -626,8 +642,8 @@ func TestToolExec_ParentOmitsTheChildAttribution(t *testing.T) {
 	if err := EmitToolExecStart(store, invocation, "literal", "ls", "/home/u/proj", ""); err != nil {
 		t.Fatalf("EmitToolExecStart() error = %v", err)
 	}
-	if err := EmitToolExecEnd(store, invocation, "literal", "ls", 0, 4, nil, nil, 1024, ""); err != nil {
-		t.Fatalf("EmitToolExecEnd() error = %v", err)
+	if err := emitToolExecEnd(store, invocation, "literal", "ls", 0, 4, nil, nil, 1024, ""); err != nil {
+		t.Fatalf("emitToolExecEnd() error = %v", err)
 	}
 	for i, ev := range reloadAll(t, sess) {
 		var fields map[string]json.RawMessage

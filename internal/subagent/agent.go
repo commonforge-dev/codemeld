@@ -47,6 +47,7 @@ type Request struct {
 	// id owns the sink, and validate requires neither.
 	Activity     ActivitySink
 	InvocationID string
+	Notice       func(string)
 }
 
 func (r Request) validate() error {
@@ -115,6 +116,12 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		SupportedEffort: req.SupportedEffort,
 		Sink:            func(delta string) { reply.WriteString(delta) },
 		Flush:           func() error { _, _, err := store.Flush(ctx); return err },
+	}
+	switch {
+	case req.Activity != nil:
+		deps.ToolNotice = func(text string) { req.Activity.ChildAgentCalls(req.InvocationID, []string{text}) }
+	case req.Notice != nil:
+		deps.ToolNotice = func(text string) { req.Notice("Child agent: " + text) }
 	}
 
 	loop := turn.NewToolLoop(deps, recorder, 1)

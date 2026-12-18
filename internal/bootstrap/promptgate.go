@@ -124,7 +124,7 @@ type PromptDisplay struct {
 }
 
 func exceptionalAuthority(req permissions.MatchRequest, mc permissions.ModeContext) string {
-	if !mc.ExecutionConstrained || !mc.SettingsBroken || mc.Mode != string(mode.AutoEdits) || (req.Kind != matchKindDirect && req.Kind != matchKindLiteral) {
+	if !mc.ExecutionConstrained || !mc.SettingsBroken || (mc.Mode != string(mode.AutoEdits) && mc.Mode != string(mode.Plan)) || (req.Kind != matchKindDirect && req.Kind != matchKindLiteral) {
 		return ""
 	}
 	authority, _ := permissions.ClassifyExceptional(req, mc)
@@ -557,6 +557,7 @@ func buildPromptRequest(req permissions.MatchRequest, display PromptDisplay, esc
 		ExceptionalAuthority:    display.ExceptionalAuthority,
 		OutsideReasons:          display.OutsideReasons,
 		OfferAlwaysOutside:      display.OfferAlwaysOutside && display.ExceptionalAuthority == outsideSandboxAuthority && req.Kind == matchKindDirect,
+		AllowOnceNotKept:        esc.AllowOnceNotKept || !permissions.IsCacheableOutcome(req),
 	}
 	if id := permissions.MCPServerOf(req.Subject); kind == tui.SubjectStructuredTool && id != "" {
 		pr.MCPServer = permissions.MCPServerOf(display.Subject)

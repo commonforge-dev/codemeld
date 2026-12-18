@@ -81,11 +81,34 @@ func TestMustNotDial_RefusesEveryNonPublicAddressClass(t *testing.T) {
 		"local-use nat64":           "64:ff9b:1::1",
 		"ipv4-compatible":           "::a00:1",
 		"site-local":                "fec0::1",
+		"ietf protocol assignments": "192.0.0.9",
+		"documentation 192.0.2":     "192.0.2.1",
+		"documentation 198.51.100":  "198.51.100.1",
+		"documentation 203.0.113":   "203.0.113.1",
+		"discard ipv6":              "100::1",
+		"srv6 sids":                 "5f00::1",
+		"ietf ipv6 assignments":     "2001::1",
+		"ipv6 benchmarking":         "2001:2::1",
+		"documentation ipv6":        "2001:db8::1",
+		"documentation 3fff":        "3fff::1",
+		"zoned documentation ipv6":  "2001:db8::1%eth0",
+		"zoned link-local":          "fe80::1%eth0",
+		"below 2000::/3":            "1fff:ffff::1",
+		"above 2000::/3":            "4000::1",
+		"ipv6 below fc00":           "fbff::1",
+		"ipv6 above fdff":           "fe00::1",
+		"nat64 documentation":       "64:ff9b::cb00:7101",
+		"teredo":                    "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+		"mapped private 10":         "::ffff:10.0.0.1",
+		"mapped benchmarking":       "::ffff:198.18.0.1",
 	}
 	for name, raw := range refused {
 		t.Run(name, func(t *testing.T) {
 			if !mustNotDial(netip.MustParseAddr(raw)) {
 				t.Fatalf("mustNotDial(%s) = false, want a refusal", raw)
+			}
+			if address := net.JoinHostPort(raw, "443"); guardDial("tcp", address, nil) == nil {
+				t.Fatalf("guardDial(%q) allowed a non-public address", address)
 			}
 		})
 	}
@@ -99,17 +122,25 @@ func TestMustNotDial_RefusesEveryNonPublicAddressClass(t *testing.T) {
 		"public ipv4 below 198.18":  "198.17.255.255",
 		"public ipv4 above 198.19":  "198.20.0.1",
 		"public ipv4 below 1.0.0.0": "1.0.0.1",
-		"public ipv6":               "2001:db8::1",
-		"public ipv6 below fc00":    "fbff::1",
-		"public ipv6 above fdff":    "fe00::1",
+		"public ipv6":               "2606:4700:4700::1111",
+		"public ipv6 google":        "2001:4860:4860::8888",
+		"public ipv6 above 2001/23": "2001:200::1",
+		"public ipv4 quad9":         "9.9.9.9",
+		"public ipv4 cloudflare":    "1.1.1.1",
 		"mapped public ipv4":        "::ffff:93.184.216.34",
+		"mapped quad9":              "::ffff:9.9.9.9",
 		"nat64 public ipv4":         "64:ff9b::808:808",
+		"nat64 quad9":               "64:ff9b::909:909",
 		"6to4 public ipv4":          "2002:808:808::1",
+		"6to4 quad9":                "2002:909:909::1",
 	}
 	for name, raw := range allowed {
 		t.Run(name, func(t *testing.T) {
 			if mustNotDial(netip.MustParseAddr(raw)) {
 				t.Fatalf("mustNotDial(%s) = true, want an ordinary public address to be dialable", raw)
+			}
+			if address := net.JoinHostPort(raw, "443"); guardDial("tcp", address, nil) != nil {
+				t.Fatalf("guardDial(%q) refused an ordinary public address", address)
 			}
 		})
 	}
@@ -146,7 +177,7 @@ func TestGuardDial_RefusesTheConcreteAddressItIsHanded(t *testing.T) {
 		{"port out of range", "tcp4", "93.184.216.34:99999", true},
 		{"zone-qualified link-local", "tcp6", "[fe80::1%eth0]:80", true},
 		{"public ipv4", "tcp4", "93.184.216.34:443", false},
-		{"public ipv6", "tcp6", "[2001:db8::1]:443", false},
+		{"public ipv6", "tcp6", "[2606:4700:4700::1111]:443", false},
 		{"mapped public ipv4", "tcp6", "[::ffff:93.184.216.34]:443", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

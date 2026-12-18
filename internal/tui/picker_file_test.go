@@ -351,7 +351,7 @@ func TestFileRefSearch_Ranking(t *testing.T) {
 func collectFileRefSearch(t *testing.T, ctx context.Context, root, home, query string) ([]string, error) {
 	t.Helper()
 	var got []string
-	err := searchFileRefs(ctx, root, home, query, func(path string) { got = append(got, path) })
+	err := searchFileRefs(ctx, root, home, nil, query, func(path string) { got = append(got, path) })
 	return got, err
 }
 

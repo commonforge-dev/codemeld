@@ -64,6 +64,8 @@ type ChildAgentStart struct {
 	InvocationID      string   `json:"invocation_id"`
 	ProviderID        string   `json:"provider_id"`
 	ModelID           string   `json:"model_id"`
+	Effort            string   `json:"effort,omitempty"`
+	ModelChosen       bool     `json:"model_chosen,omitempty"`
 	DeclaredPaths     []string `json:"declared_paths"`
 	StepCap           int64    `json:"step_cap"`
 	InstructionBytes  int64    `json:"instruction_bytes"`

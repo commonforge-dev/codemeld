@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -62,7 +63,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.5.2"
+var codemeldVersion = "Beta 0.5.3"
 
 const discoveryLaunchDirOnly = "launch-dir-only"
 
@@ -72,6 +73,7 @@ func newLaunchCache(result *BootstrapResult, composed map[string]any) (*config.C
 		return nil, err
 	}
 	cache.SetLocalAdmitted(vcsTemplatesApproved(result.TrustDecision))
+	runner.SetHiddenEnv(cache.HiddenEnv())
 	return cache, nil
 }
 
@@ -163,6 +165,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	// global ~/.codemeld/global/codemeldignore file; the project root reaches it
 	// through the StatusState installed by SetStatusLineState below.
 	app.SetHome(result.Home)
+	app.SetFileRefBlocked(guard.Blocked)
 
 	// only a fresh launch kicks off the background retention prune, now that
 	// the active store is installed to receive the summary. Every resume path leaves
@@ -269,20 +272,24 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	estimate := newContextEstimate(app, cache, active)
 	turnCtl.setContextEstimate(estimate)
 	turnCtl.setUnsentHook(func(store *sessions.Store, unsent []turn.PendingUserMessage, outcome string) func() {
+		held := unsent[:0:0]
 		recorded := 0
-		if outcome != "completed" {
-			for _, m := range unsent {
+		for _, m := range unsent {
+			if outcome != "completed" && recorded == len(held) {
+				if !m.Receipt.Discard() {
+					continue
+				}
 				if _, err := events.Append(store, events.QueuedPromptDiscarded{
 					Text:       m.Text,
 					ImageCount: int64(len(m.Parts)),
 					Reason:     outcome,
-				}); err != nil {
-					break
+				}); err == nil {
+					recorded++
 				}
-				recorded++
 			}
+			held = append(held, m)
 		}
-		return app.UserMessagesUnsent(store, len(unsent), recorded, outcome)
+		return app.UserMessagesUnsent(store, pendingReceipts(held), recorded, outcome)
 	})
 
 	resumeLock := &resumeLockHolder{}
@@ -724,6 +731,7 @@ func newSystemOneDeps(cache *config.Cache, status func() string) tui.SystemOneDe
 
 var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
 	outside := writable.outsideCommands()
+	launchHide, launchShow := cache.HiddenEnv()
 	return tui.SettingsDeps{
 		Lister: permissionsCacheLister{grants: authorizer.grants},
 		Picker: tui.NewSettingsPicker(app, tui.OpenRouterSettings{
@@ -785,6 +793,14 @@ var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.Acti
 				_, _, err := cache.SetRetentionDays(days)
 				return err
 			},
+			HiddenEnv: tui.HiddenEnvSettings{
+				Rows: func() []tui.HiddenEnvRow {
+					hide, show := cache.HiddenEnv()
+					return hiddenEnvRows(os.Environ(), hide, show, launchHide, launchShow)
+				},
+				Hide:   func(name string) string { return editHiddenEnv(cache, name, true) },
+				Unhide: func(name string) string { return editHiddenEnv(cache, name, false) },
+			},
 		}),
 		Rows: authorizer.grants.LayeredPermissions,
 		// The /settings confirm runs on the event-loop goroutine, so revoke notices must
@@ -797,6 +813,80 @@ var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.Acti
 		Approved: authorizer.display.projectApproved,
 		Boundary: cache.Discovery(),
 	}
+}
+
+func hiddenEnvRows(environ, hide, show, launchHide, launchShow []string) []tui.HiddenEnvRow {
+	at := map[string]int{}
+	var rows []tui.HiddenEnvRow
+	for _, e := range environ {
+		name, value, ok := strings.Cut(e, "=")
+		if !ok || name == "" {
+			continue
+		}
+		row := hiddenEnvRow(name, value, hide, show)
+		_, row.LaunchHidden = runner.HiddenEnvRule(name, value, launchHide, launchShow)
+		if i, seen := at[name]; seen {
+			rows[i] = row
+			continue
+		}
+		at[name] = len(rows)
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+var storableEnvName = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+func hiddenEnvRow(name, value string, hide, show []string) tui.HiddenEnvRow {
+	rule, hidden := runner.HiddenEnvRule(name, value, hide, show)
+	row := tui.HiddenEnvRow{Name: name, Rule: rule, Hidden: hidden}
+	switch {
+	case rule == "always passed":
+		row.Locked = "codemeld always passes this variable"
+	case !storableEnvName.MatchString(name):
+		row.Locked = "the hidden_env setting holds only letters, digits and _, so this name cannot be added"
+	case strings.HasPrefix(rule, "show: "):
+		others := slices.DeleteFunc(slices.Clone(show), func(s string) bool { return strings.EqualFold(s, name) })
+		if rule, _ := runner.HiddenEnvRule(name, value, hide, others); strings.HasPrefix(rule, "show: ") {
+			row.Locked = "shown by your show entry " + strings.TrimPrefix(rule, "show: ") + "; edit it in the global settings file to hide this name"
+		}
+	}
+	return row
+}
+
+func editHiddenEnv(cache *config.Cache, name string, hide bool) string {
+	value := os.Getenv(name)
+	var locked string
+	unlocked := func(h, s []string) bool {
+		locked = hiddenEnvRow(name, value, h, s).Locked
+		return locked == ""
+	}
+	own, other, verb := config.KeyHiddenEnvHide, config.KeyHiddenEnvShow, "shown"
+	if hide {
+		own, other, verb = config.KeyHiddenEnvShow, config.KeyHiddenEnvHide, "hidden"
+	}
+	reason, _, _ := cache.EditHiddenEnv(own, name, false, unlocked)
+	if reason == config.ReasonNone && locked == "" {
+		reason, _, _ = cache.EditHiddenEnv(other, name, true, func(h, s []string) bool {
+			_, hidden := runner.HiddenEnvRule(name, value, h, s)
+			return unlocked(h, s) && hidden != hide
+		})
+	}
+	if reason != config.ReasonNone {
+		return "couldn't change confinement.hidden_env: " + string(reason)
+	}
+	if locked != "" {
+		return locked
+	}
+	h, s := cache.HiddenEnv()
+	if rule, hidden := runner.HiddenEnvRule(name, value, h, s); hidden != hide {
+		state := "shown"
+		if hidden {
+			state = "hidden"
+		}
+		return name + " is still " + state + " by " + rule + " (confinement.hidden_env in " + cache.LayerPaths()[0] + ")"
+	}
+	return name + " will be " + verb + " from the next launch (confinement.hidden_env in " + cache.LayerPaths()[0] + ")"
 }
 
 func launchPermissionRows(layers []securitystate.LayerSnapshot) ([]tui.PermissionRow, error) {
@@ -980,7 +1070,7 @@ func advertisedTools(registry *tools.Registry, m mode.Mode, mgr *mcphost.Manager
 			if !slices.Contains(offered, t.Name()) {
 				continue
 			}
-		} else if m == mode.Plan && !meta.ReadOnly && t.Name() != subagenttool.ToolName {
+		} else if _, isWeb := t.(*webResearchTool); m == mode.Plan && !meta.ReadOnly && !isWeb && t.Name() != subagenttool.ToolName {
 			continue
 		}
 		defs = append(defs, provider.ToolDefinition{
@@ -1659,6 +1749,14 @@ func (s statusState) Records() []sessions.Record {
 // field) only when persistence succeeds. The persister is rebound when the active
 // store changes (e.g. after a /clear swap) so its retry-idempotence guard stays
 // scoped to one session.
+func pendingReceipts(unsent []turn.PendingUserMessage) []tui.PendingReceipt {
+	receipts := make([]tui.PendingReceipt, len(unsent))
+	for i, m := range unsent {
+		receipts[i] = m.Receipt
+	}
+	return receipts
+}
+
 func newPromptEntrypoint(ctx context.Context, app *tui.App, ctl *turnController) tui.PromptEntrypoint {
 	var persister *sessionturn.Persister
 	var bound *sessions.Store
@@ -1668,9 +1766,11 @@ func newPromptEntrypoint(ctx context.Context, app *tui.App, ctl *turnController)
 			return false
 		}
 		if turnUnavailable(app, ctl)() {
-			if !app.HasQueuedPrompt() && ctl.addUserMessage(input, imageParts) {
-				app.SendingPrompt(input, imageParts...)
-				return true
+			if !app.HasQueuedPrompt() {
+				if receipt := ctl.addUserMessage(input, imageParts); receipt != nil {
+					app.SendingPrompt(receipt, input, imageParts...)
+					return true
+				}
 			}
 			app.EnqueuePrompt(input, imageParts...)
 			return true

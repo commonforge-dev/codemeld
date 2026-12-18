@@ -2246,7 +2246,7 @@ func TestPromptEntrypoint_LoopClosingBetweenSubmitsKeepsSubmitOrder(t *testing.T
 			close(loopClosed)
 			<-handOff
 		})
-		return app.UserMessagesUnsent(store, len(unsent), 0, outcome)
+		return app.UserMessagesUnsent(store, pendingReceipts(unsent), 0, outcome)
 	})
 	entry := newPromptEntrypoint(ctx, app, ctl)
 	app.SetSubmit(func(input string, parts ...sessions.ContentPart) bool { return entry(input, parts...) })
@@ -2352,7 +2352,7 @@ func TestPromptEntrypoint_NoTurnStartsBeforeEarlierTurnEnds(t *testing.T) {
 			firstEnding, releaseFirstEnd := make(chan struct{}), make(chan struct{})
 			var holdFirst sync.Once
 			ctl.setUnsentHook(func(store *sessions.Store, unsent []turn.PendingUserMessage, outcome string) func() {
-				end := app.UserMessagesUnsent(store, len(unsent), 0, outcome)
+				end := app.UserMessagesUnsent(store, pendingReceipts(unsent), 0, outcome)
 				held := false
 				holdFirst.Do(func() { held = true })
 				if !held {
@@ -4585,7 +4585,7 @@ func TestStartTUI_BrokenGlobalSettingsMakeOutsideShellReadsAsk(t *testing.T) {
 		return text
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(rendered(), "allow this [o]nce") {
+	for !strings.Contains(rendered(), "allow in this folder for this turn [o]nly") {
 		if time.Now().After(deadline) {
 			t.Fatalf("the permission prompt never opened\n--- rendered ---\n%s", rendered())
 		}
@@ -4711,7 +4711,7 @@ func TestStartTUI_ShellCommandAboveABlockedPathPromptsOnceAndRunsAfterAllowOnce(
 		return text
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(rendered(), "allow this [o]nce") {
+	for !strings.Contains(rendered(), "allow in this folder for this turn [o]nly") {
 		if time.Now().After(deadline) {
 			t.Fatalf("the permission prompt never opened\n--- rendered ---\n%s", rendered())
 		}
@@ -7947,6 +7947,573 @@ func TestStartTUI_SkillBodyHeldDuringBusyTurnDrainsLiterally(t *testing.T) {
 	}
 }
 
+func waitInput(t *testing.T, app *tui.App, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var got string
+		onEventLoop(t, app, func() { got = app.InputText() })
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("input = %q, want %q within 5s", got, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func diskUserTexts(sess *sessions.Session) []string {
+	var out []string
+	for _, r := range sess.Records {
+		if m, ok := r.(sessions.Message); ok && m.Role == "user" {
+			out = append(out, m.Content.Text())
+		}
+	}
+	return out
+}
+
+func TestStartTUI_UpEditsTheHeldMessageInsteadOfSendingADuplicate(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		consumed       bool
+		replacement    string
+		wantUser       []string
+		wantTranscript int
+	}{
+		{name: "edit", replacement: "replacement ask", wantUser: []string{"first prompt", "replacement ask"}},
+		{name: "abandon", wantUser: []string{"first prompt"}},
+		{name: "consumed", consumed: true, wantUser: []string{"first prompt", "original ask", "original ask"}, wantTranscript: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var turns sync.WaitGroup
+			defer swapGoTurn(waitableGoTurn(&turns))()
+
+			var mu sync.Mutex
+			var last provider.Request
+			var streamed atomic.Int32
+			client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+				if isTitleRequest(req) {
+					return titleCompletion("Held edit"), nil
+				}
+				mu.Lock()
+				last = req
+				mu.Unlock()
+				if streamed.Add(1) == 1 {
+					return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_1", "bash", `{"command":"go test ./..."}`)))}, nil
+				}
+				return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			tool := gatedToolDispatcher{entered: make(chan struct{}), release: make(chan struct{})}
+			added, proceed := make(chan struct{}), make(chan struct{})
+			defer swapToolLoop(func(d turn.Deps, _ turn.ToolDispatcher, n int) *turn.ToolLoop {
+				if next := d.OnUserMessageAdded; tc.consumed && next != nil {
+					var once sync.Once
+					d.OnUserMessageAdded = func(text string, parts []sessions.ContentPart) {
+						once.Do(func() {
+							close(added)
+							<-proceed
+						})
+						next(text, parts)
+					}
+				}
+				return turn.NewToolLoop(d, tool, n)
+			})()
+
+			store := titledStore(t)
+			screen := tcell.NewSimulationScreen("UTF-8")
+			var transcript, notice string
+			defer runLiveApp(t, screen, func(app *tui.App) {
+				if !submitOnEventLoop(t, app, "first prompt") {
+					t.Fatal("wired submit rejected a plain prompt")
+				}
+				<-tool.entered
+				onEventLoop(t, app, func() { app.SeedInput("original ask") })
+				screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+				waitScreen(t, app, screen, "sending: original ask", true)
+
+				if tc.consumed {
+					close(tool.release)
+					<-added
+				}
+				screen.InjectKey(tcell.KeyUp, 0, tcell.ModNone)
+				waitInput(t, app, "original ask")
+				onEventLoop(t, app, func() { notice = app.NoticeText() })
+				if tc.consumed {
+					waitScreen(t, app, screen, "sending: original ask", true)
+					close(proceed)
+					turns.Wait()
+					screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+					waitInput(t, app, "")
+				} else {
+					waitScreen(t, app, screen, "sending: original ask", false)
+					onEventLoop(t, app, func() { app.SeedInput(tc.replacement) })
+					if tc.replacement != "" {
+						screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+						waitScreen(t, app, screen, "sending: "+tc.replacement, true)
+					}
+					close(tool.release)
+				}
+				turns.Wait()
+				onEventLoop(t, app, func() {})
+				onEventLoop(t, app, func() { transcript = app.TranscriptText() })
+			})()
+
+			if err := StartTUI(context.Background(), skillTurnResult(t, store), io.Discard); err != nil {
+				t.Fatalf("StartTUI error: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			var sent []string
+			for _, m := range last.Messages {
+				if m.Role == "user" {
+					sent = append(sent, m.Content)
+				}
+			}
+			if !slices.Equal(sent, tc.wantUser) {
+				t.Fatalf("final provider request user messages = %q, want %q", sent, tc.wantUser)
+			}
+			if got := diskUserTexts(readSessionFile(t, store.Path())); !slices.Equal(got, tc.wantUser) {
+				t.Fatalf("flushed session user messages = %q, want %q", got, tc.wantUser)
+			}
+			if got := strings.Count(transcript, "original ask"); got != tc.wantTranscript {
+				t.Fatalf("transcript shows the original %d times, want %d:\n%s", got, tc.wantTranscript, transcript)
+			}
+			if tc.replacement != "" && strings.Count(transcript, tc.replacement) != 1 {
+				t.Fatalf("transcript = %q, want the replacement once", transcript)
+			}
+			if again := strings.Contains(notice, "Enter sends this as another message"); again != tc.consumed {
+				t.Fatalf("notice after Up = %q, want the another-message notice only for a consumed message", notice)
+			}
+		})
+	}
+}
+
+func TestStartTUI_UpAfterTheLoopClosesWithdrawsTheUntouchedOriginal(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement string
+		wantUser    []string
+	}{
+		{name: "abandon", wantUser: []string{"first prompt", "original ask"}},
+		{name: "edit", replacement: "replacement ask", wantUser: []string{"first prompt", "original ask", "replacement ask"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var turns sync.WaitGroup
+			var released atomic.Bool
+			parked, unpark := make(chan struct{}), make(chan struct{})
+			var park sync.Once
+			defer swapGoTurn(func(fn func()) {
+				turns.Add(1)
+				if released.Load() {
+					park.Do(func() {
+						close(parked)
+						<-unpark
+					})
+				}
+				go func() { defer turns.Done(); fn() }()
+			})()
+
+			var mu sync.Mutex
+			var last provider.Request
+			var streamed atomic.Int32
+			client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+				if isTitleRequest(req) {
+					return titleCompletion("Closed loop edit"), nil
+				}
+				mu.Lock()
+				last = req
+				mu.Unlock()
+				if streamed.Add(1) == 1 {
+					return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_1", "bash", `{"command":"go test ./..."}`)))}, nil
+				}
+				return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			tool := gatedToolDispatcher{entered: make(chan struct{}), release: make(chan struct{}), terminal: true}
+			defer swapToolLoop(func(d turn.Deps, _ turn.ToolDispatcher, n int) *turn.ToolLoop {
+				return turn.NewToolLoop(d, tool, n)
+			})()
+
+			store := mkStore(t)
+			screen := tcell.NewSimulationScreen("UTF-8")
+			var transcript, notice, rendered string
+			var reconciledBeforeUp bool
+			defer runLiveApp(t, screen, func(app *tui.App) {
+				if !submitOnEventLoop(t, app, "first prompt") {
+					t.Fatal("wired submit rejected a plain prompt")
+				}
+				<-tool.entered
+				for range 2 {
+					onEventLoop(t, app, func() { app.SeedInput("original ask") })
+					screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+					waitInput(t, app, "")
+				}
+				waitScreen(t, app, screen, "sending: original ask", true)
+
+				released.Store(true)
+				close(tool.release)
+				select {
+				case <-parked:
+				case <-time.After(5 * time.Second):
+					t.Fatal("turn completion never reached the title hook after the loop closed")
+				}
+				reconciledBeforeUp = !app.TurnEndPending()
+				screen.InjectKey(tcell.KeyUp, 0, tcell.ModNone)
+				waitInput(t, app, "original ask")
+				onEventLoop(t, app, func() {
+					notice = app.NoticeText()
+					app.SeedInput(tc.replacement)
+				})
+				if tc.replacement != "" {
+					screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+					waitScreen(t, app, screen, "queued: "+tc.replacement, true)
+				}
+				close(unpark)
+				turns.Wait()
+				onEventLoop(t, app, func() {})
+				onEventLoop(t, app, func() { transcript, rendered = app.TranscriptText(), simScreenText(screen) })
+			})()
+
+			if err := StartTUI(context.Background(), skillTurnResult(t, store), io.Discard); err != nil {
+				t.Fatalf("StartTUI error: %v", err)
+			}
+
+			if reconciledBeforeUp {
+				t.Fatal("unsent reconciliation ran before Up; the barrier did not hold completion")
+			}
+			if strings.Contains(notice, "Enter sends this as another message") {
+				t.Fatalf("notice after Up = %q, want no another-message notice for a never-taken original", notice)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			var sent []string
+			for _, m := range last.Messages {
+				if m.Role == "user" {
+					sent = append(sent, m.Content)
+				}
+			}
+			if !slices.Equal(sent, tc.wantUser) {
+				t.Fatalf("final provider request user messages = %q, want %q", sent, tc.wantUser)
+			}
+			if got := diskUserTexts(readSessionFile(t, store.Path())); !slices.Equal(got, tc.wantUser) {
+				t.Fatalf("flushed session user messages = %q, want %q", got, tc.wantUser)
+			}
+			if got := strings.Count(transcript, "original ask"); got != 1 {
+				t.Fatalf("transcript shows the original %d times, want the untouched copy once:\n%s", got, transcript)
+			}
+			if tc.replacement != "" && strings.Count(transcript, tc.replacement) != 1 {
+				t.Fatalf("transcript = %q, want the replacement once", transcript)
+			}
+			if strings.Contains(transcript, "not sent: ") || strings.Contains(rendered, "queued: ") || strings.Contains(rendered, "sending: ") {
+				t.Fatalf("transcript = %q screen = %q, want no unsent work left", transcript, rendered)
+			}
+		})
+	}
+}
+
+func TestStartTUI_CompletedTurnLeftoversLeaveTheClosedLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement string
+		wantUser    []string
+	}{
+		{name: "abandon", wantUser: []string{"first prompt", "original ask"}},
+		{name: "edit", replacement: "replacement ask", wantUser: []string{"first prompt", "original ask", "replacement ask"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var turns sync.WaitGroup
+			defer swapGoTurn(waitableGoTurn(&turns))()
+
+			var mu sync.Mutex
+			var last provider.Request
+			var streamed atomic.Int32
+			dispatched, finish := make(chan struct{}), make(chan struct{})
+			client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+				if isTitleRequest(req) {
+					return titleCompletion("Completed leftovers"), nil
+				}
+				mu.Lock()
+				last = req
+				mu.Unlock()
+				switch streamed.Add(1) {
+				case 1:
+					return provider.Response{Stream: newStream(toolCallsChunk(toolFrag(0, "call_1", "bash", `{"command":"go test ./..."}`)))}, nil
+				case 2:
+					close(dispatched)
+					<-finish
+				}
+				return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			tool := gatedToolDispatcher{entered: make(chan struct{}), release: make(chan struct{}), terminal: true}
+			var loops []*turn.ToolLoop
+			defer swapToolLoop(func(d turn.Deps, _ turn.ToolDispatcher, n int) *turn.ToolLoop {
+				l := turn.NewToolLoop(d, tool, n)
+				mu.Lock()
+				loops = append(loops, l)
+				mu.Unlock()
+				return l
+			})()
+
+			store := mkStore(t)
+			screen := tcell.NewSimulationScreen("UTF-8")
+			var transcript, rendered string
+			defer runLiveApp(t, screen, func(app *tui.App) {
+				if !submitOnEventLoop(t, app, "first prompt") {
+					t.Fatal("wired submit rejected a plain prompt")
+				}
+				<-tool.entered
+				for range 2 {
+					onEventLoop(t, app, func() { app.SeedInput("original ask") })
+					screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+					waitInput(t, app, "")
+				}
+				close(tool.release)
+				select {
+				case <-dispatched:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the completed turn never dispatched its first leftover")
+				}
+				waitScreen(t, app, screen, "queued: original ask", true)
+				screen.InjectKey(tcell.KeyUp, 0, tcell.ModNone)
+				waitInput(t, app, "original ask")
+				onEventLoop(t, app, func() { app.SeedInput(tc.replacement) })
+				if tc.replacement != "" {
+					screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+					waitInput(t, app, "")
+				}
+				close(finish)
+				turns.Wait()
+				onEventLoop(t, app, func() {})
+				onEventLoop(t, app, func() { transcript, rendered = app.TranscriptText(), simScreenText(screen) })
+			})()
+
+			if err := StartTUI(context.Background(), skillTurnResult(t, store), io.Discard); err != nil {
+				t.Fatalf("StartTUI error: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if got := loops[0].Unsent(); len(got) != 0 {
+				t.Fatalf("completed loop still holds %d unsent originals, want 0", len(got))
+			}
+			var sent []string
+			for _, m := range last.Messages {
+				if m.Role == "user" {
+					sent = append(sent, m.Content)
+				}
+			}
+			if !slices.Equal(sent, tc.wantUser) {
+				t.Fatalf("final provider request user messages = %q, want %q", sent, tc.wantUser)
+			}
+			if got := diskUserTexts(readSessionFile(t, store.Path())); !slices.Equal(got, tc.wantUser) {
+				t.Fatalf("flushed session user messages = %q, want %q", got, tc.wantUser)
+			}
+			if got := strings.Count(transcript, "original ask"); got != 1 {
+				t.Fatalf("transcript shows the original %d times, want the dispatched copy once:\n%s", got, transcript)
+			}
+			if tc.replacement != "" && strings.Count(transcript, tc.replacement) != 1 {
+				t.Fatalf("transcript = %q, want the replacement once", transcript)
+			}
+			if strings.Contains(transcript, "not sent: ") || strings.Contains(rendered, "queued: ") || strings.Contains(rendered, "sending: ") {
+				t.Fatalf("transcript = %q screen = %q, want no unsent work left", transcript, rendered)
+			}
+		})
+	}
+}
+
+func TestStartTUI_SwitchAfterUpWithdrawalRecordsOnlyTheUntouchedMessage(t *testing.T) {
+	for _, command := range []string{"/clear", "/resume"} {
+		t.Run(command[1:], func(t *testing.T) {
+			var turns sync.WaitGroup
+			defer swapGoTurn(waitableGoTurn(&turns))()
+
+			ready := make(chan struct{})
+			client := &stubTurnClient{fn: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+				if isTitleRequest(req) {
+					return titleCompletion("Switch session"), nil
+				}
+				return provider.Response{Stream: blockingStream(ctx, contentChunk("Hi"), ready)}, nil
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+			result, prior, restore := midTurnSwitchResult(t, command)
+			defer restore()
+			screen := tcell.NewSimulationScreen("UTF-8")
+			var active *sessions.Store
+			var final, rendered string
+			defer runLiveApp(t, screen, func(app *tui.App) {
+				if !submitOnEventLoop(t, app, "first prompt") {
+					t.Fatal("wired submit rejected a plain prompt")
+				}
+				<-ready
+				for _, text := range []string{"kept message", "edited away"} {
+					if !submitOnEventLoop(t, app, text) {
+						t.Fatalf("busy plain prompt %q was rejected", text)
+					}
+				}
+				screen.InjectKey(tcell.KeyUp, 0, tcell.ModNone)
+				waitInput(t, app, "edited away")
+				if !submitOnEventLoop(t, app, command) {
+					t.Fatalf("%s was rejected", command)
+				}
+				turns.Wait()
+				onEventLoop(t, app, func() {})
+				onEventLoop(t, app, func() {
+					active, final, rendered = app.ActiveStore(), app.TranscriptText(), simScreenText(screen)
+				})
+			})()
+
+			if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+				t.Fatalf("StartTUI error: %v", err)
+			}
+
+			want := []events.QueuedPromptDiscarded{{Text: "kept message", Reason: "interrupted"}}
+			assertHeldMessagesStayInPriorSession(t, prior, active, final, rendered, want, "kept message", "edited away")
+			if got := diskUserTexts(readSessionFile(t, prior.Path())); slices.Contains(got, "edited away") {
+				t.Fatalf("prior session user messages = %q, want no withdrawn message", got)
+			}
+		})
+	}
+}
+
+func TestStartTUI_UpDuringAFailedOrInterruptedTurnEndKeepsOneRecordPerEnqueue(t *testing.T) {
+	for _, outcome := range []string{"interrupted", "turn_failed"} {
+		for _, afterRecording := range []bool{false, true} {
+			for _, replacement := range []string{"", "replacement ask"} {
+				name := fmt.Sprintf("%s/after_recording=%t/edit=%t", outcome, afterRecording, replacement != "")
+				t.Run(name, func(t *testing.T) {
+					var turns sync.WaitGroup
+					defer swapGoTurn(waitableGoTurn(&turns))()
+
+					entered, fail := make(chan struct{}), make(chan struct{})
+					var streamed atomic.Int32
+					client := &stubTurnClient{fn: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+						if isTitleRequest(req) {
+							return titleCompletion("Turn end recall"), nil
+						}
+						if streamed.Add(1) > 1 {
+							return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+						}
+						close(entered)
+						select {
+						case <-ctx.Done():
+							return provider.Response{}, ctx.Err()
+						case <-fail:
+							return contextFailure(ctx)
+						}
+					}}
+					defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+					var ctl *turnController
+					held, proceed := make(chan struct{}), make(chan struct{})
+					hold := func() {
+						close(held)
+						<-proceed
+					}
+					snapshot := -1
+					defer wrapStartTUIUnsentHook(func(c *turnController, next unsentHook) unsentHook {
+						ctl = c
+						return func(store *sessions.Store, msgs []turn.PendingUserMessage, got string) func() {
+							if got == "completed" {
+								return next(store, msgs, got)
+							}
+							snapshot = len(msgs)
+							if !afterRecording {
+								hold()
+								return next(store, msgs, got)
+							}
+							end := next(store, msgs, got)
+							return func() {
+								hold()
+								end()
+							}
+						}
+					})()
+
+					store := mkStore(t)
+					screen := tcell.NewSimulationScreen("UTF-8")
+					var notice, transcript string
+					defer runLiveApp(t, screen, func(app *tui.App) {
+						if !submitOnEventLoop(t, app, "first prompt") {
+							t.Fatal("wired submit rejected a plain prompt")
+						}
+						<-entered
+						for range 2 {
+							onEventLoop(t, app, func() { app.SeedInput("original ask") })
+							screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+							waitInput(t, app, "")
+						}
+						waitScreen(t, app, screen, "sending: original ask", true)
+
+						if outcome == "interrupted" {
+							ctl.Cancel()
+						} else {
+							close(fail)
+						}
+						select {
+						case <-held:
+						case <-time.After(5 * time.Second):
+							t.Fatal("the turn end never reached the barrier")
+						}
+						screen.InjectKey(tcell.KeyUp, 0, tcell.ModNone)
+						waitInput(t, app, "original ask")
+						onEventLoop(t, app, func() {
+							notice = app.NoticeText()
+							app.SeedInput(replacement)
+						})
+						close(proceed)
+						turns.Wait()
+						if replacement != "" {
+							screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+							waitInput(t, app, "")
+							turns.Wait()
+						}
+						onEventLoop(t, app, func() {})
+						onEventLoop(t, app, func() { transcript = app.TranscriptText() })
+					})()
+
+					if err := StartTUI(context.Background(), skillTurnResult(t, store), io.Discard); err != nil {
+						t.Fatalf("StartTUI error: %v", err)
+					}
+
+					if snapshot != 2 {
+						t.Fatalf("unsent snapshot held %d messages, want both enqueues", snapshot)
+					}
+					wantDiscards := []events.QueuedPromptDiscarded{{Text: "original ask", Reason: outcome}}
+					if afterRecording {
+						wantDiscards = append(wantDiscards, wantDiscards[0])
+					}
+					disk := readSessionFile(t, store.Path())
+					if got := decodeDiskEvents[events.QueuedPromptDiscarded](t, disk, events.KindQueuedPromptDiscarded); !slices.Equal(got, wantDiscards) {
+						t.Fatalf("flushed discard events = %+v, want %+v", got, wantDiscards)
+					}
+					wantUser := []string{"first prompt"}
+					if replacement != "" {
+						wantUser = append(wantUser, replacement)
+					}
+					if got := diskUserTexts(disk); !slices.Equal(got, wantUser) {
+						t.Fatalf("flushed session user messages = %q, want %q", got, wantUser)
+					}
+					wantNotice := ""
+					if afterRecording {
+						wantNotice = "that message was not sent; Enter sends this as a new message"
+					}
+					if notice != wantNotice {
+						t.Fatalf("notice after Up = %q, want %q", notice, wantNotice)
+					}
+					if got := strings.Count(transcript, "not sent: original ask"); got != len(wantDiscards) {
+						t.Fatalf("transcript shows %d not-sent rows, want %d:\n%s", got, len(wantDiscards), transcript)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestStartTUI_SkillPreTurnPersistenceFailureRetainsInput(t *testing.T) {
 	var ran *tui.App
 	defer swapRunApp(func(a *tui.App) error { ran = a; return nil })()
@@ -8543,4 +9110,258 @@ func TestCapabilityRecorderActivate_NewSessionStartsWithEachMCPServerState(t *te
 			t.Fatalf("old session file events = %d before, %d after the switch; want the same non-zero count", before, after)
 		}
 	})
+}
+
+func TestNewLaunchCache_InstallsHiddenEnv(t *testing.T) {
+	t.Cleanup(func() { runner.SetHiddenEnv(nil, nil) })
+	composed := map[string]any{"confinement": map[string]any{"hidden_env": map[string]any{
+		"hide": []any{"MYAPP_PW2"},
+		"show": []any{"GH_HOST"},
+	}}}
+	if _, err := newLaunchCache(&BootstrapResult{ProjectRoot: t.TempDir(), Home: t.TempDir()}, composed); err != nil {
+		t.Fatalf("newLaunchCache: %v", err)
+	}
+	inherited, withheld := runner.InheritedEnvironment([]string{"MYAPP_PW2=x", "GH_HOST=h", "LANG=C"})
+	if !slices.Equal(inherited, []string{"GH_HOST=h", "LANG=C"}) || !slices.Equal(withheld, []string{"MYAPP_PW2"}) {
+		t.Fatalf("inherited = %q, withheld = %q; want GH_HOST and LANG inherited, MYAPP_PW2 withheld", inherited, withheld)
+	}
+}
+
+func TestHiddenEnvRows_RulesPerNameWithoutValues(t *testing.T) {
+	environ := []string{
+		"GITHUB_TOKEN=SENTINEL1",
+		"DB_URL=postgres://u:SENTINEL2@h/db",
+		"MYAPP_PW2=SENTINEL3",
+		"GH_HOST=x",
+		"PATH=/bin",
+		"EDITOR=vi",
+		"NOEQUALS",
+		"=SENTINEL5",
+		"EDITOR=https://u:SENTINEL4@h/",
+	}
+	hide, show := []string{"MYAPP_PW2"}, []string{"GH_HOST"}
+	got := hiddenEnvRows(environ, hide, show, hide, show)
+	want := []tui.HiddenEnvRow{
+		{Name: "GITHUB_TOKEN", Rule: "*TOKEN*", Hidden: true, LaunchHidden: true},
+		{Name: "DB_URL", Rule: "credential in value", Hidden: true, LaunchHidden: true},
+		{Name: "MYAPP_PW2", Rule: "hide: MYAPP_PW2", Hidden: true, LaunchHidden: true},
+		{Name: "GH_HOST", Rule: "show: GH_HOST"},
+		{Name: "PATH", Rule: "always passed", Locked: "codemeld always passes this variable"},
+		{Name: "EDITOR", Rule: "credential in value", Hidden: true, LaunchHidden: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("hiddenEnvRows =\n%+v\nwant\n%+v", got, want)
+	}
+	for _, row := range got {
+		for _, field := range []string{row.Name, row.Rule} {
+			if strings.Contains(field, "SENTINEL") {
+				t.Errorf("row %+v holds a value", row)
+			}
+		}
+	}
+}
+
+func TestNewSettingsDeps_WiresHiddenEnvRows(t *testing.T) {
+	t.Setenv("F2300_MINE", "SENTINEL")
+	app, _, _ := startPermissionsSettingsTUI(t, "confinement:\n  hidden_env:\n    hide: [F2300_MINE]\n")
+	rows := app.HiddenEnvRowsForTest()
+	if !slices.Contains(rows, "hidden  F2300_MINE  (hide: F2300_MINE)") {
+		t.Fatalf("hidden environment variables page = %q, want F2300_MINE hidden by the hide entry", rows)
+	}
+}
+
+func TestHiddenEnvRows_LaunchStateAndLocks(t *testing.T) {
+	environ := []string{"GH_HOST=x", "MYAPP_PW2=SENTINEL", "PATH=/bin", "A.B=1", "TOKENIZER_HOME=/t", "FOO=1"}
+	got := hiddenEnvRows(environ, []string{"MYAPP_PW2"}, []string{"GH_HOST", "TOKENIZER_*"}, nil, []string{"GH_HOST"})
+	want := []tui.HiddenEnvRow{
+		{Name: "GH_HOST", Rule: "show: GH_HOST"},
+		{Name: "MYAPP_PW2", Rule: "hide: MYAPP_PW2", Hidden: true},
+		{Name: "PATH", Rule: "always passed", Locked: "codemeld always passes this variable"},
+		{Name: "A.B", Locked: "the hidden_env setting holds only letters, digits and _, so this name cannot be added"},
+		{Name: "TOKENIZER_HOME", Rule: "show: TOKENIZER_*", LaunchHidden: true, Locked: "shown by your show entry TOKENIZER_*; edit it in the global settings file to hide this name"},
+		{Name: "FOO"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("hiddenEnvRows =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func savedHiddenEnv(t *testing.T, path string) (hide, show []string) {
+	t.Helper()
+	_, raw, _, err := config.LoadYAML(path)
+	if err != nil {
+		t.Fatalf("read back %s: %v", path, err)
+	}
+	c, err := config.NewCache(raw, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.HiddenEnv()
+}
+
+func TestNewSettingsDeps_HiddenEnvHideAndUnhide(t *testing.T) {
+	for _, tc := range []struct {
+		name, seed, target string
+		hide               bool
+		wantHide, wantShow []string
+	}{
+		{"unhide a default-hidden name adds it to show", "attribution: true\n", "GITHUB_TOKEN", false, nil, []string{"GITHUB_TOKEN"}},
+		{"unhide removes the own hide entry", "confinement:\n  hidden_env:\n    hide: [myapp_pw2]\n", "MYAPP_PW2", false, []string{}, nil},
+		{"hide removes the own show entry", "confinement:\n  hidden_env:\n    show: [GH_HOST]\n", "GH_HOST", true, nil, []string{}},
+		{"hide a shown name adds it to hide", "attribution: true\n", "FOO", true, []string{"FOO"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, name := range []string{"GITHUB_TOKEN", "MYAPP_PW2", "GH_HOST", "FOO"} {
+				t.Setenv(name, "SENTINEL")
+			}
+			app, _, global := startPermissionsSettingsTUI(t, tc.seed)
+			seam := app.HiddenEnvSettingsForTest()
+			edit, verb := seam.Unhide, "shown"
+			if tc.hide {
+				edit, verb = seam.Hide, "hidden"
+			}
+			notice := edit(tc.target)
+			if want := tc.target + " will be " + verb + " from the next launch (confinement.hidden_env in " + global + ")"; notice != want {
+				t.Errorf("notice = %q, want %q", notice, want)
+			}
+			if hide, show := savedHiddenEnv(t, global); !reflect.DeepEqual(hide, tc.wantHide) || !reflect.DeepEqual(show, tc.wantShow) {
+				t.Errorf("saved hide, show = %#v, %#v; want %#v, %#v", hide, show, tc.wantHide, tc.wantShow)
+			}
+			if rows := app.HiddenEnvRowsForTest(); !slices.ContainsFunc(rows, func(r string) bool {
+				return strings.Contains(r, " "+tc.target+" ") && strings.HasPrefix(r, verb[:5]) && strings.HasSuffix(r, " (next launch)")
+			}) {
+				t.Errorf("page rows = %q, want %s %s marked (next launch)", rows, verb, tc.target)
+			}
+		})
+	}
+}
+
+func TestNewSettingsDeps_HiddenEnvLockedNamesWriteNothing(t *testing.T) {
+	const patternLock = "shown by your show entry GH_*; edit it in the global settings file to hide this name"
+	for _, tc := range []struct {
+		name, seed, target, want string
+	}{
+		{"own show pattern", "confinement:\n  hidden_env:\n    show: ['TOKENIZER_*']\n", "TOKENIZER_HOME", "shown by your show entry TOKENIZER_*; edit it in the global settings file to hide this name"},
+		{"always passed", "attribution: true\n", "PATH", "codemeld always passes this variable"},
+		{"unstorable name", "attribution: true\n", "A.B", "the hidden_env setting holds only letters, digits and _, so this name cannot be added"},
+		{"exact name before pattern", "confinement:\n  hidden_env:\n    show: [GH_HOST, 'GH_*']\n", "GH_HOST", patternLock},
+		{"pattern before exact name", "confinement:\n  hidden_env:\n    show: ['GH_*', GH_HOST]\n", "GH_HOST", patternLock},
+		{"exact name in two cases", "confinement:\n  hidden_env:\n    show: [GH_HOST, gh_host, 'GH_*']\n", "GH_HOST", patternLock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.target, "SENTINEL")
+			app, _, global := startPermissionsSettingsTUI(t, tc.seed)
+			before, err := os.ReadFile(global)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seam := app.HiddenEnvSettingsForTest()
+			for _, edit := range []func(string) string{seam.Hide, seam.Unhide} {
+				if got := edit(tc.target); got != tc.want {
+					t.Errorf("notice = %q, want %q", got, tc.want)
+				}
+			}
+			if after, err := os.ReadFile(global); err != nil || string(after) != string(before) {
+				t.Errorf("a locked name changed the global settings file: %q, %v", after, err)
+			}
+		})
+	}
+}
+
+func TestNewSettingsDeps_HiddenEnvFailureNoticeHoldsOnlyTheReason(t *testing.T) {
+	t.Setenv("FOO", "SENTINEL")
+	app, _, global := startPermissionsSettingsTUI(t, "attribution: true\n")
+	if err := os.WriteFile(global, []byte("confinement: [SENTINEL_LINE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := app.HiddenEnvSettingsForTest().Hide("FOO"), "couldn't change confinement.hidden_env: reread_parse_error"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
+	}
+}
+
+func hiddenEnvSeamRow(t *testing.T, seam tui.HiddenEnvSettings, name string) tui.HiddenEnvRow {
+	t.Helper()
+	rows := seam.Rows()
+	i := slices.IndexFunc(rows, func(r tui.HiddenEnvRow) bool { return r.Name == name })
+	if i < 0 {
+		t.Fatalf("rows = %+v, want a %s row", rows, name)
+	}
+	return rows[i]
+}
+
+func TestNewSettingsDeps_HiddenEnvHideHonoursExternalShowPattern(t *testing.T) {
+	const sentinel = "SENTINEL_F2300_GH"
+	const external = "confinement:\n  hidden_env:\n    show: [GH_*]\n"
+	const patternLock = "shown by your show entry GH_*; edit it in the global settings file to hide this name"
+	t.Setenv("GH_HOST", sentinel)
+	app, _, global := startPermissionsSettingsTUI(t, "attribution: true\n")
+	if err := os.WriteFile(global, []byte(external), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seam := app.HiddenEnvSettingsForTest()
+	notice := seam.Hide("GH_HOST")
+	if notice != patternLock {
+		t.Errorf("notice = %q, want %q", notice, patternLock)
+	}
+	if strings.Contains(notice, sentinel) {
+		t.Errorf("notice %q holds the variable's value", notice)
+	}
+	if after, err := os.ReadFile(global); err != nil || string(after) != external {
+		t.Errorf("global settings file = %q, %v; want the external content %q unchanged", after, err, external)
+	}
+	if row := hiddenEnvSeamRow(t, seam, "GH_HOST"); row.Hidden || row.Locked != patternLock {
+		t.Errorf("GH_HOST row = %+v, want Hidden=false Locked=%q", row, patternLock)
+	}
+}
+
+func TestNewSettingsDeps_HiddenEnvHideThroughAliasedListMatchesSavedDocument(t *testing.T) {
+	for name, seed := range map[string]string{
+		"block": "confinement:\n  hidden_env:\n    hide: &names\n      - FOO\n    show: *names\n",
+		"flow":  "confinement:\n  hidden_env:\n    hide: &names [FOO]\n    show: *names\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("BAR", "SENTINEL_F2310_BAR")
+			app, _, global := startPermissionsSettingsTUI(t, seed)
+			seam := app.HiddenEnvSettingsForTest()
+			notice := seam.Hide("BAR")
+			hide, show := savedHiddenEnv(t, global)
+			if !slices.Equal(hide, []string{"FOO", "BAR"}) || !slices.Equal(show, []string{"FOO", "BAR"}) {
+				t.Fatalf("saved hide, show = %#v, %#v; want the alias to carry [FOO BAR] into show", hide, show)
+			}
+			rule, hidden := runner.HiddenEnvRule("BAR", "SENTINEL_F2310_BAR", hide, show)
+			if row := hiddenEnvSeamRow(t, seam, "BAR"); row.Hidden != hidden || row.Rule != rule {
+				t.Errorf("BAR row = %+v, want Hidden=%t Rule=%q from the saved document", row, hidden, rule)
+			}
+			if want := "BAR is still shown by show: BAR (confinement.hidden_env in " + global + ")"; notice != want {
+				t.Errorf("notice = %q, want %q", notice, want)
+			}
+		})
+	}
+}
+
+func TestNewSettingsDeps_HiddenEnvUnhideHonoursExternalHideRemoval(t *testing.T) {
+	const sentinel = "SENTINEL_F2300_PW2"
+	const external = "confinement:\n  hidden_env:\n    show: []\n"
+	t.Setenv("MYAPP_PW2", sentinel)
+	app, _, global := startPermissionsSettingsTUI(t, "confinement:\n  hidden_env:\n    hide: [MYAPP_PW2]\n")
+	if err := os.WriteFile(global, []byte(external), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seam := app.HiddenEnvSettingsForTest()
+	notice := seam.Unhide("MYAPP_PW2")
+	if want := "MYAPP_PW2 will be shown from the next launch (confinement.hidden_env in " + global + ")"; notice != want {
+		t.Errorf("notice = %q, want %q", notice, want)
+	}
+	if strings.Contains(notice, sentinel) {
+		t.Errorf("notice %q holds the variable's value", notice)
+	}
+	if after, err := os.ReadFile(global); err != nil || string(after) != external {
+		t.Errorf("global settings file = %q, %v; want the external content %q unchanged", after, err, external)
+	}
+	if hide, show := savedHiddenEnv(t, global); len(hide) != 0 || len(show) != 0 {
+		t.Errorf("saved hide, show = %#v, %#v; want both empty", hide, show)
+	}
+	if row := hiddenEnvSeamRow(t, seam, "MYAPP_PW2"); row.Hidden || !row.LaunchHidden || row.Locked != "" {
+		t.Errorf("MYAPP_PW2 row = %+v, want Hidden=false LaunchHidden=true unlocked", row)
+	}
 }

@@ -8243,6 +8243,71 @@ func TestAuthorizeAutoEditsHistoryStoreRepeatAfterApprovalPromptsAgain(t *testin
 	}
 }
 
+func TestAuthorizePromptMarksAllowOnceNotKeptExactlyWhenARepeatAsksAgain(t *testing.T) {
+	l := dirStoreLayout(t)
+	hook := filepath.Join(l.proj, ".git", "hooks", "pre-commit")
+	command := MatchRequest{Kind: subjectKindDirect, Subject: "make test", PathScope: l.proj}
+	brokenCommand := func(mode string) ModeContext {
+		return ModeContext{Mode: mode, Class: ClassMutating, ProjectRoot: l.proj, ExecutionConstrained: true, SettingsBroken: true}
+	}
+	storeReq, storeMC := storeToolCtx(l, toolNameEdit, true, hook)
+	buildEditReq, buildEditMC := storeToolCtx(l, toolNameEdit, false, filepath.Join(l.proj, "main.go"))
+	buildEditMC.Mode = modeBuild
+	cases := []struct {
+		name        string
+		req         MatchRequest
+		mc          ModeContext
+		wantNotKept bool
+	}{
+		{"broken settings plan command", command, brokenCommand(modePlan), true},
+		{"broken settings auto edits command", command, brokenCommand(modeAutoEdits), true},
+		{"auto edits history store edit", storeReq, storeMC, true},
+		{"build edit", buildEditReq, buildEditMC, false},
+		{"build command", command, ModeContext{Mode: modeBuild, Class: ClassMutating, ProjectRoot: l.proj}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen []bool
+			f := newFixture(func(_ context.Context, esc ScopeEscalation) (PromptOutcome, error) {
+				seen = append(seen, esc.AllowOnceNotKept)
+				return PromptOutcome{Choice: PromptAllowOnce}, nil
+			}, nil)
+			f.deps.Cache = NewTurnCache()
+
+			mustAuthorizeMode(t, tc.req, tc.mc, f.deps)
+			mustAuthorizeMode(t, tc.req, tc.mc, f.deps)
+
+			wantPrompts := 1
+			if tc.wantNotKept {
+				wantPrompts = 2
+			}
+			if len(seen) != wantPrompts || seen[0] != tc.wantNotKept {
+				t.Fatalf("prompts saw AllowOnceNotKept = %v, want %d prompt(s) marked %v", seen, wantPrompts, tc.wantNotKept)
+			}
+		})
+	}
+
+	t.Run("grouped members", func(t *testing.T) {
+		f := newFixture(neverPrompt, nil)
+		var got []bool
+		f.deps.PromptIndependent = func(_ context.Context, prompts []BatchPromptRequest) ([]PromptOutcome, error) {
+			outcomes := make([]PromptOutcome, len(prompts))
+			for i, p := range prompts {
+				got = append(got, p.Escalation.AllowOnceNotKept)
+				outcomes[i] = PromptOutcome{Choice: PromptAllowOnce}
+			}
+			return outcomes, nil
+		}
+		reqs := []BatchRequest{{Req: storeReq, ModeCtx: storeMC}, {Req: buildEditReq, ModeCtx: buildEditMC}}
+		if _, err := AuthorizeIndependent(context.Background(), reqs, f.deps); err != nil {
+			t.Fatalf("AuthorizeIndependent: %v", err)
+		}
+		if !slices.Equal(got, []bool{true, false}) {
+			t.Fatalf("grouped AllowOnceNotKept = %v, want [true false]", got)
+		}
+	})
+}
+
 func TestAuthorizeAutoEditsHistoryStoreDiscoveryIsFresh(t *testing.T) {
 	proj := blockedTempDir(t)
 	req, mc := storeToolCtx(storeLayout{proj: proj}, toolNameEdit, true, filepath.Join(proj, ".git", "hooks", "pre-commit"))
@@ -8322,16 +8387,16 @@ func TestAuthorizeRoutineVCSWritePosture(t *testing.T) {
 
 			switch tc.want {
 			case "auto":
-				if d.Outcome != outcomeOnce || d.Grant != nil || f.cap.prompts != 0 {
-					t.Fatalf("decision = %+v prompts=%d, want a once allow with no prompt", d, f.cap.prompts)
+				if d.Outcome != outcomeOnce || d.Grant != nil || f.cap.prompts != 0 || !d.WithoutAsking {
+					t.Fatalf("decision = %+v prompts=%d, want a once allow with no prompt, marked without asking", d, f.cap.prompts)
 				}
 				wantKinds(t, f.cap.kinds(), []string{"permission_matched"})
 				if ev := f.cap.events[0]; ev.outcome != outcomeOnce || ev.outcomeSource != outcomeSourceModeAuto {
 					t.Fatalf("event = %+v, want mode_auto once", ev)
 				}
 			case "ask":
-				if f.cap.prompts != 1 {
-					t.Fatalf("prompts = %d, want 1", f.cap.prompts)
+				if f.cap.prompts != 1 || d.WithoutAsking {
+					t.Fatalf("decision = %+v prompts=%d, want 1 prompt and an allow not marked without asking", d, f.cap.prompts)
 				}
 			case "deny":
 				if d.Outcome != outcomeDeny || f.cap.prompts != 0 || !IsModeDenyEnvelope(d.DenyEnvelope) {
@@ -8344,6 +8409,15 @@ func TestAuthorizeRoutineVCSWritePosture(t *testing.T) {
 			}
 		})
 	}
+	t.Run("build session grant", func(t *testing.T) {
+		mc := ModeContext{Mode: "build", ToolName: "vcs_commit", Class: ClassMutating, ProjectRoot: scopeProj,
+			RoutineVCSWrite: true, ExecutionConstrained: true}
+		f := newFixture(neverPrompt, nil)
+		f.grants.entries = []PermissionEntry{toolGrant("vcs_commit", scopeProj, "session")}
+		if d := mustAuthorizeMode(t, toolReq(), mc, f.deps); d.Outcome != "session_grant" || d.WithoutAsking {
+			t.Fatalf("decision = %+v, want a session grant not marked without asking", d)
+		}
+	})
 }
 
 func mcpReq(subject string) MatchRequest {

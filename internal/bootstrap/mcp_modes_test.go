@@ -259,11 +259,11 @@ func TestProductionDispatcher_MCPModeMembershipNeverAllowsByItself(t *testing.T)
 			t.Fatalf("advertised %v, want the failed server's tool still offered", names)
 		}
 		res, err := d.Dispatch(context.Background(), mcpCall("mcp__docs__search"))
-		if err != nil || !strings.Contains(res.Content, "server docs unavailable: failed") {
-			t.Fatalf("Dispatch = %q, %v; want server docs unavailable: failed", res.Content, err)
+		if err != nil || !strings.Contains(res.Content, "server docs unavailable: failed") || res.Refused != "server docs unavailable: failed" {
+			t.Fatalf("Dispatch = %+v, %v; want server docs unavailable: failed, refused", res, err)
 		}
-		if auth.callCount() != 4 || f.toolCalls() != 3 {
-			t.Fatalf("authorizer calls = %d, tools/call = %d; want 4 and 3", auth.callCount(), f.toolCalls())
+		if auth.callCount() != 3 || f.toolCalls() != 3 {
+			t.Fatalf("authorizer calls = %d, tools/call = %d; want 3 and 3", auth.callCount(), f.toolCalls())
 		}
 	})
 }

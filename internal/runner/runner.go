@@ -21,6 +21,10 @@ import (
 	"codemeld.dev/codemeld/internal/ids"
 )
 
+// RunMarkerEnv carries a command's invocation id into its environment. It correlates processes
+// that left the command's process tree; it is not proof of ancestry and not a secret.
+const RunMarkerEnv = "CODEMELD_RUN_ID"
+
 // RunSpec is the caller-supplied input for one command invocation.
 type RunSpec struct {
 	// InvocationID is the UUIDv7 the caller minted via Runner.NewInvocationID at invocation

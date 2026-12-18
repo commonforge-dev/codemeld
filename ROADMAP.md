@@ -12,8 +12,14 @@
 ## Ongoing
 
 ## Completed
+- **0.5.3 Beta — December 2026:**
+  - Commands that run without asking, in Build too, get your environment without secret-looking variables, and a global setting adds variables to hide or shows ones hidden by default; /settings lists the hidden variables and why, and hides or shows one
+  - Fix: a turn that fails before its request is sent shows the real error instead of a generic "did not finish cleanly" line
+  - Security: codemeld no longer follows a symbolic link for an AGENTS.md or project codemeldignore it reads by itself; a linked AGENTS.md stops the launch and names the fixes, and a global setting turns following back on for links outside blocked paths
+  - The agent can give a child agent its own model and effort, shown on the child's running line
+  - Tool calls refused before they run, including a child agent's denied and refused calls, show as failures in the transcript
 - **0.5.2 Beta — December 2026:**
-  - Build: read-only shell commands with filename wildcards (such as *.go) run in the sandbox without asking
+  - Build: read-only shell commands with filename wildcards (such as logs/*.txt) run in the sandbox without asking
   - Each MCP server entry in the settings files has an `id` beside its `name`; codemeld fills both in when you add a server, and existing entries need an `id` added by hand
   - Fix: a codemeld running inside another sandbox can reach the network through its proxy again
   - Fixes for the v0.5.1 known issues: multi-select fields in MCP server questions, web fetch to this machine's own public addresses, and the MCP documentation

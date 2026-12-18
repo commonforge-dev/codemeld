@@ -267,6 +267,11 @@ func TestRun_RootHelp_AllForms(t *testing.T) {
 }
 
 func TestRun_HiddenConfineCommandRefusesAnInvalidFrame(t *testing.T) {
+	assertHiddenConfineRefusesInvalidFrame(t)
+}
+
+func assertHiddenConfineRefusesInvalidFrame(t *testing.T) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	stdinR, stdinW, err := os.Pipe()
@@ -1013,4 +1018,102 @@ func TestRun_AgentsFlags_AuthHelpOmitsThem(t *testing.T) {
 			}
 		})
 	}
+}
+
+func stubConfinedCodemeldCommand(t *testing.T, confined bool) {
+	t.Helper()
+	prev := confinedCodemeldCommand
+	confinedCodemeldCommand = func() bool { return confined }
+	t.Cleanup(func() { confinedCodemeldCommand = prev })
+}
+
+func TestRunsConfined(t *testing.T) {
+	status := func(noNewPrivs string) []byte {
+		return []byte("Name:\tcodemeld\nSeccomp:\t0\n" + noNewPrivs + "Cpus_allowed:\tff\n")
+	}
+	for _, tc := range []struct {
+		name      string
+		marker    string
+		markerSet bool
+		status    []byte
+		want      bool
+	}{
+		{"marker and no_new_privs", "0193a1b2-0000-7000-8000-000000000000", true, status("NoNewPrivs:\t1\n"), true},
+		{"marker without no_new_privs", "0193a1b2-0000-7000-8000-000000000000", true, status("NoNewPrivs:\t0\n"), false},
+		{"no_new_privs without marker", "", false, status("NoNewPrivs:\t1\n"), false},
+		{"empty marker", "", true, status("NoNewPrivs:\t1\n"), false},
+		{"status without NoNewPrivs line", "0193a1b2-0000-7000-8000-000000000000", true, status(""), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := runsConfined(tc.marker, tc.markerSet, tc.status); got != tc.want {
+				t.Fatalf("runsConfined = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRun_ConfinedCommandRefusesEveryLaunchAndSubcommand(t *testing.T) {
+	const want = "codemeld: codemeld cannot start inside a confined codemeld command. To hand work to another agent, use the general_agent tool; for a real codemeld run, run it from your own terminal.\n"
+	for _, args := range [][]string{
+		{"codemeld"},
+		{"codemeld", "--resume"},
+		{"codemeld", "--resume", "0193a1b2-0000-7000-8000-000000000000"},
+		{"codemeld", "run", "x"},
+		{"codemeld", "run", "--mode", "plan", "x"},
+		{"codemeld", "run", "--mode", "help", "x"},
+		{"codemeld", "auth", "status"},
+		{"codemeld", "config", "check"},
+		{"codemeld", "sessions", "list"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			stubConfinedCodemeldCommand(t, true)
+			stubNoLaunch(t)
+			prevHome := resolveHome
+			resolveHome = func() (string, error) {
+				t.Fatal("refused command resolved home")
+				return "", nil
+			}
+			t.Cleanup(func() { resolveHome = prevHome })
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), args, &stdout, &stderr)
+			if code != 1 || stdout.Len() != 0 || stderr.String() != want {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q; want 1, empty stdout and the refusal", code, stdout.String(), stderr.String())
+			}
+			entries, err := os.ReadDir(home)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("HOME entries = %v (err %v), want nothing created", entries, err)
+			}
+		})
+	}
+}
+
+func TestRun_ConfinedCommandStillShowsHelp(t *testing.T) {
+	for _, args := range [][]string{
+		{"codemeld", "--help"},
+		{"codemeld", "-h"},
+		{"codemeld", "run", "--help"},
+		{"codemeld", "help"},
+		{"codemeld", "help", "run"},
+		{"codemeld", "auth", "help"},
+		{"codemeld", "run", "--mode", "plan", "help"},
+		{"codemeld", "run", "--mode", "plan", "h"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			stubConfinedCodemeldCommand(t, true)
+			stubNoLaunch(t)
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), args, &stdout, &stderr)
+			if code != 0 || !strings.Contains(stdout.String(), "USAGE:") {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q; want 0 and help on stdout", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestRun_ConfinedCommandStillRunsTheHiddenHelper(t *testing.T) {
+	stubConfinedCodemeldCommand(t, true)
+	assertHiddenConfineRefusesInvalidFrame(t)
 }

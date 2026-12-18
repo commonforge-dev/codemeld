@@ -128,6 +128,19 @@ func (f *mcpManageFixture) call(t *testing.T, tool string) tools.Result {
 	return res
 }
 
+func (f *mcpManageFixture) callNotApproved(t *testing.T, tool string) {
+	t.Helper()
+	tl, ok := f.registry.Lookup(tool)
+	if !ok {
+		t.Fatalf("%s is not registered", tool)
+	}
+	res, err := tl.Invoke(context.Background(), nil)
+	var unavailable *mcphost.UnavailableError
+	if !errors.As(err, &unavailable) || unavailable.State != mcphost.StateNotApproved || err.Error() != "server docs unavailable: not approved" {
+		t.Fatalf("call %s = %+v, %v; want server docs unavailable: not approved", tool, res, err)
+	}
+}
+
 func offersMCPTool(offered []string, server string) bool {
 	return slices.ContainsFunc(offered, func(n string) bool { return strings.HasPrefix(n, "mcp__"+server+"__") })
 }
@@ -392,9 +405,7 @@ func TestMCPManage_RevokeDeletesTheApprovalAndRefusesCalls(t *testing.T) {
 	if s := mcpManageStatus(t, f.manager, "docs"); s.State != mcphost.StateNotApproved {
 		t.Fatalf("docs = %+v, want not approved", s)
 	}
-	if res := f.call(t, "mcp__docs__echo"); string(res.Stderr) != "server docs unavailable: not approved\n" {
-		t.Fatalf("call after revoke = %+v (%s)", res, res.Stderr)
-	}
+	f.callNotApproved(t, "mcp__docs__echo")
 	if n := docs.count("POST tools/call"); n != 0 {
 		t.Fatalf("server got %d tools/call", n)
 	}
@@ -489,8 +500,9 @@ func TestMCPManage_RemoveASharedServer(t *testing.T) {
 	if slices.ContainsFunc(f.manager.Snapshot(), func(s mcphost.ServerStatus) bool { return s.Name == "docs" }) {
 		t.Fatal("docs is still listed")
 	}
-	if res := f.call(t, "mcp__docs__echo"); string(res.Stderr) != "server docs unavailable: not approved\n" || docs.count("POST tools/call") != 0 {
-		t.Fatalf("call after remove = %+v (%s), tools/call %d", res, res.Stderr, docs.count("POST tools/call"))
+	f.callNotApproved(t, "mcp__docs__echo")
+	if n := docs.count("POST tools/call"); n != 0 {
+		t.Fatalf("server got %d tools/call after remove", n)
 	}
 }
 

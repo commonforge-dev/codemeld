@@ -3679,7 +3679,7 @@ func assertAutoPSChildEnv(t *testing.T, env []string) {
 	if envContains(env, "XO_ENCODER_PATH=/inherited/encoders") {
 		t.Fatalf("RunSpec.Env still carries the inherited libxo encoder path: %v", env)
 	}
-	if !envContains(env, "CODEMELD_TEST_KEEP=kept") {
+	if !envContains(env, "PS_TEST_KEEP=kept") {
 		t.Fatalf("RunSpec.Env dropped an unrelated inherited variable: %v", env)
 	}
 }
@@ -3702,7 +3702,7 @@ func TestDispatchShell_AutoAllowedPSDropsTheInheritedEncoderPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd := t.TempDir()
 			t.Setenv("XO_ENCODER_PATH", "/inherited/encoders")
-			t.Setenv("CODEMELD_TEST_KEEP", "kept")
+			t.Setenv("PS_TEST_KEEP", "kept")
 			run := &fakeRunner{}
 
 			if _, err := DispatchShell(context.Background(), tc.input, t.TempDir(), cwd, modeAuthorizer{mode: "build", root: cwd}, run); err != nil {
@@ -3716,8 +3716,8 @@ func TestDispatchShell_AutoAllowedPSDropsTheInheritedEncoderPath(t *testing.T) {
 					assertAutoPSChildEnv(t, run.calls[i].Env)
 					continue
 				}
-				if run.calls[i].Env != nil {
-					t.Fatalf("call %d Env = %v, want nil for the non-ps stage", i, run.calls[i].Env)
+				if !envContains(run.calls[i].Env, "XO_ENCODER_PATH=/inherited/encoders") {
+					t.Fatalf("call %d Env = %v, want the non-ps stage to keep the encoder path", i, run.calls[i].Env)
 				}
 			}
 		})
@@ -3808,8 +3808,8 @@ func TestDispatchShell_AutoAllowedHgRunsInTheOwnedEnvironment(t *testing.T) {
 					assertOwnedHgEnv(t, run.calls[i].Env)
 					continue
 				}
-				if run.calls[i].Env != nil {
-					t.Fatalf("call %d Env = %v, want nil (only an auto-allowed hg process is isolated)", i, run.calls[i].Env)
+				if envContains(run.calls[i].Env, "HGRCSKIPREPO=1") {
+					t.Fatalf("call %d Env = %v, want the ordinary environment (only an auto-allowed hg process is isolated)", i, run.calls[i].Env)
 				}
 			}
 		})
@@ -3823,7 +3823,7 @@ func TestDispatchShell_GoAndMiseProbesRunPinnedWhateverTheirAuthorization(t *tes
 	t.Setenv("PATH", fixtures+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("GOTOOLCHAIN", "auto")
 	t.Setenv("MISE_OFFLINE", "0")
-	t.Setenv("CODEMELD_TEST_INHERITED", "kept")
+	t.Setenv("PROBE_TEST_INHERITED", "kept")
 	t.Setenv("RIPGREP_CONFIG_PATH", "/inherited/rgconfig")
 
 	for _, tc := range []struct {
@@ -3884,8 +3884,8 @@ func TestDispatchShell_GoAndMiseProbesRunPinnedWhateverTheirAuthorization(t *tes
 				}
 				return
 			}
-			if !envContains(env, "CODEMELD_TEST_INHERITED=kept") {
-				t.Fatalf("Env = %v, want the inherited CODEMELD_TEST_INHERITED kept", env)
+			if !envContains(env, "PROBE_TEST_INHERITED=kept") {
+				t.Fatalf("Env = %v, want the inherited PROBE_TEST_INHERITED kept", env)
 			}
 			if strings.HasPrefix(tc.input, "FOO=bar ") && !envContains(env, "FOO=bar") {
 				t.Fatalf("Env = %v, want the explicit FOO=bar kept", env)
@@ -3897,7 +3897,7 @@ func TestDispatchShell_GoAndMiseProbesRunPinnedWhateverTheirAuthorization(t *tes
 	}
 }
 
-// wantStage is one expected runner call; a nil env means the stage inherits the ordinary environment.
+// wantStage is one expected runner call; a nil env means the stage keeps the ordinary environment.
 type wantStage struct {
 	argv []string
 	env  []string
@@ -3942,6 +3942,12 @@ func TestDispatchShell_AutoAllowedJJRunsInTheOwnedEnvironmentAndArgv(t *testing.
 			for i, want := range tc.want {
 				if !reflect.DeepEqual(run.calls[i].Argv, want.argv) {
 					t.Fatalf("call %d Argv = %v, want exactly %v", i, run.calls[i].Argv, want.argv)
+				}
+				if want.env == nil {
+					if !envContains(run.calls[i].Env, "JJ_PAGER=evil") {
+						t.Fatalf("call %d Env = %v, want the ordinary environment", i, run.calls[i].Env)
+					}
+					continue
 				}
 				if !reflect.DeepEqual(run.calls[i].Env, want.env) {
 					t.Fatalf("call %d Env = %v, want exactly %v", i, run.calls[i].Env, want.env)
@@ -6759,4 +6765,198 @@ func specArgv(specs []runner.RunSpec) [][]string {
 		argv[i] = spec.Argv
 	}
 	return argv
+}
+
+func setSecretLookingEnv(t *testing.T) []string {
+	t.Helper()
+	t.Setenv("GITHUB_TOKEN", "gh-token-value")
+	t.Setenv("my_api_token", "lower-token-value")
+	t.Setenv("DB_URL", "postgres://u:pw@host/db")
+	return []string{"gh-token-value", "lower-token-value", "postgres://u:pw@host/db"}
+}
+
+func assertNoSecretValues(t *testing.T, env []string, secrets []string) {
+	t.Helper()
+	for _, e := range env {
+		for _, s := range secrets {
+			if strings.Contains(e, s) {
+				t.Fatalf("Env = %v, still carries %q", env, s)
+			}
+		}
+	}
+}
+
+func TestDispatchShell_StageAllowedWithoutAskingGetsNoSecrets(t *testing.T) {
+	secrets := setSecretLookingEnv(t)
+	unasked := permissions.Decision{Outcome: "once", WithoutAsking: true}
+	auth := &fakeAuthorizer{
+		bySubject: map[string]authBehavior{envRequestSubject(t, nil, "printenv"): {decision: unasked}},
+		fallback:  &authBehavior{decision: grantDecision()},
+	}
+	run := &fakeRunner{}
+
+	if _, err := DispatchShell(context.Background(), "printenv | cat", t.TempDir(), t.TempDir(), auth, run); err != nil {
+		t.Fatalf("DispatchShell: %v", err)
+	}
+	if len(run.calls) != 2 {
+		t.Fatalf("runner calls = %d, want 2", len(run.calls))
+	}
+	filtered := run.calls[0].Env
+	assertNoSecretValues(t, filtered, secrets)
+	for _, want := range []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")} {
+		if !envContains(filtered, want) {
+			t.Fatalf("Env = %v, want %q kept", filtered, want)
+		}
+	}
+	if run.calls[1].Env != nil {
+		t.Fatalf("approved stage Env = %v, want nil so it inherits the full environment", run.calls[1].Env)
+	}
+}
+
+func TestPlanStages_ClearedEnvironmentAllowedWithoutAskingStaysEmpty(t *testing.T) {
+	setSecretLookingEnv(t)
+	stage := permissions.StageNormalization{Tokens: []string{"/bin/true"}, ClearEnvironment: true, Assignments: []string{"GITHUB_TOKEN=x"}}
+	plans, err := planStages([]permissions.StageNormalization{stage}, []bool{false}, []bool{true}, t.TempDir(), "", &fakeRunner{})
+	if err != nil {
+		t.Fatalf("planStages: %v", err)
+	}
+	if env := plans[0].spec.Env; env == nil || len(env) != 0 {
+		t.Fatalf("Env = %#v, want a non-nil empty environment", env)
+	}
+}
+
+func TestDispatchShell_LiteralAllowedWithoutAskingGetsNoSecrets(t *testing.T) {
+	secrets := setSecretLookingEnv(t)
+	for _, tc := range []struct {
+		decision permissions.Decision
+		filtered bool
+	}{
+		{permissions.Decision{Outcome: "once", WithoutAsking: true}, true},
+		{grantDecision(), false},
+	} {
+		auth := &fakeAuthorizer{fallback: &authBehavior{decision: tc.decision}}
+		run := &fakeRunner{}
+		if _, err := DispatchShell(context.Background(), "printenv 2>/dev/null", t.TempDir(), t.TempDir(), auth, run); err != nil {
+			t.Fatalf("DispatchShell: %v", err)
+		}
+		if len(run.calls) != 1 || len(run.calls[0].Argv) == 0 || run.calls[0].Argv[0] != "sh" {
+			t.Fatalf("calls = %+v, want one sh -c call", run.calls)
+		}
+		env := run.calls[0].Env
+		if !tc.filtered {
+			if !envContains(env, "GITHUB_TOKEN=gh-token-value") {
+				t.Fatalf("approved literal Env = %v, want the full environment", env)
+			}
+			continue
+		}
+		assertNoSecretValues(t, env, secrets)
+		if !envContains(env, "PATH="+os.Getenv("PATH")) {
+			t.Fatalf("Env = %v, want PATH kept", env)
+		}
+	}
+}
+
+type envShellRunner struct{ calls int }
+
+func (r *envShellRunner) NewInvocationID() string { return "env-shell" }
+
+func (r *envShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (runner.RunResult, error) {
+	r.calls++
+	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
+	cmd.Dir = spec.Cwd
+	cmd.Env = spec.Env
+	out, err := cmd.Output()
+	return runner.RunResult{Stdout: out}, err
+}
+
+func TestDispatchShell_LiteralAllowedWithoutAskingNeverSetsHiddenAssignments(t *testing.T) {
+	unasked := permissions.Decision{Outcome: "once", WithoutAsking: true}
+	for _, tc := range []struct {
+		input    string
+		decision permissions.Decision
+		refused  bool
+		want     string
+	}{
+		{"FOO_KEY=1 printenv 2>/dev/null", unasked, true, ""},
+		{"env FOO_KEY=1 printenv 2>/dev/null", unasked, true, ""},
+		{"true && FOO_KEY=1 printenv", unasked, true, ""},
+		{"sh -c 'FOO_KEY=1 printenv'", unasked, true, ""},
+		{"DB_URL=postgres://u:pw@host/db printenv 2>/dev/null", unasked, true, ""},
+		{"PLAIN_VAR=shown printenv PLAIN_VAR 2>/dev/null", unasked, false, "shown\n"},
+		{"FOO_KEY=approved printenv FOO_KEY 2>/dev/null", grantDecision(), false, "approved\n"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			auth := &fakeAuthorizer{fallback: &authBehavior{decision: tc.decision}}
+			run := &envShellRunner{}
+			res, err := DispatchShell(context.Background(), tc.input, t.TempDir(), t.TempDir(), auth, run)
+			if tc.refused {
+				var malformed *MalformedCommandError
+				if !errors.As(err, &malformed) || run.calls != 0 {
+					t.Fatalf("err = %v, runner calls = %d, want a refusal before anything runs", err, run.calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DispatchShell: %v", err)
+			}
+			if string(res.Stdout) != tc.want {
+				t.Fatalf("stdout = %q, want %q", res.Stdout, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlanStages_UnaskedStageDropsHiddenAssignmentsForTheSandbox(t *testing.T) {
+	stage := permissions.StageNormalization{Tokens: []string{"/bin/true"}, Assignments: []string{"FOO_KEY=1", "PLAIN=1"}}
+	plans, err := planStages([]permissions.StageNormalization{stage}, []bool{true}, []bool{true}, t.TempDir(), "", &fakeRunner{})
+	if err != nil {
+		t.Fatalf("planStages: %v", err)
+	}
+	if got := plans[0].spec.Assignments; !reflect.DeepEqual(got, []string{"PLAIN=1"}) {
+		t.Fatalf("Assignments = %v, want only PLAIN=1", got)
+	}
+}
+
+func TestDispatchShell_HidePatternsKeepCodemeldIsolationSettings(t *testing.T) {
+	fixtures := t.TempDir()
+	for _, name := range []string{"hg", "jj", "go", "mise"} {
+		writeFixtureProgram(t, fixtures, name, "exit 0")
+	}
+	t.Setenv("PATH", fixtures+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AMBIENT_PLAIN", "ambient")
+	t.Setenv("GOTOOLCHAIN", "auto")
+	t.Cleanup(func() { runner.SetHiddenEnv(nil, nil) })
+	for _, hide := range [][]string{{"*"}, {"HG*", "JJ_*", "GOTOOLCHAIN", "MISE_*", "AMBIENT_*"}} {
+		runner.SetHiddenEnv(hide, nil)
+		for _, tc := range []struct {
+			input string
+			want  []string
+		}{
+			{"hg status", []string{"HGRCPATH=" + os.DevNull, "HGRCSKIPREPO=1", "HGPLAIN=+strictflags"}},
+			{"hg status 2>/dev/null", []string{"HGRCPATH=" + os.DevNull, "HGRCSKIPREPO=1", "HGPLAIN=+strictflags"}},
+			{"jj status", []string{"JJ_CONFIG="}},
+			{"go version", []string{"GOTOOLCHAIN=local"}},
+			{"mise version", []string{"MISE_OFFLINE=1"}},
+		} {
+			t.Run(fmt.Sprintf("%v %s", hide, tc.input), func(t *testing.T) {
+				cwd := t.TempDir()
+				run := &fakeRunner{}
+				if _, err := DispatchShell(context.Background(), tc.input, t.TempDir(), cwd, modeAuthorizer{mode: "build", root: cwd}, run); err != nil {
+					t.Fatalf("DispatchShell: %v", err)
+				}
+				if len(run.calls) != 1 {
+					t.Fatalf("runner calls = %d, want 1", len(run.calls))
+				}
+				env := run.calls[0].Env
+				for _, want := range append(tc.want, "PATH="+os.Getenv("PATH")) {
+					if !envContains(env, want) {
+						t.Fatalf("Env = %v, want %q kept", env, want)
+					}
+				}
+				if envContains(env, "AMBIENT_PLAIN=ambient") || envContains(env, "GOTOOLCHAIN=auto") {
+					t.Fatalf("Env = %v, want ambient entries still hidden", env)
+				}
+			})
+		}
+	}
 }

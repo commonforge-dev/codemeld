@@ -71,8 +71,8 @@ const expectedWebResearchBlock = `# Web research (search and direct fetch) is ON
 # fetches go to the source hosts you follow. Nothing is contacted until it is
 # approved by you per request in the permission prompt.
 #
-# The prompt offers allow once, this session, or this project; the grants you
-# choose to keep are recorded under permissions: above.
+# The prompt offers allow this host for this turn only, this session, or this
+# project; the grants you choose to keep are recorded under permissions: above.
 #
 # Direct fetch and search both work with no Exa key.
 # web_research.api_key is optional - supply your own Exa key to run search
@@ -410,20 +410,25 @@ func TestWebResearchBlock_MatchesCanonical(t *testing.T) {
 
 func TestGeneratedSettings_WebResearchGuidance(t *testing.T) {
 	got := string(GeneratedSettingsBytes())
+	lines := strings.Split(got, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimPrefix(line, "# ")
+	}
+	joined := strings.Join(lines, " ")
 	for _, want := range []string{
 		"Web research (search and direct fetch) is ON by default",
 		"adds outbound network egress",
 		"mcp.exa.ai",
 		"the source hosts you follow",
 		"approved by you per request in the permission prompt",
-		"allow once, this session, or this project",
+		"The prompt offers allow this host for this turn only, this session, or this project",
 		"Direct fetch and search both work with no Exa key",
 		"web_research.api_key is optional",
 		"supply your own Exa key to run search",
 		"against your own Exa account",
 		"that switch is the only way to turn web research off",
 	} {
-		if !strings.Contains(got, want) {
+		if !strings.Contains(joined, want) {
 			t.Errorf("generated settings missing req-220 web-research guidance %q", want)
 		}
 	}

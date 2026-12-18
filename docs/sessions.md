@@ -69,8 +69,9 @@ the load-time entry point.
 One combination is easy to misread, so it is worth naming here: a `permission_decision` with
 `outcome: "granted"` and **no** grant fields — no `grant_kind`, and no `grant_path_scope` (or
 `grant_host_scope` on a host prompt) — is an **allow this once** approval: the user approved that
-one call. No durable or session grant was stored; a cacheable allow-once decision may still cover
-identical requests for the rest of the turn. A granted decision that carries both grant fields
+one call. No durable or session grant was stored; a cacheable allow-once decision still covers the
+same tool or command in the same folder, or the same tool and host for a web request, for the
+rest of the turn. A granted decision that carries both grant fields
 records the requested grant: session, folder, or global for a path subject, and session or project
 for a host subject. Grant fields record the requested grant. Check later `permission_persist_failed`
 records before treating folder/global/project persistence as successful. A
@@ -387,6 +388,12 @@ completion, so it is left alone. And a request that is still running has not wri
 trip yet, so a live session in the middle of a turn reports clean rather than accusing the turn
 the user is still waiting on.
 
+**When codemeld refuses to send a request: phase `request`.** A round whose request codemeld
+refused to build or send (for example a tool name the provider would reject, or a request that
+could not be encoded) never reaches the network. Its `turn_terminal` is `provider_failed` with
+phase `request`, and `provider_request_failed` with phase `request` and reason `request_invalid`
+says why in `error_detail`. It is never retried.
+
 **When codemeld cuts a stream itself: `stream_no_output`.** A round whose stream sends no
 assistant text and no tool call for the no-output limit (20 minutes by default; set `provider.retry.no_output_timeout_minutes` in the global settings file to change it) is cancelled by codemeld, not by the provider. Its
 `turn_terminal` is `provider_failed` with phase `stream_drop`. When a retry follows,
@@ -406,8 +413,9 @@ recorded as `cancelled`, not as `stream_no_output`.
 
 `provider_round_trip` also counts what a streaming round received: `chunks` is every stream chunk
 the round read, including empty and usage-only ones and one read while the round was being cut,
-and `reasoning_chars` is the Unicode character count of the OpenRouter `reasoning` text captured in
-the round. `reasoning_chars` does not count `reasoning_details`, and only OpenRouter rounds fill it.
+and `reasoning_chars` is the Unicode character count of the `reasoning` text (or, when a chunk has
+none, the `reasoning_content` text) captured in the round, from any provider. `reasoning_chars` does
+not count `reasoning_details`.
 The OpenAI ChatGPT adapter drops reasoning events before they reach the round, so even `chunks` 0
 and `reasoning_chars` 0 do not prove the provider sent nothing. Both are left out of the record
 when 0, and older records never have them, so a missing counter means 0 or not measured.

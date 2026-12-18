@@ -1192,12 +1192,12 @@ func (r *confinedRunner) Exec(ctx context.Context, spec runner.RunSpec) (runner.
 	if err != nil {
 		return runner.RunResult{}, err
 	}
-	if !confined {
-		return r.inner.Exec(ctx, spec)
-	}
 	bounded, ok := r.inner.(runner.BoundedExecRunner)
 	if !ok {
 		return runner.RunResult{}, errors.New("bootstrap: inner runner cannot bound command output")
+	}
+	if !confined {
+		return bounded.ExecBounded(ctx, spec, r.cap)
 	}
 	prepared, proxyRoute, err := r.conf.confine(ctx, spec, current, tmpDir, r.storesWritable)
 	if err != nil {
@@ -1535,6 +1535,9 @@ func (r *confinedShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (ru
 		return runner.RunResult{}, err
 	}
 	if !confined {
+		if r.conf != nil && dispatch.FeedsPipe(ctx) {
+			spec.StdoutCapture = r.conf.pipeBytes
+		}
 		return r.events.Exec(withOutsideEntries(ctx, matched[dispatch.ShellSubject(ctx)]), spec)
 	}
 	prepared, proxyRoute, err := r.conf.confine(ctx, spec, current, tmpDir, false)

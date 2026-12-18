@@ -17,6 +17,7 @@ import (
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/paths"
+	"codemeld.dev/codemeld/internal/runner"
 	ucli "github.com/urfave/cli/v3"
 )
 
@@ -37,6 +38,27 @@ var (
 	resolveHome = paths.ResolveHome
 	statusNow   = time.Now
 )
+
+var confinedCodemeldCommand = func() bool {
+	marker, set := os.LookupEnv(runner.RunMarkerEnv)
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	return runsConfined(marker, set, status)
+}
+
+func runsConfined(marker string, markerSet bool, status []byte) bool {
+	if !markerSet || marker == "" {
+		return false
+	}
+	for line := range strings.Lines(string(status)) {
+		if value, ok := strings.CutPrefix(line, "NoNewPrivs:"); ok {
+			return strings.TrimSpace(value) == "1"
+		}
+	}
+	return false
+}
 
 // Run constructs the root command, executes it against args, and returns the
 // process exit code. stdout and stderr are explicit so callers can capture output.
@@ -114,7 +136,7 @@ func newRootCommand(stdout, stderr io.Writer) *ucli.Command {
 				Usage: "resume a prior session; optionally accepts a session id as a positional argument",
 			},
 		}, agentsFlags()...),
-		Before: rejectRootAgentsFlagsBeforeCommand,
+		Before: rootBefore,
 		Commands: []*ucli.Command{
 			newRunCommand(stdout, stderr),
 			newAuthCommand(stdout),
@@ -255,6 +277,27 @@ const agentsFlagsHelp = "AGENTS.md files are discovered by default: the global o
 	"is approved. For a headless run they go after 'run', as in\n" +
 	"'codemeld run --no-agents \"<prompt>\"'; placed before any command name they are a\n" +
 	"usage error (exit 2).\n\n"
+
+const confinedCodemeldMessage = "codemeld: codemeld cannot start inside a confined codemeld command. To hand work to another agent, use the general_agent tool; for a real codemeld run, run it from your own terminal."
+
+func rootBefore(ctx context.Context, c *ucli.Command) (context.Context, error) {
+	if !confinementCheckExempt(c) && confinedCodemeldCommand() {
+		return ctx, ucli.Exit(confinedCodemeldMessage, 1)
+	}
+	return rejectRootAgentsFlagsBeforeCommand(ctx, c)
+}
+
+func confinementCheckExempt(c *ucli.Command) bool {
+	if c.Args().First() == enforce.HelperCommand {
+		return true
+	}
+	for cur := c.Command(c.Args().First()); cur != nil; cur = cur.Command(cur.Args().First()) {
+		if cur.Name == "help" {
+			return true
+		}
+	}
+	return false
+}
 
 func rejectRootAgentsFlagsBeforeCommand(ctx context.Context, c *ucli.Command) (context.Context, error) {
 	if !c.Args().Present() || c.Command(c.Args().First()) == nil {

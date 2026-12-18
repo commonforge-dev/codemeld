@@ -72,9 +72,12 @@ func (f *confineInner) Exec(_ context.Context, spec cmdrunner.RunSpec) (cmdrunne
 	return f.result(spec)
 }
 
-func (f *confineInner) ExecBounded(_ context.Context, spec cmdrunner.RunSpec, maxCapture int) (cmdrunner.RunResult, error) {
-	f.bounded = append(f.bounded, spec)
+func (f *confineInner) ExecBounded(ctx context.Context, spec cmdrunner.RunSpec, maxCapture int) (cmdrunner.RunResult, error) {
 	f.boundedCap = maxCapture
+	if len(spec.Argv) == 0 || spec.Argv[0] != "/proc/self/exe" {
+		return f.Exec(ctx, spec)
+	}
+	f.bounded = append(f.bounded, spec)
 	if f.onBounded != nil {
 		f.onBounded(spec)
 	}
@@ -1325,7 +1328,8 @@ func TestConfinedShell_SandboxedReportsTheSandboxInEveryMode(t *testing.T) {
 func TestConfinedRunner_ConfinedExecNeedsBoundedCapability(t *testing.T) {
 	conf := withSessionTemp(t, &confinement{constrained: true, mode: fixedMode(string(mode.Plan))})
 	inner := &fakeDispatchRunner{}
-	if _, err := (&confinedRunner{inner: inner, conf: conf}).Exec(context.Background(), confinedSpec(t.TempDir(), "sh")); err == nil || inner.callCount() != 0 {
+	_, err := (&confinedRunner{inner: struct{ cmdrunner.Runner }{inner}, conf: conf}).Exec(context.Background(), confinedSpec(t.TempDir(), "sh"))
+	if err == nil || err.Error() != "bootstrap: inner runner cannot bound command output" || inner.callCount() != 0 {
 		t.Fatalf("err = %v, exec calls = %d, want a refusal and no fall-back to Exec", err, inner.callCount())
 	}
 }
@@ -3805,7 +3809,10 @@ func TestConfinedShell_FailedSavedOutsideHeadFailsItsPipe(t *testing.T) {
 	t.Run("every stage saved without a streaming runner", func(t *testing.T) {
 		conf := savedOutsideConfinement(t, mode.Build, "go test :*")
 		inner := &confineInner{results: []cmdrunner.RunResult{{ExitCode: 3}, {}}}
-		r := &confinedShellRunner{events: &shellEventRunner{inner: struct{ dispatch.Runner }{inner}, cap: 4096}, conf: conf}
+		r := &confinedShellRunner{events: &shellEventRunner{inner: struct {
+			dispatch.Runner
+			cmdrunner.BoundedExecRunner
+		}{inner, inner}, cap: 4096}, conf: conf}
 		res, err := dispatch.DispatchShell(context.Background(), "go test ./a | go test ./b", "", conf.projectRoot, &capturingAuthorizer{decision: allow()}, r)
 		if err != nil || res.ExitCode != 0 || len(inner.execs) != 2 {
 			t.Fatalf("err = %v, exit %d, outside %d; want both outside with the last stage's exit 0", err, res.ExitCode, len(inner.execs))
@@ -4199,5 +4206,20 @@ func TestConfinedShell_SavedHeadIsNotJudgedByAnotherCommandWithTheSameSubject(t 
 				t.Fatalf("%q: ran %q outside, which matches no entry", command, spec.Argv)
 			}
 		}
+	}
+}
+
+func TestConfinedRunner_UnconfinedVCSKeepsAtMostTheOutputCap(t *testing.T) {
+	const cap = 1024
+	const size = 100 * cap
+	cwd := t.TempDir()
+	r := &confinedRunner{inner: cmdrunner.DirectExecRunner{}, conf: &confinement{mode: fixedMode(string(mode.AutoEdits)), tmpDir: cwd}, cap: cap}
+	script := fmt.Sprintf("head -c %d /dev/zero; head -c %d /dev/zero >&2", size, size)
+	res, err := r.Exec(context.Background(), confinedSpec(cwd, "sh", "-c", script))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Stdout) > cap || len(res.Stderr) > cap || res.StdoutTotal != size || res.StderrTotal != size {
+		t.Fatalf("held %d stdout / %d stderr bytes of %d/%d; want at most %d per stream and both totals %d", len(res.Stdout), len(res.Stderr), res.StdoutTotal, res.StderrTotal, cap, size)
 	}
 }

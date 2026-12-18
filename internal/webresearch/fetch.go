@@ -263,7 +263,8 @@ func admit(u *url.URL, prev *Target) (*url.URL, Target, error) {
 	}
 	target := Target{Host: host, Scheme: scheme, Port: port}
 	if prev != nil {
-		target.FreshConfirmation = target.Scheme != prev.Scheme || target.Port != prev.Port
+		target.FreshConfirmation = target.Scheme != prev.Scheme || target.Port != prev.Port ||
+			(port != standard && target.Host != prev.Host)
 	} else {
 		target.FreshConfirmation = port != standard
 	}

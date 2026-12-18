@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -104,4 +106,26 @@ func SnapshotFileAt(parentDir *os.File, name string, maxBytes int64) (FileSnapsh
 		Dev:    uint64(st.Dev),
 		Ino:    uint64(st.Ino),
 	}, nil
+}
+
+func OpenDirNoFollow(path string) (*os.File, error) {
+	if !filepath.IsAbs(path) {
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	for _, name := range strings.Split(filepath.Clean(path), "/") {
+		if name == "" {
+			continue
+		}
+		next, oErr := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(fd)
+		if oErr != nil {
+			return nil, &os.PathError{Op: "openat", Path: path, Err: oErr}
+		}
+		fd = next
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }

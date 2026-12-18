@@ -666,7 +666,7 @@ func TestGrepTool_NamedFileRefused(t *testing.T) {
 	}{
 		{"outside project without approval", filepath.Join(outside, "secret.txt"), "grep target outside the project root requires permission approval through dispatch"},
 		{"dotdot traversal", "../" + filepath.Base(outside) + "/secret.txt", "grep target rejected: target's parent directory is outside the project root"},
-		{"symlink escaping root", "link.txt", "grep target rejected: target resolves through a symlink to outside the project root"},
+		{"symlink escaping root", "link.txt", "grep target rejected: link.txt is a symlink to " + outside + "/secret.txt, outside the project root; use that absolute path to request access"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, _ := invokeGrep(t, tool, map[string]any{"pattern": "needle", "path": tc.path})

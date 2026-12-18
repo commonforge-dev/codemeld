@@ -402,21 +402,21 @@ func discoveredWithLegacyLevels(slug string, levels ...string) ChatGPTStoreModel
 }
 
 func TestChatGPTDiscoveredEffortsCatalogSelectable(t *testing.T) {
-	cat := BuildCatalog(nil, []ChatGPTStoreModel{discoveredWithLevels("gpt-5.6", "max", "ultra", "default")}, nil)
-	if e := entryByID(t, cat, ChatGPTProviderID); !contains(e.Models, "gpt-5.6") {
-		t.Fatalf("discovered id gpt-5.6 not selectable: %v", e.Models)
+	cat := BuildCatalog(nil, []ChatGPTStoreModel{discoveredWithLevels("gpt-6.3-astra", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")}, nil)
+	if e := entryByID(t, cat, ChatGPTProviderID); !contains(e.Models, "gpt-6.3-astra") {
+		t.Fatalf("discovered id gpt-6.3-astra not selectable: %v", e.Models)
 	}
-	want := []string{"max", "ultra", "default"}
-	if got := cat.SupportedEffort(ChatGPTProviderID, "gpt-5.6"); !reflect.DeepEqual(got, want) {
-		t.Fatalf("catalog SupportedEffort(gpt-5.6) = %v, want advertised values in advertised order %v", got, want)
+	want := []string{"low", "medium", "high", "xhigh", "max"}
+	if got := cat.SupportedEffort(ChatGPTProviderID, "gpt-6.3-astra"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("catalog SupportedEffort(gpt-6.3-astra) = %v, want backend-accepted values in advertised order %v", got, want)
 	}
 }
 
 func TestChatGPTDiscoveredEffortsPreserveOrderAndDedup(t *testing.T) {
 	cat := BuildCatalog(nil, []ChatGPTStoreModel{
-		discoveredWithLevels("gpt-5.6", "ultra", "low", "ultra", "minimal", "xhigh", "low"),
+		discoveredWithLevels("gpt-5.6", "max", "low", "max", "minimal", "xhigh", "low"),
 	}, nil)
-	want := []string{"ultra", EffortLow, EffortMinimal, EffortXHigh}
+	want := []string{"max", EffortLow, EffortMinimal, EffortXHigh}
 	if got := cat.SupportedEffort(ChatGPTProviderID, "gpt-5.6"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("catalog SupportedEffort(gpt-5.6) = %v, want deduped advertised order %v", got, want)
 	}
@@ -458,6 +458,9 @@ func TestChatGPTDiscoveredEffortsFallback(t *testing.T) {
 		blob := strings.Repeat("a", maxEffortOptionLength+1)
 		assertNoReasoningOnly(t, ChatGPTStoreModel{ID: "gpt-5.6", Capabilities: map[string]any{"supported_reasoning_levels": []any{map[string]any{"effort": blob}}}})
 	})
+	t.Run("only levels the backend rejects", func(t *testing.T) {
+		assertNoReasoningOnly(t, discoveredWithLevels("gpt-5.6", "ultra", "persistent", "default"))
+	})
 	t.Run("no cache", func(t *testing.T) {
 		cat := BuildCatalog(nil, nil, nil)
 		if got := cat.SupportedEffort(ChatGPTProviderID, "gpt-5.6"); !reflect.DeepEqual(got, []string{EffortNoReasoning}) {
@@ -487,7 +490,7 @@ func TestChatGPTDiscoveredEffortsPreferEffortKey(t *testing.T) {
 		{"unknown current still wins", map[string]any{"effort": "max", "level": "high"}, []string{"max"}},
 		{"blank current falls back", map[string]any{"effort": "", "level": "high"}, []string{EffortHigh}},
 		{"non-string current falls back", map[string]any{"effort": 123, "level": "high"}, []string{EffortHigh}},
-		{"malformed current falls back", map[string]any{"effort": "very high", "level": "ultra"}, []string{"ultra"}},
+		{"malformed current falls back", map[string]any{"effort": "very high", "level": "xhigh"}, []string{EffortXHigh}},
 		{"both unusable drops", map[string]any{"effort": "very high", "level": ""}, []string{EffortNoReasoning}},
 	}
 	for _, tc := range cases {
@@ -562,12 +565,12 @@ func TestBuildCatalog_ConfiguredDiscoveredEffortsCatalogSelectable(t *testing.T)
 	cat := BuildCatalog(
 		map[string]ProviderEntry{"venice": {BaseURL: "https://api.venice.ai/api/v1", APIKey: "sk-test"}},
 		nil,
-		map[string][]DiscoveredConfiguredModel{"venice": {veniceDiscovered("claude-opus-4-8", "max", "ultra", "default")}},
+		map[string][]DiscoveredConfiguredModel{"venice": {veniceDiscovered("claude-opus-4-8", "max", "ultra", "persistent", "default")}},
 	)
 	if e := entryByID(t, cat, "venice"); !contains(e.Models, "claude-opus-4-8") {
 		t.Fatalf("discovered venice id not selectable: %v", e.Models)
 	}
-	want := []string{"max", "ultra", "default"}
+	want := []string{"max", "ultra", "persistent", "default"}
 	if got := cat.SupportedEffort("venice", "claude-opus-4-8"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("catalog SupportedEffort(venice, claude-opus-4-8) = %v, want advertised order %v", got, want)
 	}

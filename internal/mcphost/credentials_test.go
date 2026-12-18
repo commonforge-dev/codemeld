@@ -110,6 +110,16 @@ func credInvoke(t *testing.T, registry *tools.Registry, name string) tools.Resul
 	return res
 }
 
+func credInvokeUnavailable(t *testing.T, registry *tools.Registry, name string, state State, msg string) {
+	t.Helper()
+	tool, ok := registry.Lookup(name)
+	if !ok {
+		t.Fatalf("%s not registered; registry has %v", name, mgrToolNames(registry))
+	}
+	res, err := tool.Invoke(context.Background(), map[string]any{})
+	assertUnavailable(t, res, err, state, msg)
+}
+
 func tokenEntry(origin string) string {
 	return "mcp_credentials:\n  - origin: " + origin + "\n    token: " + testToken + "\n"
 }
@@ -326,9 +336,7 @@ func TestManagerTokenRejectedAtToolsCall(t *testing.T) {
 		t.Fatalf("docs = %+v, want failed: token rejected", s)
 	}
 	before := len(log.all())
-	if res := credInvoke(t, registry, "mcp__docs__search"); string(res.Stderr) != "server docs unavailable: failed\n" {
-		t.Fatalf("later call = %+v (%s), want the unavailable refusal", res, res.Stderr)
-	}
+	credInvokeUnavailable(t, registry, "mcp__docs__search", StateFailed, "server docs unavailable: failed")
 	if after := len(log.all()); after != before {
 		t.Fatalf("later call sent %d requests", after-before)
 	}
@@ -383,9 +391,7 @@ func TestManagerTokenRejectedSurvivesInFlightTransportFailures(t *testing.T) {
 		t.Fatalf("after transport failures: docs = %+v, want failed: token rejected", s)
 	}
 	before := len(log.all())
-	if res := credInvoke(t, registry, "mcp__docs__search"); string(res.Stderr) != "server docs unavailable: failed\n" {
-		t.Fatalf("later call = %+v (%s), want the unavailable refusal", res, res.Stderr)
-	}
+	credInvokeUnavailable(t, registry, "mcp__docs__search", StateFailed, "server docs unavailable: failed")
 	if after := len(log.all()); after != before {
 		t.Fatalf("later call sent %d requests", after-before)
 	}
@@ -476,9 +482,7 @@ func TestManagerTokenRejectedSurvivesHeldReconnect(t *testing.T) {
 				t.Fatalf("tools/call sent %d times, want 2 (none after the rejection)", n)
 			}
 			before := len(srv.rec.all())
-			if res := credInvoke(t, registry, "mcp__docs__search"); string(res.Stderr) != "server docs unavailable: failed\n" {
-				t.Fatalf("later call = %+v (%s), want the unavailable refusal", res, res.Stderr)
-			}
+			credInvokeUnavailable(t, registry, "mcp__docs__search", StateFailed, "server docs unavailable: failed")
 			if after := len(srv.rec.all()); after != before {
 				t.Fatalf("later call sent %d requests", after-before)
 			}
@@ -676,7 +680,7 @@ func TestManagerRedactsTokenFromReconnectFailureReason(t *testing.T) {
 	failNext.Store(true)
 	credInvoke(t, registry, "mcp__docs__t")
 	badVersion.Store(true)
-	credInvoke(t, registry, "mcp__docs__t")
+	credInvokeUnavailable(t, registry, "mcp__docs__t", StateFailed, "server docs unavailable: failed")
 	if s := mgrStatus(t, m, "docs"); s.State != StateFailed || strings.Contains(s.Reason, token) || !strings.Contains(s.Reason, "[redacted]") {
 		t.Fatalf("docs = %+v, want failed with the token redacted from the reason", s)
 	}

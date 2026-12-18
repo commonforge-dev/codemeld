@@ -2945,7 +2945,8 @@ func TestModelPickerEffortFor_NearestOffered(t *testing.T) {
 		{"no-reasoning to nearest", effortNoReasoning, []string{"high", "xhigh"}, "high"},
 		{"empty as medium", "", []string{"xhigh", "low"}, "low"},
 		{"empty supported", "high", nil, ""},
-		{"same rank keeps first", effortNoReasoning, []string{"ultra", "max"}, "ultra"},
+		{"same rank keeps first", effortNoReasoning, []string{"ultra", "turbo"}, "ultra"},
+		{"max to nearest xhigh", "max", []string{"high", "xhigh"}, "xhigh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

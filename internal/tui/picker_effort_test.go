@@ -60,7 +60,8 @@ func TestEffortPickerRows(t *testing.T) {
 		supported []string
 		want      []string
 	}{
-		{"fixed order, sentinel last", []string{"ultra", "max", "low"}, []string{"low", "ultra", "max", "no-reasoning"}},
+		{"fixed order, sentinel last", []string{"ultra", "turbo", "low"}, []string{"low", "ultra", "turbo", "no-reasoning"}},
+		{"max above high and low", []string{"max", "high", "low"}, []string{"max", "high", "low", "no-reasoning"}},
 		{"ascending input", []string{"minimal", "low", "medium", "high"}, []string{"high", "medium", "low", "minimal", "no-reasoning"}},
 		{"literal default stays a separate row", []string{"default"}, []string{"default", "no-reasoning"}},
 		{"no-capability model", []string{"no-reasoning"}, []string{"no-reasoning"}},
@@ -164,16 +165,16 @@ func TestEffortPicker_NoCapabilityModelShowsOnlyNoReasoning(t *testing.T) {
 }
 
 func TestEffortPicker_LiteralDefaultIsSeparateFromNoReasoning(t *testing.T) {
-	got := openedEffortPickerRows(t, []string{"default", "max"}, "default")
-	if !equalStrings(got, []string{"default", "max", "no-reasoning"}) {
-		t.Errorf("rows = %v, want [default max no-reasoning]", got)
+	got := openedEffortPickerRows(t, []string{"default", "turbo"}, "default")
+	if !equalStrings(got, []string{"default", "turbo", "no-reasoning"}) {
+		t.Errorf("rows = %v, want [default turbo no-reasoning]", got)
 	}
 }
 
 func TestEffortPicker_OpenListsFixedOrder(t *testing.T) {
-	got := openedEffortPickerRows(t, []string{"ultra", "max", "low"}, "max")
-	if !equalStrings(got, []string{"low", "ultra", "max", "no-reasoning"}) {
-		t.Errorf("rows = %v, want [low ultra max no-reasoning]", got)
+	got := openedEffortPickerRows(t, []string{"ultra", "turbo", "low"}, "turbo")
+	if !equalStrings(got, []string{"low", "ultra", "turbo", "no-reasoning"}) {
+		t.Errorf("rows = %v, want [low ultra turbo no-reasoning]", got)
 	}
 }
 
@@ -437,6 +438,7 @@ func TestEffortPicker_CtrlEOpenEnterApplyEscDismiss(t *testing.T) {
 
 func TestEffortRank(t *testing.T) {
 	cases := map[string]int{
+		"max":             -1,
 		"xhigh":           0,
 		"high":            1,
 		"medium":          2,
@@ -462,7 +464,9 @@ func TestEffortsHighToLow(t *testing.T) {
 	}{
 		{"ascending", []string{"minimal", "low", "medium", "high", "xhigh"}, []string{"xhigh", "high", "medium", "low", "minimal"}},
 		{"descending", []string{"xhigh", "high", "medium", "low"}, []string{"xhigh", "high", "medium", "low"}},
-		{"mixed with default, unknowns, none and sentinel", []string{"none", "max", "low", "no-reasoning", "default", "ultra", "high"}, []string{"high", "low", "default", "max", "ultra", "none", "no-reasoning"}},
+		{"mixed with default, unknowns, none and sentinel", []string{"none", "turbo", "low", "no-reasoning", "default", "ultra", "high"}, []string{"high", "low", "default", "turbo", "ultra", "none", "no-reasoning"}},
+		{"max high low", []string{"max", "high", "low"}, []string{"max", "high", "low"}},
+		{"max above xhigh", []string{"low", "medium", "high", "xhigh", "max"}, []string{"max", "xhigh", "high", "medium", "low"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

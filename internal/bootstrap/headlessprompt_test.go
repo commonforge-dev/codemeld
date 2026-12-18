@@ -135,8 +135,7 @@ func TestTerminalPrompter_RendersRequestAndOptions(t *testing.T) {
 		"Create file: notes.md",
 		"hello world",
 		"path: /proj/sub",
-		"[1]", "allow once",
-		"an identical repeat in this run is not re-asked",
+		"[1] allow in this folder for this run — run this call; the same tool, or the same command, in this folder is not asked again this run",
 		"[2]", "deny",
 		"[3]", "allow this session",
 		"[4]", "allow in this project",
@@ -454,7 +453,7 @@ func TestTerminalPrompter_RendersHostFactsAndOptions(t *testing.T) {
 				"tool: " + tc.subject,
 				"request: " + tc.request,
 				"host: " + tc.host,
-				"[1]", "allow this once",
+				"[1] allow this host for this run — run this call; this tool is not asked again for this host this run",
 				"[2]", "deny",
 				"[3]", "allow for this session",
 				"[4]", "allow in this project",
@@ -643,7 +642,7 @@ func TestTerminalPrompter_SchemeOrPortConfirmationOffersOnlyOnceOrDeny(t *testin
 	}
 	for _, absent := range []string{
 		"[3]", "[4]", "session", "project", "settings.yaml", "global", "folder", "path:",
-		"an identical repeat in this run is not re-asked", "choose 1-4",
+		"for this run", "choose 1-4",
 	} {
 		if strings.Contains(got, absent) {
 			t.Fatalf("scheme/port confirmation offered forbidden text %q:\n%s", absent, got)
@@ -1608,9 +1607,14 @@ func TestTerminalPrompter_HostileRequestFieldsCannotChangeTheAlertBytes(t *testi
 
 func terminalPromptOutput(t *testing.T, req permissions.MatchRequest, disp dispatch.PromptDisplay) string {
 	t.Helper()
+	return terminalPromptOutputWith(t, req, disp, permissions.ScopeEscalation{})
+}
+
+func terminalPromptOutputWith(t *testing.T, req permissions.MatchRequest, disp dispatch.PromptDisplay, esc permissions.ScopeEscalation) string {
+	t.Helper()
 	var out bytes.Buffer
 	p := newTerminalPrompter(strings.NewReader("2\n"), &out)
-	if _, err := p.build(req, disp)(context.Background(), permissions.ScopeEscalation{}); err != nil {
+	if _, err := p.build(req, disp)(context.Background(), esc); err != nil {
 		t.Fatalf("terminal prompt: %v", err)
 	}
 	return out.String()
@@ -1626,7 +1630,7 @@ func TestTerminalPrompter_SummaryPrecedesChoicesAndKeepsFullRequest(t *testing.T
 
 	summaryAt := strings.Index(got, "Summary: ")
 	shapeAt := strings.Index(got, "Request: shell command,")
-	choiceAt := strings.Index(got, "[1] allow once")
+	choiceAt := strings.Index(got, "[1] allow in this folder for this run")
 	if summaryAt < 0 || shapeAt < 0 || choiceAt < 0 {
 		t.Fatalf("terminal prompt is missing the summary, shape line, or choices:\n%s", got)
 	}
@@ -1686,13 +1690,42 @@ func TestTerminalPrompter_SummaryUsesLexicalToolTarget(t *testing.T) {
 	}
 }
 
+func TestTerminalPrompter_FirstChoiceSaysWhatItKeeps(t *testing.T) {
+	const kept = "  [1] allow in this folder for this run — run this call; the same tool, or the same command, in this folder is not asked again this run\n"
+	const once = "  [1] allow this once     — run this call only; nothing is remembered and a repeat asks again\n"
+	notKept := permissions.ScopeEscalation{AllowOnceNotKept: true}
+	for _, tc := range []struct {
+		name string
+		req  permissions.MatchRequest
+		esc  permissions.ScopeEscalation
+		want string
+	}{
+		{"edit", permissions.MatchRequest{Kind: matchKindTool, Subject: "edit", PathScope: "/work"}, permissions.ScopeEscalation{}, kept},
+		{"command", permissions.MatchRequest{Kind: matchKindDirect, Subject: "rm x", PathScope: "/work", SubjectTokens: []string{"rm", "x"}}, permissions.ScopeEscalation{}, kept},
+		{"delete", permissions.MatchRequest{Kind: matchKindTool, Subject: "delete", PathScope: "/work"}, permissions.ScopeEscalation{}, once},
+		{"move", permissions.MatchRequest{Kind: matchKindTool, Subject: "move", PathScope: "/work"}, permissions.ScopeEscalation{}, once},
+		{"edit not kept", permissions.MatchRequest{Kind: matchKindTool, Subject: "edit", PathScope: "/work"}, notKept, once},
+		{"command not kept", permissions.MatchRequest{Kind: matchKindDirect, Subject: "make test", PathScope: "/work", SubjectTokens: []string{"make", "test"}}, notKept, once},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := terminalPromptOutputWith(t, tc.req, dispatch.PromptDisplay{Action: "Run tool", Subject: tc.req.Subject}, tc.esc)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("first choice is not %q:\n%s", tc.want, got)
+			}
+			if tc.want == once && strings.Contains(got, "for this run —") {
+				t.Fatalf("a request that keeps nothing offers the run-long choice:\n%s", got)
+			}
+		})
+	}
+}
+
 func TestTerminalPrompter_HostSummaryBeforeChoices(t *testing.T) {
 	got := terminalPromptOutput(t,
 		hostRequest("web_fetch", "docs.example.test"),
 		dispatch.PromptDisplay{HostRequest: "https://docs.example.test/a"},
 	)
 	summaryAt := strings.Index(got, "Summary: ")
-	choiceAt := strings.Index(got, "[1] allow this once")
+	choiceAt := strings.Index(got, "[1] allow this host for this run")
 	if summaryAt < 0 || choiceAt < 0 || summaryAt > choiceAt {
 		t.Fatalf("host summary must precede the choices:\n%s", got)
 	}
@@ -2471,7 +2504,7 @@ func TestTerminalPrompter_CapabilityCoverageFramesOnlyCapabilityToolChoices(t *t
 	req, disp := capabilityToolPrompt("read", permissions.CapabilityRead)
 	got := terminalPromptOutput(t, req, disp)
 	coverageAt := strings.Index(got, sentence)
-	choiceAt := strings.Index(got, "[1] allow once")
+	choiceAt := strings.Index(got, "[1] allow in this folder for this run")
 	if coverageAt < 0 {
 		t.Fatalf("capability tool prompt is missing the coverage sentence %q:\n%s", sentence, got)
 	}
@@ -2553,10 +2586,10 @@ func TestTerminalPrompter_AnswerAfterCancellationAuthorizesNothing(t *testing.T)
 	}
 }
 
-func exceptionalHeadlessAuthorizer(t *testing.T, input string, out io.Writer) (*headlessAuthorizer, string) {
+func exceptionalHeadlessAuthorizer(t *testing.T, m mode.Mode, input string, out io.Writer) (*headlessAuthorizer, string) {
 	t.Helper()
 	cwd := t.TempDir()
-	modeActive := mode.NewActiveState(mode.AutoEdits, mode.SourceUserCommand)
+	modeActive := mode.NewActiveState(m, mode.SourceUserCommand)
 	var terminal *terminalPrompter
 	if out != nil {
 		terminal = newTerminalPrompter(strings.NewReader(input), out)
@@ -2576,7 +2609,13 @@ type exceptionalCall struct {
 
 func exceptionalCalls(cwd string) map[string]exceptionalCall {
 	tokens := []string{"curl", "https://example.com/a"}
+	rm := []string{"rm", "./x"}
 	return map[string]exceptionalCall{
+		"rm direct": {
+			permissions.MatchRequest{Kind: matchKindDirect, Subject: "rm ./x", SubjectTokens: rm, PathScope: cwd},
+			dispatch.PromptDisplay{Action: dispatch.ActionRunCommand, Subject: "rm ./x"},
+			permissions.ModeContext{Class: permissions.ClassMutating, Stages: []permissions.StageNormalization{{Tokens: rm, Source: "rm ./x"}}},
+		},
 		"direct": {
 			permissions.MatchRequest{Kind: matchKindDirect, Subject: "curl https://example.com/a", SubjectTokens: tokens, PathScope: cwd},
 			dispatch.PromptDisplay{Action: dispatch.ActionRunCommand, Subject: "curl https://example.com/a"},
@@ -2591,12 +2630,22 @@ func exceptionalCalls(cwd string) map[string]exceptionalCall {
 }
 
 func TestHeadlessAuthorizer_ExceptionalPromptOffersOnlyAllowOnceAndDeny(t *testing.T) {
-	notice := fmt.Sprintf(tui.ExceptionalSandboxNotice, "network access")
-	for _, name := range []string{"direct", "literal"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode            mode.Mode
+		name, authority string
+	}{
+		{mode.AutoEdits, "direct", "network access"},
+		{mode.AutoEdits, "literal", "network access"},
+		{mode.AutoEdits, "rm direct", "file deletion"},
+		{mode.Plan, "direct", "network access"},
+		{mode.Plan, "literal", "network access"},
+		{mode.Plan, "rm direct", "file deletion"},
+	} {
+		t.Run(string(tc.mode)+"/"+tc.name, func(t *testing.T) {
+			notice := fmt.Sprintf(tui.ExceptionalSandboxNotice, tc.authority)
 			var out bytes.Buffer
-			auth, cwd := exceptionalHeadlessAuthorizer(t, "1\n1\n", &out)
-			call := exceptionalCalls(cwd)[name]
+			auth, cwd := exceptionalHeadlessAuthorizer(t, tc.mode, "1\n1\n", &out)
+			call := exceptionalCalls(cwd)[tc.name]
 			for i := range 2 {
 				dec, err := auth.Authorize(context.Background(), call.req, call.disp, call.modeCtx)
 				if err != nil || dec.DenyEnvelope != "" || dec.Grant != nil {
@@ -2607,7 +2656,7 @@ func TestHeadlessAuthorizer_ExceptionalPromptOffersOnlyAllowOnceAndDeny(t *testi
 			if n := strings.Count(got, "approval required"); n != 2 {
 				t.Fatalf("identical exceptional repeat rendered %d prompts, want 2:\n%s", n, got)
 			}
-			for _, want := range []string{"Allow network access: " + call.disp.Subject, notice, "[1] allow this once", "a repeat asks again", "[2] deny", "codemeld: choose 1-2: "} {
+			for _, want := range []string{"Allow " + tc.authority + ": " + call.disp.Subject, notice, "[1] allow this once", "a repeat asks again", "[2] deny", "codemeld: choose 1-2: "} {
 				if !strings.Contains(got, want) {
 					t.Fatalf("prompt missing %q:\n%s", want, got)
 				}
@@ -2625,19 +2674,23 @@ func TestHeadlessAuthorizer_ExceptionalPromptOffersOnlyAllowOnceAndDeny(t *testi
 }
 
 func TestHeadlessAuthorizer_ExceptionalGrantInputsDeny(t *testing.T) {
-	for _, input := range []string{"3\n", "session\n", "s\n", "allow-session\n", "4\n", "project\n", "p\n", "allow-project\n", "5\n", "global\n"} {
-		var out bytes.Buffer
-		auth, cwd := exceptionalHeadlessAuthorizer(t, input+"1\n", &out)
-		call := exceptionalCalls(cwd)["direct"]
-		dec, err := auth.Authorize(context.Background(), call.req, call.disp, call.modeCtx)
-		if err != nil || dec.DenyEnvelope == "" {
-			t.Fatalf("input %q = %+v, %v; want a deny", input, dec, err)
-		}
-		if grants := auth.grants.Permissions(); len(grants) != 0 {
-			t.Fatalf("input %q stored grants %+v", input, grants)
-		}
-		if strings.Contains(out.String(), "choose its scope") {
-			t.Fatalf("input %q opened the scope chooser:\n%s", input, out.String())
+	for _, m := range []mode.Mode{mode.AutoEdits, mode.Plan} {
+		for _, name := range []string{"direct", "rm direct"} {
+			for _, input := range []string{"3\n", "session\n", "s\n", "allow-session\n", "4\n", "project\n", "p\n", "allow-project\n", "5\n", "global\n"} {
+				var out bytes.Buffer
+				auth, cwd := exceptionalHeadlessAuthorizer(t, m, input+"1\n", &out)
+				call := exceptionalCalls(cwd)[name]
+				dec, err := auth.Authorize(context.Background(), call.req, call.disp, call.modeCtx)
+				if err != nil || dec.DenyEnvelope == "" {
+					t.Fatalf("%s %s input %q = %+v, %v; want a deny", m, name, input, dec, err)
+				}
+				if grants := auth.grants.Permissions(); len(grants) != 0 {
+					t.Fatalf("%s %s input %q stored grants %+v", m, name, input, grants)
+				}
+				if strings.Contains(out.String(), "choose its scope") {
+					t.Fatalf("%s %s input %q opened the scope chooser:\n%s", m, name, input, out.String())
+				}
+			}
 		}
 	}
 }

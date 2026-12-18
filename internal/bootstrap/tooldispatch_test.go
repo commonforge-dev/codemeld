@@ -70,6 +70,16 @@ func (f *fakeDispatchRunner) Exec(context.Context, cmdrunner.RunSpec) (cmdrunner
 	return f.result, f.err
 }
 
+func (f *fakeDispatchRunner) ExecBounded(ctx context.Context, spec cmdrunner.RunSpec, _ int) (cmdrunner.RunResult, error) {
+	return withTotals(f.Exec(ctx, spec))
+}
+
+func withTotals(res cmdrunner.RunResult, err error) (cmdrunner.RunResult, error) {
+	res.StdoutTotal = max(res.StdoutTotal, int64(len(res.Stdout)))
+	res.StderrTotal = max(res.StderrTotal, int64(len(res.Stderr)))
+	return res, err
+}
+
 func (f *fakeDispatchRunner) callCount() int { return int(atomic.LoadInt32(&f.calls)) }
 
 // recordingAuthorizer is a dispatch.Authorizer stub returning a fixed decision/error and
@@ -940,8 +950,8 @@ func TestRealizeToolRegistry_WebToolsCarryMutatingClassification(t *testing.T) {
 		if !slices.Contains(build, name) {
 			t.Fatalf("%s missing from the unfiltered advertised set: %v", name, build)
 		}
-		if slices.Contains(filtered, name) {
-			t.Fatalf("%s survived the read-only advertised filter: %v", name, filtered)
+		if !slices.Contains(filtered, name) {
+			t.Fatalf("%s missing from Plan's advertised set: %v", name, filtered)
 		}
 	}
 	if !slices.Contains(filtered, filetools.ReadToolName) {
@@ -2498,8 +2508,8 @@ func TestTurnController_MalformedBashCallCompletesTheRoundInBand(t *testing.T) {
 			t.Fatalf("turn_terminal = %#v, want every outcome %q", term, events.TurnOutcomeCompleted)
 		}
 	}
-	if committed := surface.committedList(); len(committed) != 0 {
-		t.Fatalf("committed error lines = %v, want none (no turn-recovery line for an in-band refusal)", committed)
+	if committed := surface.committedList(); len(committed) != 1 || committed[0] != "Refused Run: echo 'x: shell split: unterminated single quote" {
+		t.Fatalf("committed error lines = %v, want only the Refused line (no turn-recovery line for an in-band refusal)", committed)
 	}
 }
 
@@ -6237,6 +6247,46 @@ func TestGeneralAgentBinding_SnapshotCarriesTheRealizedRegistry(t *testing.T) {
 	}
 }
 
+func TestGeneralAgentBinding_ChildModelValidatesAgainstTheCatalogAndBuildsAClient(t *testing.T) {
+	cache, home, project, active, modeActive := generalAgentFixture(t)
+	store := mkStore(t)
+	reg := generalAgentRegistry(t, cache, home, project, active, modeActive)
+	deps := generalAgentTestBinding(active, modeActive).deps(reg, cache, func() *sessions.Store { return store }, home, project, mustProtectedStatePolicy(t, home, cache.ProjectRoot(), nil))
+	if deps.ChildModel == nil {
+		t.Fatal("the binding wires no ChildModel")
+	}
+
+	for _, tc := range []struct {
+		name string
+		sel  model.Selection
+		want []string
+	}{
+		{"unknown provider", model.Selection{Provider: "nope", ID: "gpt-6", Effort: "no-reasoning"}, []string{`argument "model"`, `"nope"`}},
+		{"uncatalogued id", model.Selection{Provider: "openai", ID: "gpt-9", Effort: "no-reasoning"}, []string{`argument "model"`, `"gpt-9"`}},
+		{"unadvertised effort", model.Selection{Provider: "openai", ID: "gpt-6", Effort: "high"}, []string{`argument "effort" "high"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := deps.ChildModel(tc.sel)
+			if err == nil || client != nil {
+				t.Fatalf("ChildModel(%+v) = %v, %v; want a refusal and no client", tc.sel, client, err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error = %q, want it to contain %s", err, want)
+				}
+			}
+		})
+	}
+	for _, effort := range []string{"xhigh", "no-reasoning"} {
+		t.Run("catalogued model at "+effort, func(t *testing.T) {
+			client, err := deps.ChildModel(model.Selection{Provider: "openai", ID: "gpt-6", Effort: effort})
+			if err != nil || client == nil {
+				t.Fatalf("ChildModel = %v, %v; want a client", client, err)
+			}
+		})
+	}
+}
+
 // TestGeneralAgentBinding_ChildVCSCallKeepsInheritedModeAndResolvedCwd runs child VCS calls on the
 // dispatcher the production binding builds. The read-only action is authorized on the shared path
 // with the inherited mode and its resolved repo cwd; the mutating action of the same template
@@ -7482,7 +7532,7 @@ func TestChildCeiling_AnUnresolvableNestedGeneralAgentDeniesThroughDeclaredScope
 		{"an empty path entry", map[string]any{"instructions": "do it", "files": []any{""}}},
 		{"an absolute path", map[string]any{"instructions": "do it", "files": []any{"/etc/passwd"}}},
 		{"a path outside the project", map[string]any{"instructions": "do it", "files": []any{"../escape.txt"}}},
-		{"an unknown argument", map[string]any{"instructions": "do it", "files": []any{"a.txt"}, "model": "sonnet"}},
+		{"an unknown argument", map[string]any{"instructions": "do it", "files": []any{"a.txt"}, "temperature": "0.2"}},
 	}
 	for _, tc := range tests {
 		for _, inherited := range []struct {
@@ -7815,7 +7865,7 @@ func TestProductionDispatcher_MalformedTopLevelGeneralAgentStaysInBand(t *testin
 		{"an absolute path outside the project", map[string]any{"instructions": "do it", "files": []any{"/etc/passwd"}}, "outside the project"},
 		{"a home-relative path", map[string]any{"instructions": "do it", "files": []any{"~/secrets.txt"}}, "must not be home-relative"},
 		{"a path outside the project", map[string]any{"instructions": "do it", "files": []any{"../escape.txt"}}, "outside the project"},
-		{"an unknown argument", map[string]any{"instructions": "do it", "files": []any{"a.txt"}, "model": "sonnet"}, `unexpected argument "model"`},
+		{"an unknown argument", map[string]any{"instructions": "do it", "files": []any{"a.txt"}, "temperature": "0.2"}, `unexpected argument "temperature"`},
 		{"an empty instruction", map[string]any{"instructions": "   ", "files": []any{"a.txt"}}, "must not be empty"},
 	}
 	for _, tc := range tests {
@@ -11223,7 +11273,7 @@ func TestGeneralAgentBinding_WritableFolderDeclarationsFollowTheCallersPinnedMod
 			}
 			ctx := vcs.WithConfinementMode(context.Background(), string(tc.pinned))
 
-			_, write, _, _, _, _, err := registered.(*subagenttool.Tool).PrepareGeneralAgent(ctx, map[string]any{"instructions": "write it", "files": []any{target}})
+			_, write, _, _, _, _, _, err := registered.(*subagenttool.Tool).PrepareGeneralAgent(ctx, map[string]any{"instructions": "write it", "files": []any{target}})
 
 			if tc.accepted {
 				if err != nil || !write[target] {
@@ -11263,5 +11313,150 @@ func TestGeneralAgentBinding_ASwitchToBuildAfterPlanningStopsAWritableFolderChil
 	}
 	if _, err := os.Lstat(target); !os.IsNotExist(err) {
 		t.Fatalf("%s exists (err=%v), want nothing written", target, err)
+	}
+}
+
+type decisionSpyAuthorizer struct {
+	*productionAuthorizer
+	decisions []permissions.Decision
+}
+
+func (a *decisionSpyAuthorizer) Authorize(ctx context.Context, req permissions.MatchRequest, disp dispatch.PromptDisplay, modeCtx permissions.ModeContext) (permissions.Decision, error) {
+	d, err := a.productionAuthorizer.Authorize(ctx, req, disp, modeCtx)
+	a.decisions = append(a.decisions, d)
+	return d, err
+}
+
+func TestProductionDispatcher_VCSActionsRunWithoutAskingGetNoSecrets(t *testing.T) {
+	setSecretEnv(t)
+	fakeGit := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeGit, "git"), []byte("#!/bin/sh\nenv\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeGit+string(os.PathListSeparator)+os.Getenv("PATH"))
+	allowOnce := func(tui.PromptRequest) tui.PromptDecision { return tui.PromptDecision{Option: tui.OptionAllowOnce} }
+	allowSession := func(tui.PromptRequest) tui.PromptDecision { return tui.PromptDecision{Option: tui.OptionAllowSession} }
+	status, commit := map[string]any{}, map[string]any{"message": "m"}
+
+	cases := []struct {
+		name        string
+		mode        mode.Mode
+		sandboxed   bool
+		child       bool
+		tool        string
+		args        map[string]any
+		decide      func(tui.PromptRequest) tui.PromptDecision
+		calls       int
+		wantSecrets bool
+	}{
+		{"build status", mode.Build, false, false, "vcs_status", status, denyPrompt, 1, false},
+		{"plan status", mode.Plan, false, false, "vcs_status", status, denyPrompt, 1, false},
+		{"child status", mode.Build, false, true, "vcs_status", status, denyPrompt, 1, false},
+		{"sandboxed build status", mode.Build, true, false, "vcs_status", status, denyPrompt, 1, false},
+		{"sandboxed auto edits commit", mode.AutoEdits, true, false, "vcs_commit", commit, denyPrompt, 1, false},
+		{"build commit allowed once", mode.Build, false, false, "vcs_commit", commit, allowOnce, 1, true},
+		{"build commit session grant", mode.Build, false, false, "vcs_commit", commit, allowSession, 2, true},
+		{"sandboxed build commit allowed once", mode.Build, true, false, "vcs_commit", commit, allowOnce, 1, true},
+		{"sandboxed build commit session grant", mode.Build, true, false, "vcs_commit", commit, allowSession, 2, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, home, project, active, modeActive := generalAgentFixture(t)
+			store := mkStore(t)
+			storeFn := func() *sessions.Store { return store }
+			policy := mustProtectedStatePolicy(t, home, cache.ProjectRoot(), nil)
+			binding := generalAgentTestBinding(active, modeActive)
+			inner := &confineInner{}
+			if tc.sandboxed {
+				inherited, _ := cmdrunner.InheritedEnvironment(os.Environ())
+				binding.confinement = withSessionTemp(t, &confinement{constrained: true, mode: fixedMode(string(tc.mode)), lookupPath: programDir(t, "git"),
+					blocked: testBlocked(t), projectRoot: project, inherited: inherited})
+				prev := newVCSActionRunner
+				newVCSActionRunner = func() cmdrunner.Runner { return inner }
+				t.Cleanup(func() { newVCSActionRunner = prev })
+			}
+			factory := &toolRegistryFactory{active: &ActiveVCS{Template: productVettedGitTemplate(t), RepoRoot: project}}
+			reg, err := realizeToolRegistry(factory, cache, storeFn, home, project, policy, binding)
+			if err != nil {
+				t.Fatalf("realizeToolRegistry: %v", err)
+			}
+			app := tui.New(nil)
+			app.SetActiveStore(mkStore(t))
+			prompts := 0
+			show := func(pr tui.PromptRequest) (tui.PromptDecision, error) {
+				prompts++
+				return tc.decide(pr), nil
+			}
+			auth := newProductionAuthorizer(app, emptyCache(t, project), permissions.NewTurnCache(), newPromptGateBuilder(show), home, project, mode.NewActiveState(tc.mode, mode.SourceUserCommand))
+			auth.executionConstrained = tc.sandboxed
+			spy := &decisionSpyAuthorizer{productionAuthorizer: auth}
+			var d turn.ToolDispatcher
+			if tc.child {
+				d = binding.deps(reg, cache, storeFn, home, project, policy).NewDispatcher(permissions.ModeContext{
+					Mode: string(mode.Build), ChildAgent: true, ChildInvocationID: ids.NewV7(),
+				})
+			} else {
+				pd := newProductionToolDispatcher(reg, cmdrunner.DirectExecRunner{}, spy, home, project, storeFn, cache.MaxToolOutputBytes(), policy)
+				pd.confinement = binding.confinement
+				d = pd
+			}
+
+			var outputs []string
+			for i := range tc.calls {
+				res, err := d.Dispatch(context.Background(), structuredCall(fmt.Sprintf("c%d", i), tc.tool, tc.args))
+				if err != nil || res.Denied {
+					t.Fatalf("Dispatch = %+v, err = %v, want the action run", res, err)
+				}
+				if !tc.sandboxed {
+					outputs = append(outputs, res.Content)
+				}
+			}
+			if wantPrompts := map[bool]int{false: 0, true: 1}[tc.wantSecrets]; prompts != wantPrompts {
+				t.Fatalf("prompts = %d, want %d", prompts, wantPrompts)
+			}
+			if !tc.child && len(spy.decisions) != tc.calls {
+				t.Fatalf("decisions = %+v, want one per call", spy.decisions)
+			}
+			for _, dec := range spy.decisions {
+				if dec.WithoutAsking == tc.wantSecrets {
+					t.Fatalf("decision = %+v, want WithoutAsking=%v", dec, !tc.wantSecrets)
+				}
+			}
+			if tc.sandboxed {
+				if len(inner.bounded) != tc.calls || len(inner.execs) != 0 {
+					t.Fatalf("bounded/exec = %d/%d, want %d bounded runs", len(inner.bounded), len(inner.execs), tc.calls)
+				}
+				for _, spec := range inner.bounded {
+					outputs = append(outputs, strings.Join(spec.Env, "\n"))
+				}
+			} else {
+				ends := decodeStoreEvents[events.ToolExecEnd](t, reloadStore(t, store), events.KindToolExecEnd)
+				if len(ends) != tc.calls {
+					t.Fatalf("tool_exec_end records = %d, want %d", len(ends), tc.calls)
+				}
+				for _, end := range ends {
+					outputs = append(outputs, end.Stdout+end.Stderr)
+				}
+			}
+			for _, out := range outputs {
+				if tc.wantSecrets {
+					if !strings.Contains(out, "GITHUB_TOKEN=gh-token-value") {
+						t.Fatalf("environment = %q, want the approved action to keep GITHUB_TOKEN", out)
+					}
+					continue
+				}
+				wantNoSecretValues(t, tc.name, out)
+				for _, name := range []string{"GITHUB_TOKEN=", "my_api_token="} {
+					if strings.Contains(out, name) {
+						t.Fatalf("environment = %q, still names %s", out, name)
+					}
+				}
+				for _, want := range []string{"PATH=", "HOME="} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("environment = %q, want %s kept", out, want)
+					}
+				}
+			}
+		})
 	}
 }

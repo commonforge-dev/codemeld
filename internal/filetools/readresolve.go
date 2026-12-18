@@ -125,7 +125,11 @@ func ResolveReadTarget(home string, processCWD string, projectRoot string, args 
 		if opts.AllowExternal && isExplicitPath(home, rawPath) {
 			return resolveExternalReadTarget(opts, candidate)
 		}
-		return "", "", &TargetError{Kind: opts.Kind, Reason: "target's parent directory is outside the project root"}
+		reason := "target's parent directory is outside the project root"
+		if link, dest := symlinkOutsideRoot(home, projectRoot, root, rawPath); link != "" {
+			reason = symlinkOutsideRootReason(link, dest, "the", opts.AllowExternal)
+		}
+		return "", "", &TargetError{Kind: opts.Kind, Reason: reason}
 	}
 
 	// Re-check the anchored candidate's containment — a ".." basename can point above the resolved
@@ -151,7 +155,11 @@ func ResolveReadTarget(home string, processCWD string, projectRoot string, args 
 			return "", "", &TargetError{Kind: opts.Kind, Reason: "target symlink cannot be resolved"}
 		}
 		if !permissions.IsDescendantOrEqual(real, root) {
-			return "", "", &TargetError{Kind: opts.Kind, Reason: "target resolves through a symlink to outside the project root"}
+			reason := "target resolves through a symlink to outside the project root"
+			if link, dest := symlinkOutsideRoot(home, projectRoot, root, rawPath); link != "" {
+				reason = symlinkOutsideRootReason(link, dest, "that", opts.AllowExternal)
+			}
+			return "", "", &TargetError{Kind: opts.Kind, Reason: reason}
 		}
 		ri, serr := os.Stat(real)
 		if serr != nil {
@@ -168,6 +176,48 @@ func ResolveReadTarget(home string, processCWD string, projectRoot string, args 
 		return target, target, nil
 	}
 	return target, filepath.Dir(target), nil
+}
+
+func symlinkOutsideRoot(home, projectRoot, root, rawPath string) (link, dest string) {
+	expanded, err := paths.Expand(home, rawPath)
+	if err != nil {
+		return "", ""
+	}
+	p := filepath.Clean(expanded)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	for _, base := range []string{root, filepath.Clean(projectRoot)} {
+		rel, rerr := filepath.Rel(base, p)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		parts := strings.Split(rel, string(filepath.Separator))
+		for i := range parts {
+			prefix := filepath.Join(parts[:i+1]...)
+			abs := filepath.Join(base, prefix)
+			info, lerr := os.Lstat(abs)
+			if lerr != nil {
+				return "", ""
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			if real, eerr := filepath.EvalSymlinks(abs); eerr == nil && !permissions.IsDescendantOrEqual(real, root) {
+				return prefix, real
+			}
+		}
+		return "", ""
+	}
+	return "", ""
+}
+
+func symlinkOutsideRootReason(link, dest, which string, allowExternal bool) string {
+	reason := link + " is a symlink to " + dest + ", outside the project root"
+	if allowExternal {
+		reason += "; use " + which + " absolute path to request access"
+	}
+	return reason
 }
 
 // isExplicitPath reports whether rawPath is an explicit absolute or ~ path — the only forms that may

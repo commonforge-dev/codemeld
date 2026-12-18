@@ -112,6 +112,8 @@ func effortsHighToLow(efforts []string) []string {
 
 func effortRank(effort string) int {
 	switch effort {
+	case "max":
+		return -1
 	case "xhigh":
 		return 0
 	case "high":

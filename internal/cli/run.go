@@ -102,9 +102,12 @@ func newRunCommand(stdout, stderr io.Writer) *ucli.Command {
 			agentsFlagsHelp +
 			"With --prompt-for-approval a tool or command that would otherwise be denied instead\n" +
 			"pauses and asks on the terminal (the request prints to stderr, your choice is read\n" +
-			"from stdin); the run then continues headless. Every run offers allow once (run this\n" +
-			"call; an identical repeat in the same run is not re-asked), deny (refuse it), and\n" +
-			"allow for this session (allow this and matching calls for the rest of the run). In an\n" +
+			"from stdin); the run then continues headless. Every run offers\n" +
+			"allow in this folder for this run (run this call; the same tool or command in the same\n" +
+			"folder, or the same tool on the same web host, offered as allow this host for this run,\n" +
+			"is not asked again in the run), deny (refuse it), and allow for this session (allow\n" +
+			"this and matching calls for the rest of the run). A delete or move instead offers\n" +
+			"allow this once and asks every time. In an\n" +
 			"approved project one more choice is offered: allow in this project (record it\n" +
 			"permanently in this project's .codemeld/settings.local.yaml, exactly as the same choice\n" +
 			"in the interactive UI does; it is listed and revoked the same way). In an unapproved\n" +

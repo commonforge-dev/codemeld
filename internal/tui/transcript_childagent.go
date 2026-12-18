@@ -87,7 +87,11 @@ const maxChildAgentPaths = 12
 // separates a child still running from one whose end record never arrived; calls are the
 // child's own tool rounds, which only the live path observes.
 func childAgentBlockText(start events.ChildAgentStart, calls []string, end *events.ChildAgentEnd, open bool) string {
-	lines := []string{childAgentHeading(end, open)}
+	heading := childAgentHeading(end, open)
+	if open && start.ModelChosen {
+		heading += fmt.Sprintf(" on %s/%s (%s)", start.ProviderID, start.ModelID, start.Effort)
+	}
+	lines := []string{heading}
 	lines = append(lines, childAgentDeclaredLines(childAgentDeclaredHeading, start.DeclaredPaths)...)
 	lines = append(lines, childAgentDeclaredLines(childAgentDeleteHeading, start.DeclaredDeletePaths)...)
 	lines = append(lines, childAgentDeclaredLines(childAgentMoveHeading, childAgentPairLines(start.DeclaredMovePairs))...)

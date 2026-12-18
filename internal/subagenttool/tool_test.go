@@ -162,7 +162,10 @@ type harness struct {
 	storeCalls  int
 	// storeAt is nil for a wired store; a test that needs an append failure returns nil for a
 	// chosen call index instead.
-	storeAt func(call int) *sessions.Store
+	storeAt       func(call int) *sessions.Store
+	childClient   *scriptedClient
+	childModels   []model.Selection
+	childModelErr error
 }
 
 func newHarness(t *testing.T, rounds ...func() (provider.Response, error)) *harness {
@@ -171,7 +174,7 @@ func newHarness(t *testing.T, rounds ...func() (provider.Response, error)) *harn
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	h := &harness{dir: dir, client: &scriptedClient{rounds: rounds}, snapshotOK: true}
+	h := &harness{dir: dir, client: &scriptedClient{rounds: rounds}, childClient: &scriptedClient{}, snapshotOK: true}
 	h.sessionPath = filepath.Join(t.TempDir(), "session.json")
 	h.session = &sessions.Session{Metadata: sessions.Metadata{
 		ID:            "01890000-0000-7000-8000-000000000001",
@@ -216,6 +219,13 @@ func newHarness(t *testing.T, rounds ...func() (provider.Response, error)) *harn
 			h.dispatcher = &stubDispatcher{}
 			h.dispatchers = append(h.dispatchers, h.dispatcher)
 			return h.dispatcher
+		},
+		ChildModel: func(sel model.Selection) (provider.Client, error) {
+			h.childModels = append(h.childModels, sel)
+			if h.childModelErr != nil {
+				return nil, h.childModelErr
+			}
+			return h.childClient, nil
 		},
 	}
 	return h
@@ -340,8 +350,23 @@ func TestGeneralAgent_AdvertiseMetadata(t *testing.T) {
 		t.Fatalf("Parameters.required = %v, want [instructions] — files, files_delete, files_move and files_mkdir are each optional", md.Parameters["required"])
 	}
 	props, ok := md.Parameters["properties"].(map[string]any)
-	if !ok || len(props) != 5 {
-		t.Fatalf("Parameters.properties = %v, want exactly instructions, files, files_delete, files_move and files_mkdir", md.Parameters["properties"])
+	if !ok || len(props) != 7 {
+		t.Fatalf("Parameters.properties = %v, want exactly instructions, files, files_delete, files_move, files_mkdir, model and effort", md.Parameters["properties"])
+	}
+	for _, name := range []string{"model", "effort"} {
+		form, ok := props[name].(map[string]any)
+		if !ok || form["type"] != "string" {
+			t.Fatalf("%s property = %v, want a string", name, props[name])
+		}
+	}
+	if desc, _ := props["model"].(map[string]any)["description"].(string); !strings.Contains(desc, "provider/id") || !strings.Contains(desc, "codemeld run --model") {
+		t.Fatalf("model description = %q, want the provider/id form shared with codemeld run --model", desc)
+	}
+	if desc, _ := props["effort"].(map[string]any)["description"].(string); !strings.Contains(desc, "Defaults to no-reasoning") || !strings.Contains(desc, "Only valid with model") {
+		t.Fatalf("effort description = %q, want its no-reasoning default and that it needs model", desc)
+	}
+	if !strings.Contains(md.Description, "Omit model to run the child on this agent's model and effort; give model as provider/id to run it on another catalogued model.") {
+		t.Fatalf("Description = %q, want it to say how model chooses the child's model", md.Description)
 	}
 	for name := range props {
 		if _, accepted := allowedArgs[name]; !accepted {
@@ -420,9 +445,9 @@ func TestGeneralAgent_RefusesMalformedCallsBeforeAnyChildTurn(t *testing.T) {
 		}, want: `argument "instructions" must be a string`},
 		{name: "unknown argument key", args: func(string) map[string]any {
 			args := callArgs("do it", "a.txt")
-			args["model"] = "sonnet"
+			args["temperature"] = "0.2"
 			return args
-		}, want: `unexpected argument "model"; only instructions, files, files_delete, files_move and files_mkdir are accepted`},
+		}, want: `unexpected argument "temperature"; only instructions, files, files_delete, files_move, files_mkdir, model and effort are accepted`},
 		{name: "files_mkdir not an array", args: func(string) map[string]any {
 			args := callArgs("do it", "a.txt")
 			args[filesMkdirArg] = "made"
@@ -583,7 +608,7 @@ func TestGeneralAgent_RefusesMalformedCallsBeforeAnyChildTurn(t *testing.T) {
 func TestGeneralAgent_PrepareCanonicalizesWithoutStartingAChild(t *testing.T) {
 	h := newHarness(t)
 
-	instruction, declared, remove, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "a.txt", "dir/sub/b.txt"))
+	instruction, declared, remove, _, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "a.txt", "dir/sub/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -619,11 +644,11 @@ func TestGeneralAgent_PrepareCanonicalizesWithoutStartingAChild(t *testing.T) {
 func TestGeneralAgent_PrepareSharesTheMissingParentOfDisjointLeaves(t *testing.T) {
 	h := newHarness(t)
 
-	_, declaredA, _, _, _, targetsA, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("first", "shared/a.txt"))
+	_, declaredA, _, _, _, _, targetsA, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("first", "shared/a.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
-	_, declaredB, _, _, _, targetsB, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("second", "shared/b.txt"))
+	_, declaredB, _, _, _, _, targetsB, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("second", "shared/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -639,7 +664,7 @@ func TestGeneralAgent_PrepareSharesTheMissingParentOfDisjointLeaves(t *testing.T
 	if err := os.MkdirAll(shared, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	_, _, _, _, _, targetsExisting, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("third", "shared/c.txt"))
+	_, _, _, _, _, _, targetsExisting, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("third", "shared/c.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -651,7 +676,7 @@ func TestGeneralAgent_PrepareSharesTheMissingParentOfDisjointLeaves(t *testing.T
 func TestGeneralAgent_PreparedTargetsAreNotSharedBetweenCalls(t *testing.T) {
 	h := newHarness(t)
 
-	_, _, _, _, _, first, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "dir/sub/b.txt"))
+	_, _, _, _, _, _, first, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "dir/sub/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -659,7 +684,7 @@ func TestGeneralAgent_PreparedTargetsAreNotSharedBetweenCalls(t *testing.T) {
 	for i := range first {
 		first[i] = filepath.Join(h.dir, "elsewhere.txt")
 	}
-	_, _, _, _, _, second, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "dir/sub/b.txt"))
+	_, _, _, _, _, _, second, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", "dir/sub/b.txt"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -671,7 +696,7 @@ func TestGeneralAgent_PreparedTargetsAreNotSharedBetweenCalls(t *testing.T) {
 func TestGeneralAgent_PreparationRefusalCarriesTheInBandCorrective(t *testing.T) {
 	h := newHarness(t)
 
-	_, _, _, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", " "))
+	_, _, _, _, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", " "))
 	var refusal *PreparationError
 	if !errors.As(err, &refusal) {
 		t.Fatalf("PrepareGeneralAgent error = %v, want a *PreparationError", err)
@@ -698,7 +723,7 @@ func TestGeneralAgent_InvokeFromAPreparedDeclarationSkipsTheRawArguments(t *test
 	h := newHarness(t, streamRound(contentChunk("done"), finishChunk()))
 	prepared := map[string]bool{filepath.Join(h.dir, "a.txt"): true}
 
-	res, err := h.tool().InvokeWithPreparedGeneralAgent(t.Context(), "narrow the fix", prepared, nil, nil, nil)
+	res, err := h.tool().InvokeWithPreparedGeneralAgent(t.Context(), "narrow the fix", prepared, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("InvokeWithPreparedGeneralAgent error = %v, want nil", err)
 	}
@@ -1005,6 +1030,45 @@ func TestConfinedDispatcher_DispatchRefusesANonPinnedNameDirectly(t *testing.T) 
 	}
 }
 
+func TestConfinedDispatcher_ChildOnlyRefusalSetsRefused(t *testing.T) {
+	cases := []struct {
+		name        string
+		readOnly    bool
+		tool        string
+		wantContent string
+		wantRefused string
+	}{
+		{"non-pinned tool", false, "bash", `tool "bash" is not available to a child agent`, "not available to a child agent"},
+		{"write tool in a read-only child", true, "create",
+			`tool "create" is not available to a read-only child agent: its general_agent call declared no path in files, files_delete, files_move or files_mkdir`,
+			"not available to a read-only child agent"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &confinedDispatcher{inner: &stubDispatcher{}, permitted: childPermittedTools(nil, tc.readOnly)}
+			call := turn.AssembledToolCall{ID: "call-1", Name: tc.tool}
+
+			plan := d.Plan([]turn.AssembledToolCall{call}, 1)
+			if len(plan.Units) != 1 || plan.Units[0].Run == nil {
+				t.Fatalf("plan = %+v, want one runnable unit", plan)
+			}
+			planned, err := plan.Units[0].Run(t.Context())
+			if err != nil {
+				t.Fatalf("planned Run error = %v, want nil", err)
+			}
+			direct, err := d.Dispatch(t.Context(), call)
+			if err != nil {
+				t.Fatalf("Dispatch error = %v, want nil", err)
+			}
+			for _, res := range []turn.ToolResult{planned, direct} {
+				if res.Refused != tc.wantRefused || res.Content != tc.wantContent {
+					t.Fatalf("result = {Content: %q, Refused: %q}, want {Content: %q, Refused: %q}", res.Content, res.Refused, tc.wantContent, tc.wantRefused)
+				}
+			}
+		})
+	}
+}
+
 func TestGeneralAgent_CarriesInheritedModeAndDeclaredWriteIntoAuthorization(t *testing.T) {
 	h := newHarness(t, streamRound(contentChunk("done"), finishChunk()))
 
@@ -1181,6 +1245,210 @@ func TestGeneralAgent_ChildKeepsTheSnapshotPromptAndEffortOnEveryRound(t *testin
 	}
 	if h.snapshotted != 1 {
 		t.Fatalf("parent state snapshotted %d times, want once per delegate call", h.snapshotted)
+	}
+}
+
+func modelArgs(instruction string, extra map[string]any) map[string]any {
+	args := callArgs(instruction, "a.txt")
+	maps.Copy(args, extra)
+	return args
+}
+
+func TestGeneralAgent_AChosenModelRunsTheChildOnTheClientChildModelBuilt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		extra      map[string]any
+		wantEffort string
+		wantSent   string
+	}{
+		{name: "effort omitted", extra: map[string]any{"model": "openai-chatgpt/gpt-6.1-sol"}, wantEffort: "no-reasoning", wantSent: ""},
+		{name: "effort given", extra: map[string]any{"model": "openai-chatgpt/gpt-6.1-sol", "effort": "xhigh"}, wantEffort: "xhigh", wantSent: "xhigh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			parentSnapshot := h.deps.Snapshot
+			h.deps.Snapshot = func(ctx context.Context) (Snapshot, bool) {
+				snap, ok := parentSnapshot(ctx)
+				snap.SupportedEffort = func(string, string) []string { return []string{"high", "xhigh"} }
+				return snap, ok
+			}
+
+			res, err := h.tool().Invoke(t.Context(), modelArgs("do it", tc.extra))
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("Invoke = %+v, %v; want a completed child", res, err)
+			}
+			want := model.Selection{Provider: "openai-chatgpt", ID: "gpt-6.1-sol", Effort: tc.wantEffort}
+			if len(h.childModels) != 1 || h.childModels[0] != want {
+				t.Fatalf("ChildModel received %+v, want exactly %+v", h.childModels, want)
+			}
+			if len(h.client.requests) != 0 {
+				t.Fatalf("snapshot client requests = %d, want 0", len(h.client.requests))
+			}
+			if len(h.childClient.requests) != 1 {
+				t.Fatalf("chosen client requests = %d, want 1", len(h.childClient.requests))
+			}
+			if req := h.childClient.requests[0]; req.Model != "gpt-6.1-sol" || req.Effort != tc.wantSent {
+				t.Fatalf("child request model/effort = %q/%q, want gpt-6.1-sol/%q", req.Model, req.Effort, tc.wantSent)
+			}
+			start, _, _ := h.onePair(t)
+			if start.ProviderID != "openai-chatgpt" || start.ModelID != "gpt-6.1-sol" {
+				t.Fatalf("child_agent_start provider/model = %q/%q, want openai-chatgpt/gpt-6.1-sol", start.ProviderID, start.ModelID)
+			}
+		})
+	}
+}
+
+func TestGeneralAgent_StartRecordsTheChildsEffortAndWhetherItsModelDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		extra      map[string]any
+		wantEffort string
+		wantChosen bool
+	}{
+		{name: "model omitted", extra: nil, wantEffort: "high", wantChosen: false},
+		{name: "parent's exact selection", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "high"}, wantEffort: "high", wantChosen: false},
+		{name: "different provider", extra: map[string]any{"model": "openai-chatgpt/gpt-5.5", "effort": "high"}, wantEffort: "high", wantChosen: true},
+		{name: "different id", extra: map[string]any{"model": "openai/gpt-6.1-sol", "effort": "high"}, wantEffort: "high", wantChosen: true},
+		{name: "different effort", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "xhigh"}, wantEffort: "xhigh", wantChosen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			parentSnapshot := h.deps.Snapshot
+			h.deps.Snapshot = func(ctx context.Context) (Snapshot, bool) {
+				snap, ok := parentSnapshot(ctx)
+				snap.SupportedEffort = func(string, string) []string { return []string{"high", "xhigh"} }
+				return snap, ok
+			}
+
+			res, err := h.tool().Invoke(t.Context(), modelArgs("do it", tc.extra))
+			if err != nil || res.ExitCode != 0 {
+				t.Fatalf("Invoke = %+v, %v; want a completed child", res, err)
+			}
+			start, _, raw := h.onePair(t)
+			if start.Effort != tc.wantEffort || start.ModelChosen != tc.wantChosen {
+				t.Fatalf("child_agent_start effort/model_chosen = %q/%v, want %q/%v", start.Effort, start.ModelChosen, tc.wantEffort, tc.wantChosen)
+			}
+			if !tc.wantChosen && strings.Contains(string(raw), `"model_chosen"`) {
+				t.Fatalf("session carries model_chosen for a child on the parent's model: %s", raw)
+			}
+		})
+	}
+}
+
+func TestGeneralAgent_WithoutModelTheChildKeepsTheParentsModel(t *testing.T) {
+	h := newHarness(t)
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("do it", "a.txt"))
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Invoke = %+v, %v; want a completed child", res, err)
+	}
+	if len(h.childModels) != 0 || len(h.childClient.requests) != 0 {
+		t.Fatalf("ChildModel calls = %d, chosen client requests = %d, want neither", len(h.childModels), len(h.childClient.requests))
+	}
+	if len(h.client.requests) != 1 || h.client.requests[0].Model != "gpt-5.5" || h.client.requests[0].Effort != "high" {
+		t.Fatalf("snapshot client requests = %+v, want one on gpt-5.5 at high", h.client.requests)
+	}
+	start, _, _ := h.onePair(t)
+	if start.ProviderID != "openai" || start.ModelID != "gpt-5.5" {
+		t.Fatalf("child_agent_start provider/model = %q/%q, want openai/gpt-5.5", start.ProviderID, start.ModelID)
+	}
+}
+
+func TestGeneralAgent_PrepareSplitsTheModelOnTheFirstSlash(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  *model.Selection
+	}{
+		{name: "model omitted", extra: nil, want: nil},
+		{name: "id with a slash", extra: map[string]any{"model": "openrouter/anthropic/claude-x"}, want: &model.Selection{Provider: "openrouter", ID: "anthropic/claude-x", Effort: "no-reasoning"}},
+		{name: "effort given", extra: map[string]any{"model": "openai/gpt-6", "effort": "low"}, want: &model.Selection{Provider: "openai", ID: "gpt-6", Effort: "low"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			_, _, _, _, _, sel, _, err := h.tool().PrepareGeneralAgent(context.Background(), modelArgs("do it", tc.extra))
+			if err != nil {
+				t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
+			}
+			if !reflect.DeepEqual(sel, tc.want) {
+				t.Fatalf("prepared selection = %+v, want %+v", sel, tc.want)
+			}
+		})
+	}
+}
+
+func TestGeneralAgent_RefusesAMalformedModelChoiceBeforeAnyChildStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  string
+	}{
+		{name: "effort without model", extra: map[string]any{"effort": "high"}, want: `argument "effort" "high" needs argument "model"`},
+		{name: "model without a slash", extra: map[string]any{"model": "gpt-6"}, want: `argument "model" "gpt-6" must have the form provider/id`},
+		{name: "empty provider", extra: map[string]any{"model": "/gpt-6"}, want: `argument "model" "/gpt-6" must have the form provider/id`},
+		{name: "empty id", extra: map[string]any{"model": "openai/"}, want: `argument "model" "openai/" must have the form provider/id`},
+		{name: "empty effort", extra: map[string]any{"model": "openai/gpt-6", "effort": ""}, want: `argument "effort" "" must not be empty`},
+		{name: "non-string model", extra: map[string]any{"model": 7.0}, want: `argument "model" must be a string; got 7`},
+		{name: "non-string effort", extra: map[string]any{"model": "openai/gpt-6", "effort": true}, want: `argument "effort" must be a string; got true`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			args := modelArgs("do it", tc.extra)
+
+			_, _, _, _, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), args)
+			var refusal *PreparationError
+			if !errors.As(err, &refusal) || !strings.Contains(refusal.Error(), tc.want) {
+				t.Fatalf("PrepareGeneralAgent error = %v, want a *PreparationError containing %q", err, tc.want)
+			}
+			res, ierr := h.tool().Invoke(t.Context(), args)
+			if ierr != nil || res.ExitCode == 0 || !strings.Contains(string(res.Stderr), tc.want) {
+				t.Fatalf("Invoke = %+v, %v; want the same in-band refusal", res, ierr)
+			}
+			if len(h.childModels) != 0 || h.snapshotted != 0 {
+				t.Fatalf("ChildModel calls = %d, snapshots = %d, want neither", len(h.childModels), h.snapshotted)
+			}
+			if starts, _, _ := h.childRecords(t); len(starts) != 0 {
+				t.Fatalf("child_agent_start records = %d, want none", len(starts))
+			}
+		})
+	}
+}
+
+func TestGeneralAgent_AChildModelFailureStartsNoChild(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(h *harness)
+		want  string
+	}{
+		{
+			name:  "ChildModel refuses",
+			setup: func(h *harness) { h.childModelErr = errors.New("provider not in selectable catalog") },
+			want:  "provider not in selectable catalog",
+		},
+		{
+			name:  "no ChildModel wired",
+			setup: func(h *harness) { h.deps.ChildModel = nil },
+			want:  "no child agent started",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			tc.setup(h)
+
+			res, err := h.tool().Invoke(t.Context(), modelArgs("do it", map[string]any{"model": "nope/x"}))
+			if err != nil || res.ExitCode == 0 || !strings.Contains(string(res.Stderr), tc.want) {
+				t.Fatalf("Invoke = %+v, %v; want an in-band refusal containing %q", res, err, tc.want)
+			}
+			if len(h.client.requests)+len(h.childClient.requests) != 0 || len(h.modeCtxs) != 0 {
+				t.Fatalf("requests = %d/%d, dispatchers = %d, want no child started", len(h.client.requests), len(h.childClient.requests), len(h.modeCtxs))
+			}
+			if starts, ends, _ := h.childRecords(t); len(starts)+len(ends) != 0 {
+				t.Fatalf("child records = %d start / %d end, want none", len(starts), len(ends))
+			}
+			if _, serr := os.Stat(filepath.Join(h.deps.Home, ".codemeld", "journals")); !os.IsNotExist(serr) {
+				t.Fatalf("journal storage exists (err=%v), want none left behind", serr)
+			}
+		})
 	}
 }
 
@@ -1585,7 +1853,7 @@ func TestGeneralAgent_PrepareAcceptsEveryDeleteDeclarationForm(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, write, remove, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", nil, []string{tc.remove}))
+			_, write, remove, _, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", nil, []string{tc.remove}))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want a delete-only declaration accepted", err)
 			}
@@ -1618,7 +1886,7 @@ func TestGeneralAgent_OmittedAndSuppliedEmptyListsStayDistinct(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, write, remove, _, _, _, err := newHarness(t).tool().PrepareGeneralAgent(context.Background(), tc.args)
+			_, write, remove, _, _, _, _, err := newHarness(t).tool().PrepareGeneralAgent(context.Background(), tc.args)
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 			}
@@ -1632,7 +1900,7 @@ func TestGeneralAgent_OmittedAndSuppliedEmptyListsStayDistinct(t *testing.T) {
 func TestGeneralAgent_SchedulerTargetsCoverTheWriteAndDeleteUnionOnce(t *testing.T) {
 	h := newHarness(t)
 
-	_, _, _, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"both.txt", "dir/new.txt"}, []string{"both.txt", "gone.txt"}))
+	_, _, _, _, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"both.txt", "dir/new.txt"}, []string{"both.txt", "gone.txt"}))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -2538,7 +2806,7 @@ func TestGeneralAgent_PrepareResolvesMovePairsByTheMoveToolsEndpointContract(t *
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, moves, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), moveDeclareArgs("do it", nil, tc.pair))
+			_, _, _, moves, _, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), moveDeclareArgs("do it", nil, tc.pair))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want a move-only declaration accepted", err)
 			}
@@ -2551,11 +2819,11 @@ func TestGeneralAgent_PrepareResolvesMovePairsByTheMoveToolsEndpointContract(t *
 		})
 	}
 
-	_, _, _, omitted, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"a.txt"}, nil))
+	_, _, _, omitted, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"a.txt"}, nil))
 	if err != nil || omitted != nil {
 		t.Fatalf("omitted files_move = %#v (err=%v), want nil", omitted, err)
 	}
-	_, _, _, empty, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), moveDeclareArgs("do it", []string{"a.txt"}))
+	_, _, _, empty, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), moveDeclareArgs("do it", []string{"a.txt"}))
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("supplied empty files_move = %#v (err=%v), want a non-nil empty set", empty, err)
 	}
@@ -2777,7 +3045,7 @@ func TestGeneralAgent_PrepareResolvesEveryDirectorySpellingToItsCanonicalTarget(
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, _, dirs, targets, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, tc.spelling))
+			_, _, _, _, dirs, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, tc.spelling))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want the directory accepted", err)
 			}
@@ -2790,15 +3058,15 @@ func TestGeneralAgent_PrepareResolvesEveryDirectorySpellingToItsCanonicalTarget(
 		})
 	}
 
-	_, _, _, _, dirs, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, "made/sub", "./made/sub/", made))
+	_, _, _, _, dirs, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, "made/sub", "./made/sub/", made))
 	if err != nil || !reflect.DeepEqual(dirs, map[string]bool{made: true}) {
 		t.Fatalf("equivalent spellings = %v (err=%v), want one canonical entry %s", dirs, err, made)
 	}
-	_, _, _, _, omitted, _, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"a.txt"}, nil))
+	_, _, _, _, omitted, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), declareArgs("do it", []string{"a.txt"}, nil))
 	if err != nil || omitted != nil {
 		t.Fatalf("omitted files_mkdir = %#v (err=%v), want nil", omitted, err)
 	}
-	_, _, _, _, empty, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}))
+	_, _, _, _, empty, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}))
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("supplied empty files_mkdir = %#v (err=%v), want a non-nil empty set", empty, err)
 	}
@@ -2813,7 +3081,7 @@ func TestGeneralAgent_SchedulerTargetsAddTheMissingParentsOfDeclaredDirectoriesA
 		t.Fatalf("MkdirAll: %v", err)
 	}
 
-	_, _, _, _, dirs, targets, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, "x/y", "x/z", "work/new"))
+	_, _, _, _, dirs, _, targets, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("do it", []string{"a.txt"}, "x/y", "x/z", "work/new"))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
 	}
@@ -2949,7 +3217,7 @@ func TestGeneralAgent_StartsADirectoryOnlyChildAndRecordsItsDirectories(t *testi
 				return d
 			}
 
-			instruction, write, remove, moves, dirs, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("make it", nil, "made/sub"))
+			instruction, write, remove, moves, dirs, sel, _, err := h.tool().PrepareGeneralAgent(context.Background(), mkdirDeclareArgs("make it", nil, "made/sub"))
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want a directory-only delegate admitted", err)
 			}
@@ -2957,7 +3225,7 @@ func TestGeneralAgent_StartsADirectoryOnlyChildAndRecordsItsDirectories(t *testi
 			if !reflect.DeepEqual(dirs, want) {
 				t.Fatalf("prepared directories = %v, want %v", dirs, want)
 			}
-			res, err := h.tool().InvokeWithPreparedGeneralAgent(ctx, instruction, write, remove, moves, dirs)
+			res, err := h.tool().InvokeWithPreparedGeneralAgent(ctx, instruction, write, remove, moves, dirs, sel)
 			if err != nil {
 				t.Fatalf("Invoke error = %v, want nil", err)
 			}
@@ -3334,7 +3602,7 @@ func TestGeneralAgent_PathFreeLookAlikesAreNeverAReadOnlyChild(t *testing.T) {
 			h := newHarness(t, streamRound(contentChunk("done"), finishChunk()))
 			writeWithMode(t, filepath.Join(h.dir, "src.txt"), "x\n", 0o644)
 
-			_, write, remove, moves, dirs, _, perr := h.tool().PrepareGeneralAgent(context.Background(), tc.args)
+			_, write, remove, moves, dirs, _, _, perr := h.tool().PrepareGeneralAgent(context.Background(), tc.args)
 			if perr == nil && len(write)+len(remove)+len(moves)+len(dirs) == 0 {
 				t.Fatal("PrepareGeneralAgent accepted the call with no declared path, want a refusal or a declaration")
 			}
@@ -3473,7 +3741,7 @@ func TestGeneralAgent_AcceptsPathsInsideAWritableFolder(t *testing.T) {
 	)
 	args[filesMkdirArg] = []any{filepath.Join(l.writable, "made"), "~/notes/also"}
 
-	_, write, _, moves, dirs, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), args)
+	_, write, _, moves, dirs, _, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), args)
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want writable-folder paths accepted", err)
 	}
@@ -3501,15 +3769,15 @@ func TestGeneralAgent_ReadsTheWritableFoldersOnEveryCall(t *testing.T) {
 	tool := l.h.tool()
 
 	l.folders = nil
-	if _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err == nil || !strings.Contains(err.Error(), "outside the project") {
+	if _, _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err == nil || !strings.Contains(err.Error(), "outside the project") {
 		t.Fatalf("with no writable folder, error = %v, want the out-of-project refusal", err)
 	}
 	l.folders = []string{l.writable}
-	if _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err != nil {
+	if _, _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err != nil {
 		t.Fatalf("after the folder was added, error = %v, want it accepted", err)
 	}
 	l.folders = nil
-	if _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err == nil || !strings.Contains(err.Error(), "outside the project") {
+	if _, _, _, _, _, _, _, err := tool.PrepareGeneralAgent(context.Background(), args); err == nil || !strings.Contains(err.Error(), "outside the project") {
 		t.Fatalf("after the folder was removed, error = %v, want the out-of-project refusal", err)
 	}
 }
@@ -3641,7 +3909,7 @@ func TestGeneralAgent_AcceptsPathsBelowANestedWritableFolder(t *testing.T) {
 			args := callArgs("do it", filepath.Join(inner, "t.md"))
 			args[filesMkdirArg] = []any{filepath.Join(inner, "made")}
 
-			_, write, _, _, dirs, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), args)
+			_, write, _, _, dirs, _, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), args)
 			if err != nil {
 				t.Fatalf("PrepareGeneralAgent error = %v, want paths below the nested folder accepted", err)
 			}
@@ -3683,7 +3951,7 @@ func TestGeneralAgent_AcceptsASymlinkedSpellingOfTheWritableFolder(t *testing.T)
 		t.Fatalf("Symlink: %v", err)
 	}
 
-	_, write, _, _, _, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", filepath.Join(alias, "t.md")))
+	_, write, _, _, _, _, _, err := l.h.tool().PrepareGeneralAgent(context.Background(), callArgs("do it", filepath.Join(alias, "t.md")))
 	if err != nil {
 		t.Fatalf("PrepareGeneralAgent error = %v, want a path through a link outside every allowed folder judged by where it resolves", err)
 	}

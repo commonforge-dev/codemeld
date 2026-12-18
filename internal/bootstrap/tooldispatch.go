@@ -360,6 +360,24 @@ func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turn
 				Registered:      reg.List(),
 			}, true
 		},
+		ChildModel: func(sel model.Selection) (provider.Client, error) {
+			if serr := model.Validate(&sel, cache); serr != nil {
+				arg, value := "model", sel.Provider+"/"+sel.ID
+				if serr.Field == "effort" {
+					arg, value = "effort", sel.Effort
+				}
+				return nil, fmt.Errorf("argument %q %q: %s", arg, value, serr.Error())
+			}
+			entry, ok := cache.SelectableCatalog().Entry(sel.Provider)
+			var client provider.Client
+			if ok {
+				client, ok = buildTurnClient(sel.Provider, entry.AuthKind, cache, openaiauth.NewFlow(), SettingsPath(home))
+			}
+			if !ok {
+				return nil, fmt.Errorf("no client can be built for provider %q", sel.Provider)
+			}
+			return client, nil
+		},
 		// A child gets no approver, so even an interactive run authorizes its calls through
 		// the fail-closed headless authorizer.
 		NewDispatcher: func(modeCtx permissions.ModeContext) turn.ToolDispatcher {
@@ -390,6 +408,8 @@ func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turn
 	}
 	if sink, ok := b.notices.(subagent.ActivitySink); ok {
 		deps.Activity = sink
+	} else if b.notices != nil {
+		deps.Notice = b.notices.Notice
 	}
 	return deps
 }
@@ -1050,7 +1070,7 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 		}
 		if os.Getenv(EnvShellToolHint) == "1" {
 			if hint, ok := shellToolHint(command); ok {
-				return turn.ToolResult{Content: hint}, nil
+				return turn.ToolResult{Content: hint, Refused: boundRefusal(hint)}, nil
 			}
 		}
 		auto := readOnlyRecorder{Authorizer: d.authorizer, auto: map[string]bool{}}
@@ -1090,7 +1110,7 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 				outcome = "mode_refused"
 			}
 			d.recordMCPCall(call, outcome, 0, len(refusal), nil)
-			return turn.ToolResult{Content: refusal}, nil
+			return turn.ToolResult{Content: refusal, Refused: boundRefusal(refusal)}, nil
 		}
 		report = &mcphost.CallReport{}
 		ctx = mcphost.WithCallReport(ctx, report)
@@ -1114,12 +1134,24 @@ func (d *productionToolDispatcher) Dispatch(ctx context.Context, call turn.Assem
 			}
 			return inbandToolError(errWebResearchUnavailable), nil
 		}
+		if mt, ok := tool.(*mcphost.Tool); ok {
+			if err := mt.Unavailable(); err != nil {
+				result := inbandToolError(err)
+				d.recordMCPCall(call, "unavailable", 0, len(result.Content), nil)
+				return result, nil
+			}
+		}
 	}
 	if call.Name == filetools.EditToolName || call.Name == filetools.CreateToolName || call.Name == filetools.DeleteToolName || call.Name == filetools.MoveToolName {
 		return d.dispatchWrite(ctx, call.Name, args)
 	}
 	if call.Name == subagenttool.ToolName {
 		return d.dispatchGeneralAgent(ctx, args)
+	}
+	if isPhase1ReadTool(call.Name) || call.Name == filetools.ReadImageToolName {
+		if err := validateAuthGroupArgs(call.Name, args); err != nil {
+			return inbandToolError(err), nil
+		}
 	}
 	res, derr := dispatch.DispatchTool(ctx, call.Name, args, d.home, d.processCWD, d.registry, d.authorizer, d.guard)
 	result, err := d.adaptTool(call.Name, res, derr)
@@ -1290,7 +1322,9 @@ func (d *productionToolDispatcher) adaptTool(name string, res tools.Result, derr
 	// the model reads rather than a denial the loop routes.
 	var prepRefusal *subagenttool.PreparationError
 	if errors.As(derr, &prepRefusal) {
-		return d.adapt(prepRefusal.Result(), nil, false)
+		result, err := d.adapt(prepRefusal.Result(), nil, false)
+		result.Refused = boundRefusal(prepRefusal.Reason)
+		return result, err
 	}
 	// read delivers verbatim file content in stdout, so its trailing newline bytes must
 	// survive to the model; every other tool's stdout is command output the formatter trims.
@@ -1380,6 +1414,10 @@ func (d *productionToolDispatcher) adapt(res tools.Result, err error, preserveSt
 	if errors.As(err, &notFound) {
 		return inbandToolError(fmt.Errorf("the confined run refused this before starting any process: %w", err)), nil
 	}
+	var unavailable *mcphost.UnavailableError
+	if errors.As(err, &unavailable) {
+		return inbandToolError(err), nil
+	}
 	return turn.ToolResult{}, err
 }
 
@@ -1403,7 +1441,24 @@ func decodeToolArgs(arguments string) (map[string]any, error) {
 // inbandToolError wraps a refusal or malformed-argument error as model-facing tool content
 // the loop records and continues from (a non-nil error from Dispatch would instead abort).
 func inbandToolError(err error) turn.ToolResult {
-	return turn.ToolResult{Content: err.Error()}
+	reason := err.Error()
+	var target *filetools.TargetError
+	var noSuch *dispatch.NoSuchToolError
+	switch {
+	case errors.As(err, &target):
+		reason = target.Reason
+	case errors.As(err, &noSuch):
+		reason = "no such tool"
+	}
+	return turn.ToolResult{Content: err.Error(), Refused: boundRefusal(reason)}
+}
+
+func boundRefusal(reason string) string {
+	reason = fserrors.CollapseControls(reason)
+	if r := []rune(reason); len(r) > 200 {
+		return string(r[:200]) + "…"
+	}
+	return reason
 }
 
 // formatToolResult renders a successful dispatch tools.Result as the tool message content the

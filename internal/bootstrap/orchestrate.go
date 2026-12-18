@@ -22,10 +22,12 @@ import (
 
 	"codemeld.dev/codemeld/internal/agentinstr"
 	"codemeld.dev/codemeld/internal/config"
+	"codemeld.dev/codemeld/internal/filetools"
 	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/fsutil"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/paths"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessionfailures"
 	"codemeld.dev/codemeld/internal/sessions"
@@ -524,7 +526,21 @@ func loadAgentInstructions(ctx context.Context, session *sessions.Store, home, l
 	if err != nil {
 		return nil, fmt.Errorf("bootstrap: agent-instructions config cache: %w", err)
 	}
-	entries, err := agentinstr.LoadAgentInstructions(home, launchDir, cache.AgentInstructionsMaxFileBytes(), selection)
+	blockedEntries, err := blockedLayerEntries(home, "settings", composed)
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap: agent-instructions blocked paths: %w", err)
+	}
+	blocked := permissions.NewBlockedPaths(home, blockedEntries)
+	confinement, _ := composed["confinement"].(map[string]any)
+	follow := confinement["auto_read_links"] == "follow"
+	filetools.SetCodemeldignoreLinks(follow, blocked)
+	entries, err := agentinstr.LoadAgentInstructions(home, launchDir, cache.AgentInstructionsMaxFileBytes(), selection, blocked, follow)
+	var linkErr *agentinstr.LinkRefusedError
+	if errors.As(err, &linkErr) {
+		return nil, errors.New(singleLine(linkErr.Path + ` is a symbolic link, and codemeld does not follow links for AGENTS.md files it finds by itself. ` +
+			filetools.LinkTargetNote(linkErr.Path, blocked) +
+			` To start, do one of these: replace it with a real file; set "confinement: {auto_read_links: follow}" in ~/.codemeld/global/settings.yaml; launch with --agents-file <absolute path of the real file>, which loads only that file and not the global AGENTS.md; or launch with --no-agents.`))
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -214,7 +214,7 @@ func TestReadToolsIntegration_AutoAllowedInAllModesNoGrant(t *testing.T) {
 
 // TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter pins Done-when 3: in Plan the
 // advertised set is filtered to the read-only registry tools (the navigation tools plus file_count),
-// general_agent and bash, with the mutating edit/create dropped, while Build advertises every tool.
+// general_agent, the web tools and bash, with the mutating edit/create dropped, while Build advertises every tool.
 func TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter(t *testing.T) {
 	project := readToolsProject(t)
 	home := t.TempDir()
@@ -229,9 +229,9 @@ func TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter(t *testing.
 	}
 
 	plan := toolNames(advertisedTools(reg, mode.Plan, nil))
-	wantPlan := []string{"bash", "file_count", "general_agent", "glob", "grep", "list", "read", "read_image", "suggest_followup", "tree"}
+	wantPlan := []string{"bash", "file_count", "general_agent", "glob", "grep", "list", "read", "read_image", "suggest_followup", "tree", "web_fetch", "web_search"}
 	if !slices.Equal(plan, wantPlan) {
-		t.Fatalf("Plan advertised %v, want %v (read-only filter keeps the read-only tools + general_agent + bash + suggest_followup)", plan, wantPlan)
+		t.Fatalf("Plan advertised %v, want %v (read-only filter keeps the read-only tools + general_agent + bash + suggest_followup + the default-on web tools)", plan, wantPlan)
 	}
 	for _, mutating := range []string{filetools.EditToolName, filetools.CreateToolName, filetools.DeleteToolName, filetools.MkdirToolName, filetools.MoveToolName} {
 		if slices.Contains(plan, mutating) {
@@ -804,10 +804,10 @@ type probedVCSTool struct {
 	probe *overlapProbe
 }
 
-func (t *probedVCSTool) InvokeWithEffectiveCWD(ctx context.Context, args map[string]any, resolvedCwd string, cwdErr error) (tools.Result, error) {
+func (t *probedVCSTool) InvokeWithEffectiveCWD(ctx context.Context, args map[string]any, resolvedCwd string, cwdErr error, withoutAsking bool) (tools.Result, error) {
 	t.probe.enter()
 	defer t.probe.exit()
-	return t.ActionTool.InvokeWithEffectiveCWD(ctx, args, resolvedCwd, cwdErr)
+	return t.ActionTool.InvokeWithEffectiveCWD(ctx, args, resolvedCwd, cwdErr, withoutAsking)
 }
 
 type promptProbe struct {

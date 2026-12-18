@@ -233,3 +233,76 @@ func TestResolveOnPath(t *testing.T) {
 		}
 	}
 }
+
+func TestHiddenEnv_Table(t *testing.T) {
+	const value = "zz-value-zz"
+	const cred = "postgres://u:pw@host/db"
+	tests := []struct {
+		name       string
+		hide, show []string
+		entry      string
+		hidden     bool
+		rule       string
+	}{
+		{"default contains", nil, nil, "GITHUB_TOKEN=" + value, true, "*TOKEN*"},
+		{"default lower case", nil, nil, "my_api_token=" + value, true, "*TOKEN*"},
+		{"default prefix mixed case", nil, nil, "Aws_Region=" + value, true, "AWS_*"},
+		{"default suffix needs underscore", nil, nil, "MONKEY=" + value, false, ""},
+		{"fixed name as prefix only", nil, nil, "PATH_INFO=" + value, false, ""},
+		{"fixed name", nil, nil, "PATH=" + value, false, "always passed"},
+		{"name with slash", nil, nil, "A/B_TOKEN=" + value, true, "*TOKEN*"},
+		{"lower-case show", nil, []string{"github_token"}, "GITHUB_TOKEN=" + value, false, "show: github_token"},
+		{"show wildcard", nil, []string{"TOKENIZER_*"}, "TOKENIZER_PATH=" + value, false, "show: TOKENIZER_*"},
+		{"show wildcard leaves other names", nil, []string{"TOKENIZER_*"}, "MY_TOKEN=" + value, true, "*TOKEN*"},
+		{"hide inner wildcard", []string{"my*pw2"}, nil, "MY_APP_PW2=" + value, true, "hide: my*pw2"},
+		{"hide wildcard matching nothing", []string{"my*pw2"}, nil, "MYPW2=" + value, true, "hide: my*pw2"},
+		{"hide wildcard keeps its suffix", []string{"my*pw2"}, nil, "MYPW2X=" + value, false, ""},
+		{"hide wildcard pieces do not overlap", []string{"my*pw2*2"}, nil, "MYPW2=" + value, false, ""},
+		{"hide everything", []string{"*"}, nil, "LANG=" + value, true, "hide: *"},
+		{"hide everything keeps fixed names", []string{"*"}, nil, "TERM=" + value, false, "always passed"},
+		{"show keeps credential value", nil, []string{"DB_URL"}, "DB_URL=" + cred, false, "show: DB_URL"},
+		{"credential value", nil, []string{"DB_URL"}, "OTHER_URL=" + cred, true, "credential in value"},
+		{"show beats hide", []string{"MYAPP_*"}, []string{"MYAPP_PW2"}, "MYAPP_PW2=" + value, false, "show: MYAPP_PW2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Cleanup(func() { hiddenEnv.Store(nil) })
+			if tt.hide != nil || tt.show != nil {
+				SetHiddenEnv(tt.hide, tt.show)
+			}
+			name, val, _ := strings.Cut(tt.entry, "=")
+
+			rule, hidden := HiddenEnvRule(name, val, tt.hide, tt.show)
+			if rule != tt.rule || hidden != tt.hidden {
+				t.Errorf("HiddenEnvRule = %q, %v; want %q, %v", rule, hidden, tt.rule, tt.hidden)
+			}
+			if strings.Contains(rule, val) {
+				t.Errorf("rule %q contains the value %q", rule, val)
+			}
+
+			var keep, kept, withheldKeep []string
+			if slices.Contains(tt.hide, "*") {
+				keep, withheldKeep = []string{}, []string{"KEEP"}
+			} else {
+				keep = []string{"KEEP=1"}
+			}
+			kept = append(slices.Clone(keep), tt.entry)
+			if tt.hidden {
+				kept = keep
+			}
+			if got := WithoutSecrets([]string{"KEEP=1", tt.entry}); !slices.Equal(got, kept) {
+				t.Errorf("WithoutSecrets = %q, want %q", got, kept)
+			}
+
+			wantInherited, wantWithheld := kept, withheldKeep
+			if tt.hidden || tt.rule == "always passed" {
+				wantInherited, wantWithheld = keep, append(slices.Clone(withheldKeep), name)
+				slices.Sort(wantWithheld)
+			}
+			inherited, withheld := InheritedEnvironment([]string{"KEEP=1", tt.entry})
+			if !slices.Equal(inherited, wantInherited) || !slices.Equal(withheld, wantWithheld) {
+				t.Errorf("InheritedEnvironment = %q, %q; want %q, %q", inherited, withheld, wantInherited, wantWithheld)
+			}
+		})
+	}
+}

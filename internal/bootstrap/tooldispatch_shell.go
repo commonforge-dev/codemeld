@@ -81,6 +81,16 @@ func outsideEntry(ctx context.Context, i int) string {
 	return entries[i]
 }
 
+func noteOutsideEntry(res runner.RunResult, entry string) runner.RunResult {
+	if entry == "" {
+		return res
+	}
+	note := outsideEntryNote(entry)
+	res.StderrTotal = max(res.StderrTotal, int64(len(res.Stderr))) + int64(len(note))
+	res.Stderr = append([]byte(note), res.Stderr...)
+	return res
+}
+
 func outsideEntryNote(entry string) string {
 	return fmt.Sprintf("codemeld: ran outside the sandbox: matches outside_sandbox_commands entry %q in .codemeld/settings.local.yaml\n", entry)
 }
@@ -177,9 +187,7 @@ func (r *shellEventRunner) preflightPrepared(ctx context.Context, subjects, spec
 }
 
 // Pipeline emits exactly one tool_exec_end per emitted tool_exec_start — including for a post-launch
-// failure, whose error is returned only once every start is paired. Ends go through the bounded event
-// builder rather than EmitToolExecEnd, which would derive truncated and original_bytes from streams
-// the runner had already cut short.
+// failure, whose error is returned only once every start is paired.
 func (r *shellEventRunner) Pipeline(ctx context.Context, specs []runner.RunSpec) ([]runner.PipelineResult, error) {
 	return r.pipelinePrepared(ctx, specs, specs)
 }
@@ -259,27 +267,8 @@ func onlyCanceled(results []runner.PipelineResult, stages int) bool {
 }
 
 func (r *shellEventRunner) Exec(ctx context.Context, spec runner.RunSpec) (runner.RunResult, error) {
-	entry := outsideEntry(ctx, 0)
-	ctx = r.ExecutionContext(ctx)
-	kind, subject := shellExecSubject(spec.Argv)
-	if r.active != nil {
-		if err := events.EmitToolExecStart(r.active(), spec.InvocationID, kind, subject, spec.Cwd, r.childInvocationID); err != nil {
-			return runner.RunResult{}, err
-		}
-	}
-	res, err := r.inner.Exec(ctx, spec)
-	if err != nil {
-		return runner.RunResult{}, err
-	}
-	if entry != "" {
-		res.Stderr = append([]byte(outsideEntryNote(entry)), res.Stderr...)
-	}
-	if r.active != nil {
-		if err := events.EmitToolExecEnd(r.active(), spec.InvocationID, kind, subject, res.ExitCode, res.Duration.Milliseconds(), res.Stdout, res.Stderr, r.cap, r.childInvocationID); err != nil {
-			return runner.RunResult{}, err
-		}
-	}
-	return res, nil
+	res, _, err := r.execBoundedPrepared(ctx, spec, spec, r.cap, nil)
+	return res, err
 }
 
 func (r *shellEventRunner) ExecBounded(ctx context.Context, spec runner.RunSpec, maxCapture int) (runner.RunResult, error) {
@@ -288,6 +277,7 @@ func (r *shellEventRunner) ExecBounded(ctx context.Context, spec runner.RunSpec,
 }
 
 func (r *shellEventRunner) execBoundedPrepared(ctx context.Context, original, spec runner.RunSpec, maxCapture int, report func(runner.RunResult) *confinedFailure) (runner.RunResult, *confinedFailure, error) {
+	entry := outsideEntry(ctx, 0)
 	ctx = r.ExecutionContext(ctx)
 	inner, ok := r.inner.(runner.BoundedExecRunner)
 	if !ok {
@@ -296,8 +286,11 @@ func (r *shellEventRunner) execBoundedPrepared(ctx context.Context, original, sp
 	var failure *confinedFailure
 	if r.active == nil {
 		res, err := inner.ExecBounded(ctx, spec, maxCapture)
-		if err == nil && report != nil {
-			failure = report(res)
+		if err == nil {
+			res = noteOutsideEntry(res, entry)
+			if report != nil {
+				failure = report(res)
+			}
 		}
 		return res, failure, err
 	}
@@ -308,8 +301,11 @@ func (r *shellEventRunner) execBoundedPrepared(ctx context.Context, original, sp
 	res, runErr := inner.ExecBounded(ctx, spec, maxCapture)
 	if runErr != nil {
 		res = runner.RunResult{ExitCode: -1}
-	} else if report != nil {
-		failure = report(res)
+	} else {
+		res = noteOutsideEntry(res, entry)
+		if report != nil {
+			failure = report(res)
+		}
 	}
 	noted := noteConfinedFailure(res, r.cap, failure)
 	_, endErr := events.Append(r.active(), events.ToolExecEndFromBounded(events.BoundedToolExec{

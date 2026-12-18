@@ -3908,6 +3908,65 @@ func TestTurnController_UnexplainedFailureCommitsSessionDoctorRecovery(t *testin
 	}
 }
 
+func TestTurnRecoveryLine_NamesTheError(t *testing.T) {
+	got := turnRecoveryLine(errors.New("tools: round 3 exploded"), "sess-1")
+	want := "the turn did not finish cleanly: tools: round 3 exploded; session sess-1 — run `codemeld sessions doctor sess-1` to see what was recorded"
+	if got != want {
+		t.Fatalf("turnRecoveryLine = %q, want %q", got, want)
+	}
+}
+
+func TestTurnController_UnsentRequestNamesTheErrorOnScreenAndOnDisk(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+
+	const refusal = `provider: invalid tool name "x-.y"`
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		return provider.Response{}, errors.New(refusal)
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	surface := &recordingSurface{}
+	store := mkStore(t)
+	ctl := newTurnController(context.Background(), surface, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
+
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v, want nil", err)
+	}
+	turns.Wait()
+
+	committed := surface.committedList()
+	want := "provider openai request to model gpt-5.5 was not sent: " + refusal
+	if len(committed) != 1 || committed[0] != want {
+		t.Fatalf("committed lines = %q, want exactly [%q]", committed, want)
+	}
+	if client.callCount() != 1 {
+		t.Fatalf("provider calls = %d, want 1: a refused request is not retried", client.callCount())
+	}
+
+	terminals := diskTurnTerminals(t, store)
+	if len(terminals) != 1 || terminals[0].Outcome != events.TurnOutcomeProviderFailed || terminals[0].FailurePhase != "request" || terminals[0].DispatchStarted {
+		t.Fatalf("persisted turn_terminal = %+v, want one provider_failed with failure_phase request and no dispatch", terminals)
+	}
+	sess, _, err := sessions.OpenSession(store.Path())
+	if err != nil {
+		t.Fatalf("open flushed session: %v", err)
+	}
+	var failures []events.ProviderRequestFailed
+	for _, r := range sess.Records {
+		if ev, ok := r.(sessions.Event); ok && ev.Kind == events.KindProviderRequestFailed {
+			var p events.ProviderRequestFailed
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				t.Fatalf("unmarshal provider_request_failed: %v", err)
+			}
+			failures = append(failures, p)
+		}
+	}
+	if len(failures) != 1 || failures[0].Phase != "request" || failures[0].Reason != "request_invalid" || !strings.Contains(failures[0].ErrorDetail, refusal) {
+		t.Fatalf("persisted provider_request_failed = %+v, want one request/request_invalid naming %q", failures, refusal)
+	}
+}
+
 // The real dispatcher's Plan refuses `bash` for the parallel structured-read optimization
 // and records bash/not_allowlisted before routing the call serially, so this fixture needs
 // no stub to produce that refusal ahead of the shell runner's failure.
@@ -4206,8 +4265,8 @@ func (s *queueRecordingSurface) UserMessageAdded(_ <-chan struct{}, _ *sessions.
 	s.record("added:" + text)
 }
 
-func (s *queueRecordingSurface) UserMessagesUnsent(_ *sessions.Store, n, _ int, _ string) func() {
-	s.record(fmt.Sprintf("unsent:%d", n))
+func (s *queueRecordingSurface) UserMessagesUnsent(_ *sessions.Store, unsent []tui.PendingReceipt, _ int, _ string) func() {
+	s.record(fmt.Sprintf("unsent:%d", len(unsent)))
 	return nil
 }
 
@@ -4266,7 +4325,7 @@ func TestTurnController_MidTurnMessageJoinsNextRequestAfterToolResults(t *testin
 	}
 	<-entered
 	image := sessions.ContentPart{Type: "image_url", Raw: json.RawMessage(`{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}`)}
-	if !ctl.addUserMessage("also run lint", []sessions.ContentPart{image}) {
+	if ctl.addUserMessage("also run lint", []sessions.ContentPart{image}) == nil {
 		t.Fatal("the running turn refused a mid-turn message")
 	}
 	close(release)
@@ -4311,7 +4370,7 @@ func TestTurnController_MidTurnMessageJoinsNextRequestAfterToolResults(t *testin
 	if got, want := surface.entries(), []string{"activity", "added:also run lint", "ended:completed"}; !slices.Equal(got, want) {
 		t.Fatalf("surface calls = %q, want %q", got, want)
 	}
-	if ctl.addUserMessage("too late", nil) {
+	if ctl.addUserMessage("too late", nil) != nil {
 		t.Fatal("addUserMessage accepted a message with no running turn")
 	}
 }
@@ -4340,7 +4399,7 @@ func TestTurnController_UnsentMessageReachesHookBeforeTurnEnded(t *testing.T) {
 				t.Fatalf("dispatch error = %v", err)
 			}
 			<-entered
-			if !ctl.addUserMessage("held", nil) {
+			if ctl.addUserMessage("held", nil) == nil {
 				t.Fatal("the running turn refused a mid-turn message")
 			}
 			close(release)
@@ -4371,7 +4430,7 @@ func TestTurnController_UnsentMessageReachesHookBeforeTurnEnded(t *testing.T) {
 			t.Fatalf("dispatch error = %v", err)
 		}
 		<-ready
-		if !ctl.addUserMessage("held", nil) {
+		if ctl.addUserMessage("held", nil) == nil {
 			t.Fatal("the running turn refused a mid-turn message")
 		}
 		ctl.Cancel()
@@ -5134,7 +5193,7 @@ func TestTurnController_TurnMentionStillCountsAfterAQueuedMessageWithoutOne(t *t
 		t.Fatalf("dispatch error = %v", err)
 	}
 	disp.awaitCall(t)
-	if !ctl.addUserMessage("and keep going", nil) {
+	if ctl.addUserMessage("and keep going", nil) == nil {
 		t.Fatal("addUserMessage refused the queued message")
 	}
 	disp.release <- struct{}{}
@@ -5161,7 +5220,7 @@ func TestTurnController_QueuedMCPMentionCountsFromTheNextRound(t *testing.T) {
 	if names := client.request(t, 0); slices.Contains(names, "mcp__docs__echo") {
 		t.Fatalf("request 1 advertised %v before any mention", names)
 	}
-	if !ctl.addUserMessage("also use @docs", nil) {
+	if ctl.addUserMessage("also use @docs", nil) == nil {
 		t.Fatal("addUserMessage refused the queued message")
 	}
 	disp.release <- struct{}{}

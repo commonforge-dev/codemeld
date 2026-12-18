@@ -109,6 +109,8 @@ type Cache struct {
 	maxPipeBytes           int
 	vcsPriority            []string
 	vcsForce               string
+	hiddenEnvHide          []string
+	hiddenEnvShow          []string
 	modeDefault            string
 	modeConfigured         bool
 	attribution            bool
@@ -216,6 +218,8 @@ func NewCache(composed map[string]any, projectRoot string, layerPaths []string, 
 		maxPipeBytes:           maxPipeBytes,
 		vcsPriority:            vcsPriorityOr(composed),
 		vcsForce:               nestedStringOr(composed, "vcs", "force", ""),
+		hiddenEnvHide:          hiddenEnvList(composed, "hide"),
+		hiddenEnvShow:          hiddenEnvList(composed, "show"),
 		providers:              providers,
 		permissions:            perms,
 		favorites:              favorites,
@@ -372,6 +376,26 @@ func (c *Cache) MaxPipeBytes() int { return c.maxPipeBytes }
 // VCSPriority returns a copy of the vcs.priority tie-break order
 // (default [git, hg, jj]); mutating it does not change the cache.
 func (c *Cache) VCSPriority() []string { return slices.Clone(c.vcsPriority) }
+
+func (c *Cache) HiddenEnv() (hide, show []string) {
+	return slices.Clone(c.hiddenEnvHide), slices.Clone(c.hiddenEnvShow)
+}
+
+func (c *Cache) EditHiddenEnv(key, name string, add bool, allow func(hide, show []string) bool) (PersistReason, fserrors.Category, error) {
+	if key != KeyHiddenEnvHide && key != KeyHiddenEnvShow {
+		return ReasonRereadParseError, "", fmt.Errorf("config.EditHiddenEnv: key %q is not a hidden_env list", key)
+	}
+	if len(c.layerPaths) == 0 || c.layerPaths[0] == "" {
+		return ReasonRereadParseError, "", fmt.Errorf("config.EditHiddenEnv: no global settings layer path configured")
+	}
+	op := &hiddenEnvEdit{name: name, add: add, allow: allow}
+	reason, cat, err := Persist(c.layerPaths[0], key, op)
+	if reason != ReasonNone || err != nil {
+		return reason, cat, err
+	}
+	c.hiddenEnvHide, c.hiddenEnvShow = op.hide, op.show
+	return ReasonNone, "", nil
+}
 
 func (c *Cache) DomainGrants() []string { return slices.Clone(c.domainGrants) }
 
@@ -1260,6 +1284,13 @@ func vcsPriorityOr(m map[string]any) []string {
 	if !ok {
 		return slices.Clone(defaultVCSPriority)
 	}
+	return list
+}
+
+func hiddenEnvList(m map[string]any, key string) []string {
+	raw, _ := nestedRaw(m, "confinement", "hidden_env")
+	sub, _ := raw.(map[string]any)
+	list, _ := toStrings(sub[key])
 	return list
 }
 

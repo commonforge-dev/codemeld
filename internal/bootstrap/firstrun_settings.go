@@ -71,8 +71,8 @@ const canonicalWebResearchBlock = `# Web research (search and direct fetch) is O
 # fetches go to the source hosts you follow. Nothing is contacted until it is
 # approved by you per request in the permission prompt.
 #
-# The prompt offers allow once, this session, or this project; the grants you
-# choose to keep are recorded under permissions: above.
+# The prompt offers allow this host for this turn only, this session, or this
+# project; the grants you choose to keep are recorded under permissions: above.
 #
 # Direct fetch and search both work with no Exa key.
 # web_research.api_key is optional - supply your own Exa key to run search

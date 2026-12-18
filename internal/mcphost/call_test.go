@@ -127,8 +127,6 @@ func TestInvokeRefusals(t *testing.T) {
 			"server docs started a background task, which codemeld does not support yet"},
 		{"missing capability", nil, mcp.MissingRequiredClientCapabilityError{Capability: "elicitation"},
 			"server docs needs the MCP capability elicitation, which codemeld does not support yet"},
-		{"unavailable", nil, fmt.Errorf("wrapped: %w", &UnavailableError{State: StateSignInRequired}),
-			"server docs unavailable: sign-in required"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,6 +137,22 @@ func TestInvokeRefusals(t *testing.T) {
 				t.Fatalf("recorded %d requests, want 1", len(f.reqs))
 			}
 		})
+	}
+	t.Run("unavailable", func(t *testing.T) {
+		f := &fakeCaller{err: fmt.Errorf("wrapped: %w", &UnavailableError{State: StateSignInRequired})}
+		got, err := invokeFake(t, f, nil)
+		assertUnavailable(t, got, err, StateSignInRequired, "server docs unavailable: sign-in required")
+		if len(f.reqs) != 1 {
+			t.Fatalf("recorded %d requests, want 1", len(f.reqs))
+		}
+	})
+}
+
+func assertUnavailable(t *testing.T, got tools.Result, err error, state State, msg string) {
+	t.Helper()
+	var unavailable *UnavailableError
+	if !errors.As(err, &unavailable) || unavailable.State != state || err.Error() != msg {
+		t.Fatalf("Invoke = %+v, %v; want an *UnavailableError with state %q and text %q", got, err, state, msg)
 	}
 }
 
@@ -401,7 +415,13 @@ func TestInvokeFillsCallReport(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var report CallReport
 			ctx := WithCallReport(context.Background(), &report)
-			if _, err := NewTool("docs", true, "https://mcp.example.com", searchDef(), tc.caller, nil).Invoke(ctx, nil); err != nil {
+			_, err := NewTool("docs", true, "https://mcp.example.com", searchDef(), tc.caller, nil).Invoke(ctx, nil)
+			if tc.outcome == "unavailable" {
+				var unavailable *UnavailableError
+				if !errors.As(err, &unavailable) {
+					t.Fatalf("Invoke: %v, want an *UnavailableError", err)
+				}
+			} else if err != nil {
 				t.Fatalf("Invoke: %v", err)
 			}
 			if report.Outcome != tc.outcome || report.Duration < tc.minDur || report.Duration > tc.maxDur {

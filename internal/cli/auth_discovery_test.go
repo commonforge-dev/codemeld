@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 	refreshChatGPTModels = func(context.Context, provider.ChatGPTClientConfig, string) error {
 		return nil
 	}
+	confinedCodemeldCommand = func() bool { return false }
 	os.Exit(m.Run())
 }
 

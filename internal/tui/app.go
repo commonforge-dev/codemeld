@@ -10,6 +10,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
@@ -262,6 +263,7 @@ type App struct {
 	filePickerOpen  bool
 	filePickerPrev  tview.Primitive
 	filePicker      *filePickerSession
+	fileRefBlocked  *permissions.BlockedPaths
 	home            string
 	mcpServerNames  func() []string
 	mcpRegistered   func() []string

@@ -24,6 +24,7 @@ import (
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/securitystate"
@@ -1406,12 +1407,6 @@ func newAgentsFixture(t *testing.T) agentsFixture {
 	middle := mkdirAll(t, filepath.Join(root, "middle"))
 	launch := mkdirAll(t, filepath.Join(middle, "launch"))
 
-	outside := writeAgentsFile(t, t.TempDir(), "# outside the root\n")
-	middlePath := filepath.Join(middle, "AGENTS.md")
-	if err := os.Symlink(outside, middlePath); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-
 	return agentsFixture{
 		home:       home,
 		root:       root,
@@ -1419,7 +1414,7 @@ func newAgentsFixture(t *testing.T) agentsFixture {
 		globalPath: writeGlobalAgents(t, home, "# global\n"),
 		abovePath:  writeAgentsFile(t, above, "# above the root\n"),
 		rootPath:   writeAgentsFile(t, root, "# root\n"),
-		middlePath: middlePath,
+		middlePath: writeAgentsFile(t, middle, "# middle\n"),
 		launchPath: writeAgentsFile(t, launch, "# launch\n"),
 	}
 }
@@ -1458,6 +1453,171 @@ func TestDefaultFreshSteps_LoadAgentInstructions_UntrustedRepositoryFilesLoad(t 
 	}
 	if !slices.Equal(durable, want) {
 		t.Fatalf("durable records = %v, want every discovered file in walk order %v", durable, want)
+	}
+}
+
+func TestLoadAgentInstructions_RepositoryLinkIntoBlockedPathIsSkipped(t *testing.T) {
+	const marker = "BLOCKED-MARKER-c41e"
+	home := t.TempDir()
+	root := t.TempDir()
+	blockedDir := t.TempDir()
+	secret := writeAgentsFile(t, blockedDir, marker)
+	candidate := filepath.Join(root, "AGENTS.md")
+	if err := os.Symlink(secret, candidate); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"),
+		"01890000-0000-7000-8000-000000002520", root)
+
+	composed := map[string]any{"blocked_paths": []any{blockedDir}, "confinement": map[string]any{"auto_read_links": "follow"}}
+	entries, err := loadAgentInstructions(context.Background(), store, home, root, composed, root, nil, agentinstr.Selection{})
+	if err != nil {
+		t.Fatalf("loadAgentInstructions: %v", err)
+	}
+	var found bool
+	for _, e := range entries {
+		if e.Path != candidate {
+			continue
+		}
+		found = true
+		if !e.Skipped || e.SkipReason != agentinstr.SkipUnreadable || e.ErrorCategory != fserrors.PermissionDenied {
+			t.Fatalf("entry = %+v, want a permission_denied unreadable skip", e)
+		}
+	}
+	if !found {
+		t.Fatalf("no entry for %s in %+v", candidate, entries)
+	}
+	if strings.Contains(agentinstr.SystemPrompt(entries), marker) {
+		t.Fatal("blocked file text reached the system prompt")
+	}
+}
+
+type agentsStep func(context.Context, *sessions.Store, string, string, map[string]any, string, []string, agentinstr.Selection) ([]agentinstr.LoadEntry, error)
+
+func productionAgentsSteps() map[string]agentsStep {
+	return map[string]agentsStep{
+		"fresh":  DefaultFreshSteps(io.Discard, io.Discard).LoadAgentInstructions,
+		"resume": DefaultResumeSteps(strings.NewReader(""), io.Discard, io.Discard).LoadAgentInstructions,
+	}
+}
+
+var followLinks = map[string]any{"confinement": map[string]any{"auto_read_links": "follow"}}
+
+func TestLoadAgentInstructions_RepositoryAgentsLinkStopsTheLaunchUnlessFollow(t *testing.T) {
+	t.Cleanup(func() { filetools.SetCodemeldignoreLinks(false, nil) })
+	for name, step := range productionAgentsSteps() {
+		t.Run(name, func(t *testing.T) {
+			home, root := t.TempDir(), t.TempDir()
+			target := writeAgentsFile(t, t.TempDir(), "# shared rules\n")
+			candidate := filepath.Join(root, "AGENTS.md")
+			if err := os.Symlink(target, candidate); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-000000002530", root)
+
+			_, err := step(context.Background(), store, home, root, nil, root, nil, agentinstr.Selection{})
+			if err == nil {
+				t.Fatal("expected the launch to stop on a linked AGENTS.md")
+			}
+			for _, want := range []string{candidate + " is a symbolic link", "real file", "confinement: {auto_read_links: follow}", "~/.codemeld/global/settings.yaml",
+				"--agents-file", "not the global AGENTS.md", "--no-agents", `"follow" would load it`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+
+			entries, err := step(context.Background(), store, home, root, followLinks, root, nil, agentinstr.Selection{})
+			if err != nil {
+				t.Fatalf("follow: %v", err)
+			}
+			if !strings.Contains(agentinstr.SystemPrompt(entries), "# shared rules") {
+				t.Fatalf("entries = %+v, want the linked file loaded under follow", entries)
+			}
+		})
+	}
+}
+
+func TestLoadAgentInstructions_StopMessageNotesWhereTheLinkLeads(t *testing.T) {
+	t.Cleanup(func() { filetools.SetCodemeldignoreLinks(false, nil) })
+	resolved := func(t *testing.T, p string) string {
+		r, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, home, blockedDir string) (target string, wants []string)
+	}{
+		{"target in a blocked_paths entry", func(t *testing.T, home, blockedDir string) (string, []string) {
+			target := writeAgentsFile(t, blockedDir, "secret")
+			return target, []string{"It leads to " + target + ", which is inside " + blockedDir + ", a blocked_paths entry in your settings", `"follow" would still refuse it`}
+		}},
+		{"target under the codemeld folder", func(t *testing.T, home, _ string) (string, []string) {
+			dir := mkdirAll(t, filepath.Join(home, ".codemeld", "notes"))
+			target := writeAgentsFile(t, dir, "secret")
+			return target, []string{"It leads to " + target + ", which is inside " + filepath.Join(home, ".codemeld") + ", always blocked by codemeld", `"follow" would still refuse it`}
+		}},
+		{"dangling link", func(t *testing.T, home, _ string) (string, []string) {
+			return filepath.Join(home, "missing.md"), []string{"cannot resolve where it leads"}
+		}},
+	} {
+		for name, step := range productionAgentsSteps() {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				home, root := resolved(t, t.TempDir()), t.TempDir()
+				blockedDir, otherDir := resolved(t, t.TempDir()), resolved(t, t.TempDir())
+				target, wants := tc.setup(t, home, blockedDir)
+				candidate := filepath.Join(root, "AGENTS.md")
+				if err := os.Symlink(target, candidate); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-000000002531", root)
+				composed := map[string]any{"blocked_paths": []any{blockedDir, otherDir}}
+
+				_, err := step(context.Background(), store, home, root, composed, root, nil, agentinstr.Selection{})
+				if err == nil {
+					t.Fatal("expected the launch to stop on a linked AGENTS.md")
+				}
+				for _, want := range append(wants, candidate) {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not contain %q", err, want)
+					}
+				}
+				if strings.Contains(err.Error(), otherDir) {
+					t.Errorf("error %q lists the unrelated blocked path %s", err, otherDir)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadAgentInstructions_SetsTheCodemeldignoreLinkSetting(t *testing.T) {
+	t.Cleanup(func() { filetools.SetCodemeldignoreLinks(false, nil) })
+	home, root := t.TempDir(), t.TempDir()
+	target := filepath.Join(t.TempDir(), "shared-ignore")
+	if err := os.WriteFile(target, []byte("**/*.tmp\n"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	file := filetools.ProjectCodemeldignorePath(root)
+	mkdirAll(t, filepath.Dir(file))
+	if err := os.Symlink(target, file); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-000000002532", root)
+
+	if _, err := loadAgentInstructions(context.Background(), store, home, root, followLinks, root, nil, agentinstr.Selection{}); err != nil {
+		t.Fatalf("follow step: %v", err)
+	}
+	if m, err := filetools.LoadCodemeldignoreMatcher(root, home); err != nil || m == nil || !m.ShouldSkip("a/b.tmp", filetools.EntryFile) {
+		t.Fatalf("after follow: matcher = %+v, err = %v; want the linked patterns", m, err)
+	}
+
+	if _, err := loadAgentInstructions(context.Background(), store, home, root, nil, root, nil, agentinstr.Selection{}); err != nil {
+		t.Fatalf("default step: %v", err)
+	}
+	if _, err := filetools.LoadCodemeldignoreMatcher(root, home); err == nil || !strings.Contains(err.Error(), file+" is a symbolic link") {
+		t.Fatalf("after default: err = %v, want the link refusal for %s", err, file)
 	}
 }
 

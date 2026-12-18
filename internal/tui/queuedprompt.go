@@ -16,10 +16,12 @@ const (
 )
 
 const (
-	queuedRowPrefix  = "queued: "
-	sendingRowPrefix = "sending: "
-	neverSentPrefix  = "not sent: "
-	queuedPromptHint = "↑ to edit the newest queued prompt"
+	queuedRowPrefix   = "queued: "
+	sendingRowPrefix  = "sending: "
+	neverSentPrefix   = "not sent: "
+	queuedPromptHint  = "↑ to edit the newest queued prompt"
+	alreadySentNotice = "that message was already sent; Enter sends this as another message"
+	notSentNotice     = "that message was not sent; Enter sends this as a new message"
 )
 
 type queuedPrompt struct {
@@ -29,24 +31,31 @@ type queuedPrompt struct {
 	store           *sessions.Store
 	discardAppended bool
 	sending         bool
+	receipt         PendingReceipt
 	literal         bool
 }
 
+type PendingReceipt interface {
+	Withdraw() bool
+	Discarded() bool
+}
+
 type unsentBatch struct {
-	store       *sessions.Store
-	n, recorded int
-	stale       bool
+	store    *sessions.Store
+	receipts []PendingReceipt
+	recorded int
+	stale    bool
 }
 
 func (a *App) EnqueuePrompt(text string, parts ...sessions.ContentPart) {
-	a.holdPrompt(text, parts, false)
+	a.holdPrompt(text, parts, nil)
 }
 
-func (a *App) SendingPrompt(text string, parts ...sessions.ContentPart) {
-	a.holdPrompt(text, parts, true)
+func (a *App) SendingPrompt(receipt PendingReceipt, text string, parts ...sessions.ContentPart) {
+	a.holdPrompt(text, parts, receipt)
 }
 
-func (a *App) holdPrompt(text string, parts []sessions.ContentPart, sending bool) {
+func (a *App) holdPrompt(text string, parts []sessions.ContentPart, receipt PendingReceipt) {
 	if strings.TrimSpace(text) == "" && len(parts) == 0 {
 		return
 	}
@@ -55,7 +64,8 @@ func (a *App) holdPrompt(text string, parts []sessions.ContentPart, sending bool
 		parts:   append([]sessions.ContentPart(nil), parts...),
 		draft:   a.input.snapshotDraft(),
 		store:   a.ActiveStore(),
-		sending: sending,
+		sending: receipt != nil,
+		receipt: receipt,
 		literal: a.literalHold,
 	})
 	a.suppressNextEcho = true
@@ -79,7 +89,7 @@ func (a *App) HasQueuedPrompt() bool {
 	}
 	a.unsentMu.Lock()
 	defer a.unsentMu.Unlock()
-	return slices.ContainsFunc(a.unsent, func(b *unsentBatch) bool { return b.n > 0 && !b.stale })
+	return slices.ContainsFunc(a.unsent, func(b *unsentBatch) bool { return len(b.receipts) > 0 && !b.stale })
 }
 
 func (a *App) TurnEndPending() bool {
@@ -136,8 +146,8 @@ func (a *App) UserMessageAdded(abort <-chan struct{}, store *sessions.Store, tex
 	}
 }
 
-func (a *App) UserMessagesUnsent(store *sessions.Store, n, recorded int, outcome string) func() {
-	b := &unsentBatch{store: store, n: n, recorded: recorded}
+func (a *App) UserMessagesUnsent(store *sessions.Store, unsent []PendingReceipt, recorded int, outcome string) func() {
+	b := &unsentBatch{store: store, receipts: unsent, recorded: recorded}
 	a.unsentMu.Lock()
 	a.unsent = append(a.unsent, b)
 	a.unsentMu.Unlock()
@@ -161,19 +171,13 @@ func (a *App) TurnEnded(outcome string) {
 	a.streamUpdate(func() { a.turnEnded(outcome) })
 }
 
-// applyUnsent flips the newest sending rows because, after a drain, older sending
-// rows can be messages the turn already added whose update has not run yet.
 func (a *App) applyUnsent(b *unsentBatch) {
-	var rows []int
-	for i := len(a.queued) - 1; i >= 0 && len(rows) < b.n; i-- {
-		if a.queued[i].sending && a.queued[i].store == b.store {
-			rows = append(rows, i)
+	for i, p := range a.queued {
+		if k := slices.Index(b.receipts, p.receipt); p.sending && k >= 0 {
+			p.receipt.Withdraw()
+			a.queued[i].sending = false
+			a.queued[i].discardAppended = k < b.recorded
 		}
-	}
-	slices.Reverse(rows)
-	for k, i := range rows {
-		a.queued[i].sending = false
-		a.queued[i].discardAppended = k < b.recorded
 	}
 }
 
@@ -235,6 +239,7 @@ func (a *App) dispatchQueuedFront() {
 		return
 	}
 	front := a.queued[0]
+	held := len(a.queued)
 	a.suppressNextEcho = false
 	var accepted bool
 	if front.literal {
@@ -246,6 +251,9 @@ func (a *App) dispatchQueuedFront() {
 	a.suppressNextEcho = false
 	if !accepted {
 		return
+	}
+	if len(a.queued) > held {
+		a.queued[held].draft = front.draft
 	}
 	a.queued = a.queued[1:]
 	a.renderQueue()
@@ -282,11 +290,20 @@ func (a *App) discardQueued(reason string) {
 }
 
 func (a *App) recallQueuedPrompt() bool {
-	last := a.newestQueued()
+	last := len(a.queued) - 1
 	if last < 0 || a.input.GetText() != "" {
 		return false
 	}
 	p := a.queued[last]
+	if p.discardAppended || p.sending && !p.receipt.Withdraw() {
+		a.input.restoreDraft(p.draft)
+		if p.discardAppended || p.receipt.Discarded() {
+			a.Notice(notSentNotice)
+		} else {
+			a.Notice(alreadySentNotice)
+		}
+		return true
+	}
 	a.queued = slices.Delete(a.queued, last, last+1)
 	a.input.restoreDraft(p.draft)
 	a.renderQueue()

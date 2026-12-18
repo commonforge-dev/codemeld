@@ -259,6 +259,7 @@ var providerReasons = map[string]map[string]bool{
 	"decode":         set("decode_error"),
 	"stream_drop":    set("stream_read_error", "stream_eof", "stream_no_output"),
 	"empty_response": set("no_choices", "null_content", "zero_delta_stream"),
+	"request":        set("request_invalid"),
 }
 
 // retrySkipReasons is the closed set of reasons a classified retryable failure was
@@ -1741,7 +1742,7 @@ func (p ProviderRequestFailed) validate() error {
 	}
 	reasons, ok := providerReasons[p.Phase]
 	if !ok {
-		return fmt.Errorf("%s.phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response", k, p.Phase)
+		return fmt.Errorf("%s.phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/request", k, p.Phase)
 	}
 	if !reasons[p.Reason] {
 		return fmt.Errorf("%s.reason: %q is not valid for phase %q", k, p.Reason, p.Phase)
@@ -1884,7 +1885,7 @@ func (p ProviderRequestRetry) validate() error {
 	}
 	reasons, ok := retryReasons(p.Phase)
 	if !ok {
-		return fmt.Errorf("%s.phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/tool_handoff", k, p.Phase)
+		return fmt.Errorf("%s.phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/request/tool_handoff", k, p.Phase)
 	}
 	if !reasons[p.Reason] {
 		return fmt.Errorf("%s.reason: %q is not valid for phase %q", k, p.Reason, p.Phase)
@@ -1932,7 +1933,7 @@ func (p ProviderRequestRetrySkipped) validate() error {
 	}
 	reasons, ok := retryReasons(p.Phase)
 	if !ok {
-		return fmt.Errorf("%s.phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/tool_handoff", k, p.Phase)
+		return fmt.Errorf("%s.phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/request/tool_handoff", k, p.Phase)
 	}
 	if !reasons[p.Reason] {
 		return fmt.Errorf("%s.reason: %q is not valid for phase %q", k, p.Reason, p.Phase)

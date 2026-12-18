@@ -1027,6 +1027,67 @@ func TestRun_NilActivitySinkIsAccepted(t *testing.T) {
 	}
 }
 
+func runDeniedRefusedRound(t *testing.T, activity ActivitySink, notice func(string)) Result {
+	t.Helper()
+	client := &scriptedClient{rounds: []func(context.Context) (provider.Response, error){
+		streamRound(toolCallsChunk(
+			turn.AssembledToolCall{ID: "c1", Name: "read", Arguments: `{"path":"a.txt"}`},
+			turn.AssembledToolCall{ID: "c2", Name: "read", Arguments: `{"path":"b.txt"}`},
+			turn.AssembledToolCall{ID: "c3", Name: "read", Arguments: `{"path":"c.txt"}`},
+		)),
+		streamRound(contentChunk("done"), finishChunk()),
+	}}
+	disp := &stubDispatcher{byID: map[string]turn.ToolResult{
+		"c1": denied("unattended", "reason A"),
+		"c2": {Content: "read target rejected", Refused: "reason B"},
+	}}
+	req := baseRequest(client, disp)
+	req.Activity = activity
+	req.InvocationID = "01920000-0000-7000-8000-0000000000ff"
+	req.Notice = notice
+	res, err := Run(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Reason != ReasonCompleted {
+		t.Fatalf("Reason = %q, want %q", res.Reason, ReasonCompleted)
+	}
+	return res
+}
+
+func TestRun_DeniedAndRefusedChildCallsReachTheActivitySink(t *testing.T) {
+	plain := runDeniedRefusedRound(t, nil, nil)
+	sink := &recordingActivity{}
+	res := runDeniedRefusedRound(t, sink, func(string) { t.Error("Notice called while an activity sink is set") })
+
+	want := []activityRound{
+		{invocation: "01920000-0000-7000-8000-0000000000ff", lines: []string{"Read a.txt", "Read b.txt", "Read c.txt"}},
+		{invocation: "01920000-0000-7000-8000-0000000000ff", lines: []string{"Denied Read a.txt: reason A"}},
+		{invocation: "01920000-0000-7000-8000-0000000000ff", lines: []string{"Refused Read b.txt: reason B"}},
+	}
+	if !slices.EqualFunc(sink.rounds, want, func(a, b activityRound) bool {
+		return a.invocation == b.invocation && slices.Equal(a.lines, b.lines)
+	}) {
+		t.Fatalf("activity entries = %q, want %q", sink.rounds, want)
+	}
+	if !slices.Equal(refusalLines(res.Refusals), refusalLines(plain.Refusals)) || res.RefusalTotal != plain.RefusalTotal {
+		t.Fatalf("refusals = %q (total %d), want the same as a run with no notice sink: %q (total %d)",
+			refusalLines(res.Refusals), res.RefusalTotal, refusalLines(plain.Refusals), plain.RefusalTotal)
+	}
+}
+
+func TestRun_DeniedAndRefusedChildCallsReachTheNoticeWithoutASink(t *testing.T) {
+	var got []string
+	runDeniedRefusedRound(t, nil, func(text string) { got = append(got, text) })
+	want := []string{
+		"Child agent: Denied Read a.txt: reason A",
+		"Child agent: Refused Read b.txt: reason B",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("notices = %q, want %q", got, want)
+	}
+}
+
 func toolCallsChunk(calls ...turn.AssembledToolCall) []byte {
 	var parts []string
 	for i, call := range calls {

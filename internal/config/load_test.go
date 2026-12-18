@@ -563,6 +563,7 @@ func TestValidateProjectSettingsBytes_RejectsConfinementKeys(t *testing.T) {
 	}{
 		{"confinement:\n  program_lookup: strict\n", "confinement.program_lookup"},
 		{"confinement:\n  shared_temp_folders: allow\n", "confinement.shared_temp_folders"},
+		{"confinement:\n  auto_read_links: follow\n", "confinement.auto_read_links"},
 		{"confinement:\n  shared_temp_folders: deny\n  program_lookup: friendly\n", "confinement.program_lookup"},
 		{"confinement:\n  program_lookup: strict\nattribution: true\n", "attribution"},
 	} {

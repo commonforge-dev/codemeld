@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -161,10 +162,10 @@ func ResolveActionCWD(action *ActionSpec, repoRoot string) (string, error) {
 // process-launch failure — are carried on the returned Result, not as errors.
 func Invoke(ctx context.Context, actionName string, action *ActionSpec, params map[string]string, repoRoot string, runner cmdrunner.Runner, emit EventAppender, cap int) (tools.Result, error) {
 	resolvedCwd, cwdErr := ResolveActionCWD(action, repoRoot)
-	return invokeResolvedCWD(ctx, actionName, action, params, runner, emit, resolvedCwd, cwdErr, cap)
+	return invokeResolvedCWD(ctx, actionName, action, params, runner, emit, resolvedCwd, cwdErr, cap, false)
 }
 
-func invokeResolvedCWD(ctx context.Context, actionName string, action *ActionSpec, params map[string]string, runner cmdrunner.Runner, emit EventAppender, resolvedCwd string, cwdErr error, cap int) (tools.Result, error) {
+func invokeResolvedCWD(ctx context.Context, actionName string, action *ActionSpec, params map[string]string, runner cmdrunner.Runner, emit EventAppender, resolvedCwd string, cwdErr error, cap int, withoutAsking bool) (tools.Result, error) {
 	if action == nil {
 		return tools.Result{}, fmt.Errorf("vcs: nil action spec")
 	}
@@ -212,11 +213,15 @@ func invokeResolvedCWD(ctx context.Context, actionName string, action *ActionSpe
 		return tools.Result{}, err
 	}
 
-	runRes, err := runner.Exec(ctx, cmdrunner.RunSpec{
+	spec := cmdrunner.RunSpec{
 		InvocationID: invocationID,
 		Argv:         argv,
 		Cwd:          resolvedCwd,
-	})
+	}
+	if withoutAsking {
+		spec.Env = cmdrunner.WithoutSecrets(os.Environ())
+	}
+	runRes, err := runner.Exec(ctx, spec)
 	if err != nil {
 		runErr := fmt.Errorf("%s: %w", toolName(actionName), err)
 		synthesized := endPayload(actionName, tools.Result{ExitCode: -1}, 0, 0, invocationID, cap, ChildInvocationID(ctx))

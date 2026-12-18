@@ -15,7 +15,7 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 
 | Mode | Reads | Changes through codemeld's own tools | Shell commands |
 |---|---|---|---|
-| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
+| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model; `web_search` and `web_fetch` are, when web research is on, and ask unless that host is already allowed. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
 | **Build** (default) | Allowed | Asked, unless a saved approval covers the request | Sandboxed where available, with Auto edits' reach for files, [history stores](#history-stores) and network; asked unless read-only or already approved, as without the sandbox |
 | **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
 
@@ -40,9 +40,13 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 
 When codemeld asks, you choose one of:
 
-- **Allow once**: this call. For the rest of the turn codemeld does not ask again for the same
-  tool in the same folder, or the same command in the same folder. A delete or a move that reaches
-  this prompt, and a command Auto edits flags as exceptional (below), are asked every time.
+- **Allow in this folder for this turn only** (*allow this host for this turn only* for web
+  access): this call. For the rest of the turn codemeld does not ask again for the same tool in the
+  same folder, or the same command in the same folder; for web access, the same tool for the same
+  host. A delete or a move that reaches this prompt asks with *allow this once* every time, and so
+  do a command Auto edits flags as exceptional (below), a sandboxed command in Plan or Auto edits
+  while a settings file is broken, and an Auto edits write to a
+  [protected history store](#history-stores): those are asked again each time.
 - **Allow for this session**: kept in memory until codemeld exits; no settings file is written.
 - **Allow in this folder permanently** (*allow in this project* for web and network access): saved
   to the project's `.codemeld/settings.local.yaml`. Not offered in an unapproved project.
@@ -51,8 +55,9 @@ When codemeld asks, you choose one of:
   headless run.
 - **Deny**: nothing runs and no approval is saved. The denial is recorded in the session and shown
   to you, and the turn stops after that round, so the model gets no further round to try another
-  way. Within that round the same request is denied without asking, except the requests that Allow
-  once asks every time and a web request on a non-default scheme or port, which are asked again.
+  way. Within that round the same request is denied without asking, except a delete, a move, a
+  command flagged as exceptional, and a web request on a non-default scheme or port, which are
+  asked again.
   Deny at the two connection prompts, the sandboxed network prompt and the
   [connect prompt](#connect-grants), is different: it refuses only that connection and the turn
   goes on ([Sandboxed network](#sandboxed-network)).
@@ -83,7 +88,7 @@ global approval, an approval applies in its folder and below.
 codemeld writes the shared `.codemeld/settings.yaml` only when you share an approval into it or
 remove one through `/settings`, add a shared entry with `/blocked add`, remove a shared entry
 in `/blocked` after you confirm it, add or remove a `writable_folders` entry on the `/settings`
-writable folders page, or add or remove a shared (`settings.yaml`) MCP server on the
+writable folders page, or add, rename or remove a shared (`settings.yaml`) MCP server on the
 [MCP page](mcp.md#the-mcp-page).
 
 ## Reviewing and revoking approvals
@@ -118,6 +123,11 @@ codemeld's read, search and list tools read a path the model names, inside or ou
 without asking, unless the path is blocked. A path that escapes the project without being named, for
 example through `..` or a symlink inside the project, is refused before anything is read. If a
 settings file is broken, so that the blocked-path list is unknown, a read outside the project asks.
+Unless the global settings file sets `confinement.auto_read_links: follow`, the project
+`.codemeld/codemeldignore` may not be a symbolic link, nor may its `.codemeld` folder: a glob, grep,
+list, tree or file_count call that applies codemeldignore reports an error naming the link until it
+is a real file or the setting is `follow` (`LoadCodemeldignoreMatcher` in
+`internal/filetools/codemeldignore.go`).
 
 Several project reads may run at the same time, up to `agent.max_concurrency`, and each is
 recorded in the session. Every other tool call runs on its own, in the order the model asked for
@@ -135,7 +145,7 @@ folder containing a blocked path asks instead of running automatically. A read-o
 with an argument the shell would rewrite before running (`$VAR`, a wildcard, braces, `~user`) also
 asks, because codemeld cannot see which files it names (`refuseReadOnlyLiteral`,
 `internal/dispatch/shell.go`; `LiteralRewriteAsks`, `internal/permissions/shellpaths.go`). In Build
-with the sandbox on there is one exception: a filename wildcard in an argument that does not begin
+with the sandbox on and no settings file broken there is one exception: a filename wildcard in an argument that does not begin
 with a wildcard or `-`, such as `ls logs/*.txt 2>/dev/null` or `cat logs/run-*/out.txt 2>/dev/null`,
 runs without asking, because the sandbox refuses blocked files whatever the wildcard matches
 (`modePosture`, `internal/permissions/orchestrate.go`). Outside the sandbox, a
@@ -347,7 +357,7 @@ downloads and `go.mod`/`go.sum` updates still fail. If that folder is moved or r
 session, Plan commands run without it and print a line saying so. A headless run attempts to remove
 that folder when it returns and reports a failure; a normal interactive exit, even a clean `/exit`,
 skips that cleanup, so the folder can remain. The next Linux launch attempts to remove a recorded
-folder whose process is gone only when the recorded device, inode and birth time prove codemeld
+folder whose process is gone only when the recorded inode and birth time prove codemeld
 created it, and reports a failure or a folder it cannot prove; a missing record or birth time, a
 mismatch or a failed removal leaves the folder behind. Auto edits commands may write the
 project (except its `.codemeld` folder), a private temp folder for the session, and the folders
@@ -432,18 +442,57 @@ to a loopback TCP endpoint it bound itself, but
 such a secret can still leave through the command's output (which reaches
 the transcript and the model provider), through a destination you approve at the proxy, at the
 connect prompt, in `domain_grants` or in `connect_grants`, or through a
-program outside the sandbox that watches a folder the command can write. Build mode runs approved
-commands with codemeld's full environment (`commandEnv` in `internal/runner/descendants_linux.go`),
-in the sandbox too: nothing above is withheld, though dispatch still removes `RIPGREP_CONFIG_PATH`
-as described earlier in this section and gives automatically allowed `hg`, `jj` and `ps` their own
-environments (`internal/dispatch/shell.go`), so secret-looking names, `PATH` and `GOCACHE` keep
-their values, and codemeld only sets `TERM=dumb`, the proxy variables and the
-`GIT_CONFIG_GLOBAL=/dev/null` override as above, points a value naming its temp folder at the session temp
-folder, and sets an unset or empty `TMPDIR` to it (`confinement.prepareBuild`).
+program outside the sandbox that watches a folder the command can write.
+
+The secret-looking name list, here and for the commands allowed without asking described next, is a
+built-in list (`defaultHiddenEnv` in `internal/runner/childenv.go`) that `confinement.hidden_env` in
+the global settings file adds to and removes from:
+
+```yaml
+confinement:
+  hidden_env:
+    hide: [MYAPP_PW2, "*_SEAL"]
+    show: [GH_HOST, "TOKENIZER_*"]
+```
+
+`hide` hides more names and `show` keeps names visible. Each entry is a variable name matched
+without regard to case, in which `*` matches any run of characters, none included; an entry may hold
+only letters, digits, `_` and `*`, and any other character fails the settings check at launch
+(`schemas/settings.schema.json`). A name matching a `show` entry passes through whole, value
+included, even when the built-in list or a `hide` entry also matches it or its value holds a URL
+credential (`runner.HiddenEnvRule`); `show` cannot bring back `PATH`, `PWD`, `TMPDIR` and `TERM`. The
+key is accepted only in the global settings file: a project or local settings file holding it is
+rejected at load (`firstGlobalOnlyViolation` in `internal/config/globalonly.go`), so a repository
+cannot un-hide a secret. codemeld reads it once at launch (`newLaunchCache` in
+`internal/bootstrap/starttui.go`), so a change takes effect on the next launch. `/settings`, settings
+tab, `hidden environment variables` lists which variables are hidden and by which rule, without their
+values. On that page `u` unhides and `h` hides the highlighted name by writing `confinement.hidden_env`
+in the global settings file, from the next launch. A name kept by your own `show` pattern, a name with
+characters other than letters, digits and `_`, and the names codemeld always passes have no action.
+
+<a id="unasked-command-env"></a>In Build, and in Plan or Auto edits without a working sandbox, a command allowed without asking,
+because it classified read-only or the [System One check](system-one.md) allowed it, gets its
+environment without the secret-looking names and URL-credential values listed above, assignments
+on its own command line included (`runner.WithoutSecrets` in `internal/runner/childenv.go`, applied
+by `planStages` and `dispatchLiteral` in `internal/dispatch/shell_stages.go` when the decision
+carries `WithoutAsking`, set in `internal/permissions/orchestrate.go`). Each process of a pipeline or
+`&&`/`;` chain has its own decision, so in `printenv | ./upload.sh` with `./upload.sh` approved at
+the prompt, `printenv` prints no secrets; a command run through the shell as written has one
+decision for the whole text. A command allowed by a prompt answer, a saved grant,
+`declared_commands` or an earlier answer in the same turn keeps codemeld's full environment
+(`commandEnv` in `internal/runner/descendants_linux.go`), in Build's sandbox too, so
+secret-looking names, `PATH` and `GOCACHE` keep their values. Either way dispatch still removes
+`RIPGREP_CONFIG_PATH` as described earlier in this section and gives automatically allowed `hg`,
+`jj` and `ps` their own environments (`internal/dispatch/shell_env.go`), and in Build codemeld only
+sets `TERM=dumb`, the proxy variables and the `GIT_CONFIG_GLOBAL=/dev/null` override as above,
+points a value naming its temp folder at the session temp folder, and sets an unset or empty
+`TMPDIR` to it (`confinement.prepareBuild`). Sandboxed Plan and Auto edits commands get the
+filtered launch environment described above whatever allowed them, with their own assignments
+applied (`confinement.prepare`).
 When the launch self-test passed, the `execution_capability` record written when codemeld starts
-lists the names withheld from this inherited environment, never their values; Build commands
-still receive them. `PATH`, `PWD`, `TMPDIR` or `TERM` can appear there although a Plan or Auto
-edits command still gets the value codemeld sets for it. The list does not show
+lists the names withheld from this inherited environment, never their values. `PATH`, `PWD`,
+`TMPDIR` or `TERM` can appear there although a Plan or Auto edits command still gets the value
+codemeld sets for it. The list does not show
 that any command ran sandboxed. The records written by an in-process `/clear`, `/resume`, fork or
 compact do not repeat it, because those do not take a new snapshot of the process environment;
 for those, read the record written when that codemeld process started.
@@ -684,13 +733,30 @@ is refused once the last commit has left this machine: in Mercurial when its pha
 secret, in Git when a remote-tracking branch contains it, and whenever that check cannot run
 (`ActionTool.checkAmend` in `internal/vcs/tool.go`).
 
+A version-control action that runs without asking, read-only or one of the Auto edits write actions
+above, gets its environment without the [secret-looking names and URL-credential
+values](#unasked-command-env) that shell commands allowed without asking lose, in every mode and with
+or without the sandbox (`runner.WithoutSecrets`, applied by `invokeResolvedCWD` in
+`internal/vcs/invoke.go` when the decision `dispatch.InvokeDecided` passes carries `WithoutAsking`). A
+program the repository's own configuration starts during the action, such as a Git filter or a
+Mercurial hook, inherits that reduced environment. In Build, or in any mode without the sandbox, an
+action approved at the prompt or by a saved approval keeps codemeld's full environment, as an approved
+shell command does. Sandboxed Plan and Auto edits actions get the filtered launch environment
+described above whatever allowed them (`confinement.prepare`). codemeld's own checks around an
+action, the protected-file check, the branch and file checks and amend's check, always run with the
+reduced environment (`ActionTool.execQueryIn` in `internal/vcs/tool.go`).
+
 ## Web access
 
 `web_search` and `web_fetch` never run without your approval, in any mode: each call needs an answer
 at the prompt or an approval for that exact host and tool, for this session or saved in the
-project. A nonstandard port, or a redirect that changes scheme or port, requires a fresh one-time
-answer. An initial HTTP URL on its standard port follows host/tool approval rules, with an HTTPS
+project. Every connection to a nonstandard port requires a fresh one-time answer, including a
+redirect hop to one, unless the hop stays on the same host, scheme and port as the hop before it; a
+redirect that changes scheme or port also requires one (`admit` in `internal/webresearch/fetch.go`).
+An initial HTTP URL on its standard port follows host/tool approval rules, with an HTTPS
 attempt first.
+When web research is enabled, the tools are offered to the model in every mode, Plan included
+(`advertisedTools` in `internal/bootstrap/starttui.go`); being offered is not an approval.
 Enabling the tools or adding an Exa key is not an approval. A search reaches only `mcp.exa.ai`
 and never opens the pages it lists; reading one is a separate `web_fetch` the model must ask for.
 `web_fetch` checks every redirect hop on its own host, and refuses loopback, private-network,
@@ -718,7 +784,11 @@ command (`Local:`), the tool and the call's arguments as JSON, cut after 8,192 b
 
 The prompt shows the server's name, but saved and session approvals are matched by its id
 (`Tool.PermissionSubject` in `internal/mcphost/call.go`), so a server whose name changes keeps its
-approvals, and a new server given an old server's name does not get them.
+approvals, and a new server that reuses an old server's id gets any of the old server's tool
+permissions still saved (`mcpGrantMatches` in `internal/permissions/matcher.go`). Removing a server
+on the MCP page, and the startup cleanup in an approved project, normally delete them
+(`mcpPage.remove` in `internal/bootstrap/mcpdeps.go`, `forgetUndeclaredMCPServers` in
+`internal/bootstrap/mcpapproval.go`).
 
 There is no folder or global choice for an MCP tool (`checkGrantLifetime` in
 `internal/permissions/orchestrate.go`), and the two project choices are not offered in an untrusted
@@ -759,10 +829,13 @@ denial stays, and any failure or pause note is added to its reason
 (`internal/bootstrap/headless.go`).
 
 - `--prompt-for-approval` asks on the terminal instead of denying. It needs a terminal on stdin and
-  exits before starting without one. Its choices are allow once, deny, allow for this session, and
-  allow in this project (offered only for an approved project), for tool, web and
-  [network](#sandboxed-network) prompts alike. It never offers a global approval, so the network
-  prompt's *allow everywhere* is terminal-UI only. The [connect prompt](#connect-grants) offers only
+  exits before starting without one. Its choices are a first allow choice, deny, allow for this
+  session, and allow in this project (offered only for an approved project), for tool, web and
+  [network](#sandboxed-network) prompts alike. The first choice is *allow in this folder for this
+  run* for a tool or command (*allow this once* for a delete or a move and for the other
+  asked-every-time cases under [Approving a request](#approving-a-request)), *allow this host for this
+  run* for web access, and *allow once* for network access. It never offers a global approval, so
+  the network prompt's *allow everywhere* is terminal-UI only. The [connect prompt](#connect-grants) offers only
   allow once, deny and allow for this session.
 - Without `--prompt-for-approval`, a sandboxed command's connection to a destination that no saved
   grant or session approval covers is refused.
@@ -783,3 +856,13 @@ launch's instruction-file selection and size/readability limits (the global one 
 filesystem root down to the launch folder). A `/compact` summary is
 sent as a user message marked as reference material, never as part of the system message, so text
 copied into a summary gains no authority.
+
+An `AGENTS.md` found on the walk from the filesystem root to the launch folder that is itself a
+symbolic link stops the launch, unless the global settings file sets
+`confinement.auto_read_links: follow`. The message names the file, says whether `follow` would load
+it, and gives four ways forward: replace it with a real file, set the setting, launch with
+`--agents-file`, or launch with `--no-agents` (`loadAgentInstructions` in
+`internal/bootstrap/orchestrate.go`). With `follow`, codemeld reads the file the link leads to,
+unless it is inside a blocked path. A linked folder above `AGENTS.md` does not count. The global `AGENTS.md` and the
+`--agents-file` file follow links under both values (`LoadAgentInstructions` in
+`internal/agentinstr/load.go`).

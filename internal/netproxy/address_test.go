@@ -78,6 +78,43 @@ func TestAddressCheck(t *testing.T) {
 	}
 }
 
+func TestRangePolicy(t *testing.T) {
+	own := func() ([]netip.Addr, error) { return addrs("9.9.9.10"), nil }
+	refused := []string{
+		"0.1.2.3", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1",
+		"192.0.0.9", "192.0.2.1", "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+		"224.0.0.1", "240.0.0.1", "255.255.255.255",
+		"::", "::1", "::9.9.9.9", "64:ff9b:1::909:909", "100::1", "5f00::1", "fc00::1",
+		"fe80::1", "fec0::1", "ff02::1", "2001::1", "2001:2::1", "2001:db8::1", "3fff::1",
+		"64:ff9b::a00:1", "64:ff9b::7f00:1", "64:ff9b::c612:1", "64:ff9b::a9fe:a9fe", "64:ff9b::cb00:7101",
+		"2002:a00:1::1", "2002:c0a8:101::1",
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+		"::ffff:10.0.0.1", "::ffff:198.18.0.1",
+		"fe80::1%eth0", "2001:db8::1%eth0",
+		"1fff:ffff::1", "4000::1",
+	}
+	for _, a := range refused {
+		if Dialable(netip.MustParseAddr(a), own) {
+			t.Errorf("Dialable(%s) = true, want refused", a)
+		}
+		if got, reason := choose(addrs(a), own); reason != "not public" {
+			t.Errorf("choose(%s) accepted %v", a, got)
+		}
+	}
+	allowed := []string{
+		"9.9.9.9", "1.1.1.1", "::ffff:9.9.9.9", "2606:4700:4700::1111", "2001:4860:4860::8888",
+		"2001:200::1", "64:ff9b::909:909", "2002:909:909::1",
+	}
+	for _, a := range allowed {
+		if !Dialable(netip.MustParseAddr(a), own) {
+			t.Errorf("Dialable(%s) = false, want accepted", a)
+		}
+		if got, reason := choose(addrs(a), own); reason != "" {
+			t.Errorf("choose(%s) = %v %q, want accepted", a, got, reason)
+		}
+	}
+}
+
 func TestOwnAddressFailureRefuses(t *testing.T) {
 	f := &fakeNet{names: map[string][]netip.Addr{"example.com": {testPublic}}, ownErr: errors.New("no interfaces")}
 	s, _ := startProxy(t, f, "example.com:443")

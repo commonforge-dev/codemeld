@@ -997,6 +997,35 @@ func TestRunHeadless_SessionTitleSurvivesABootstrapFailureAfterSessionCreation(t
 	}
 }
 
+func TestRunHeadless_LinkedAgentsFileStopsBeforeAnyProviderRequest(t *testing.T) {
+	t.Cleanup(func() { filetools.SetCodemeldignoreLinks(false, nil) })
+	dir := t.TempDir()
+	candidate := filepath.Join(dir, "AGENTS.md")
+	if err := os.Symlink(writeAgentsFile(t, t.TempDir(), "# shared\n"), candidate); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-00000000c720", dir)
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		return provider.Response{Stream: newStream(contentChunk("hello"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	steps := titledHeadlessSteps(t, dir, store)
+	steps.LoadAgentInstructions = loadAgentInstructions
+	_, err := RunHeadless(context.Background(), dir, steps, NewHeadlessDriver("greet me", &bytes.Buffer{}, &bytes.Buffer{}))
+	if err == nil {
+		t.Fatal("RunHeadless succeeded, want the linked AGENTS.md to stop the run")
+	}
+	for _, want := range []string{candidate + " is a symbolic link", "real file", "auto_read_links: follow", "--agents-file", "--no-agents"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+	if client.callCount() != 0 || client.titleCallCount() != 0 {
+		t.Fatalf("provider requests = %d, title requests = %d; want none", client.callCount(), client.titleCallCount())
+	}
+}
+
 // TestRunHeadless_SessionTitleSurvivesAnInterruptBeforeTheFirstTurn proves the name is on disk even
 // when the run is cancelled before its first turn completes: the write is detached from the run
 // context, so it cannot be beaten by the cancellation the batch caller sends.
@@ -1355,8 +1384,8 @@ func TestRunHeadless_PromptApprovalShellPromptWarnsBlockedPathsUnenforced(t *tes
 		if n := strings.Count(out, tui.ShellBlockedPathsNotice); n != 1 {
 			t.Fatalf("notice printed %d times, want 1:\n%s", n, out)
 		}
-		if at, opt := strings.Index(out, tui.ShellBlockedPathsNotice), strings.Index(out, "[1] allow once"); opt < 0 || at > opt {
-			t.Fatalf("notice not printed before [1] allow once:\n%s", out)
+		if at, opt := strings.Index(out, tui.ShellBlockedPathsNotice), strings.Index(out, "[1] allow in this folder for this run"); opt < 0 || at > opt {
+			t.Fatalf("notice not printed before [1] allow in this folder for this run:\n%s", out)
 		}
 		if _, err := os.Stat(notes); !os.IsNotExist(err) {
 			t.Fatalf("notes.txt still present — allow-once must run the call: stat err = %v", err)
@@ -6886,7 +6915,7 @@ func TestHeadlessAuthorizer_UnattendedExceptionalDenialNamesTheAuthority(t *test
 	const want = "no approval available in non-interactive run mode for an exceptional action that adds network access"
 	for _, command := range []string{"curl https://example.com/a", "sh -c 'curl https://example.com/a'"} {
 		t.Run(command, func(t *testing.T) {
-			auth, cwd := exceptionalHeadlessAuthorizer(t, "", nil)
+			auth, cwd := exceptionalHeadlessAuthorizer(t, mode.AutoEdits, "", nil)
 			var notices bytes.Buffer
 			auth.notices = stderrNoticeRenderer{w: &notices}
 			run := &fakeDispatchRunner{}
@@ -7925,7 +7954,7 @@ func TestHeadlessAuthorizer_DeniedCallRecordsExceptional(t *testing.T) {
 	for _, tc := range cases {
 		for _, name := range []string{"direct", "literal"} {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
-				auth, cwd := exceptionalHeadlessAuthorizer(t, "", nil)
+				auth, cwd := exceptionalHeadlessAuthorizer(t, mode.AutoEdits, "", nil)
 				tc.configure(auth)
 				call := exceptionalCalls(cwd)[name]
 				dec, err := auth.Authorize(context.Background(), call.req, call.disp, call.modeCtx)
@@ -7947,7 +7976,7 @@ func TestHeadlessAuthorizer_DeniedCallRecordsExceptional(t *testing.T) {
 func TestHeadlessAuthorizer_TerminalDeniedExceptionalRecordsApprover(t *testing.T) {
 	for _, name := range []string{"direct", "literal"} {
 		t.Run(name, func(t *testing.T) {
-			auth, cwd := exceptionalHeadlessAuthorizer(t, "2\n", &bytes.Buffer{})
+			auth, cwd := exceptionalHeadlessAuthorizer(t, mode.AutoEdits, "2\n", &bytes.Buffer{})
 			call := exceptionalCalls(cwd)[name]
 			dec, err := auth.Authorize(context.Background(), call.req, call.disp, call.modeCtx)
 			if err != nil || dec.DenyEnvelope == "" {

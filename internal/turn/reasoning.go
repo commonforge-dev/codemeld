@@ -17,10 +17,11 @@ type reasoningAcc struct {
 }
 
 func (a *reasoningAcc) add(extra map[string]respjson.Field) {
-	if f, ok := extra["reasoning"]; ok {
+	for _, key := range []string{"reasoning", "reasoning_content"} {
 		var s string
-		if json.Unmarshal([]byte(f.Raw()), &s) == nil {
+		if f, ok := extra[key]; ok && json.Unmarshal([]byte(f.Raw()), &s) == nil && s != "" {
 			a.text.WriteString(s)
+			break
 		}
 	}
 	f, ok := extra["reasoning_details"]

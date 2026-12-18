@@ -437,6 +437,21 @@ func TestWebSearchIntegration_NoModePostureResolvesASearchOrItsCandidateFetch(t 
 				t.Fatalf("refused search made %d candidate requests, want 0", got)
 			}
 
+			refused.prompts.reset()
+			if fetched := refused.fetch(t, "https://first.test/page"); !fetched.Denied {
+				t.Fatalf("a refused candidate fetch was carried out in %s; content=%q", key, fetched.Content)
+			}
+			if got := refused.promptTools(); !slices.Equal(got, []string{"web_fetch"}) {
+				t.Fatalf("prompted tools for the refused fetch = %v, want one web_fetch prompt", got)
+			}
+			if got := origins.served(source); got != 0 {
+				t.Fatalf("refused fetch served %d requests, want 0", got)
+			}
+			if got := len(refused.cache.Permissions()); got != 0 {
+				t.Fatalf("grant table holds %d entries after refusals, want 0", got)
+			}
+			mustNotExist(t, webFetchSettingsPath(project), "a refused web_fetch must write no project grant")
+
 			approved := newWebSearchHarnessInMode(t, project, home, webFetchCache(t, project, true), origins,
 				fixedSearchBackend(&stubSearchBackend{candidates: candidates}), allowOnceEveryPrompt, m)
 			ok := approved.search(t, webSearchQuery)

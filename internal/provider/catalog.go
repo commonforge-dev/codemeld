@@ -206,12 +206,19 @@ func discoveredChatGPTModels(cat *Catalog, models []ChatGPTStoreModel) []string 
 			continue
 		}
 		ids = append(ids, m.ID)
-		if levels := configuredEffortFromCapabilities(effortCapabilitiesFromValue(m.Capabilities)); len(levels) > 0 {
+		levels := slices.DeleteFunc(configuredEffortFromCapabilities(effortCapabilitiesFromValue(m.Capabilities)), func(l string) bool {
+			return !slices.Contains(chatGPTAcceptedEfforts, l)
+		})
+		if len(levels) > 0 {
 			cat.addEffort(ChatGPTProviderID, m.ID, levels)
 		}
 	}
 	return ids
 }
+
+// The model list also advertises Codex app modes such as ultra and persistent, which
+// the backend rejects in reasoning.effort with HTTP 400.
+var chatGPTAcceptedEfforts = []string{EffortNone, EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXHigh, "max"}
 
 // Neutral capability-map keys under which discovered reasoning-effort metadata is
 // persisted in the shared models.yaml store, whichever structural shape the provider

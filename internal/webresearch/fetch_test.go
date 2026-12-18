@@ -7,6 +7,7 @@ package webresearch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -290,8 +291,8 @@ func TestFetch_AuthorizesCanonicalHostBeforeTheFirstRequest(t *testing.T) {
 		{"empty port", "https://docs.example.com:/guide", Target{Host: "docs.example.com", Scheme: "https", Port: "443", URL: "https://docs.example.com/guide"}, "https://docs.example.com/guide"},
 		{"path and query", "https://docs.example.com/guide/v2?q=1&r=2", Target{Host: "docs.example.com", Scheme: "https", Port: "443", URL: "https://docs.example.com/guide/v2?q=1&r=2"}, "https://docs.example.com/guide/v2?q=1&r=2"},
 		{"ipv4 literal", "http://93.184.216.34/", Target{Host: "93.184.216.34", Scheme: "http", Port: "80", URL: "http://93.184.216.34/"}, "https://93.184.216.34/"},
-		{"bracketless ipv6 literal", "https://[2001:0db8::1]:8443/", Target{Host: "2001:db8::1", Scheme: "https", Port: "8443", URL: "https://[2001:db8::1]:8443/", FreshConfirmation: true}, "https://[2001:db8::1]:8443/"},
-		{"ipv6 literal without a port", "https://[2001:0db8::1]/x", Target{Host: "2001:db8::1", Scheme: "https", Port: "443", URL: "https://[2001:db8::1]/x"}, "https://[2001:db8::1]/x"},
+		{"bracketless ipv6 literal", "https://[2606:4700:4700:0::1111]:8443/", Target{Host: "2606:4700:4700::1111", Scheme: "https", Port: "8443", URL: "https://[2606:4700:4700::1111]:8443/", FreshConfirmation: true}, "https://[2606:4700:4700::1111]:8443/"},
+		{"ipv6 literal without a port", "https://[2606:4700:4700:0::1111]/x", Target{Host: "2606:4700:4700::1111", Scheme: "https", Port: "443", URL: "https://[2606:4700:4700::1111]/x"}, "https://[2606:4700:4700::1111]/x"},
 		{"uppercase scheme", "HTTPS://Docs.Example.com/", Target{Host: "docs.example.com", Scheme: "https", Port: "443", URL: "https://docs.example.com/"}, "https://docs.example.com/"},
 	}
 	for _, tc := range cases {
@@ -540,6 +541,233 @@ func TestFetch_SchemeOrPortChangeNeedsFreshConfirmation(t *testing.T) {
 				t.Fatalf("fetch attempted %v, want the chain to stop at the authorized %s", got, tc.first)
 			}
 		})
+	}
+}
+
+func TestFetch_NonstandardPortRedirectToAnotherHostNeedsFreshConfirmation(t *testing.T) {
+	type hop struct {
+		origin string
+		fresh  bool
+	}
+	cases := []struct {
+		name      string
+		start     string
+		noTLS     string
+		redirects map[string]string
+		want      []hop
+	}{
+		{
+			name:      "new host on the same nonstandard port",
+			start:     "https://a.example:8443/",
+			redirects: map[string]string{"https://a.example:8443/": "https://b.example:8443/"},
+			want:      []hop{{"https://a.example:8443", true}, {"https://b.example:8443", true}},
+		},
+		{
+			name:      "same host in upper case with a trailing dot",
+			start:     "https://a.example:8443/",
+			redirects: map[string]string{"https://a.example:8443/": "https://A.EXAMPLE.:8443/x"},
+			want:      []hop{{"https://a.example:8443", true}, {"https://a.example:8443", false}},
+		},
+		{
+			name:      "new host in upper case with a trailing dot",
+			start:     "https://a.example:8443/",
+			redirects: map[string]string{"https://a.example:8443/": "https://B.EXAMPLE.:8443/"},
+			want:      []hop{{"https://a.example:8443", true}, {"https://b.example:8443", true}},
+		},
+		{
+			name:      "new host with leading zeros on the port",
+			start:     "https://a.example:8443/",
+			redirects: map[string]string{"https://a.example:8443/": "https://b.example:08443/"},
+			want:      []hop{{"https://a.example:8443", true}, {"https://b.example:8443", true}},
+		},
+		{
+			name:      "same host with leading zeros on the port",
+			start:     "https://a.example:8443/",
+			redirects: map[string]string{"https://a.example:8443/": "https://a.example:08443/x"},
+			want:      []hop{{"https://a.example:8443", true}, {"https://a.example:8443", false}},
+		},
+		{
+			name:      "default port omitted then written out",
+			start:     "https://a.example/",
+			redirects: map[string]string{"https://a.example/": "https://b.example:443/"},
+			want:      []hop{{"https://a.example:443", false}, {"https://b.example:443", false}},
+		},
+		{
+			name:      "default port written out then omitted",
+			start:     "https://a.example:443/",
+			redirects: map[string]string{"https://a.example:443/": "https://b.example/"},
+			want:      []hop{{"https://a.example:443", false}, {"https://b.example:443", false}},
+		},
+		{
+			name:      "http on the https port to a new host",
+			start:     "http://a.example:443/",
+			noTLS:     "https://a.example:443/",
+			redirects: map[string]string{"http://a.example:443/": "http://b.example:443/"},
+			want:      []hop{{"http://a.example:443", true}, {"http://b.example:443", true}},
+		},
+		{
+			name:      "http standard port to http on the https port",
+			start:     "http://a.example/",
+			noTLS:     "https://a.example/",
+			redirects: map[string]string{"http://a.example/": "http://b.example:443/"},
+			want:      []hop{{"http://a.example:80", false}, {"http://b.example:443", true}},
+		},
+		{
+			name:      "http with a port to https on a new host",
+			start:     "http://a.example:8080/",
+			noTLS:     "https://a.example:8080/",
+			redirects: map[string]string{"http://a.example:8080/": "https://b.example:8080/"},
+			want:      []hop{{"http://a.example:8080", true}, {"https://b.example:8080", true}},
+		},
+		{
+			name:      "https attempt of an http port redirects to a new host",
+			start:     "http://a.example:8080/",
+			redirects: map[string]string{"https://a.example:8080/": "https://b.example:8080/"},
+			want:      []hop{{"http://a.example:8080", true}, {"https://b.example:8080", true}},
+		},
+		{
+			name:      "same ipv6 address written out",
+			start:     "https://[2606:4700:4700::1111]:8443/",
+			redirects: map[string]string{"https://[2606:4700:4700::1111]:8443/": "https://[2606:4700:4700:0:0:0:0:1111]:8443/x"},
+			want:      []hop{{"https://2606:4700:4700::1111:8443", true}, {"https://2606:4700:4700::1111:8443", false}},
+		},
+		{
+			name:      "different ipv6 address",
+			start:     "https://[2606:4700:4700::1111]:8443/",
+			redirects: map[string]string{"https://[2606:4700:4700::1111]:8443/": "https://[2606:4700:4700::1001]:8443/"},
+			want:      []hop{{"https://2606:4700:4700::1111:8443", true}, {"https://2606:4700:4700::1001:8443", true}},
+		},
+		{
+			name:      "ipv4 to its ipv4-mapped ipv6 form",
+			start:     "https://9.9.9.9:8443/",
+			redirects: map[string]string{"https://9.9.9.9:8443/": "https://[::ffff:9.9.9.9]:8443/x"},
+			want:      []hop{{"https://9.9.9.9:8443", true}, {"https://9.9.9.9:8443", false}},
+		},
+		{
+			name:  "back to a host confirmed two hops earlier",
+			start: "https://a.example:8443/",
+			redirects: map[string]string{
+				"https://a.example:8443/":  "https://a.example:8443/x",
+				"https://a.example:8443/x": "https://b.example:8443/",
+				"https://b.example:8443/":  "https://a.example:8443/y",
+			},
+			want: []hop{
+				{"https://a.example:8443", true},
+				{"https://a.example:8443", false},
+				{"https://b.example:8443", true},
+				{"https://a.example:8443", true},
+			},
+		},
+	}
+	for _, tc := range cases {
+		respond := withoutHTTPS(tc.noTLS, func(r *http.Request) (*http.Response, error) {
+			if location, ok := tc.redirects[r.URL.String()]; ok {
+				return response(http.StatusFound, location), nil
+			}
+			return response(http.StatusOK, ""), nil
+		})
+		full := &trace{}
+		resp, fullErr := fetch(context.Background(), full.client(respond), tc.start, full.authorizer(nil))
+		if fullErr == nil {
+			resp.Body.Close()
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			if fullErr != nil {
+				t.Fatalf("fetch = %v, want success", fullErr)
+			}
+			var got []hop
+			for _, target := range full.targets {
+				got = append(got, hop{origin(target), target.FreshConfirmation})
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("fetch authorized %v, want %v", got, tc.want)
+			}
+		})
+
+		for i, want := range tc.want {
+			if !want.fresh {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/unconfirmed hop %d", tc.name, i), func(t *testing.T) {
+				var earlier []string
+				auths := 0
+				for _, e := range full.events {
+					if strings.HasPrefix(e, "auth ") {
+						if auths == i {
+							break
+						}
+						auths++
+						continue
+					}
+					earlier = append(earlier, strings.TrimPrefix(e, "req "))
+				}
+				tr := &trace{}
+				deny := func(Target) error {
+					if len(tr.targets) == i+1 {
+						return errDenied
+					}
+					return nil
+				}
+				resp, err := fetch(context.Background(), tr.client(respond), tc.start, tr.authorizer(deny))
+				if err == nil {
+					resp.Body.Close()
+					t.Fatalf("fetch reached %s without its fresh confirmation, want a refusal", want.origin)
+				}
+				if !errors.Is(err, errDenied) {
+					t.Fatalf("fetch = %v, want the denial wrapped", err)
+				}
+				if len(tr.targets) != i+1 {
+					t.Fatalf("fetch authorized %+v, want the chain to stop at hop %d", tr.targets, i)
+				}
+				denied := tr.targets[i]
+				if origin(denied) != want.origin || !denied.FreshConfirmation {
+					t.Fatalf("denied authorization = %+v, want a fresh confirmation for %s", denied, want.origin)
+				}
+				requests := tr.requests()
+				if !slices.Equal(requests, earlier) {
+					t.Fatalf("fetch attempted %v, want exactly the requests before the denied hop %v", requests, earlier)
+				}
+				if slices.Contains(requests, denied.URL) {
+					t.Fatalf("fetch attempted %v, want no request to the denied %s", requests, denied.URL)
+				}
+			})
+		}
+	}
+}
+
+func TestFetch_ZonedIPv6RedirectIsNeverSentUnconfirmed(t *testing.T) {
+	const start = "https://[2606:4700:4700::1111]:8443/"
+	const zoned = "https://[2606:4700:4700::1111%25eth0]:8443/"
+	tr := &trace{}
+	deny := func(target Target) error {
+		if len(tr.targets) > 1 && target.FreshConfirmation {
+			return errDenied
+		}
+		return nil
+	}
+	resp, err := fetch(context.Background(), tr.client(redirectOnce(start, zoned)), start, tr.authorizer(deny))
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("fetch followed a zoned literal redirect without a fresh confirmation, want a refusal")
+	}
+	if got := tr.requests(); !slices.Equal(got, []string{start}) {
+		t.Fatalf("fetch attempted %v, want only the confirmed start %s", got, start)
+	}
+}
+
+func TestFetch_AdmissibleHTTPSResultKeepsItsFreshConfirmation(t *testing.T) {
+	canonical, ok := AdmissibleHTTPS("https://a.example:08443/")
+	if !ok || canonical != "https://a.example:8443/" {
+		t.Fatalf("AdmissibleHTTPS = %q, %t, want https://a.example:8443/", canonical, ok)
+	}
+	tr := &trace{}
+	resp, err := fetch(context.Background(), tr.client(nil), canonical, tr.authorizer(nil))
+	if err != nil {
+		t.Fatalf("fetch(%q) = %v, want success", canonical, err)
+	}
+	resp.Body.Close()
+	if len(tr.targets) != 1 || !tr.targets[0].FreshConfirmation {
+		t.Fatalf("fetch(%q) authorized %+v, want one target with a fresh confirmation", canonical, tr.targets)
 	}
 }
 

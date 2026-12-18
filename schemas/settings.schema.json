@@ -185,11 +185,20 @@
     "confinement": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Global-only confinement settings: any occurrence in a per-project settings file is rejected at load. program_lookup and shared_temp_folders are kept for compatibility: their values remain valid but the keys have no effect. vcs_user_config records the answer to the launch question about the user's own hg and git config files (allow or block); while it is set the question is not asked, and any other string also counts as answered and changes nothing.",
+      "description": "Global-only confinement settings: any occurrence in a per-project settings file is rejected at load. program_lookup and shared_temp_folders are kept for compatibility: their values remain valid but the keys have no effect. vcs_user_config records the answer to the launch question about the user's own hg and git config files (allow or block); while it is set the question is not asked, and any other string also counts as answered and changes nothing. hidden_env adjusts which environment variables are hidden from commands: hide adds names to the built-in list and show keeps names (with their values) visible, each entry a case-insensitive name in which * matches any run of characters. auto_read_links decides whether an AGENTS.md found by walking up from the launch folder and the project's .codemeld/codemeldignore may be symbolic links: refuse, the default, stops the launch for an AGENTS.md link and makes tools report an error for a codemeldignore link; follow reads through the link unless its target is a blocked path.",
       "properties": {
         "program_lookup": { "enum": ["friendly", "strict"] },
+        "auto_read_links": { "enum": ["refuse", "follow"] },
         "shared_temp_folders": { "enum": ["allow", "deny"] },
-        "vcs_user_config": { "type": "string" }
+        "vcs_user_config": { "type": "string" },
+        "hidden_env": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hide": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9_*]+$" } },
+            "show": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9_*]+$" } }
+          }
+        }
       }
     }
   },

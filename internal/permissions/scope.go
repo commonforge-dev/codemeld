@@ -78,8 +78,9 @@ func IsDescendantOrEqual(path, scope string) bool {
 // matching, caching, or persistence. The zero value (empty NarrowerScope) means the
 // request is not a scope escalation.
 type ScopeEscalation struct {
-	NarrowerScope string
-	Note          string
+	NarrowerScope    string
+	Note             string
+	AllowOnceNotKept bool
 }
 
 // FindScopeEscalation reports whether req's path scope is a strict ancestor of an

@@ -7,9 +7,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/tools"
 )
 
@@ -63,18 +67,29 @@ func TestLoadCodemeldignore_SkipsBlankAndCommentsAndUnions(t *testing.T) {
 }
 
 func TestLoadCodemeldignore_InvalidPatternRejected(t *testing.T) {
-	root := t.TempDir()
-	home := t.TempDir()
-	// An unterminated character class is an invalid doublestar pattern.
-	writeCI(t, ProjectCodemeldignorePath(root), "good\n[unterminated\n")
+	for name, pathOf := range map[string]func(root, home string) string{
+		"project": func(root, _ string) string { return ProjectCodemeldignorePath(root) },
+		"global":  func(_, home string) string { return GlobalCodemeldignorePath(home) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			home := t.TempDir()
+			path := pathOf(root, home)
+			// An unterminated character class is an invalid doublestar pattern.
+			writeCI(t, path, "good\n[unterminated\n")
 
-	_, err := LoadCodemeldignoreMatcher(root, home)
-	if err == nil {
-		t.Fatal("expected an error for an invalid pattern, got nil")
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, "invalid pattern") || !strings.Contains(msg, ":2:") {
-		t.Fatalf("error %q should name the invalid pattern and its 1-based line (2)", msg)
+			_, err := LoadCodemeldignoreMatcher(root, home)
+			if err == nil {
+				t.Fatal("expected an error for an invalid pattern, got nil")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "invalid pattern") || !strings.Contains(msg, path+":2:") {
+				t.Fatalf("error %q should name the file and its 1-based line (2)", msg)
+			}
+			if strings.Contains(msg, "unterminated") {
+				t.Fatalf("error %q quotes the pattern text", msg)
+			}
+		})
 	}
 }
 
@@ -281,4 +296,396 @@ func TestCodemeldignore_HiddenFilteringIndependent(t *testing.T) {
 	hidden := runTool(t, tool, map[string]any{"include_hidden": true})
 	mustContain(t, "list include_hidden", hidden, ".env")          // hidden filter lifted
 	mustNotContain(t, "list include_hidden", hidden, "secret.txt") // codemeldignore still applies
+}
+
+const ciMarker = "CI-MARKER-91bd"
+
+func loadCIWithin(t *testing.T, root, home string) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := LoadCodemeldignoreMatcher(root, home)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("LoadCodemeldignoreMatcher blocked")
+		return nil
+	}
+}
+
+func ciSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", link, target, err)
+	}
+}
+
+func ciFifo(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+}
+
+func ciTarget(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	writeCI(t, path, "ok\n"+ciMarker+"\n")
+	return path
+}
+
+func TestLoadCodemeldignore_ProjectFileRefusesLinksAndNonRegular(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, file, outside string)
+	}{
+		{"link to a blocked file", func(t *testing.T, file, outside string) {
+			ciSymlink(t, ciTarget(t, outside, "id_rsa"), file)
+		}},
+		{"link to an unblocked file", func(t *testing.T, file, outside string) {
+			ciSymlink(t, ciTarget(t, outside, "notes"), file)
+		}},
+		{"chain", func(t *testing.T, file, outside string) {
+			hop := filepath.Join(outside, "hop")
+			ciSymlink(t, ciTarget(t, outside, "id_rsa"), hop)
+			ciSymlink(t, hop, file)
+		}},
+		{"relative link", func(t *testing.T, file, _ string) {
+			ciTarget(t, filepath.Dir(file), "other")
+			ciSymlink(t, "other", file)
+		}},
+		{"link to a folder", func(t *testing.T, file, outside string) {
+			ciTarget(t, outside, "codemeldignore")
+			ciSymlink(t, outside, file)
+		}},
+		{"linked .codemeld folder", func(t *testing.T, file, outside string) {
+			ciTarget(t, outside, "codemeldignore")
+			ciSymlink(t, outside, filepath.Dir(file))
+		}},
+		{"fifo", func(t *testing.T, file, _ string) {
+			ciFifo(t, file)
+		}},
+		{"folder", func(t *testing.T, file, _ string) {
+			ciTarget(t, file, "inner")
+		}},
+		{"over 64 KiB", func(t *testing.T, file, _ string) {
+			writeCI(t, file, ciMarker+"\n"+strings.Repeat("x", 64*1024))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := t.TempDir()
+			file := ProjectCodemeldignorePath(root)
+			tc.setup(t, file, t.TempDir())
+
+			named := file
+			if tc.name == "linked .codemeld folder" {
+				named = filepath.Dir(file)
+			}
+			err := loadCIWithin(t, root, home)
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if !strings.Contains(err.Error(), named) || strings.Contains(err.Error(), ciMarker) {
+				t.Fatalf("error %q should name %s and carry no target text", err, named)
+			}
+
+			res, ierr := NewGrepTool(home, root, root, ciTestCap).Invoke(context.Background(), map[string]any{"pattern": "x"})
+			if ierr != nil {
+				t.Fatalf("grep Invoke: %v", ierr)
+			}
+			out := string(res.Stdout) + string(res.Stderr)
+			if res.ExitCode == 0 || !strings.Contains(out, named) || strings.Contains(out, ciMarker) {
+				t.Fatalf("grep result exit=%d output=%q, want a failure naming %s without the marker", res.ExitCode, out, named)
+			}
+		})
+	}
+}
+
+func TestLoadCodemeldignore_GlobalFileFollowsLinksWithBoundedRead(t *testing.T) {
+	t.Run("link to a regular file loads", func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		target := filepath.Join(t.TempDir(), "dotfiles-ignore")
+		writeCI(t, target, "**/*.tmp\n")
+		ciSymlink(t, target, GlobalCodemeldignorePath(home))
+
+		m, err := LoadCodemeldignoreMatcher(root, home)
+		if err != nil {
+			t.Fatalf("LoadCodemeldignoreMatcher: %v", err)
+		}
+		if m == nil || !m.ShouldSkip("a/b.tmp", EntryFile) {
+			t.Fatalf("matcher = %+v, want the linked global pattern loaded", m)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, target string)
+	}{
+		{"fifo", func(t *testing.T, target string) { ciFifo(t, target) }},
+		{"folder", func(t *testing.T, target string) { ciTarget(t, target, "inner") }},
+		{"over 64 KiB", func(t *testing.T, target string) {
+			writeCI(t, target, ciMarker+"\n"+strings.Repeat("x", 64*1024))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := t.TempDir()
+			file := GlobalCodemeldignorePath(home)
+			target := filepath.Join(t.TempDir(), "target")
+			tc.setup(t, target)
+			ciSymlink(t, target, file)
+
+			err := loadCIWithin(t, root, home)
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if !strings.Contains(err.Error(), file) || strings.Contains(err.Error(), ciMarker) {
+				t.Fatalf("error %q should name %s and carry no target text", err, file)
+			}
+		})
+	}
+}
+
+type ciLinkFixture struct {
+	base, root, home, outside, secret, file string
+	blocked                                 *permissions.BlockedPaths
+}
+
+func newCILinkFixture(t *testing.T) ciLinkFixture {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	f := ciLinkFixture{
+		base:    base,
+		root:    filepath.Join(base, "proj"),
+		home:    filepath.Join(base, "home"),
+		outside: filepath.Join(base, "outside"),
+		secret:  filepath.Join(base, "secret"),
+	}
+	for _, d := range []string{filepath.Join(f.root, ".codemeld"), f.home, f.outside, f.secret} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+	f.file = ProjectCodemeldignorePath(f.root)
+	f.blocked = permissions.NewBlockedPaths(f.home, []permissions.BlockedEntry{{Path: f.secret, Source: "test"}})
+	return f
+}
+
+const ciLinkPatterns = "**/*.tmp\n# " + ciMarker + "\n"
+
+func setCodemeldignoreLinksForTest(t *testing.T, follow bool, blocked *permissions.BlockedPaths) {
+	t.Helper()
+	SetCodemeldignoreLinks(follow, blocked)
+	t.Cleanup(func() { codemeldignoreLinkSetting.Store(nil) })
+}
+
+func TestLoadCodemeldignore_ProjectLinksUnderBothValues(t *testing.T) {
+	const (
+		filters    = "filters"
+		failsRead  = "error"
+		noPatterns = "no patterns"
+		blockedErr = "blocked"
+		loadNote   = "would load"
+		blockNote  = "would refuse"
+		unresolved = "cannot resolve"
+	)
+	for _, tc := range []struct {
+		name           string
+		setup          func(t *testing.T, f ciLinkFixture) (root, linked, target string)
+		refuse, follow string
+	}{
+		{"link to an unblocked file", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			target := filepath.Join(f.outside, "notes")
+			writeCI(t, target, ciLinkPatterns)
+			ciSymlink(t, target, f.file)
+			return f.root, f.file, target
+		}, loadNote, filters},
+		{"link to a blocked file", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			target := filepath.Join(f.secret, "id_rsa")
+			writeCI(t, target, ciLinkPatterns)
+			ciSymlink(t, target, f.file)
+			return f.root, f.file, target
+		}, blockNote, blockedErr},
+		{"chain", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			target := filepath.Join(f.outside, "notes")
+			writeCI(t, target, ciLinkPatterns)
+			hop := filepath.Join(f.outside, "hop")
+			ciSymlink(t, target, hop)
+			ciSymlink(t, hop, f.file)
+			return f.root, f.file, target
+		}, loadNote, filters},
+		{"relative link", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			target := filepath.Join(filepath.Dir(f.file), "other")
+			writeCI(t, target, ciLinkPatterns)
+			ciSymlink(t, "other", f.file)
+			return f.root, f.file, target
+		}, loadNote, filters},
+		{"link to a folder", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			writeCI(t, filepath.Join(f.outside, "codemeldignore"), ciLinkPatterns)
+			ciSymlink(t, f.outside, f.file)
+			return f.root, f.file, f.outside
+		}, loadNote, failsRead},
+		{"link to a fifo", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			target := filepath.Join(f.outside, "pipe")
+			ciFifo(t, target)
+			ciSymlink(t, target, f.file)
+			return f.root, f.file, target
+		}, loadNote, failsRead},
+		{"link to a file over 64 KiB", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			target := filepath.Join(f.outside, "big")
+			writeCI(t, target, ciLinkPatterns+strings.Repeat("x", 64*1024))
+			ciSymlink(t, target, f.file)
+			return f.root, f.file, target
+		}, loadNote, failsRead},
+		{"dangling link", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			ciSymlink(t, filepath.Join(f.outside, "missing"), f.file)
+			return f.root, f.file, ""
+		}, unresolved, noPatterns},
+		{"linked .codemeld folder", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			dir := filepath.Join(f.outside, "cm")
+			target := filepath.Join(dir, "codemeldignore")
+			writeCI(t, target, ciLinkPatterns)
+			linked := filepath.Dir(f.file)
+			if err := os.Remove(linked); err != nil {
+				t.Fatalf("remove: %v", err)
+			}
+			ciSymlink(t, dir, linked)
+			return f.root, linked, target
+		}, loadNote, filters},
+		{"project folder reached through a linked parent folder", func(t *testing.T, f ciLinkFixture) (string, string, string) {
+			real := filepath.Join(f.base, "realproj")
+			writeCI(t, ProjectCodemeldignorePath(real), ciLinkPatterns)
+			via := filepath.Join(f.base, "via")
+			ciSymlink(t, real, via)
+			return via, "", ""
+		}, filters, filters},
+	} {
+		for _, follow := range []bool{false, true} {
+			want := tc.refuse
+			if follow {
+				want = tc.follow
+			}
+			t.Run(tc.name+"/follow="+strconv.FormatBool(follow), func(t *testing.T) {
+				f := newCILinkFixture(t)
+				root, linked, target := tc.setup(t, f)
+				file := ProjectCodemeldignorePath(root)
+				setCodemeldignoreLinksForTest(t, follow, f.blocked)
+
+				var m *CodemeldignoreMatcher
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					m, err = LoadCodemeldignoreMatcher(root, f.home)
+					done <- err
+				}()
+				var err error
+				select {
+				case err = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("LoadCodemeldignoreMatcher blocked")
+				}
+
+				switch want {
+				case filters:
+					if err != nil || m == nil || !m.ShouldSkip("a/b.tmp", EntryFile) {
+						t.Fatalf("matcher = %+v, err = %v; want the project patterns loaded", m, err)
+					}
+					return
+				case noPatterns:
+					if err != nil || m != nil {
+						t.Fatalf("matcher = %+v, err = %v; want no patterns and no error", m, err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+				msg := err.Error()
+				named := file
+				var wants, forbids []string
+				switch want {
+				case failsRead:
+				case blockedErr:
+					wants = []string{"resolves into a blocked path"}
+					forbids = []string{f.secret}
+				default:
+					named = linked
+					wants = []string{"is a symbolic link", "real file", "auto_read_links: follow"}
+					forbids = []string{f.home}
+					switch want {
+					case loadNote:
+						wants = append(wants, "It leads to "+target+";", `"follow" would load it`)
+					case blockNote:
+						wants = append(wants, "It leads to "+target+",", "inside "+f.secret, "a blocked_paths entry in your settings", `"follow" would still refuse it`)
+					case unresolved:
+						wants = append(wants, "cannot resolve")
+					}
+				}
+				for _, w := range append(wants, named) {
+					if !strings.Contains(msg, w) {
+						t.Errorf("error %q does not contain %q", msg, w)
+					}
+				}
+				for _, w := range append(forbids, ciMarker) {
+					if strings.Contains(msg, w) {
+						t.Errorf("error %q contains %q", msg, w)
+					}
+				}
+
+				res, ierr := NewGrepTool(f.home, root, root, ciTestCap).Invoke(context.Background(), map[string]any{"pattern": "x"})
+				if ierr != nil {
+					t.Fatalf("grep Invoke: %v", ierr)
+				}
+				out := string(res.Stdout) + string(res.Stderr)
+				if res.ExitCode == 0 || !strings.Contains(out, named) || strings.Contains(out, ciMarker) {
+					t.Fatalf("grep result exit=%d output=%q, want a failure naming %s without the marker", res.ExitCode, out, named)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadCodemeldignore_FollowRefusesFolderSwappedForLinkAfterResolve(t *testing.T) {
+	f := newCILinkFixture(t)
+	sub := filepath.Join(f.outside, "sub")
+	writeCI(t, filepath.Join(sub, "notes"), "**/*.tmp\n")
+	writeCI(t, filepath.Join(f.secret, "notes"), ciLinkPatterns)
+	ciSymlink(t, filepath.Join(sub, "notes"), f.file)
+	setCodemeldignoreLinksForTest(t, true, f.blocked)
+
+	swapped := false
+	orig := afterCodemeldignoreResolve
+	t.Cleanup(func() { afterCodemeldignoreResolve = orig })
+	afterCodemeldignoreResolve = func(resolved string) {
+		if resolved != filepath.Join(sub, "notes") {
+			return
+		}
+		if err := os.Rename(sub, sub+".orig"); err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+		ciSymlink(t, f.secret, sub)
+		swapped = true
+	}
+
+	m, err := LoadCodemeldignoreMatcher(f.root, f.home)
+	if !swapped {
+		t.Fatal("the swap seam was not reached")
+	}
+	if err == nil || m != nil || !strings.Contains(err.Error(), f.file) || strings.Contains(err.Error(), ciMarker) {
+		t.Fatalf("matcher = %+v, err = %v; want a refusal naming %s without the marker", m, err, f.file)
+	}
 }

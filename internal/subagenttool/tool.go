@@ -37,6 +37,8 @@ const (
 	filesDeleteArg  = "files_delete"
 	filesMoveArg    = "files_move"
 	filesMkdirArg   = "files_mkdir"
+	modelArg        = "model"
+	effortArg       = "effort"
 	sourceKey       = "source"
 	destinationKey  = "destination"
 )
@@ -68,9 +70,11 @@ type Deps struct {
 	// Activity is the optional live surface for the child lifecycle. It is display-only: the
 	// durable record is the start/end pair below, and a nil sink changes nothing.
 	Activity subagent.ActivitySink
+	Notice   func(string)
 	// WritableFolders returns the symlink-resolved writable folders a child may be handed paths in
 	// right now, or none when the agent whose mode ctx carries could not write them itself without asking.
 	WritableFolders func(context.Context) []string
+	ChildModel      func(model.Selection) (provider.Client, error)
 }
 
 type Tool struct {
@@ -105,7 +109,8 @@ func (t *Tool) Advertise() tools.Metadata {
 			"which grant nothing inside them. It reports back a single summary of what it did, followed by a list of the operations the child was refused. " +
 			"codemeld appends one fixed sentence to the instructions asking the child to name each refused operation and its impact in its reply. " +
 			"Omit files, files_delete, files_move and files_mkdir, or pass them empty, to start a read-only child: it is offered only read tools, " +
-			"cannot create, edit, delete, move or make anything, and is the only form usable in Plan mode.",
+			"cannot create, edit, delete, move or make anything, and is the only form usable in Plan mode. " +
+			"Omit model to run the child on this agent's model and effort; give model as provider/id to run it on another catalogued model.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -141,6 +146,14 @@ func (t *Tool) Advertise() tools.Metadata {
 					"items":       map[string]any{"type": "string"},
 					"description": "Directories inside the project below its root or, in Auto edits, below a declared writable folder, that the child may create with mkdir, along with any missing parent directories that mkdir makes on the way. A listed directory authorizes nothing inside it: a file beneath it still has to be listed in files. Relative, absolute, ~ and ~/ paths are accepted. Optional; omit every path list for a read-only child.",
 				},
+				modelArg: map[string]any{
+					"type":        "string",
+					"description": "The model the child runs on, as provider/id (the same form as codemeld run --model), split on the first /. It must be a catalogued model. Optional; omit it to run on this agent's model and effort.",
+				},
+				effortArg: map[string]any{
+					"type":        "string",
+					"description": "The reasoning effort for the chosen model: one it advertises, or no-reasoning. Defaults to no-reasoning. Only valid with model.",
+				},
 			},
 			"required":             []string{instructionsArg},
 			"additionalProperties": false,
@@ -160,19 +173,19 @@ func (e *PreparationError) Error() string { return ToolName + ": " + e.Reason }
 func (e *PreparationError) Result() tools.Result { return failResult(e.Reason) }
 
 func (t *Tool) Invoke(ctx context.Context, args map[string]any) (tools.Result, error) {
-	instruction, write, remove, moves, dirs, refusal := t.prepare(ctx, args)
+	instruction, write, remove, moves, dirs, sel, refusal := t.prepare(ctx, args)
 	if refusal != nil {
 		return refusal.Result(), nil
 	}
-	return t.InvokeWithPreparedGeneralAgent(ctx, instruction, write, remove, moves, dirs)
+	return t.InvokeWithPreparedGeneralAgent(ctx, instruction, write, remove, moves, dirs, sel)
 }
 
-func (t *Tool) PrepareGeneralAgent(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, []string, error) {
-	instruction, write, remove, moves, dirs, refusal := t.prepare(ctx, args)
+func (t *Tool) PrepareGeneralAgent(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *model.Selection, []string, error) {
+	instruction, write, remove, moves, dirs, sel, refusal := t.prepare(ctx, args)
 	if refusal != nil {
-		return "", nil, nil, nil, nil, nil, refusal
+		return "", nil, nil, nil, nil, nil, nil, refusal
 	}
-	return instruction, write, remove, moves, dirs, schedulerTargets(write, remove, moves, dirs), nil
+	return instruction, write, remove, moves, dirs, sel, schedulerTargets(write, remove, moves, dirs), nil
 }
 
 // schedulerTargets names every path this child may mutate. An authorized create or mkdir also makes
@@ -207,18 +220,29 @@ func schedulerTargets(write, remove map[string]bool, moves map[permissions.MoveP
 	return sortedPaths(targets)
 }
 
-func (t *Tool) prepare(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *PreparationError) {
-	instruction, write, remove, moves, dirs, err := t.validate(ctx, args)
+func (t *Tool) prepare(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *model.Selection, *PreparationError) {
+	instruction, write, remove, moves, dirs, sel, err := t.validate(ctx, args)
 	if err != nil {
-		return "", nil, nil, nil, nil, &PreparationError{Reason: err.Error()}
+		return "", nil, nil, nil, nil, nil, &PreparationError{Reason: err.Error()}
 	}
-	return instruction, write, remove, moves, dirs, nil
+	return instruction, write, remove, moves, dirs, sel, nil
 }
 
-func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool) (tools.Result, error) {
+func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, sel *model.Selection) (tools.Result, error) {
 	snap, ok := t.deps.Snapshot(ctx)
 	if !ok {
 		return failResult("no model is resolvable, so no child agent can start"), nil
+	}
+	chosen := sel != nil && *sel != snap.Model
+	if sel != nil {
+		if t.deps.ChildModel == nil {
+			return failResult("no child model can be built here, so no child agent started"), nil
+		}
+		client, err := t.deps.ChildModel(*sel)
+		if err != nil {
+			return failResult("the child agent's model cannot be used, so no child agent started: " + err.Error()), nil
+		}
+		snap.Model, snap.ModelSource, snap.Client = *sel, model.SourceProject, client
 	}
 	ctx = vcs.WithConfinementMode(ctx, snap.Mode)
 	invocation := ids.NewV7()
@@ -256,7 +280,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 
 	// A failed start record stops the child, so the journal opened above has to be resolved by
 	// hand here: subagent.Run, which normally does it, is never reached.
-	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap)
+	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap, chosen)
 	if err := events.EmitChildAgentStart(store, t.deps.ProjectRoot, start, roots...); err != nil {
 		if journal != nil {
 			journal.Finish(subagent.ReasonFailed)
@@ -287,6 +311,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 		Journal:      journal,
 		InvocationID: invocation,
 		Activity:     t.deps.Activity,
+		Notice:       t.deps.Notice,
 	})
 	end := childEndPayload(invocation, res, time.Since(started))
 	endErr := events.EmitChildAgentEnd(store, t.deps.ProjectRoot, end, roots...)
@@ -309,11 +334,13 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 	return out, nil
 }
 
-func childStartPayload(invocation, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, snap Snapshot) events.ChildAgentStart {
+func childStartPayload(invocation, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, snap Snapshot, chosen bool) events.ChildAgentStart {
 	start := events.ChildAgentStart{
 		InvocationID:      invocation,
 		ProviderID:        snap.Model.Provider,
 		ModelID:           snap.Model.ID,
+		Effort:            snap.Model.Effort,
+		ModelChosen:       chosen,
 		DeclaredPaths:     sortedPaths(write),
 		StepCap:           subagent.DefaultStepCap,
 		InstructionBytes:  int64(len(instruction)),
@@ -472,75 +499,118 @@ func sortedPairs(declared map[permissions.MovePair]bool) []permissions.MovePair 
 	return pairs
 }
 
-func (t *Tool) validate(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, error) {
+func (t *Tool) validate(ctx context.Context, args map[string]any) (string, map[string]bool, map[string]bool, map[permissions.MovePair]bool, map[string]bool, *model.Selection, error) {
 	if err := rejectUnknownArgs(args); err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	instruction, err := requireString(args, instructionsArg)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	if strings.TrimSpace(instruction) == "" {
-		return "", nil, nil, nil, nil, fmt.Errorf("argument %q must not be empty", instructionsArg)
+		return "", nil, nil, nil, nil, nil, fmt.Errorf("argument %q must not be empty", instructionsArg)
+	}
+	sel, err := optionalSelection(args)
+	if err != nil {
+		return "", nil, nil, nil, nil, nil, err
 	}
 	files, filesGiven, err := optionalStringSlice(args, filesArg)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	deletes, deletesGiven, err := optionalStringSlice(args, filesDeleteArg)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	pairs, pairsGiven, err := optionalMovePairs(args)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	mkdirs, mkdirsGiven, err := optionalStringSlice(args, filesMkdirArg)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	for i, raw := range files {
 		switch {
 		case strings.TrimSpace(raw) == "":
-			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesArg, i)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesArg, i)
 		case strings.HasPrefix(raw, "~"):
-			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] %q must not be home-relative", filesArg, i, raw)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("argument %q[%d] %q must not be home-relative", filesArg, i, raw)
 		}
 	}
 	for i, raw := range deletes {
 		switch {
 		case strings.TrimSpace(raw) == "":
-			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesDeleteArg, i)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesDeleteArg, i)
 		case strings.HasPrefix(raw, "~") && raw != "~" && !strings.HasPrefix(raw, "~/"):
-			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] %q uses the unsupported ~user form; only ~ and ~/<subpath> are supported", filesDeleteArg, i, raw)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("argument %q[%d] %q uses the unsupported ~user form; only ~ and ~/<subpath> are supported", filesDeleteArg, i, raw)
 		}
 	}
 	for i, raw := range mkdirs {
 		if strings.TrimSpace(raw) == "" {
-			return "", nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesMkdirArg, i)
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("argument %q[%d] must not be empty", filesMkdirArg, i)
 		}
 	}
 	roots := t.writableRoots(ctx)
 	write, err := t.resolveFiles(files, roots)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	_, remove, err := filetools.ResolveDeclaredScopes(t.deps.Home, t.deps.LaunchDir, nil, deletes)
 	if err != nil {
-		return "", nil, nil, nil, nil, fmt.Errorf("arguments %q and %q: %w", filesArg, filesDeleteArg, err)
+		return "", nil, nil, nil, nil, nil, fmt.Errorf("arguments %q and %q: %w", filesArg, filesDeleteArg, err)
 	}
 	if err := t.confine(filesDeleteArg, remove); err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	moves, err := t.resolveMoves(pairs, pairsGiven, roots)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
 	dirs, err := t.resolveDirs(mkdirs, mkdirsGiven, roots)
 	if err != nil {
-		return "", nil, nil, nil, nil, err
+		return "", nil, nil, nil, nil, nil, err
 	}
-	return instruction, suppliedSet(write, filesGiven), suppliedSet(remove, deletesGiven), moves, dirs, nil
+	return instruction, suppliedSet(write, filesGiven), suppliedSet(remove, deletesGiven), moves, dirs, sel, nil
+}
+
+func optionalSelection(args map[string]any) (*model.Selection, error) {
+	name, modelGiven, err := optionalString(args, modelArg)
+	if err != nil {
+		return nil, err
+	}
+	effort, effortGiven, err := optionalString(args, effortArg)
+	if err != nil {
+		return nil, err
+	}
+	if !modelGiven {
+		if effortGiven {
+			return nil, fmt.Errorf("argument %q %q needs argument %q; omit both to run on this agent's model and effort", effortArg, effort, modelArg)
+		}
+		return nil, nil
+	}
+	providerID, id, ok := strings.Cut(name, "/")
+	if !ok || providerID == "" || id == "" {
+		return nil, fmt.Errorf("argument %q %q must have the form provider/id with both parts non-empty", modelArg, name)
+	}
+	if !effortGiven {
+		effort = model.EffortNoReasoning
+	} else if effort == "" {
+		return nil, fmt.Errorf("argument %q %q must not be empty; omit it for %s", effortArg, effort, model.EffortNoReasoning)
+	}
+	return &model.Selection{Provider: providerID, ID: id, Effort: effort}, nil
+}
+
+func optionalString(args map[string]any, key string) (string, bool, error) {
+	raw, ok := args[key]
+	if !ok {
+		return "", false, nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", true, fmt.Errorf("argument %q must be a string; got %v", key, raw)
+	}
+	return s, true, nil
 }
 
 const writableFolderNote = "; in Auto edits a path may also be inside a declared writable folder"
@@ -846,7 +916,7 @@ func (t *Tool) nestedDeclaration(ctx context.Context, arguments string) (write, 
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return nil, nil, nil, nil, false
 	}
-	_, write, remove, moves, dirs, err := t.validate(ctx, args)
+	_, write, remove, moves, dirs, _, err := t.validate(ctx, args)
 	if err != nil {
 		return nil, nil, nil, nil, false
 	}
@@ -859,9 +929,12 @@ func (t *Tool) nestedDeclaration(ctx context.Context, arguments string) (write, 
 // deny envelope is the authorizer's business, not this package's.
 func refuseChildTool(name string) turn.ToolResult {
 	if childWriteToolNames[name] {
-		return turn.ToolResult{Content: fmt.Sprintf("tool %q is not available to a read-only child agent: its general_agent call declared no path in files, files_delete, files_move or files_mkdir", name)}
+		return turn.ToolResult{
+			Content: fmt.Sprintf("tool %q is not available to a read-only child agent: its general_agent call declared no path in files, files_delete, files_move or files_mkdir", name),
+			Refused: "not available to a read-only child agent",
+		}
 	}
-	return turn.ToolResult{Content: fmt.Sprintf("tool %q is not available to a child agent", name)}
+	return turn.ToolResult{Content: fmt.Sprintf("tool %q is not available to a child agent", name), Refused: "not available to a child agent"}
 }
 
 func render(res subagent.Result) tools.Result {
@@ -906,12 +979,12 @@ func failResult(msg string) tools.Result {
 	return tools.Result{ExitCode: 1, Stderr: []byte(ToolName + ": " + msg + "\n")}
 }
 
-var allowedArgs = map[string]struct{}{instructionsArg: {}, filesArg: {}, filesDeleteArg: {}, filesMoveArg: {}, filesMkdirArg: {}}
+var allowedArgs = map[string]struct{}{instructionsArg: {}, filesArg: {}, filesDeleteArg: {}, filesMoveArg: {}, filesMkdirArg: {}, modelArg: {}, effortArg: {}}
 
 func rejectUnknownArgs(args map[string]any) error {
 	for key := range args {
 		if _, ok := allowedArgs[key]; !ok {
-			return fmt.Errorf("unexpected argument %q; only %s, %s, %s, %s and %s are accepted", key, instructionsArg, filesArg, filesDeleteArg, filesMoveArg, filesMkdirArg)
+			return fmt.Errorf("unexpected argument %q; only %s, %s, %s, %s, %s, %s and %s are accepted", key, instructionsArg, filesArg, filesDeleteArg, filesMoveArg, filesMkdirArg, modelArg, effortArg)
 		}
 	}
 	return nil

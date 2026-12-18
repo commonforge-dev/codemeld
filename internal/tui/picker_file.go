@@ -14,7 +14,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 
-	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/permissions"
 )
 
 // filePickerPage is the Pages name the file-reference picker overlay is mounted under while
@@ -39,6 +39,7 @@ type fileRefSearchFunc func(ctx context.Context, query string, emit func(path st
 type filePickerSession struct {
 	atByte           int
 	projectRoot      string
+	realRoot         string
 	home             string
 	query            string
 	allServers       []string
@@ -48,6 +49,9 @@ type filePickerSession struct {
 	searchGeneration uint64
 	searchCancel     context.CancelFunc
 	search           fileRefSearchFunc
+	body             *tview.Flex
+	note             *tview.TextView
+	noteShown        bool
 }
 
 // SetHome installs the bootstrap-resolved home directory the file-reference picker uses to
@@ -71,19 +75,21 @@ func (a *App) openFilePicker(atByte int) {
 	if projectRoot == "" || a.home == "" {
 		return // no production sources installed: the trigger is inert
 	}
-	sess := &filePickerSession{atByte: atByte, projectRoot: projectRoot, home: a.home}
+	realRoot, err := filepath.EvalSymlinks(projectRoot)
+	if err != nil {
+		realRoot = projectRoot
+	}
+	sess := &filePickerSession{atByte: atByte, projectRoot: projectRoot, realRoot: realRoot, home: a.home}
 	if a.mcpServerNames != nil {
 		sess.allServers = a.mcpServerNames()
 		sess.servers = sess.allServers
 	}
-	sess.search = func(ctx context.Context, query string, emit func(path string)) error {
-		return searchFileRefs(ctx, sess.projectRoot, sess.home, query, emit)
-	}
+	sess.search = a.fileRefSearch(sess)
 	overlay, field := a.buildFilePicker(sess)
 	a.filePicker = sess
 	a.filePickerOpen = true
 	a.filePickerPrev = a.app.GetFocus()
-	a.pages.AddPage(filePickerPage, wrapOverlayPage(centeredModal(overlay)), true, true)
+	a.pages.AddPage(filePickerPage, wrapOverlayPage(fileRefModal(overlay)), true, true)
 	a.app.SetFocus(field)
 }
 
@@ -106,12 +112,23 @@ func (a *App) buildFilePicker(sess *filePickerSession) (tview.Primitive, *tview.
 	field.SetChangedFunc(func(text string) { a.onFileRefQueryChanged(sess, text) })
 	field.SetInputCapture(a.filePickerFieldKeys)
 
+	note := tview.NewTextView().SetDynamicColors(true).SetWordWrap(true).SetText(fileRefLinkNote)
+	note.SetTextColor(tcell.ColorDefault).SetBackgroundColor(tcell.ColorDefault)
+	note.SetMouseCapture(func(action tview.MouseAction, _ *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
+		return action, nil
+	})
 	body := tview.NewFlex().
 		SetDirection(tview.FlexRow).
 		AddItem(field, 1, 0, true).
-		AddItem(list, 0, 1, false)
+		AddItem(list, 0, 1, false).
+		AddItem(note, 0, 0, false)
 	body.SetBorder(true)
 	body.SetTitle(" reference ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		sess.fitLinkNote(width - 2)
+		return x + 1, y + 1, width - 2, height - 2
+	})
+	sess.body, sess.note = body, note
 	return body, field
 }
 
@@ -186,6 +203,7 @@ func (a *App) renderFileRefPlaceholder(sess *filePickerSession, text string) {
 
 func (a *App) resetFileRefList(sess *filePickerSession) {
 	sess.shown = nil
+	sess.showLinkNote(false)
 	sess.list.Clear()
 	for _, name := range sess.servers {
 		sess.list.AddItem(name+fileRefServerSuffix, "", 0, nil)
@@ -216,8 +234,19 @@ func (a *App) applyFileRefSearchRow(sess *filePickerSession, gen uint64, path st
 		a.resetFileRefList(sess)
 	}
 	sess.shown = append(sess.shown, path)
-	sess.list.AddItem(path, "", 0, nil)
+	label := fileRefRowLabel(path)
+	if sess.isFileRefLink(path) {
+		sess.list.AddItem("[teal]"+label+"[-]", "", 0, nil)
+		sess.showLinkNote(true)
+		return
+	}
+	sess.list.AddItem(label, "", 0, nil)
 }
+
+// Shows every character forcedBreaks would delete, so the list cannot join a name into live markup.
+var visibleBreaks = strings.NewReplacer("\n", `\n`, "\v", `\v`, "\f", `\f`, "\r", `\r`, "\u0085", `\u0085`, "\u2028", `\u2028`, "\u2029", `\u2029`)
+
+func fileRefRowLabel(path string) string { return escapeTags(visibleBreaks.Replace(path)) }
 
 func (a *App) applyFileRefSearchFinal(sess *filePickerSession, gen uint64, err error) {
 	if !a.ownsFileRefSearch(sess, gen) {
@@ -258,11 +287,19 @@ func (a *App) confirmFileRef() {
 		return
 	}
 	server := idx < len(sess.servers)
-	var path string
+	var path, abs string
+	blockedImage := false
 	if server {
 		path = sess.servers[idx]
 	} else {
-		path = sess.shown[idx-len(sess.servers)]
+		row := sess.shown[idx-len(sess.servers)]
+		path = sess.fileRefToken(row)
+		abs = sess.fileRefAbs(row)
+		_, blockedImage = a.fileRefBlocked.Current().Blocking(abs)
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		blockedImage = blockedImage && isImageExtension(path)
 	}
 	atByte := sess.atByte
 	projectRoot := a.refProjectRoot()
@@ -272,8 +309,15 @@ func (a *App) confirmFileRef() {
 		return
 	}
 	end := fileRefTokenEnd(text, atByte)
+	if blockedImage {
+		a.input.Replace(atByte, end, "")
+		a.Notice(imageAttachErrorNotice(path, errors.New("path is blocked")))
+		return
+	}
 	if !server && isImageExtension(path) && projectRoot != "" && a.home != "" {
-		att, err := resolveImageAttachment(projectRoot, a.home, path)
+		// Read the file the blocked check saw; the token is user syntax ("~" expands to home).
+		att, err := resolveImageAttachment(projectRoot, a.home, abs)
+		att.path = path
 		switch {
 		case err == nil:
 			// Replace the '@token' with a removable "[<basename>]" image token (its image bytes
@@ -326,33 +370,10 @@ func (a *App) dismissFilePicker(leaveLiteral bool) {
 
 const fileRefSearchLimit = 50
 
-func walkFileRefPaths(ctx context.Context, projectRoot, home string, visit func(path string) error) error {
-	matcher, err := filetools.LoadCodemeldignoreMatcher(projectRoot, home)
-	if err != nil {
-		return err
-	}
-	var ignore []filetools.IgnoreMatcher
-	if matcher != nil {
-		ignore = []filetools.IgnoreMatcher{matcher}
-	}
-	return filetools.WalkContext(ctx, filetools.WalkOptions{
-		Root:           projectRoot,
-		ProjectRoot:    projectRoot,
-		IncludeIgnored: false,
-		Ignore:         ignore,
-	}, func(e filetools.WalkEntry) error {
-		path := e.RelPath
-		if e.Kind == filetools.EntryDir {
-			path += "/"
-		}
-		return visit(path)
-	})
-}
-
-func searchFileRefs(ctx context.Context, projectRoot, home, query string, emit func(path string)) error {
+func searchFileRefs(ctx context.Context, projectRoot, home string, blocked *permissions.BlockedPaths, query string, emit func(path string)) error {
 	q := strings.ToLower(query)
 	var matches []string
-	err := walkFileRefPaths(ctx, projectRoot, home, func(path string) error {
+	err := walkFileRefPaths(ctx, projectRoot, home, blocked, func(path string) error {
 		if matchesFileRefQuery(path, q) {
 			matches = append(matches, path)
 		}

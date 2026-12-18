@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ type queueFixture struct {
 	accept    bool
 	flushes   int
 	flushErr  error
+	loop      []*sentPrompt
 }
 
 type sentPrompt struct {
@@ -52,7 +54,7 @@ func newQueueFixture(t *testing.T) *queueFixture {
 	f.a.SetSubmit(func(input string, parts ...sessions.ContentPart) bool {
 		if f.busy {
 			if f.turnTakes && !f.a.HasQueuedPrompt() {
-				f.a.SendingPrompt(input, parts...)
+				f.addToLoop(input, parts)
 				return true
 			}
 			f.a.EnqueuePrompt(input, parts...)
@@ -65,6 +67,47 @@ func newQueueFixture(t *testing.T) *queueFixture {
 		return true
 	})
 	return f
+}
+
+func (f *queueFixture) addToLoop(text string, parts []sessions.ContentPart) {
+	m := &sentPrompt{text: text, parts: parts}
+	f.loop = append(f.loop, m)
+	f.a.SendingPrompt(&testReceipt{withdraw: func() bool {
+		i := slices.Index(f.loop, m)
+		if i < 0 {
+			return false
+		}
+		f.loop = slices.Delete(f.loop, i, i+1)
+		return true
+	}}, text, parts...)
+}
+
+type testReceipt struct {
+	withdraw  func() bool
+	discarded bool
+}
+
+func (r *testReceipt) Withdraw() bool { return r.withdraw() }
+
+func (r *testReceipt) Discarded() bool { return r.discarded }
+
+func (f *queueFixture) newestSending(n int) []PendingReceipt {
+	var out []PendingReceipt
+	for i := len(f.a.queued) - 1; i >= 0 && len(out) < n; i-- {
+		if f.a.queued[i].sending {
+			out = append(out, f.a.queued[i].receipt)
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
+func (f *queueFixture) loopTexts() []string {
+	var out []string
+	for _, m := range f.loop {
+		out = append(out, m.text)
+	}
+	return out
 }
 
 func queueTestStore(path string) *sessions.Store {
@@ -517,6 +560,36 @@ func TestTurnEnded_DiscardFlushRetryPersistsOneEventPerPrompt(t *testing.T) {
 	}
 }
 
+func TestQueuedPrompt_UpOnARecordedDiscardKeepsItsRecord(t *testing.T) {
+	f := newQueueFixture(t)
+	f.busy = true
+	f.enterText("run the tests")
+	f.busy = false
+	f.flushErr = errors.New("flush hook failed")
+	f.a.TurnEnded(turnOutcomeInterrupted)
+
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != "run the tests" {
+		t.Fatalf("recalled draft = %q, want a copy of the recorded message", got)
+	}
+	if got := f.a.NoticeText(); got != notSentNotice {
+		t.Fatalf("notice = %q, want %q", got, notSentNotice)
+	}
+	if want := []string{"queued: run the tests"}; !equalStrings(f.queueRowLines(), want) {
+		t.Fatalf("queue rows = %q, want the recorded row kept on its recovery path", f.queueRowLines())
+	}
+
+	f.flushErr = nil
+	f.a.TurnEnded(turnOutcomeInterrupted)
+	want := []events.QueuedPromptDiscarded{{Text: "run the tests", Reason: turnOutcomeInterrupted}}
+	if got := f.discardedEvents(); !slices.Equal(got, want) {
+		t.Fatalf("persisted discard events = %+v, want %+v", got, want)
+	}
+	if got := strings.Count(f.a.TranscriptText(), neverSentPrefix); got != 1 {
+		t.Fatalf("transcript has %d never-sent lines, want 1", got)
+	}
+}
+
 func (f *queueFixture) inMemoryDiscardCount() int {
 	f.t.Helper()
 	n := 0
@@ -642,7 +715,7 @@ func TestUserMessagesUnsent_CompletedDrainsRecordedDiscard(t *testing.T) {
 		t.Fatalf("append discard: %v", err)
 	}
 
-	f.a.UserMessagesUnsent(f.store, 2, 1, turnOutcomeCompleted)()
+	f.a.UserMessagesUnsent(f.store, f.newestSending(2), 1, turnOutcomeCompleted)()
 
 	if len(f.sent) != 1 || f.sent[0].text != "second extra" {
 		t.Fatalf("sent = %+v, want only the live row", f.sent)
@@ -712,7 +785,7 @@ func TestUserMessagesUnsent_TransitionsSendingRowInPlace(t *testing.T) {
 		if got := f.queueRowLines(); !equalStrings(got, want) {
 			t.Fatalf("queue rows = %q, want %q", got, want)
 		}
-		end := f.a.UserMessagesUnsent(f.store, 1, 0, outcome)
+		end := f.a.UserMessagesUnsent(f.store, f.newestSending(1), 0, outcome)
 		if !f.a.HasQueuedPrompt() {
 			t.Fatal("HasQueuedPrompt = false with an unsent message not yet applied, want later submits to fall back")
 		}
@@ -774,7 +847,7 @@ func TestUserMessagesUnsent_HonorsRecordedDiscards(t *testing.T) {
 
 	t.Run("recorded discard is not appended again", func(t *testing.T) {
 		f := setup(t)
-		f.a.UserMessagesUnsent(f.store, 2, 1, turnOutcomeInterrupted)()
+		f.a.UserMessagesUnsent(f.store, f.newestSending(2), 1, turnOutcomeInterrupted)()
 		want := []events.QueuedPromptDiscarded{
 			{Text: "first extra", Reason: turnOutcomeInterrupted},
 			{Text: "second extra", Reason: turnOutcomeInterrupted},
@@ -798,7 +871,7 @@ func TestDiscardHeldPrompts_RecordsHeldRowsInTheSessionLeft(t *testing.T) {
 	if _, err := events.Append(f.store, events.QueuedPromptDiscarded{Text: "unsent extra", Reason: turnOutcomeInterrupted}); err != nil {
 		t.Fatalf("append discard: %v", err)
 	}
-	end := f.a.UserMessagesUnsent(f.store, 1, 1, turnOutcomeCompleted)
+	end := f.a.UserMessagesUnsent(f.store, f.newestSending(1), 1, turnOutcomeCompleted)
 
 	f.a.DiscardHeldPrompts()
 	fresh := queueTestStore(filepath.Join(t.TempDir(), "fresh.json"))
@@ -846,12 +919,12 @@ func TestUserMessagesUnsent_EachTurnEndAppliesItsOwnBatch(t *testing.T) {
 		if _, err := events.Append(f.store, events.QueuedPromptDiscarded{Text: "prior extra", Reason: turnOutcomeInterrupted}); err != nil {
 			t.Fatalf("append discard: %v", err)
 		}
-		endPrior := f.a.UserMessagesUnsent(f.store, 1, 1, turnOutcomeInterrupted)
+		endPrior := f.a.UserMessagesUnsent(f.store, f.newestSending(1), 1, turnOutcomeInterrupted)
 		f.a.DiscardHeldPrompts()
 		fresh := queueTestStore(filepath.Join(t.TempDir(), "fresh.json"))
 		f.a.SetActiveStore(fresh)
 		f.enterText("fresh extra")
-		endFresh := f.a.UserMessagesUnsent(fresh, 1, 0, turnOutcomeCompleted)
+		endFresh := f.a.UserMessagesUnsent(fresh, f.newestSending(1), 0, turnOutcomeCompleted)
 		f.busy = false
 
 		endFresh()
@@ -880,13 +953,13 @@ func TestUserMessagesUnsent_EachTurnEndAppliesItsOwnBatch(t *testing.T) {
 
 	t.Run("within one session", func(t *testing.T) {
 		f := newQueueFixture(t)
-		endFirst := f.a.UserMessagesUnsent(f.store, 0, 0, turnOutcomeCompleted)
+		endFirst := f.a.UserMessagesUnsent(f.store, f.newestSending(0), 0, turnOutcomeCompleted)
 		f.busy, f.turnTakes = true, true
 		f.enterText("second extra")
 		if _, err := events.Append(f.store, events.QueuedPromptDiscarded{Text: "second extra", Reason: turnOutcomeInterrupted}); err != nil {
 			t.Fatalf("append discard: %v", err)
 		}
-		endSecond := f.a.UserMessagesUnsent(f.store, 1, 1, turnOutcomeInterrupted)
+		endSecond := f.a.UserMessagesUnsent(f.store, f.newestSending(1), 1, turnOutcomeInterrupted)
 		f.busy = false
 
 		endSecond()
@@ -922,10 +995,11 @@ func TestUserMessagesUnsent_DoesNotWaitOnBusyEventLoop(t *testing.T) {
 
 	var end func()
 	a.app.QueueUpdate(func() {
-		a.SendingPrompt("held message")
+		r := &testReceipt{withdraw: func() bool { return false }}
+		a.SendingPrompt(r, "held message")
 		returned := make(chan struct{})
 		go func() {
-			end = a.UserMessagesUnsent(a.ActiveStore(), 1, 0, turnOutcomeCompleted)
+			end = a.UserMessagesUnsent(a.ActiveStore(), []PendingReceipt{r}, 0, turnOutcomeCompleted)
 			close(returned)
 		}()
 		select {
@@ -946,30 +1020,262 @@ func TestUserMessagesUnsent_DoesNotWaitOnBusyEventLoop(t *testing.T) {
 	}
 }
 
-func TestQueuedPrompt_RecallSkipsSendingRows(t *testing.T) {
+func TestQueuedPrompt_UpWithdrawsNewestRowAcrossQueuedAndSending(t *testing.T) {
 	f := newQueueFixture(t)
 	f.busy, f.turnTakes = true, true
 	f.enterText("first extra")
 	f.turnTakes = false
 	f.enterText("second extra")
-	if got := screenText(drawPrimitive(t, f.a.input, 60, 3)); !strings.Contains(got, queuedPromptHint) {
-		t.Fatalf("input row = %q, want the queue-edit hint while a queued row exists", got)
-	}
 
 	f.pressKey(tcell.KeyUp)
 	if got := f.a.input.GetText(); got != "second extra" {
-		t.Fatalf("recalled draft = %q, want the newest queued row", got)
+		t.Fatalf("recalled draft = %q, want the newest row", got)
 	}
-	if want := []string{sendingRowPrefix + "first extra"}; !equalStrings(f.queueRowLines(), want) {
+	if want := []string{"sending: first extra"}; !equalStrings(f.queueRowLines(), want) {
 		t.Fatalf("queue rows = %q, want %q", f.queueRowLines(), want)
 	}
 
 	f.a.input.SetText("")
-	if f.a.recallQueuedPrompt() {
-		t.Fatal("recall took a sending row")
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != "first extra" {
+		t.Fatalf("recalled draft = %q, want the sending row", got)
 	}
-	if got := screenText(drawPrimitive(t, f.a.input, 60, 3)); strings.Contains(got, queuedPromptHint) {
-		t.Errorf("input row = %q, want no queue-edit hint with only a sending row", got)
+	if len(f.loop) != 0 || f.queueRowLines() != nil {
+		t.Fatalf("turn pending = %q rows = %q, want the original withdrawn from both", f.loopTexts(), f.queueRowLines())
+	}
+	if got := f.a.NoticeText(); strings.Contains(got, "another message") {
+		t.Fatalf("notice = %q, want no already-sent notice for a withdrawn message", got)
+	}
+
+	f.a.input.SetText("")
+	f.busy = false
+	f.a.TurnEnded(turnOutcomeCompleted)
+	if len(f.sent) != 0 || len(f.loop) != 0 {
+		t.Fatalf("sent = %+v pending = %q, want an abandoned edit to send neither version", f.sent, f.loopTexts())
+	}
+}
+
+func TestQueuedPrompt_UpWithdrawsTheRecalledMessageAmongIdenticalTexts(t *testing.T) {
+	f := newQueueFixture(t)
+	f.busy, f.turnTakes = true, true
+	f.enterText("same")
+	f.enterText("other")
+	f.enterText("same")
+	first := f.loop[0]
+
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != "same" {
+		t.Fatalf("recalled draft = %q, want %q", got, "same")
+	}
+	if len(f.loop) != 2 || f.loop[0] != first || f.loop[1].text != "other" {
+		t.Fatalf("turn pending = %q, want the older identical message kept first", f.loopTexts())
+	}
+
+	f.a.input.SetText("same, edited")
+	f.pressKey(tcell.KeyEnter)
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != "same, edited" {
+		t.Fatalf("second recall = %q, want the resubmitted edit", got)
+	}
+	f.a.input.SetText("final")
+	f.pressKey(tcell.KeyEnter)
+	if want := []string{"same", "other", "final"}; !slices.Equal(f.loopTexts(), want) || f.loop[0] != first {
+		t.Fatalf("turn pending = %q, want %q with untouched messages in order", f.loopTexts(), want)
+	}
+	if want := []string{"sending: same", "sending: other", "sending: final"}; !equalStrings(f.queueRowLines(), want) {
+		t.Fatalf("queue rows = %q, want %q", f.queueRowLines(), want)
+	}
+}
+
+func TestQueuedPrompt_UpOnAConsumedMessageStartsANewDraft(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		discarded bool
+		notice    string
+	}{
+		{"taken", false, alreadySentNotice},
+		{"discarded", true, notSentNotice},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQueueFixture(t)
+			f.busy, f.turnTakes = true, true
+			f.enterText("run the tests")
+			taken := f.loop[0]
+			f.loop = nil
+			f.a.queued[0].receipt.(*testReceipt).discarded = tc.discarded
+
+			f.pressKey(tcell.KeyUp)
+			if got := f.a.input.GetText(); got != "run the tests" {
+				t.Fatalf("recalled draft = %q, want a copy of the consumed message", got)
+			}
+			if got := f.a.NoticeText(); got != tc.notice {
+				t.Fatalf("notice = %q, want %q", got, tc.notice)
+			}
+			if want := []string{"sending: run the tests"}; !equalStrings(f.queueRowLines(), want) {
+				t.Fatalf("queue rows = %q, want the consumed message left on its delivery path", f.queueRowLines())
+			}
+
+			f.pressKey(tcell.KeyEnter)
+			if len(f.loop) != 1 || f.loop[0] == taken || f.loop[0].text != "run the tests" {
+				t.Fatalf("turn pending = %q, want Enter to add a distinct second message", f.loopTexts())
+			}
+			f.a.UserMessageAdded(nil, f.store, "run the tests", nil)
+			if want := []string{"sending: run the tests"}; !equalStrings(f.queueRowLines(), want) {
+				t.Fatalf("queue rows = %q, want only the second message waiting", f.queueRowLines())
+			}
+		})
+	}
+}
+
+func TestQueuedPrompt_SendingRecallRestoresTheFullDraft(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fill func(in *inputField)
+	}{
+		{"multiline paste and image", func(in *inputField) {
+			in.SetText("look at\n")
+			pasteInto(in, "one\ntwo\nthree\nfour\nfive\nsix\n")
+			in.addAttachment(testImageAttachment("diagram.png", 12), "diagram.png")
+		}},
+		{"image only", func(in *inputField) {
+			in.addAttachment(testImageAttachment("shot.png", 20), "shot.png")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQueueFixture(t)
+			f.busy, f.turnTakes = true, true
+			tc.fill(f.a.input)
+			want := f.a.input.snapshotDraft()
+			f.pressKey(tcell.KeyEnter)
+			if len(f.loop) != 1 {
+				t.Fatalf("turn pending = %q, want the message held", f.loopTexts())
+			}
+			original := *f.loop[0]
+
+			f.pressKey(tcell.KeyUp)
+			if got := f.a.input.snapshotDraft(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("restored draft = %+v, want %+v", got, want)
+			}
+			f.pressKey(tcell.KeyEnter)
+			if len(f.loop) != 1 || !reflect.DeepEqual(*f.loop[0], original) {
+				t.Fatalf("resubmitted = %+v, want %+v", f.loop, original)
+			}
+		})
+	}
+}
+
+func TestQueuedPrompt_RecallKeepsALiteralSkillPromptAsTyped(t *testing.T) {
+	f := newQueueFixture(t)
+	var literal []string
+	f.literalPrompt(&literal)
+	f.busy, f.turnTakes = true, true
+	f.a.SetSubmit(func(input string, _ ...sessions.ContentPart) bool {
+		return f.a.SubmitLiteral("expanded body of " + input)
+	})
+	f.enterText("/review the diff")
+	if want := []string{"expanded body of /review the diff"}; !slices.Equal(f.loopTexts(), want) {
+		t.Fatalf("turn pending = %q, want %q", f.loopTexts(), want)
+	}
+
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != "/review the diff" {
+		t.Fatalf("recalled draft = %q, want the typed skill command unexpanded", got)
+	}
+	if len(f.loop) != 0 || len(literal) != 0 {
+		t.Fatalf("pending = %q literal = %q, want recall to run nothing", f.loopTexts(), literal)
+	}
+}
+
+func TestQueuedPrompt_RejectedEnterKeepsTheWithdrawnDraft(t *testing.T) {
+	f := newQueueFixture(t)
+	f.busy, f.turnTakes = true, true
+	f.enterText("draft")
+	f.pressKey(tcell.KeyUp)
+
+	f.busy, f.accept = false, false
+	f.pressKey(tcell.KeyEnter)
+	if got := f.a.input.GetText(); got != "draft" || len(f.loop) != 0 || len(f.sent) != 0 || f.queueRowLines() != nil {
+		t.Fatalf("input = %q pending = %q sent = %+v rows = %q, want the withdrawn draft still editable and nothing sent",
+			got, f.loopTexts(), f.sent, f.queueRowLines())
+	}
+
+	f.accept = true
+	f.pressKey(tcell.KeyEnter)
+	if len(f.sent) != 1 || f.sent[0].text != "draft" {
+		t.Fatalf("sent = %+v, want the draft sent once", f.sent)
+	}
+}
+
+func TestQueuedPrompt_CallbacksAfterWithdrawalTouchOnlyTheirRows(t *testing.T) {
+	f := newQueueFixture(t)
+	f.busy, f.turnTakes = true, true
+	f.enterText("a")
+	f.enterText("b")
+	f.enterText("c")
+	f.pressKey(tcell.KeyUp)
+	f.a.input.SetText("")
+
+	f.a.UserMessageAdded(nil, f.store, "a", nil)
+	if want := []string{"sending: b"}; !equalStrings(f.queueRowLines(), want) {
+		t.Fatalf("queue rows = %q, want %q", f.queueRowLines(), want)
+	}
+	end := f.a.UserMessagesUnsent(f.store, f.newestSending(1), 0, turnOutcomeCompleted)
+	f.busy = false
+	end()
+	if len(f.sent) != 1 || f.sent[0].text != "b" || f.queueRowLines() != nil {
+		t.Fatalf("sent = %+v rows = %q, want only the untouched unsent message sent", f.sent, f.queueRowLines())
+	}
+}
+
+func TestUserMessagesUnsent_WithdrawalBeforeAFailedTurnEndStaysWithdrawn(t *testing.T) {
+	for _, outcome := range []string{turnOutcomeInterrupted, turnOutcomeTurnFailed} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newQueueFixture(t)
+			f.busy, f.turnTakes = true, true
+			f.enterText("same")
+			f.enterText("same")
+			if _, err := events.Append(f.store, events.QueuedPromptDiscarded{Text: "same", Reason: outcome}); err != nil {
+				t.Fatalf("append discard: %v", err)
+			}
+			end := f.a.UserMessagesUnsent(f.store, f.newestSending(2), 1, outcome)
+
+			f.pressKey(tcell.KeyUp)
+			if got := f.a.input.GetText(); got != "same" || !equalStrings(f.loopTexts(), []string{"same"}) {
+				t.Fatalf("input = %q pending = %q, want the newest copy withdrawn into the input", got, f.loopTexts())
+			}
+			f.busy = false
+			end()
+
+			if got := strings.Count(f.a.TranscriptText(), neverSentPrefix+"same"); got != 1 {
+				t.Fatalf("transcript has %d not-sent lines, want only the untouched copy:\n%s", got, f.a.TranscriptText())
+			}
+			want := []events.QueuedPromptDiscarded{{Text: "same", Reason: outcome}}
+			if got := f.discardedEvents(); !slices.Equal(got, want) {
+				t.Fatalf("discard events = %+v, want %+v", got, want)
+			}
+			if f.queueRowLines() != nil || len(f.sent) != 0 || f.a.input.GetText() != "same" {
+				t.Fatalf("rows = %q sent = %+v input = %q, want nothing held or sent and the withdrawn draft kept",
+					f.queueRowLines(), f.sent, f.a.input.GetText())
+			}
+		})
+	}
+}
+
+func TestDispatchQueuedFront_HeldAgainKeepsItsOwnDraft(t *testing.T) {
+	f := newQueueFixture(t)
+	f.busy = true
+	f.enterText("queued work")
+	f.a.SetSubmit(func(input string, parts ...sessions.ContentPart) bool {
+		f.addToLoop(input, parts)
+		return true
+	})
+	f.a.input.SetText("half typed")
+	f.a.TurnEnded(turnOutcomeCompleted)
+
+	f.a.input.SetText("")
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != "queued work" {
+		t.Fatalf("recalled draft = %q, want the held prompt's own draft", got)
 	}
 }
 
@@ -978,7 +1284,7 @@ func TestDispatchQueuedFront_SkipsEchoWhenRunningTurnTakesIt(t *testing.T) {
 	f.busy = true
 	f.enterText("queued work")
 	f.a.SetSubmit(func(input string, parts ...sessions.ContentPart) bool {
-		f.a.SendingPrompt(input, parts...)
+		f.addToLoop(input, parts)
 		return true
 	})
 
@@ -996,7 +1302,7 @@ func (f *queueFixture) literalPrompt(sent *[]string) {
 	f.a.SetLiteralPrompt(func(text string, parts ...sessions.ContentPart) bool {
 		if f.busy {
 			if f.turnTakes && !f.a.HasQueuedPrompt() {
-				f.a.SendingPrompt(text, parts...)
+				f.addToLoop(text, parts)
 				return true
 			}
 			f.a.EnqueuePrompt(text, parts...)
@@ -1046,7 +1352,7 @@ func TestDispatchQueuedFront_RolledBackLiteralStaysLiteral(t *testing.T) {
 	if want := []string{sendingRowPrefix + "/help joined"}; !equalStrings(f.queueRowLines(), want) {
 		t.Fatalf("queue rows = %q, want %q", f.queueRowLines(), want)
 	}
-	end := f.a.UserMessagesUnsent(f.store, 1, 0, turnOutcomeCompleted)
+	end := f.a.UserMessagesUnsent(f.store, f.newestSending(1), 0, turnOutcomeCompleted)
 	f.busy = false
 	end()
 

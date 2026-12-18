@@ -494,6 +494,7 @@ type independentQuestionKey struct {
 	outOfRootFileWrite   bool
 	outOfRootReadScope   bool
 	exceptionalAuthority string
+	allowOnceNotKept     bool
 }
 
 // independentQuestions partitions one group's unresolved calls into approval questions, each the
@@ -523,6 +524,7 @@ func independentQuestions(prompts []permissions.BatchPromptRequest, displays []P
 			outOfRootFileWrite:   display.OutOfRootFileWrite,
 			outOfRootReadScope:   display.OutOfRootReadScope,
 			exceptionalAuthority: display.ExceptionalAuthority,
+			allowOnceNotKept:     p.Escalation.AllowOnceNotKept,
 		}
 		if at, ok := seen[key]; ok {
 			questions[at] = append(questions[at], i)
@@ -674,7 +676,11 @@ func buildBatchPromptRequest(prompts []permissions.BatchPromptRequest, displays 
 		return buildPromptRequest(p.Req, displayAt(displays, p.Index), p.Escalation)
 	}
 	rep := prompts[0]
-	pr, err := buildPromptRequest(rep.Req, displayAt(displays, rep.Index), permissions.ScopeEscalation{})
+	var shared permissions.ScopeEscalation
+	for _, p := range prompts {
+		shared.AllowOnceNotKept = shared.AllowOnceNotKept || p.Escalation.AllowOnceNotKept
+	}
+	pr, err := buildPromptRequest(rep.Req, displayAt(displays, rep.Index), shared)
 	if err != nil {
 		return tui.PromptRequest{}, err
 	}

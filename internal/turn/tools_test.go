@@ -1018,6 +1018,106 @@ func TestToolLoop_ResultNoticeFollowsTheDenialLine(t *testing.T) {
 	}
 }
 
+func TestToolLoop_RefusedResultShowsRefusalLine(t *testing.T) {
+	const reason = "target's parent directory is outside the project root"
+	cases := []struct {
+		name    string
+		tool    string
+		args    string
+		content string
+		want    string
+	}{
+		{"read", "read", `{"path":"../elsewhere/notes.md"}`, "read target rejected: " + reason,
+			"Refused Read ../elsewhere/notes.md: " + reason},
+		{"edit", "edit", `{"path":"notes.txt","old_string":"a","new_string":"b"}`, "edit target rejected: " + reason,
+			"Refused Edit notes.txt: " + reason},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+			store.Append(textMsg("user", "go"))
+			client := &scriptedClient{rounds: [][][]byte{
+				{toolCallsChunk(toolFrag(0, "call_1", tc.tool, tc.args))},
+				finalAnswer("done"),
+			}}
+			disp := &fakeDispatcher{resultFn: func(AssembledToolCall) (ToolResult, error) {
+				return ToolResult{Content: tc.content, Refused: reason}, nil
+			}}
+			var notices []string
+			loop := NewToolLoop(Deps{
+				Active:     selectedState("openai", "gpt-x", model.EffortDefault),
+				Store:      store,
+				Client:     client,
+				ToolNotice: func(text string) { notices = append(notices, text) },
+			}, disp, 3)
+
+			if err := loop.Run(context.Background()); err != nil {
+				t.Fatalf("loop.Run() error = %v, want nil", err)
+			}
+			if len(notices) != 1 || notices[0] != tc.want {
+				t.Fatalf("notices = %q, want exactly [%q]", notices, tc.want)
+			}
+			recs := store.Records()
+			tools := toolMessages(recs)
+			if len(tools) != 1 || tools[0].Content.Text() != tc.content {
+				t.Fatalf("tool messages = %+v, want one with content %q", tools, tc.content)
+			}
+			if final := lastAssistantText(recs); final != "done" {
+				t.Fatalf("final assistant text = %q, want %q", final, "done")
+			}
+		})
+	}
+}
+
+func TestToolLoop_NoRefusalLineWithoutRefusedMarker(t *testing.T) {
+	guardEnvelope := permissions.BuildGuardDenyEnvelope()
+	cases := []struct {
+		name       string
+		result     ToolResult
+		wantDenied bool
+	}{
+		{"success", ToolResult{Content: "file contents"}, false},
+		{"ran and failed", ToolResult{Content: "no such file\nexit status 1"}, false},
+		{"denied", ToolResult{Content: guardEnvelope, Denied: true}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+			store.Append(textMsg("user", "read it"))
+			client := &scriptedClient{rounds: [][][]byte{
+				{toolCallsChunk(toolFrag(0, "call_1", "read", `{"path":"notes.txt"}`))},
+				finalAnswer("done"),
+			}}
+			disp := &fakeDispatcher{resultFn: func(AssembledToolCall) (ToolResult, error) {
+				return tc.result, nil
+			}}
+			var notices []string
+			loop := NewToolLoop(Deps{
+				Active:     selectedState("openai", "gpt-x", model.EffortDefault),
+				Store:      store,
+				Client:     client,
+				ToolNotice: func(text string) { notices = append(notices, text) },
+			}, disp, 3)
+
+			if err := loop.Run(context.Background()); err != nil {
+				t.Fatalf("loop.Run() error = %v, want nil", err)
+			}
+			denied := 0
+			for _, n := range notices {
+				if strings.HasPrefix(n, "Refused") {
+					t.Fatalf("notices = %q, want no Refused line", notices)
+				}
+				if strings.HasPrefix(n, "Denied ") {
+					denied++
+				}
+			}
+			if tc.wantDenied && denied != 1 {
+				t.Fatalf("notices = %q, want one Denied line", notices)
+			}
+		})
+	}
+}
+
 // Fail-closed: a denied result whose content is not a positively-classifiable deny
 // envelope is terminal, never mode-continuation. This guards the classifier bypass — a malformed,
 // reasonless, or unknown envelope must not be mistaken for a recoverable mode denial. The provider is
@@ -4037,6 +4137,7 @@ type midTurnHarness struct {
 	finalizes     int
 	suggestions   int
 	writeFailures []sessions.WriteReason
+	receipts      []*UserMessageReceipt
 }
 
 type midTurnScript struct {
@@ -4088,8 +4189,219 @@ func newMidTurnHarness(t *testing.T, s midTurnScript) (*midTurnHarness, context.
 }
 
 func (h *midTurnHarness) add(text string, parts ...sessions.ContentPart) {
-	if !h.loop.AddUserMessage(text, parts) {
-		h.t.Errorf("AddUserMessage(%q) = false during the turn, want true", text)
+	receipt := h.loop.AddUserMessage(text, parts)
+	if receipt == nil {
+		h.t.Errorf("AddUserMessage(%q) = nil during the turn, want a withdraw receipt", text)
+	}
+	h.receipts = append(h.receipts, receipt)
+}
+
+func userTexts(msgs []provider.Message) []string {
+	var out []string
+	for _, m := range msgs {
+		if m.Role == "user" {
+			out = append(out, m.Content)
+		}
+	}
+	return out
+}
+
+func TestToolLoop_WithdrawnMessageNeverReachesTheTurn(t *testing.T) {
+	h, ctx := newMidTurnHarness(t, midTurnScript{
+		respond: func(_ *midTurnHarness, call int) (provider.Response, error) {
+			if call == 0 {
+				return streamResponse(toolCallChunk())
+			}
+			return streamResponse(finalAnswer("done")...)
+		},
+		dispatch: func(h *midTurnHarness) ToolResult {
+			for _, text := range []string{"a", "same", "b", "same", "c"} {
+				h.add(text)
+			}
+			if !h.receipts[3].Withdraw() {
+				h.t.Error("withdraw of a pending message = false, want true")
+			}
+			if h.receipts[3].Withdraw() {
+				h.t.Error("second withdraw of the same message = true, want false")
+			}
+			return ToolResult{Content: "out:call_1"}
+		},
+	})
+
+	if err := h.loop.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := []string{"do X", "a", "same", "b", "c"}
+	if got := userTexts(h.requests[len(h.requests)-1].Messages); !slices.Equal(got, want) {
+		t.Fatalf("final request user messages = %q, want %q", got, want)
+	}
+	if !slices.Equal(h.added, want[1:]) {
+		t.Fatalf("OnUserMessageAdded = %q, want %q", h.added, want[1:])
+	}
+	if n := userTextCount(diskRecords(t, h.store), "same"); n != 1 {
+		t.Fatalf("persisted copies of the identical text = %d, want 1", n)
+	}
+	if got := h.loop.Unsent(); len(got) != 0 {
+		t.Fatalf("Unsent() = %+v, want none", got)
+	}
+	if h.receipts[1].Withdraw() {
+		t.Fatal("withdraw of a committed message = true, want false")
+	}
+}
+
+func TestToolLoop_TakenMessageCannotBeWithdrawnBeforeItsCallback(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	h, ctx := newMidTurnHarness(t, midTurnScript{
+		respond: func(_ *midTurnHarness, call int) (provider.Response, error) {
+			if call == 0 {
+				return streamResponse(toolCallChunk())
+			}
+			return streamResponse(finalAnswer("done")...)
+		},
+		dispatch: func(h *midTurnHarness) ToolResult {
+			h.add("in time")
+			return ToolResult{Content: "out:call_1"}
+		},
+	})
+	h.loop.deps.OnUserMessageAdded = func(text string, _ []sessions.ContentPart) {
+		h.added = append(h.added, text)
+		close(entered)
+		<-release
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.loop.Run(ctx) }()
+
+	<-entered
+	withdrawn := make(chan bool, 1)
+	go func() { withdrawn <- h.receipts[0].Withdraw() }()
+	select {
+	case ok := <-withdrawn:
+		if ok {
+			t.Fatal("withdraw after the turn took the message = true, want false")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("withdraw blocked while the turn waited on its message callback")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if n := userTextCount(diskRecords(t, h.store), "in time"); n != 1 {
+		t.Fatalf("persisted copies = %d, want 1", n)
+	}
+	if got := userTexts(h.requests[1].Messages); !slices.Equal(got, []string{"do X", "in time"}) {
+		t.Fatalf("second request user messages = %q, want the taken message once", got)
+	}
+	if got := h.loop.Unsent(); len(got) != 0 {
+		t.Fatalf("Unsent() = %+v, want none", got)
+	}
+}
+
+func TestToolLoop_CommitFailureRequeueKeepsWithdrawnMessagesOut(t *testing.T) {
+	h, ctx := newMidTurnHarness(t, midTurnScript{
+		respond: func(_ *midTurnHarness, call int) (provider.Response, error) {
+			if call == 0 {
+				return streamResponse(toolCallChunk(), usageChunk(10, 2))
+			}
+			return streamResponse(finalAnswer("final")...)
+		},
+		dispatch: func(h *midTurnHarness) ToolResult {
+			h.add("x")
+			h.add("gone")
+			h.add("y")
+			if !h.receipts[1].Withdraw() {
+				h.t.Error("withdraw of a pending message = false, want true")
+			}
+			return ToolResult{Content: "out"}
+		},
+		usage: func(h *midTurnHarness) {
+			if err := os.RemoveAll(h.dir); err != nil {
+				h.t.Fatalf("remove session directory: %v", err)
+			}
+			if err := os.WriteFile(h.dir, []byte("not a directory"), 0o600); err != nil {
+				h.t.Fatalf("replace session directory: %v", err)
+			}
+		},
+	})
+
+	if err := h.loop.Run(ctx); err == nil {
+		t.Fatal("Run() error = nil, want the drain commit failure")
+	}
+	if h.receipts[1].Withdraw() {
+		t.Fatal("second withdraw of the withdrawn message after the loop closed = true, want false")
+	}
+	unsentTexts := func() []string {
+		var got []string
+		for _, m := range h.loop.Unsent() {
+			got = append(got, m.Text)
+		}
+		return got
+	}
+	if got := unsentTexts(); !slices.Equal(got, []string{"x", "y"}) {
+		t.Fatalf("Unsent() = %q, want the untouched messages in order without the withdrawn one", got)
+	}
+	if !h.receipts[0].Withdraw() {
+		t.Fatal("withdraw of a requeued, never-committed message after the loop closed = false, want true")
+	}
+	if got := unsentTexts(); !slices.Equal(got, []string{"y"}) {
+		t.Fatalf("Unsent() after withdrawing x = %q, want only y", got)
+	}
+	if n := userTextCount(h.store.Records(), "gone"); n != 0 {
+		t.Fatalf("store holds %d copies of the withdrawn message, want 0", n)
+	}
+}
+
+func TestUserMessageReceipt_DiscardClaimsOnlyAPendingMessage(t *testing.T) {
+	loop := NewToolLoop(Deps{Store: storeAt(filepath.Join(t.TempDir(), "s.json"))}, &fakeDispatcher{}, 1)
+	discarded := loop.AddUserMessage("discarded", nil)
+	withdrawn := loop.AddUserMessage("withdrawn", nil)
+
+	if !discarded.Discard() {
+		t.Fatal("discard of a pending message = false, want true")
+	}
+	if discarded.Withdraw() || discarded.Discard() {
+		t.Fatal("withdraw or discard after a discard = true, want false")
+	}
+	if !discarded.Discarded() {
+		t.Fatal("Discarded() after a discard = false, want true")
+	}
+
+	if !withdrawn.Withdraw() {
+		t.Fatal("withdraw of a pending message = false, want true")
+	}
+	if withdrawn.Discard() {
+		t.Fatal("discard after a withdraw = true, want false")
+	}
+	if withdrawn.Discarded() {
+		t.Fatal("Discarded() after a withdraw = true, want false")
+	}
+	if got := loop.Unsent(); len(got) != 0 {
+		t.Fatalf("Unsent() = %+v, want none", got)
+	}
+
+	taken := loop.AddUserMessage("taken", nil)
+	if got := loop.takePending(false); len(got) != 1 || got[0].Receipt != taken {
+		t.Fatalf("takePending() = %+v, want the taken message", got)
+	}
+	if taken.Discard() || taken.Withdraw() || taken.Discarded() {
+		t.Fatal("discard, withdraw or Discarded() of a taken message = true, want false")
+	}
+}
+
+func TestToolLoop_WithdrawReceiptOnlyAffectsItsOwnLoop(t *testing.T) {
+	first := NewToolLoop(Deps{Store: storeAt(filepath.Join(t.TempDir(), "a.json"))}, &fakeDispatcher{}, 1)
+	second := NewToolLoop(Deps{Store: storeAt(filepath.Join(t.TempDir(), "b.json"))}, &fakeDispatcher{}, 1)
+	receipt := first.AddUserMessage("same", nil)
+	second.AddUserMessage("same", nil)
+
+	if !receipt.Withdraw() {
+		t.Fatal("withdraw = false, want true")
+	}
+	if got := first.Unsent(); len(got) != 0 {
+		t.Fatalf("first loop Unsent() = %+v, want none", got)
+	}
+	if got := second.Unsent(); len(got) != 1 || got[0].Text != "same" {
+		t.Fatalf("second loop Unsent() = %+v, want its own message kept", got)
 	}
 }
 
@@ -4243,8 +4555,8 @@ func TestToolLoop_UserMessageAddedDuringFinalAnswerExtendsTheTurn(t *testing.T) 
 			if !slices.Equal(h.added, []string{"actually X and Y"}) || len(h.loop.Unsent()) != 0 {
 				t.Fatalf("added = %q unsent = %+v, want the message committed once", h.added, h.loop.Unsent())
 			}
-			if h.loop.AddUserMessage("after", nil) {
-				t.Fatal("AddUserMessage after Run = true, want false")
+			if h.loop.AddUserMessage("after", nil) != nil {
+				t.Fatal("AddUserMessage after Run accepted the message, want it refused")
 			}
 		})
 	}
@@ -4315,8 +4627,15 @@ func TestToolLoop_PendingUserMessageIsUnsentWhenTheLoopEnds(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Run() error = %v, want error %v", err, tc.wantErr)
 			}
-			if got := h.loop.Unsent(); len(got) != 1 || got[0].Text != "late" || got[0].Parts != nil {
-				t.Fatalf("Unsent() = %+v, want the one pending message", got)
+			receipt := h.receipts[len(h.receipts)-1]
+			if got := h.loop.Unsent(); len(got) != 1 || got[0].Text != "late" || got[0].Parts != nil || got[0].Receipt != receipt {
+				t.Fatalf("Unsent() = %+v, want the one pending message with its receipt", got)
+			}
+			if !receipt.Withdraw() {
+				t.Fatal("withdraw of a never-taken message after the loop ended = false, want true")
+			}
+			if got := h.loop.Unsent(); len(got) != 0 {
+				t.Fatalf("Unsent() after withdrawal = %+v, want none", got)
 			}
 			if n := userTextCount(h.store.Records(), "late"); n != 0 {
 				t.Fatalf("store holds %d copies of the unsent message, want 0", n)
@@ -4324,8 +4643,8 @@ func TestToolLoop_PendingUserMessageIsUnsentWhenTheLoopEnds(t *testing.T) {
 			if len(h.added) != 0 {
 				t.Fatalf("OnUserMessageAdded = %q, want no call for an uncommitted message", h.added)
 			}
-			if h.loop.AddUserMessage("after", nil) {
-				t.Fatal("AddUserMessage after Run = true, want false")
+			if h.loop.AddUserMessage("after", nil) != nil {
+				t.Fatal("AddUserMessage after Run accepted the message, want it refused")
 			}
 			if tc.wantWriteFailure && !slices.ContainsFunc(h.writeFailures, func(r sessions.WriteReason) bool { return r != sessions.ReasonNone }) {
 				t.Fatalf("OnFailureWrite reasons = %v, want the drain commit's write failure", h.writeFailures)
@@ -4395,7 +4714,7 @@ func TestToolLoop_ConcurrentAddUserMessageLandsExactlyOnce(t *testing.T) {
 	var ready, wg sync.WaitGroup
 	ready.Add(workers)
 	submit := func(w int, text string) {
-		if loop.AddUserMessage(text, nil) {
+		if loop.AddUserMessage(text, nil) != nil {
 			accepted[w] = append(accepted[w], text)
 		} else {
 			rejected[w] = append(rejected[w], text)
@@ -5307,7 +5626,7 @@ func TestToolLoop_CallsCarryTheTextWrittenSinceTheUsersLastMessage(t *testing.T)
 		mu.Lock()
 		got[call.ID] = call.AssistantText
 		mu.Unlock()
-		if call.ID == "c" && !loop.AddUserMessage("one more thing", nil) {
+		if call.ID == "c" && loop.AddUserMessage("one more thing", nil) == nil {
 			t.Error("AddUserMessage during the turn = false, want true")
 		}
 		return ToolResult{Content: "out:" + call.ID}, nil

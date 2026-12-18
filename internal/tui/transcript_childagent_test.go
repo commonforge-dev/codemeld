@@ -296,6 +296,60 @@ func TestChildAgent_ClosingFileLinesForEveryOutcomeLiveAndReplayed(t *testing.T)
 	}
 }
 
+func TestChildAgent_RunningHeadingNamesOnlyAChosenModel(t *testing.T) {
+	chosen := childStart(childA)
+	chosen.ProviderID, chosen.ModelID, chosen.Effort, chosen.ModelChosen = "openai-chatgpt", "gpt-6.1-sol", "no-reasoning", true
+	sameAsParent := childStart(childA)
+	sameAsParent.Effort = "high"
+	omitted := childStart(childA)
+	omitted.Effort = "high"
+
+	for _, tc := range []struct {
+		name    string
+		start   events.ChildAgentStart
+		heading string
+	}{
+		{name: "chosen differing model", start: chosen, heading: "⋯ Child agent running on openai-chatgpt/gpt-6.1-sol (no-reasoning)"},
+		{name: "parent's same model", start: sameAsParent, heading: "⋯ Child agent running"},
+		{name: "model omitted", start: omitted, heading: "⋯ Child agent running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			a.ChildAgentStarted(tc.start)
+
+			want := tc.heading + "\n  may write:\n    /project/notes.md"
+			if got := a.TranscriptText(); got != want {
+				t.Fatalf("running block = %q, want %q", got, want)
+			}
+			if raw, _, _ := strings.Cut(a.transcript.lines[0], "\n"); raw != "[::d]"+tc.heading+"[::-]" {
+				t.Fatalf("styled heading = %q, want only the dim style around %q", raw, tc.heading)
+			}
+		})
+	}
+}
+
+func TestChildAgent_AChosenModelBlockClosesTheSameLiveAndReplayed(t *testing.T) {
+	start := childStart(childA, "/project/a.go")
+	start.ProviderID, start.ModelID, start.Effort, start.ModelChosen = "openai-chatgpt", "gpt-6.1-sol", "xhigh", true
+	end := childEnd(childA, events.ChildAgentReasonCompleted, events.ChildRollbackNotNeeded, "/project/a.go")
+
+	live := New(nil)
+	live.ChildAgentStarted(start)
+	live.ChildAgentEnded(end)
+	replayed := New(nil)
+	replayed.ReplaySessionRecords([]sessions.Record{childStartEvent(start), childEndEvent(end)})
+
+	want := "✓ Child agent completed\n" +
+		"  may write:\n    /project/a.go\n" +
+		"  3 provider request(s)\n" +
+		"  changed 1 file(s):\n    /project/a.go"
+	for label, got := range map[string]string{"live": live.TranscriptText(), "replayed": replayed.TranscriptText()} {
+		if got != want {
+			t.Fatalf("%s block = %q, want %q", label, got, want)
+		}
+	}
+}
+
 // A written-path list the record bounded renders the prefix it kept plus the true total, so
 // the block never reads as though the child changed only what fits.
 func TestChildAgent_ClosesWithATruncatedChangedList(t *testing.T) {
