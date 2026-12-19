@@ -23,15 +23,16 @@
   - Sandboxed commands can connect to a local socket they created themselves without asking
   - Security fix: Plan mode without the sandbox refuses a chained shell command when any part of it changes files
   - Security fix: a blocked file is never attached as an image, including one picked before it was blocked, and a picked file reference never becomes a command
+  - Security fix: a child agent always runs on the main agent's model and effort; another model only when you name it, with its effort, and it is on the allowed list you set in /settings
   - Set how many child agents run at once from settings
   - Show codemeld's version from the command line
   - The agent can read the reports on a past session by its ID, in every mode
 
 ## Completed
 - **0.5.3 Beta — December 2026:**
-  - Commands that run without asking, in Build too, get your environment without secret-looking variables, and a global setting adds variables to hide or shows ones hidden by default; /settings lists the hidden variables and why, and hides or shows one
+  - Commands codemeld runs because it judged them read-only (or the System One check allowed them), in Build too, get your environment without secret-looking variables, and a global setting adds variables to hide or shows ones hidden by default; /settings lists the hidden variables and why, and hides or shows one
   - Fix: a turn that fails before its request is sent shows the real error instead of a generic "did not finish cleanly" line
-  - Security: codemeld no longer follows a symbolic link for an AGENTS.md or project codemeldignore it reads by itself; a linked AGENTS.md stops the launch and names the fixes, and a global setting turns following back on for links outside blocked paths
+  - Security: codemeld no longer follows a symbolic link for an AGENTS.md found in the project folders (walking up from the launch folder) or the project codemeldignore; a linked AGENTS.md stops the launch and names the fixes, and a global setting turns following back on for links outside blocked paths
   - The agent can give a child agent its own model and effort, shown on the child's running line
   - Tool calls refused before they run, including a child agent's denied and refused calls, show as failures in the transcript
 - **0.5.2 Beta — December 2026:**
