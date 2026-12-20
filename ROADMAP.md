@@ -23,7 +23,7 @@
   - Sandboxed commands can connect to a local socket they created themselves without asking
   - Security fix: Plan mode without the sandbox refuses a chained shell command when any part of it changes files
   - Security fix: a blocked file is never attached as an image, including one picked before it was blocked, and a picked file reference never becomes a command
-  - Security fix: a child agent always runs on the main agent's model and effort; another model only when you name it, with its effort, and it is on the allowed list you set in /settings
+  - Security fix: a child agent always runs on the main agent's model and effort
   - Set how many child agents run at once from settings
   - Show codemeld's version from the command line
   - The agent can read the reports on a past session by its ID, in every mode
