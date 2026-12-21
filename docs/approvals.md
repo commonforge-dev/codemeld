@@ -15,7 +15,7 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 
 | Mode | Reads | Changes through codemeld's own tools | Shell commands |
 |---|---|---|---|
-| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model; `web_search` and `web_fetch` are, when web research is on, and ask unless that host is already allowed. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
+| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model; `web_search` and `web_fetch` are, when web research is on, and ask unless that tool is already allowed for that host; some requests (an unusual port, a redirect that changes scheme or port) ask again. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
 | **Build** (default) | Allowed | Asked, unless a saved approval covers the request | Sandboxed where available, with Auto edits' reach for files, [history stores](#history-stores) and network; asked unless read-only or already approved, as without the sandbox |
 | **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
 
@@ -74,6 +74,10 @@ When codemeld asks, you choose one of:
   Continuing never carries out the refused change. In Plan the declared scope is not checked: Plan
   refuses the file change as a mode refusal, declared or not.
 
+Pressing Ctrl+C or exiting codemeld while a prompt is open closes it as a deny: the turn stops,
+nothing the prompt asked about runs, and no approval is saved (`App.PromptUser`,
+`internal/tui/prompt.go`).
+
 An approval for a file tool covers a folder and its subfolders, not one file. When you approve a
 plain shell command for the session or permanently, you choose what is stored: the exact command,
 a prefix such as `go test :*` that covers later `go test` commands, or the whole program (after an
@@ -88,8 +92,9 @@ global approval, an approval applies in its folder and below.
 codemeld writes the shared `.codemeld/settings.yaml` only when you share an approval into it or
 remove one through `/settings`, add a shared entry with `/blocked add`, remove a shared entry
 in `/blocked` after you confirm it, add or remove a `writable_folders` entry on the `/settings`
-writable folders page, or add, rename or remove a shared (`settings.yaml`) MCP server on the
-[MCP page](mcp.md#the-mcp-page).
+writable folders page, add, rename or remove a shared (`settings.yaml`) MCP server on the
+[MCP page](mcp.md#the-mcp-page), or set agent max concurrency for this project on `/settings`
+(`SetAgentMaxConcurrency` in `internal/config/cache.go`).
 
 ## Reviewing and revoking approvals
 
@@ -115,7 +120,8 @@ not ask again. Approved folders are listed in
 `~/.codemeld/global/approved-projects.yaml`. A headless run uses that list but never asks and never
 adds to it. Folders you chose not to be asked about are listed in
 `~/.codemeld/global/ignored-projects.yaml`; a folder in both lists counts as approved, and a headless
-run does not read this list.
+run does not read this list. To be asked again, open `/settings`, go to the settings tab, open
+`ignored projects` and press `r` on the folder; the next launch in that folder asks again.
 
 ## Reading files
 
@@ -140,7 +146,9 @@ folders codemeld's tools and sandboxed commands may neither read nor write. Entr
 are combined, so one file cannot remove another file's entries. `~/.codemeld` is always blocked,
 with one exception for sandboxed commands: they may read and run files in `~/.codemeld/skills`, under
 the conditions in [Skills](skills.md#global-skills-and-the-sandbox). Those files stay unwritable, and
-codemeld's file tools still refuse them. A read-only shell command that names a blocked path, or runs inside one, is refused; one that names a
+codemeld's file tools still refuse them. The agent's `session_report` tool also reads sessions by ID,
+and lists them, from any project without asking, but refuses a session whose project folder is
+blocked ([Sessions](sessions.md#troubleshooting-a-session)). A read-only shell command that names a blocked path, or runs inside one, is refused; one that names a
 folder containing a blocked path asks instead of running automatically. A read-only shell command
 with an argument the shell would rewrite before running (`$VAR`, a wildcard, braces, `~user`) also
 asks, because codemeld cannot see which files it names (`refuseReadOnlyLiteral`,
@@ -438,7 +446,7 @@ does not resolve keeps its inherited value (`namesFolder` in `internal/bootstrap
 The secret filter is best effort: it looks only at names and URL credentials, so a secret stored
 under a name it does not recognise, such as `MYAPP_PW2`, reaches sandboxed Plan and Auto edits commands. A sandboxed command cannot open a network
 connection itself, except one a [connect grant or the connect prompt](#connect-grants) allows or one
-to a loopback TCP endpoint it bound itself, but
+to a loopback TCP endpoint or a Unix socket it bound itself, but
 such a secret can still leave through the command's output (which reaches
 the transcript and the model provider), through a destination you approve at the proxy, at the
 connect prompt, in `domain_grants` or in `connect_grants`, or through a
@@ -650,11 +658,13 @@ never get this. A TCP connection is allowed when it goes to the session proxy or
 connect grant names; a Unix socket connection is allowed when a connect grant names that socket.
 When the listening check passed too (`fullSelfTest` in `internal/enforce/capability.go`), a command
 can bind and listen on a loopback TCP port or a Unix socket inside its write roots (`bindOrListen` in
-`internal/enforce/broker_connect_linux.go`), and a connection to a TCP endpoint the same command bound is
+`internal/enforce/broker_connect_linux.go`), and a connection to a TCP endpoint or a Unix socket the same command bound is
 allowed without a prompt (`own listener`); otherwise bind and listen are refused (`seccompFilterFor`
-in `internal/enforce/seccomp_linux.go`). A Unix socket the command bound gets no such allowance: connecting to it follows the Unix socket
-rules here. The
-own-port allowance lasts for the rest of the command: if the command closes its listener and another
+in `internal/enforce/seccomp_linux.go`). A Unix socket counts as the command's own only while the
+socket file is the one it bound, recognized by the socket's kernel cookie and the file's device and
+inode, and a socket that is always refused stays refused (`ownUnixDest` in
+`internal/enforce/broker_connect_linux.go`); a socket file another program put in its place is not
+admitted. The own TCP port allowance lasts for the rest of the command: if the command closes its listener and another
 program takes the same port, a connection to that port is still allowed without a prompt. Anything
 else asks at the connect prompt, in the terminal
 UI and in a headless run with `--prompt-for-approval`:
@@ -717,14 +727,17 @@ read-only, unless the opt-in [System One check](system-one.md) allows that one r
 `internal/permissions/orchestrate.go`).
 
 **Version-control tools.** codemeld's structured version-control actions run without asking
-when they are read-only and come from a source codemeld trusts: its built-in templates, an
-unchanged copy of them, or a global template that runs exactly the built-in read-only command. A
+when they are read-only and come from a source codemeld trusts: its built-in templates, a copy
+whose actions run exactly the built-in commands, or a global template that runs exactly the
+built-in read-only command. For a copy, comments, blank lines, quoting and key order do not
+matter; a changed argument, an added `cwd` or `class`, or an added or missing action makes it a
+customized template (`matchesBuiltinReference` in `internal/vcs/template.go`). A
 repository's own `.codemeld/vcs` templates can never mark an action read-only.
 
 <a id="vcs-write-actions"></a>In Auto edits with the sandbox on and no settings file broken, the
 version-control write actions (add, commit, amend, restore a file, create or switch a branch,
 stash and stash pop) also run without asking when their template is product-authored: codemeld's
-embedded built-in or a byte-identical first-run reference copy, running the built-in command
+embedded built-in or a copy whose actions run exactly the built-in commands
 (`ActionTool.routineWrite` in `internal/vcs/tool.go`, `sandboxedVCSWrite` in
 `internal/permissions/orchestrate.go`). A customized global or project template gets no such
 approval: its write actions still ask unless a saved approval covers them. The built-in Git and
@@ -831,10 +844,11 @@ denial stays, and any failure or pause note is added to its reason
 - `--prompt-for-approval` asks on the terminal instead of denying. It needs a terminal on stdin and
   exits before starting without one. Its choices are a first allow choice, deny, allow for this
   session, and allow in this project (offered only for an approved project), for tool, web and
-  [network](#sandboxed-network) prompts alike. The first choice is *allow in this folder for this
+  [network](#sandboxed-network) prompts alike, except a fresh-confirmation web request. The first choice is *allow in this folder for this
   run* for a tool or command (*allow this once* for a delete or a move and for the other
   asked-every-time cases under [Approving a request](#approving-a-request)), *allow this host for this
-  run* for web access, and *allow once* for network access. It never offers a global approval, so
+  run* for web access, and *allow once* for network access. A [web](#web-access) request that needs a
+  fresh confirmation offers only *allow this once* and *deny*. It never offers a global approval, so
   the network prompt's *allow everywhere* is terminal-UI only. The [connect prompt](#connect-grants) offers only
   allow once, deny and allow for this session.
 - Without `--prompt-for-approval`, a sandboxed command's connection to a destination that no saved

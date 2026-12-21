@@ -5,9 +5,13 @@
 package filetools
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"codemeld.dev/codemeld/internal/paths"
 	"codemeld.dev/codemeld/internal/permissions"
@@ -135,12 +139,40 @@ func resolveAnchoredTarget(home string, baseDir string, projectRoot string, rawP
 	// child under the existing parent.
 	cleanPath := filepath.Clean(expandedPath)
 
-	parent, rerr := permissions.CleanAbsResolve(home, baseDir, filepath.Dir(cleanPath))
+	dir := filepath.Dir(cleanPath)
+	parent, rerr := permissions.CleanAbsResolve(home, baseDir, dir)
 	if rerr != nil {
-		return "", "", false, "cannot resolve a safe parent directory for the target"
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(baseDir, dir)
+		}
+		return "", "", false, parentFolderReason(dir, rerr)
 	}
 	parentInRoot = permissions.IsDescendantOrEqual(parent, projectRoot)
 	return parent, filepath.Join(parent, filepath.Base(cleanPath)), parentInRoot, ""
+}
+
+func parentFolderReason(dir string, err error) string {
+	if errors.Unwrap(err) == nil {
+		if info, serr := os.Stat(dir); serr != nil {
+			err = serr
+		} else if !info.IsDir() {
+			err = syscall.ENOTDIR
+		}
+	}
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "folder " + dir + " does not exist"
+	case errors.Is(err, syscall.ENOTDIR):
+		return dir + " is not a folder: part of it is a file"
+	case errors.Is(err, fs.ErrPermission):
+		return "folder " + dir + " cannot be read"
+	}
+	// The outer errors name the symlink-resolved path, which must not leak.
+	cause := "unknown filesystem error"
+	for inner := errors.Unwrap(err); inner != nil; inner = errors.Unwrap(inner) {
+		cause = inner.Error()
+	}
+	return "cannot resolve folder " + dir + ": " + cause
 }
 
 // requireStringArg pulls a required string argument out of the decoded tool arguments. A missing key

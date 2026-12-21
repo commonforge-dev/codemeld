@@ -39,6 +39,7 @@ const (
 	KeyAttribution            = "attribution"
 	KeySystemOne              = "system_one"
 	KeyRetentionDays          = "sessions.retention_days"
+	KeyAgentMaxConcurrency    = "agent.max_concurrency"
 	KeyVCSUserConfig          = "confinement.vcs_user_config"
 	KeyHiddenEnvHide          = "confinement.hidden_env.hide"
 	KeyHiddenEnvShow          = "confinement.hidden_env.show"
@@ -275,6 +276,12 @@ func rewriteKey(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWrit
 			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an int >= 1, got %T %v", key, newValue, newValue)
 		}
 		return setNestedScalar(r, "sessions", "retention_days", strconv.Itoa(days))
+	case KeyAgentMaxConcurrency:
+		n, ok := newValue.(int)
+		if !ok || n < 1 {
+			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an int >= 1, got %T %v", key, newValue, newValue)
+		}
+		return setNestedScalar(r, "agent", "max_concurrency", strconv.Itoa(n))
 	case KeyVCSUserConfig:
 		v, ok := newValue.(string)
 		if !ok || (v != "allow" && v != "block") {

@@ -112,7 +112,7 @@ func ResolveReadTarget(home string, processCWD string, projectRoot string, args 
 
 	// Resolve relative paths against the project root (not processCWD) so resolution is stable however
 	// codemeld was launched.
-	_, candidate, parentInRoot, reason := resolveAnchoredTarget(home, root, root, rawPath)
+	_, candidate, parentInRoot, reason := resolveAnchoredTarget(home, filepath.Clean(projectRoot), root, rawPath)
 	if reason != "" {
 		return "", "", &TargetError{Kind: opts.Kind, Reason: reason}
 	}
@@ -488,6 +488,10 @@ func openNoFollowUnder(boundary, real string) (*os.File, string) {
 		return nil, changed
 	}
 	return cur, ""
+}
+
+func OpenNoFollowUnder(boundary, real string) (*os.File, string) {
+	return openNoFollowUnder(boundary, real)
 }
 
 const walkDirOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC

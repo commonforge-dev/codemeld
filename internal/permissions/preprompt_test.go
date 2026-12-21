@@ -280,15 +280,15 @@ func TestPrePromptCheck_GroupedMembersResolveByTheirOwnIndex(t *testing.T) {
 
 func TestPrePromptCheck_GroupedPlanChecksRunInInputOrder(t *testing.T) {
 	reqs := func(t *testing.T) []BatchRequest {
-		promptPoint := shellBatchReq(t, modePlan, "touch a")
+		promptPoint := shellBatchReq(t, modePlan, "ls a")
 		promptPoint.ModeCtx.ShellPathAsk = true
 		return []BatchRequest{promptPoint, shellBatchReq(t, modePlan, "touch b")}
 	}
 	for _, path := range []string{"batch", "independent"} {
 		t.Run(path, func(t *testing.T) {
-			p := newPreFixture(PromptAllowOnce, map[string]PrePromptResult{"touch a": decline("n"), "touch b": allow()})
+			p := newPreFixture(PromptAllowOnce, map[string]PrePromptResult{"ls a": decline("n"), "touch b": allow()})
 			decs := p.mustRun(t, path, reqs(t)...)
-			if !slices.Equal(p.check.calls, []string{"touch a", "touch b"}) {
+			if !slices.Equal(p.check.calls, []string{"ls a", "touch b"}) {
 				t.Fatalf("check calls = %v, want each member once in input order", p.check.calls)
 			}
 			if len(p.groups) != 1 || len(p.groups[0]) != 1 || p.groups[0][0].Index != 0 || p.groups[0][0].Escalation.Note != "n" {
@@ -312,7 +312,7 @@ func TestPrePromptCheck_GroupedPlanChecksRunInInputOrder(t *testing.T) {
 			if !errors.Is(err, context.Canceled) || decs != nil {
 				t.Fatalf("decisions = %+v err = %v, want only the context error", decs, err)
 			}
-			if !slices.Equal(calls, []string{"touch a"}) || p.cap.prompts != 0 {
+			if !slices.Equal(calls, []string{"ls a"}) || p.cap.prompts != 0 {
 				t.Fatalf("check calls = %v prompts = %d, want only the earlier member consulted and no prompt", calls, p.cap.prompts)
 			}
 		})

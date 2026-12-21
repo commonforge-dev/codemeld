@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
+
 	"codemeld.dev/codemeld/internal/agent"
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/dispatch"
@@ -49,6 +51,7 @@ import (
 	"codemeld.dev/codemeld/internal/tui"
 	"codemeld.dev/codemeld/internal/turn"
 	"codemeld.dev/codemeld/internal/vcs"
+	"codemeld.dev/codemeld/internal/vcs/builtin"
 	"codemeld.dev/codemeld/internal/webresearch"
 	"codemeld.dev/codemeld/internal/webresearch/exa"
 )
@@ -4971,6 +4974,178 @@ func TestProductionDispatcher_GuardRefusesRealVCSActionsAndPreservesSettings(t *
 	}
 }
 
+func TestProductionDispatcher_GlobalGitCopyTrustFollowsParsedActions(t *testing.T) {
+	ref, ok := builtin.BuiltinTemplate("git")
+	if !ok {
+		t.Fatal("built-in git not found")
+	}
+	commented := string(ref) + "\n# local edit\n"
+	changed := strings.Replace(commented, "status, --short]", "status, --long]", 1)
+	if changed == commented {
+		t.Fatal("git template has no status --short argv to change")
+	}
+	for _, tc := range []struct {
+		name    string
+		content string
+		refused bool
+	}{
+		{"commented copy", commented, false},
+		{"changed status argv", changed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := mkStore(t)
+			project, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("EvalSymlinks: %v", err)
+			}
+			seedGitRepo(t, project)
+			home := t.TempDir()
+			copyPath := filepath.Join(VCSTemplateDir(home), "git.yaml")
+			writeVCSFile(t, copyPath, tc.content)
+			active, err := detectVCS(project, map[string]any{}, loadPayload(t, home, project), io.Discard)
+			av := mustActive(t, active, err)
+			if av.Template.Source != copyPath {
+				t.Fatalf("active template source = %q, want the global copy %q", av.Template.Source, copyPath)
+			}
+			g := newGuardedRunIn(t, func() *sessions.Store { return store }, project, av)
+
+			res, err := g.dispatcher.Dispatch(context.Background(), structuredCall("c1", "vcs_status", nil))
+			if err != nil {
+				t.Fatalf("Dispatch error = %v, want nil", err)
+			}
+			g.assertProtectedStateIntact(t)
+			if !tc.refused {
+				if res.Denied {
+					t.Fatalf("res = %+v, want vcs_status to run", res)
+				}
+				assertNoProtectedStateEvent(t, store)
+				return
+			}
+			if !res.Denied || res.Content != permissions.BuildGuardDenyEnvelope() {
+				t.Fatalf("res = %+v, want the fixed guard deny envelope", res)
+			}
+			want := events.PermissionMatched{
+				SubjectKind: "tool", Subject: "vcs_status", PathScope: project, Outcome: "deny", OutcomeSource: "protected_state",
+			}
+			if matched := decodePermissionMatched(t, reloadStore(t, store)); len(matched) != 1 || matched[0] != want {
+				t.Fatalf("durable permission_matched = %#v, want exactly one %#v", matched, want)
+			}
+			if execs := decodeStoreEvents[events.ToolExecStart](t, reloadStore(t, store), events.KindToolExecStart); len(execs) != 0 {
+				t.Fatalf("tool_exec_start events = %#v, want none", execs)
+			}
+		})
+	}
+}
+
+func repoOutput(t *testing.T, dir string, argv ...string) string {
+	t.Helper()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%v in %s: %v", argv, dir, err)
+	}
+	return string(out)
+}
+
+func writeRepoFile(t *testing.T, project, rel, content string) {
+	t.Helper()
+	path := filepath.Join(project, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+func dispatchAllowedVCS(t *testing.T, g guardedRun, tool, path string) turn.ToolResult {
+	t.Helper()
+	res, err := g.dispatcher.Dispatch(context.Background(), structuredCall("c1", tool, map[string]any{"path": path}))
+	if err != nil || res.Denied {
+		t.Fatalf("%s %q: res = %+v, err = %v; want it to run", tool, path, res, err)
+	}
+	return res
+}
+
+func assertNoProtectedStateEvent(t *testing.T, store *sessions.Store) {
+	t.Helper()
+	for _, matched := range decodePermissionMatched(t, reloadStore(t, store)) {
+		if matched.OutcomeSource == "protected_state" {
+			t.Fatalf("permission_matched = %+v, want no protected_state refusal", matched)
+		}
+	}
+}
+
+func TestProductionDispatcher_GitPathOperandsWithLiteralCharacters(t *testing.T) {
+	store := mkStore(t)
+	project, g := newGuardedVCSRun(t, store, "git", seedGitRepo)
+	const page = "app/(auth)/page.tsx"
+	writeRepoFile(t, project, page, "v1\n")
+	runInRepo(t, project, "git", "add", "--", page)
+	runInRepo(t, project, "git", "commit", "-m", "page")
+
+	writeRepoFile(t, project, page, "v2\n")
+	dispatchAllowedVCS(t, g, "vcs_add", page)
+	if got := repoOutput(t, project, "git", "-c", "core.quotePath=false", "diff", "--cached", "--name-only"); got != page+"\n" {
+		t.Fatalf("staged = %q, want %q", got, page+"\n")
+	}
+	writeRepoFile(t, project, page, "v3\n")
+	dispatchAllowedVCS(t, g, "vcs_restore_file", page)
+	if got := mustReadFile(t, filepath.Join(project, page)); got != "v2\n" {
+		t.Fatalf("%s = %q, want the staged content restored", page, got)
+	}
+	g.assertProtectedStateIntact(t)
+	assertNoProtectedStateEvent(t, store)
+
+	writeRepoFile(t, project, "a*.txt", "x\n")
+	before := len(decodeStoreEvents[events.ToolExecStart](t, reloadStore(t, store), events.KindToolExecStart))
+	res, err := g.dispatcher.Dispatch(context.Background(), structuredCall("c2", "vcs_add", map[string]any{"path": "a*.txt"}))
+	if err == nil || !strings.Contains(err.Error(), "not a single literal operand") {
+		t.Fatalf("vcs_add a*.txt: res = %+v, err = %v; want a literal-operand refusal", res, err)
+	}
+	if after := len(decodeStoreEvents[events.ToolExecStart](t, reloadStore(t, store), events.KindToolExecStart)); after != before {
+		t.Fatalf("tool_exec_start events %d -> %d, want vcs_add a*.txt never launched", before, after)
+	}
+	if got := repoOutput(t, project, "git", "-c", "core.quotePath=false", "diff", "--cached", "--name-only"); got != page+"\n" {
+		t.Fatalf("staged = %q, want only %q", got, page+"\n")
+	}
+}
+
+func TestProductionDispatcher_HgPathOperandsReadVerbatim(t *testing.T) {
+	store := mkStore(t)
+	project, g := newGuardedVCSRun(t, store, "hg", seedHgRepo)
+	const page, notes = "app/(auth)/page.tsx", "notes:x.txt"
+	for _, rel := range []string{page, notes, "x.txt", "a*b.txt", "axb.txt"} {
+		writeRepoFile(t, project, rel, "v1\n")
+	}
+	dispatchAllowedVCS(t, g, "vcs_add", page)
+	dispatchAllowedVCS(t, g, "vcs_add", notes)
+	if got := repoOutput(t, project, "hg", "status", "--added", "--no-status"); got != page+"\n"+notes+"\n" {
+		t.Fatalf("added = %q, want exactly %q and %q", got, page, notes)
+	}
+	runInRepo(t, project, "hg", "add", "path:a*b.txt", "path:axb.txt")
+	runInRepo(t, project, "hg", "commit", "-m", "names", "path:"+page, "path:"+notes, "path:a*b.txt", "path:axb.txt")
+
+	for _, rel := range []string{notes, "a*b.txt", "axb.txt"} {
+		writeRepoFile(t, project, rel, "v2\n")
+	}
+	dispatchAllowedVCS(t, g, "vcs_restore_file", notes)
+	for rel, want := range map[string]string{notes: "v1\n", "a*b.txt": "v2\n", "axb.txt": "v2\n"} {
+		if got := mustReadFile(t, filepath.Join(project, rel)); got != want {
+			t.Fatalf("after restoring %s: %s = %q, want %q", notes, rel, got, want)
+		}
+	}
+	dispatchAllowedVCS(t, g, "vcs_restore_file", "a*b.txt")
+	for rel, want := range map[string]string{"a*b.txt": "v1\n", "axb.txt": "v2\n"} {
+		if got := mustReadFile(t, filepath.Join(project, rel)); got != want {
+			t.Fatalf("after restoring a*b.txt: %s = %q, want %q", rel, got, want)
+		}
+	}
+	g.assertProtectedStateIntact(t)
+	assertNoProtectedStateEvent(t, store)
+}
+
 func newGuardedVCSRun(t *testing.T, store *sessions.Store, vcsName string, seed func(*testing.T, string), blocked ...string) (string, guardedRun) {
 	t.Helper()
 	project, err := filepath.EvalSymlinks(t.TempDir())
@@ -5400,11 +5575,6 @@ func newGroupHarness(t *testing.T, decide func(tui.PromptRequest) (tui.PromptDec
 
 func newGroupHarnessIn(t *testing.T, project string, decide func(tui.PromptRequest) (tui.PromptDecision, error), av *ActiveVCS) groupHarness {
 	t.Helper()
-	home := t.TempDir()
-	store := mkStore(t)
-	app := tui.New(nil)
-	app.SetActiveStore(store)
-
 	var prompts []tui.PromptRequest
 	gate := func(req tui.PromptRequest) (tui.PromptDecision, error) {
 		prompts = append(prompts, req)
@@ -5413,15 +5583,25 @@ func newGroupHarnessIn(t *testing.T, project string, decide func(tui.PromptReque
 		}
 		return tui.PromptDecision{Option: tui.OptionAllowOnce}, nil
 	}
+	h := newGroupHarnessWith(t, project, tui.New(nil), newPromptGateBuilder(gate), av)
+	h.prompts = &prompts
+	return h
+}
+
+func newGroupHarnessWith(t *testing.T, project string, app *tui.App, gate *PromptGateBuilder, av *ActiveVCS) groupHarness {
+	t.Helper()
+	home := t.TempDir()
+	store := mkStore(t)
+	app.SetActiveStore(store)
 	cache := emptyCache(t, project)
 	turnCache := permissions.NewTurnCache()
-	auth := newProductionAuthorizer(app, cache, turnCache, newPromptGateBuilder(gate), home, project, mode.NewActiveState(mode.Build, mode.SourceConfig))
+	auth := newProductionAuthorizer(app, cache, turnCache, gate, home, project, mode.NewActiveState(mode.Build, mode.SourceConfig))
 	reg, err := (&toolRegistryFactory{active: av}).realize(cache, func() *sessions.Store { return store }, home, project, securitystate.Policy{})
 	if err != nil {
 		t.Fatalf("realize production registry: %v", err)
 	}
 	d := newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, home, project, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{})
-	return groupHarness{dispatcher: d, registry: reg, store: store, turnCache: turnCache, project: project, prompts: &prompts}
+	return groupHarness{dispatcher: d, registry: reg, store: store, turnCache: turnCache, project: project}
 }
 
 // assertGroupPromptedEachCall proves one authorization group reached the prompt surface as a walk of
@@ -5559,8 +5739,6 @@ func TestProductionDispatcher_SameFolderReadsShareOneApproval(t *testing.T) {
 	}
 }
 
-// The production prompt bridge blocks in a TUI call that does not watch the dispatch context, so a
-// cancellation that lands while the group prompt is open is only visible once the decision returns.
 func TestProductionDispatcher_CancelWhileTheGroupPromptIsOpenRunsNoMember(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -5584,13 +5762,88 @@ func TestProductionDispatcher_CancelWhileTheGroupPromptIsOpenRunsNoMember(t *tes
 			t.Fatalf("unit %d pre-run = %v, want context.Canceled so the scheduler runs no member", i, err)
 		}
 	}
-	if len(*h.prompts) != 2 {
-		t.Fatalf("prompt requests = %d, want one per distinct question on the one cancelled group", len(*h.prompts))
+	if len(*h.prompts) != 1 {
+		t.Fatalf("prompt requests = %d, want one: the cancel stops the group before its second question", len(*h.prompts))
 	}
 	decisions := decodeStoreEvents[events.PermissionDecision](t, reloadStore(t, h.store), events.KindPermissionDecision)
 	if len(decisions) != 0 {
 		t.Fatalf("recorded decisions = %+v, want none — a cancelled group stores no decision and no grant", decisions)
 	}
+}
+
+func startLiveGroupPrompt(t *testing.T, h groupHarness, ctx context.Context) (calls []turn.AssembledToolCall, preRunErr *error, drained chan struct{}) {
+	t.Helper()
+	drained = make(chan struct{})
+	preRunErr = new(error)
+	_, first := externalReadDir(t, "one.txt", "ONE\n")
+	_, second := externalReadDir(t, "two.txt", "TWO\n")
+	calls = []turn.AssembledToolCall{
+		structuredCall("c1", filetools.ReadToolName, map[string]any{"path": first}),
+		structuredCall("c2", filetools.ReadToolName, map[string]any{"path": second}),
+	}
+	go func() {
+		defer close(drained)
+		*preRunErr = h.dispatcher.Plan(calls, 2).Units[0].PreRun(ctx)
+	}()
+	return calls, preRunErr, drained
+}
+
+func awaitDrained(t *testing.T, drained <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the group pre-run did not return within 2s")
+	}
+}
+
+func TestProductionDispatcher_ExitOnTheEventLoopWithALiveGroupPromptOpenCompletes(t *testing.T) {
+	app, screen := startLiveTUI(t)
+	h := newGroupHarnessWith(t, readToolsProject(t), app, NewPromptGateBuilder(app), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, preRunErr, drained := startLiveGroupPrompt(t, h, ctx)
+	waitScreen(t, app, screen, "Approval 1 of 2", true)
+
+	flushOnExitOnEventLoop(t, app, h.store, cancel, drained)
+	awaitDrained(t, drained)
+	if *preRunErr == nil {
+		t.Fatal("the group pre-run returned no error after /exit closed its prompt")
+	}
+	if decisions := decodeStoreEvents[events.PermissionDecision](t, reloadStore(t, h.store), events.KindPermissionDecision); len(decisions) != 0 {
+		t.Fatalf("recorded decisions = %+v, want none after /exit", decisions)
+	}
+}
+
+func TestProductionDispatcher_TurnCancelWithALiveGroupPromptOpenStoresNothing(t *testing.T) {
+	app, screen := startLiveTUI(t)
+	h := newGroupHarnessWith(t, readToolsProject(t), app, NewPromptGateBuilder(app), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls, preRunErr, drained := startLiveGroupPrompt(t, h, ctx)
+	waitScreen(t, app, screen, "Approval 1 of 2", true)
+
+	cancel()
+	screen.InjectKey(tcell.KeyRune, 's', tcell.ModNone)
+	awaitDrained(t, drained)
+	if !errors.Is(*preRunErr, context.Canceled) {
+		t.Fatalf("group pre-run = %v, want context.Canceled", *preRunErr)
+	}
+	waitScreen(t, app, screen, "permission required", false)
+	if decisions := decodeStoreEvents[events.PermissionDecision](t, reloadStore(t, h.store), events.KindPermissionDecision); len(decisions) != 0 {
+		t.Fatalf("recorded decisions = %+v, want none after a cancel", decisions)
+	}
+
+	again, cancelAgain := context.WithCancel(context.Background())
+	defer cancelAgain()
+	redrained := make(chan struct{})
+	go func() {
+		defer close(redrained)
+		_ = h.dispatcher.Plan(calls, 2).Units[0].PreRun(again)
+	}()
+	waitScreen(t, app, screen, "Approval 1 of 2", true)
+	cancelAgain()
+	awaitDrained(t, redrained)
 }
 
 // The real *vcs.ActionTool, registered from the built-in git template, is authorized inside a group
@@ -6244,46 +6497,6 @@ func TestGeneralAgentBinding_SnapshotCarriesTheRealizedRegistry(t *testing.T) {
 	}
 	if meta := registeredMetadata(t, snap.Registered, "vcs_commit"); meta.ReadOnly || meta.Noncredential {
 		t.Fatalf("vcs_commit metadata = %+v, want neither flag set on a mutating action", meta)
-	}
-}
-
-func TestGeneralAgentBinding_ChildModelValidatesAgainstTheCatalogAndBuildsAClient(t *testing.T) {
-	cache, home, project, active, modeActive := generalAgentFixture(t)
-	store := mkStore(t)
-	reg := generalAgentRegistry(t, cache, home, project, active, modeActive)
-	deps := generalAgentTestBinding(active, modeActive).deps(reg, cache, func() *sessions.Store { return store }, home, project, mustProtectedStatePolicy(t, home, cache.ProjectRoot(), nil))
-	if deps.ChildModel == nil {
-		t.Fatal("the binding wires no ChildModel")
-	}
-
-	for _, tc := range []struct {
-		name string
-		sel  model.Selection
-		want []string
-	}{
-		{"unknown provider", model.Selection{Provider: "nope", ID: "gpt-6", Effort: "no-reasoning"}, []string{`argument "model"`, `"nope"`}},
-		{"uncatalogued id", model.Selection{Provider: "openai", ID: "gpt-9", Effort: "no-reasoning"}, []string{`argument "model"`, `"gpt-9"`}},
-		{"unadvertised effort", model.Selection{Provider: "openai", ID: "gpt-6", Effort: "high"}, []string{`argument "effort" "high"`}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client, err := deps.ChildModel(tc.sel)
-			if err == nil || client != nil {
-				t.Fatalf("ChildModel(%+v) = %v, %v; want a refusal and no client", tc.sel, client, err)
-			}
-			for _, want := range tc.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Fatalf("error = %q, want it to contain %s", err, want)
-				}
-			}
-		})
-	}
-	for _, effort := range []string{"xhigh", "no-reasoning"} {
-		t.Run("catalogued model at "+effort, func(t *testing.T) {
-			client, err := deps.ChildModel(model.Selection{Provider: "openai", ID: "gpt-6", Effort: effort})
-			if err != nil || client == nil {
-				t.Fatalf("ChildModel = %v, %v; want a client", client, err)
-			}
-		})
 	}
 }
 
@@ -9211,6 +9424,28 @@ func TestGeneralAgentBinding_APlanChildAndItsGrandchildStayPlan(t *testing.T) {
 	}
 }
 
+func TestGeneralAgentBinding_NestedChildrenRunOnlyOnTheMainTurnsModel(t *testing.T) {
+	h := newChildModeHarness(t, mode.Build, "shared")
+	h.script = []childModeRound{
+		nestedReaderRound(nil),
+		{chunks: [][]byte{contentChunk("done"), finishChunk("stop")}},
+		{chunks: [][]byte{toolCallsChunk(toolFrag(0, "n3", subagenttool.ToolName, `{"instructions":"look","model":"openai/gpt-6","effort":"xhigh"}`))}},
+	}
+
+	if res := h.call(t, false, readOnlyGeneralAgentCall("g1"), mode.Build, mode.Build); res.Denied {
+		t.Fatalf("general_agent = %+v, want a started child", res)
+	}
+	starts := decodeStoreEvents[events.ChildAgentStart](t, h.store, events.KindChildAgentStart)
+	if len(starts) != 2 {
+		t.Fatalf("children started = %d, want the child and its read-only grandchild only", len(starts))
+	}
+	for i, start := range starts {
+		if start.ProviderID != "openai" || start.ModelID != "gpt-5.5" || start.Effort != "high" {
+			t.Fatalf("start %d = %s/%s/%s, want the main turn's openai/gpt-5.5/high", i, start.ProviderID, start.ModelID, start.Effort)
+		}
+	}
+}
+
 func TestGeneralAgentBinding_AnUnpinnedCallFallsBackToThePublishedMode(t *testing.T) {
 	for _, wiring := range []string{"none", "readerless"} {
 		for _, scheduled := range []bool{false, true} {
@@ -11456,6 +11691,143 @@ func TestProductionDispatcher_VCSActionsRunWithoutAskingGetNoSecrets(t *testing.
 						t.Fatalf("environment = %q, want %s kept", out, want)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestProductionDispatcher_SessionReportRunsInEveryModeWithoutAPrompt(t *testing.T) {
+	home, project := canonicalTempDir(t), canonicalTempDir(t)
+	id := ids.NewV7()
+	dir := filepath.Join(home, ".codemeld", "sessions", sessions.FolderDirName(project))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "folder"), []byte(project+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reported := filepath.Join(dir, id+".json")
+	data, err := sessions.Marshal(&sessions.Session{
+		Metadata: sessions.Metadata{ID: id, Folder: project, StartedAt: testStart, UpdatedAt: testStart, SchemaVersion: sessions.CurrentSchemaVersion},
+		Records:  []sessions.Record{sessions.Message{ID: ids.NewV7(), Role: "user", Content: sessions.TextContent("SESSION-CONTENT-MARKER"), Timestamp: testStart}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reported, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, m := range []mode.Mode{mode.Plan, mode.AutoEdits, mode.Build} {
+		t.Run(string(m), func(t *testing.T) {
+			store := storeAt(t, filepath.Join(t.TempDir(), "running.json"), ids.NewV7(), project)
+			storeFn := func() *sessions.Store { return store }
+			policy := securitystate.Policy{Blocked: permissions.NewBlockedPaths(home, nil)}
+			cache := emptyCache(t, project)
+			reg, err := (&toolRegistryFactory{}).realize(cache, storeFn, home, project, policy)
+			if err != nil {
+				t.Fatalf("realize: %v", err)
+			}
+			if names := toolNames(advertisedTools(reg, m, nil)); !slices.Contains(names, "session_report") {
+				t.Fatalf("%s advertised %v, want session_report", m, names)
+			}
+			app := tui.New(nil)
+			app.SetActiveStore(store)
+			prompts := 0
+			gate := func(tui.PromptRequest) (tui.PromptDecision, error) {
+				prompts++
+				return tui.PromptDecision{Option: tui.OptionAllowOnce}, nil
+			}
+			auth := newProductionAuthorizer(app, cache, permissions.NewTurnCache(), newPromptGateBuilder(gate), home, project, mode.NewActiveState(m, mode.SourceConfig))
+			d := newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, home, project, storeFn, cache.MaxToolOutputBytes(), policy)
+
+			res, err := d.Dispatch(context.Background(), structuredCall("c1", "session_report", map[string]any{"report": "show", "session_id": id}))
+			if err != nil || res.Denied || !strings.Contains(res.Content, "session: "+reported) || !strings.Contains(res.Content, "SESSION-CONTENT-MARKER") {
+				t.Fatalf("session_report = (%+v, %v), want the report of %s", res, err, reported)
+			}
+			if prompts != 0 {
+				t.Fatalf("prompts = %d, want none", prompts)
+			}
+
+			res, err = d.Dispatch(context.Background(), structuredCall("c2", filetools.ReadToolName, map[string]any{"path": reported}))
+			if err != nil || !res.Denied || strings.Contains(res.Content, "SESSION-CONTENT-MARKER") {
+				t.Fatalf("read of %s = (%+v, %v), want a denial", reported, res, err)
+			}
+			matched := decodePermissionMatched(t, reloadStore(t, store))
+			if len(matched) == 0 || matched[len(matched)-1].Subject != filetools.ReadToolName || matched[len(matched)-1].OutcomeSource != "blocked_path" {
+				t.Fatalf("permission_matched = %#v, want the read refused by a blocked path", matched)
+			}
+			if prompts != 0 {
+				t.Fatalf("prompts = %d, want none", prompts)
+			}
+		})
+	}
+}
+
+func TestProductionDispatcher_SessionReportRefusesASessionOfABlockedFolder(t *testing.T) {
+	home, project, other := canonicalTempDir(t), canonicalTempDir(t), canonicalTempDir(t)
+	source := "/etc/codemeld-test/settings.yaml"
+	id := ids.NewV7()
+	dir := filepath.Join(home, ".codemeld", "sessions", sessions.FolderDirName(other))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "folder"), []byte(other+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, err := sessions.Marshal(&sessions.Session{
+		Metadata: sessions.Metadata{ID: id, Folder: other, StartedAt: testStart, UpdatedAt: testStart, SchemaVersion: sessions.CurrentSchemaVersion},
+		Records:  []sessions.Record{sessions.Message{ID: ids.NewV7(), Role: "user", Content: sessions.TextContent("SESSION-CONTENT-MARKER"), Timestamp: testStart}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, m := range []mode.Mode{mode.Plan, mode.AutoEdits, mode.Build} {
+		t.Run(string(m), func(t *testing.T) {
+			store := storeAt(t, filepath.Join(t.TempDir(), "running.json"), ids.NewV7(), project)
+			storeFn := func() *sessions.Store { return store }
+			policy := securitystate.Policy{Blocked: permissions.NewBlockedPaths(home, []permissions.BlockedEntry{{Path: other, Source: source}})}
+			cache := emptyCache(t, project)
+			reg, err := (&toolRegistryFactory{}).realize(cache, storeFn, home, project, policy)
+			if err != nil {
+				t.Fatalf("realize: %v", err)
+			}
+			app := tui.New(nil)
+			app.SetActiveStore(store)
+			prompts := 0
+			gate := func(tui.PromptRequest) (tui.PromptDecision, error) {
+				prompts++
+				return tui.PromptDecision{Option: tui.OptionAllowOnce}, nil
+			}
+			auth := newProductionAuthorizer(app, cache, permissions.NewTurnCache(), newPromptGateBuilder(gate), home, project, mode.NewActiveState(m, mode.SourceConfig))
+			d := newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, home, project, storeFn, cache.MaxToolOutputBytes(), policy)
+
+			res, err := d.Dispatch(context.Background(), structuredCall("c1", "session_report", map[string]any{"report": "show", "session_id": id}))
+			if err != nil || !res.Denied || strings.Contains(res.Content, "SESSION-CONTENT-MARKER") {
+				t.Fatalf("session_report = (%+v, %v), want a denial without the session text", res, err)
+			}
+			if want := permissions.BuildBlockedPathDenyEnvelope(other, other, false); res.Content != want {
+				t.Fatalf("res.Content = %q, want %q", res.Content, want)
+			}
+			if want := blockedSourceLine(other, source); res.Notice != want {
+				t.Fatalf("res.Notice = %q, want %q", res.Notice, want)
+			}
+			want := events.PermissionMatched{SubjectKind: "tool", Subject: "session_report", PathScope: other, Outcome: "deny", OutcomeSource: "blocked_path", BlockedEntry: other, BlockedEntrySource: source}
+			var denials []events.PermissionMatched
+			for _, m := range decodePermissionMatched(t, reloadStore(t, store)) {
+				if m.Outcome == "deny" {
+					denials = append(denials, m)
+				}
+			}
+			if len(denials) != 1 || denials[0] != want {
+				t.Fatalf("permission_matched denials = %#v, want exactly one %#v", denials, want)
+			}
+			if prompts != 0 {
+				t.Fatalf("prompts = %d, want none", prompts)
 			}
 		})
 	}

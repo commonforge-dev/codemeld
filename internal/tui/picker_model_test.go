@@ -2511,7 +2511,7 @@ func TestModelPicker_FavoritesRenderAsAliasesBeforeGroups(t *testing.T) {
 	_, tbl := a.buildModelPicker(cat.rows, 0, "medium", cat.target, cat)
 
 	want := []string{
-		"Favorites", "openai · gpt-5-mini", "anthropic · claude-x", "",
+		"Favorites", "anthropic · claude-x", "openai · gpt-5-mini", "",
 		"openai", "gpt-5", "gpt-5-mini", "",
 		"anthropic", "claude-x",
 	}
@@ -2521,10 +2521,10 @@ func TestModelPicker_FavoritesRenderAsAliasesBeforeGroups(t *testing.T) {
 	if !tbl.GetCell(0, 0).NotSelectable {
 		t.Error("Favorites heading is selectable, want non-selectable")
 	}
-	if di := a.modelPicker.dataIndex(1); di != 1 {
+	if di := a.modelPicker.dataIndex(2); di != 1 {
 		t.Errorf("gpt-5-mini alias dataIndex = %d, want 1 (canonical flat index)", di)
 	}
-	if di := a.modelPicker.dataIndex(2); di != 2 {
+	if di := a.modelPicker.dataIndex(1); di != 2 {
 		t.Errorf("claude-x alias dataIndex = %d, want 2 (canonical flat index)", di)
 	}
 	if tbl.GetCell(1, 0).NotSelectable || tbl.GetCell(2, 0).NotSelectable {
@@ -2534,7 +2534,7 @@ func TestModelPicker_FavoritesRenderAsAliasesBeforeGroups(t *testing.T) {
 		t.Errorf("favorites snapshot mutated to %v, want %v (omission writes nothing)", favs, before)
 	}
 	row, _ := tbl.GetSelection()
-	if got := tbl.GetCell(row, 0).Text; got != "openai · gpt-5-mini" {
+	if got := tbl.GetCell(row, 0).Text; got != "anthropic · claude-x" {
 		t.Errorf("initial highlight text = %q, want the first favorite's alias row", got)
 	}
 }
@@ -2550,14 +2550,14 @@ func TestModelPicker_FavoriteAliasResolvesExactPair(t *testing.T) {
 	a.SetModelPickerDeps(ModelPickerDeps{Catalog: cat, Applier: applier, Favorites: func() []ModelFavorite { return favs }})
 	_, tbl := a.buildModelPicker(cat.rows, 0, "medium", cat.target, cat)
 
-	if got := tableTexts(tbl)[:3]; !reflect.DeepEqual(got, []string{"Favorites", "OpenAI Platform · gpt-5.5", "OpenAI ChatGPT · gpt-5.5"}) {
+	if got := tableTexts(tbl)[:3]; !reflect.DeepEqual(got, []string{"Favorites", "OpenAI ChatGPT · gpt-5.5", "OpenAI Platform · gpt-5.5"}) {
 		t.Fatalf("favorite alias rows = %v, want the two provider-qualified gpt-5.5 aliases", got)
 	}
 	if a.modelPicker.dataIndex(1) == a.modelPicker.dataIndex(2) {
 		t.Fatal("both gpt-5.5 aliases resolve to the same flat index; want distinct pairs")
 	}
 
-	tbl.Select(2, 0)
+	tbl.Select(1, 0)
 	a.confirmHighlightedModel()
 	if applier.gotProvider != "openai-chatgpt" || applier.gotID != "gpt-5.5" {
 		t.Errorf("confirmed favorite = (%q,%q), want (openai-chatgpt,gpt-5.5)", applier.gotProvider, applier.gotID)
@@ -2578,10 +2578,10 @@ func TestModelPicker_CtrlFResolvesExactPairForSameModelID(t *testing.T) {
 	a.openModelPicker()
 	tbl := a.modelPicker.table
 
-	if got := tableTexts(tbl)[:3]; !reflect.DeepEqual(got, []string{"Favorites", "OpenAI Platform · gpt-5.5", "OpenAI ChatGPT · gpt-5.5"}) {
+	if got := tableTexts(tbl)[:3]; !reflect.DeepEqual(got, []string{"Favorites", "OpenAI ChatGPT · gpt-5.5", "OpenAI Platform · gpt-5.5"}) {
 		t.Fatalf("favorite alias rows = %v, want the two provider-qualified gpt-5.5 aliases", got)
 	}
-	tbl.Select(2, 0)
+	tbl.Select(1, 0)
 
 	if ret := a.modelPickerFieldKeys(tcell.NewEventKey(tcell.KeyCtrlF, 0, tcell.ModNone)); ret != nil {
 		t.Errorf("Ctrl-F not consumed: returned %v, want nil", ret)
@@ -2649,9 +2649,9 @@ func TestModelPicker_RefreshRebuildsFilteredFavorites(t *testing.T) {
 	}
 	fake.calls[0].complete(ModelRefreshResult{Provider: "openai", Outcome: ModelRefreshUpdated})
 
-	want := []string{"Favorites", "openai · alpha-3", "openai · alpha-1", "", "openai", "alpha-1", "alpha-3"}
+	want := []string{"Favorites", "openai · alpha-1", "openai · alpha-3", "", "openai", "alpha-1", "alpha-3"}
 	if got := tableTexts(sess.table); !reflect.DeepEqual(got, want) {
-		t.Fatalf("rebuilt table = %v, want %v (surviving aliases in snapshot order, stale alpha-2 omitted, group in catalog order)", got, want)
+		t.Fatalf("rebuilt table = %v, want %v (surviving aliases sorted, stale alpha-2 omitted, group in catalog order)", got, want)
 	}
 	if sess.query != "alpha" {
 		t.Errorf("query after refresh = %q, want it preserved as alpha", sess.query)
@@ -3132,4 +3132,568 @@ func TestModelPicker_UnknownEffortsStartOnFirstProviderValueOnEveryPath(t *testi
 		a.rebuildModelPickerFromCatalog()
 		assertUltra(t, a, cat, applier)
 	})
+}
+
+type favoriteStore struct {
+	list []ModelFavorite
+	err  error
+}
+
+func (f *favoriteStore) get() []ModelFavorite { return slices.Clone(f.list) }
+
+func (f *favoriteStore) toggle(provider, modelID string) ([]ModelFavorite, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	fav := ModelFavorite{Provider: provider, ModelID: modelID}
+	if i := slices.Index(f.list, fav); i >= 0 {
+		f.list = slices.Delete(f.list, i, i+1)
+	} else {
+		f.list = append(f.list, fav)
+	}
+	return slices.Clone(f.list), nil
+}
+
+func viewCatalog() *providerModelCatalogFake {
+	return &providerModelCatalogFake{
+		rows: []ProviderModel{
+			{Provider: "openai", DisplayName: "OpenAI", ModelID: "gpt-a"},
+			{Provider: "openai", DisplayName: "OpenAI", ModelID: "gpt-b"},
+			{Provider: "vnc", DisplayName: "Venice", ModelID: "v-a"},
+			{Provider: "vnc", DisplayName: "Venice", ModelID: "v-b"},
+			{Provider: "anthropic", DisplayName: "Anthropic", ModelID: "claude-x"},
+		},
+		supported: map[string][]string{"openai/gpt-a": {"low", "high"}},
+		target:    ModelSettingsTarget{SettingsPath: "/p/.codemeld/settings.yaml"},
+	}
+}
+
+func viewPickerApp(favs ...ModelFavorite) (*App, *providerModelCatalogFake, *favoriteStore, *providerModelApplierFake) {
+	a := New(nil)
+	cat := viewCatalog()
+	store := &favoriteStore{list: slices.Clone(favs)}
+	applier := &providerModelApplierFake{}
+	a.SetModelPickerDeps(ModelPickerDeps{Catalog: cat, Applier: applier, Favorites: store.get, ToggleFavorite: store.toggle})
+	a.openModelPicker()
+	return a, cat, store, applier
+}
+
+func selectRowText(t *testing.T, sess *modelPickerSession, text string) {
+	t.Helper()
+	for row := range sess.dataByRow {
+		if sess.dataIndex(row) >= 0 && sess.table.GetCell(row, 0).Text == text {
+			sess.table.Select(row, 0)
+			return
+		}
+	}
+	t.Fatalf("no selectable row %q in %v", text, tableTexts(sess.table))
+}
+
+func selectedRowText(sess *modelPickerSession) string {
+	row, _ := sess.table.GetSelection()
+	if sess.dataIndex(row) < 0 {
+		return ""
+	}
+	return sess.table.GetCell(row, 0).Text
+}
+
+func pressCtrlF(a *App) { a.modelPickerFieldKeys(tcell.NewEventKey(tcell.KeyCtrlF, 0, tcell.ModNone)) }
+
+func chooserKey(a *App, k tcell.Key) *tcell.EventKey {
+	return a.modelViewChooserKeys(tcell.NewEventKey(k, 0, tcell.ModNone))
+}
+
+func chooserLabels(a *App) []string {
+	ch := a.modelPicker.chooser
+	out := make([]string, ch.table.GetRowCount())
+	for r := range out {
+		out[r] = ch.table.GetCell(r, 0).Text
+	}
+	return out
+}
+
+func chooserHighlight(a *App) string {
+	ch := a.modelPicker.chooser
+	row, _ := ch.table.GetSelection()
+	if row < 0 || row >= ch.table.GetRowCount() {
+		return ""
+	}
+	return ch.table.GetCell(row, 0).Text
+}
+
+func chooseView(t *testing.T, a *App, search string) {
+	t.Helper()
+	a.openModelViewChooser()
+	a.modelPicker.chooser.field.SetText(search)
+	if ret := chooserKey(a, tcell.KeyEnter); ret != nil {
+		t.Fatalf("chooser Enter returned %v, want consumed", ret)
+	}
+	if a.modelPicker.chooser != nil {
+		t.Fatalf("chooser still open after Enter on search %q", search)
+	}
+}
+
+func assertEmptyModelResult(t *testing.T, a *App, applier *providerModelApplierFake) {
+	t.Helper()
+	sess := a.modelPicker
+	if row := sess.firstVisibleRow(); row >= 0 {
+		t.Fatalf("selectable row %d present, want none (table %v)", row, tableTexts(sess.table))
+	}
+	if sess.supported != nil || sess.effort != "" {
+		t.Errorf("supported/effort = %v/%q, want cleared", sess.supported, sess.effort)
+	}
+	if got := sess.effortView.GetText(false); got != "effort: —" {
+		t.Errorf("effort view = %q, want effort: —", got)
+	}
+	a.confirmHighlightedModel()
+	if applier.calls != 0 {
+		t.Errorf("Enter on an empty result applied %d time(s), want 0", applier.calls)
+	}
+}
+
+func TestModelPicker_FavoritesSortedForDisplay(t *testing.T) {
+	rows := []ProviderModel{
+		{Provider: "zeta", DisplayName: "beta", ModelID: "M2"},
+		{Provider: "zeta", DisplayName: "beta", ModelID: "m1"},
+		{Provider: "zz", DisplayName: "Beta", ModelID: "x"},
+		{Provider: "p2", DisplayName: "Same", ModelID: "k"},
+		{Provider: "p1", DisplayName: "Same", ModelID: "k"},
+		{Provider: "aaa", ModelID: "z"},
+		{Provider: "zeta", DisplayName: "beta", ModelID: "m2"},
+		{Provider: "zeta", DisplayName: "beta", ModelID: "not-a-favorite"},
+	}
+	favs := []ModelFavorite{
+		{Provider: "p2", ModelID: "k"},
+		{Provider: "p1", ModelID: "k"},
+		{Provider: "zeta", ModelID: "m2"},
+		{Provider: "zeta", ModelID: "M2"},
+		{Provider: "ghost", ModelID: "gone"},
+		{Provider: "zeta", ModelID: "m1"},
+		{Provider: "zeta", ModelID: "m2"},
+		{Provider: "zeta", ModelID: "x"},
+		{Provider: "zz", ModelID: "x"},
+		{Provider: "aaa", ModelID: "z"},
+	}
+	before := slices.Clone(favs)
+	labels := func(order []int) []string {
+		out := make([]string, len(order))
+		for i, di := range order {
+			out[i] = rows[di].Provider + "/" + rows[di].ModelID
+		}
+		return out
+	}
+
+	want := []string{"aaa/z", "zz/x", "zeta/m1", "zeta/M2", "zeta/m2", "p1/k", "p2/k"}
+	if got := labels(favoriteAliasOrder(rows, favs, "")); !reflect.DeepEqual(got, want) {
+		t.Errorf("display order = %v, want %v", got, want)
+	}
+	wantBeta := []string{"zz/x", "zeta/m1", "zeta/M2", "zeta/m2"}
+	if got := labels(favoriteAliasOrder(rows, favs, "beta")); !reflect.DeepEqual(got, wantBeta) {
+		t.Errorf("filtered display order = %v, want %v", got, wantBeta)
+	}
+	if !reflect.DeepEqual(favs, before) {
+		t.Errorf("favorites snapshot mutated to %v, want %v", favs, before)
+	}
+}
+
+func TestModelPicker_ViewFiltersRows(t *testing.T) {
+	favs := []ModelFavorite{
+		{Provider: "vnc", ModelID: "v-b"},
+		{Provider: "openai", ModelID: "gpt-b"},
+		{Provider: "anthropic", ModelID: "claude-x"},
+	}
+	for _, tc := range []struct {
+		name      string
+		view      string
+		query     string
+		label     string
+		want      []string
+		wantFirst string
+	}{
+		{
+			name: "all providers", view: "all", label: "filter [All providers]: ",
+			want: []string{
+				"Favorites", "Anthropic · claude-x", "OpenAI · gpt-b", "Venice · v-b", "",
+				"OpenAI", "gpt-a", "gpt-b", "",
+				"Venice", "v-a", "v-b", "",
+				"Anthropic", "claude-x",
+			},
+			wantFirst: "Anthropic · claude-x",
+		},
+		{
+			name: "favorites only", view: "fav", label: "filter [Favorites]: ",
+			want:      []string{"Favorites", "Anthropic · claude-x", "OpenAI · gpt-b", "Venice · v-b"},
+			wantFirst: "Anthropic · claude-x",
+		},
+		{
+			name: "favorites only with query", view: "fav", query: "gpt", label: "filter [Favorites]: ",
+			want:      []string{"Favorites", "OpenAI · gpt-b"},
+			wantFirst: "OpenAI · gpt-b",
+		},
+		{
+			name: "single provider", view: "vnc", label: "filter [Venice]: ",
+			want:      []string{"Favorites", "Venice · v-b", "", "Venice", "v-a", "v-b"},
+			wantFirst: "Venice · v-b",
+		},
+		{
+			name: "single provider with query", view: "vnc", query: "v-a", label: "filter [Venice]: ",
+			want:      []string{"Venice", "v-a"},
+			wantFirst: "v-a",
+		},
+		{
+			name: "all providers with query", view: "all", query: "gpt", label: "filter [All providers]: ",
+			want:      []string{"Favorites", "OpenAI · gpt-b", "", "OpenAI", "gpt-a", "gpt-b"},
+			wantFirst: "gpt-a",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _, _ := viewPickerApp(favs...)
+			sess := a.modelPicker
+			switch tc.view {
+			case "fav":
+				a.applyModelView(modelView{label: "Favorites", favorites: true})
+			case "vnc":
+				a.applyModelView(modelView{label: "Venice", provider: "vnc"})
+			}
+			if tc.query != "" {
+				a.onModelFilterChanged(tc.query)
+			}
+			if got := tableTexts(sess.table); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("rows = %v, want %v", got, tc.want)
+			}
+			if got := selectedRowText(sess); got != tc.wantFirst || sess.supported == nil {
+				t.Errorf("highlight = %q (supported %v), want %q with its efforts", got, sess.supported, tc.wantFirst)
+			}
+			if got := sess.field.GetLabel(); got != tc.label {
+				t.Errorf("filter label = %q, want %q", got, tc.label)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		view  modelView
+		query string
+	}{
+		{"provider with no match", modelView{label: "OpenAI", provider: "openai"}, "claude"},
+		{"favorites with no match", modelView{label: "Favorites", favorites: true}, "v-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _, applier := viewPickerApp(favs...)
+			a.applyModelView(tc.view)
+			a.onModelFilterChanged(tc.query)
+			assertEmptyModelResult(t, a, applier)
+		})
+	}
+}
+
+func TestModelPicker_RebuildPreservesRowSection(t *testing.T) {
+	t.Run("catalog refresh keeps the alias or group copy", func(t *testing.T) {
+		for _, tc := range []struct{ text string }{{"OpenAI · gpt-b"}, {"gpt-b"}} {
+			a := New(nil)
+			cat := viewCatalog()
+			fake := &refreshCatalogFake{}
+			store := &favoriteStore{list: []ModelFavorite{{Provider: "openai", ModelID: "gpt-b"}, {Provider: "vnc", ModelID: "v-a"}}}
+			a.SetModelPickerDeps(ModelPickerDeps{Catalog: cat, Applier: &providerModelApplierFake{}, RefreshCatalog: fake.refresh, Favorites: store.get, ToggleFavorite: store.toggle})
+			a.openModelPicker()
+			sess := a.modelPicker
+			selectRowText(t, sess, tc.text)
+
+			cat.rows = append([]ProviderModel{{Provider: "openai", DisplayName: "OpenAI", ModelID: "gpt-0"}}, cat.rows...)
+			fake.calls[0].complete(ModelRefreshResult{Provider: "openai", Outcome: ModelRefreshUpdated})
+
+			if got := selectedRowText(sess); got != tc.text {
+				t.Errorf("highlight after refresh = %q, want the same copy %q", got, tc.text)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		favs []ModelFavorite
+		text string
+	}{
+		{"Ctrl-F adds from the group copy", nil, "gpt-b"},
+		{"Ctrl-F removes from the group copy", []ModelFavorite{{Provider: "openai", ModelID: "gpt-b"}}, "gpt-b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _, _ := viewPickerApp(tc.favs...)
+			sess := a.modelPicker
+			selectRowText(t, sess, tc.text)
+			pressCtrlF(a)
+			row, _ := sess.table.GetSelection()
+			if got := selectedRowText(sess); got != tc.text || sess.aliasRows[row] {
+				t.Errorf("highlight after Ctrl-F = %q (alias %v), want the group copy %q", got, sess.aliasRows[row], tc.text)
+			}
+		})
+	}
+
+	t.Run("Ctrl-F in a provider view keeps the group copy", func(t *testing.T) {
+		a, _, _, _ := viewPickerApp()
+		a.applyModelView(modelView{label: "Venice", provider: "vnc"})
+		sess := a.modelPicker
+		selectRowText(t, sess, "v-b")
+		pressCtrlF(a)
+		if got := tableTexts(sess.table); !reflect.DeepEqual(got, []string{"Favorites", "Venice · v-b", "", "Venice", "v-a", "v-b"}) {
+			t.Fatalf("rows after Ctrl-F = %v", got)
+		}
+		if got := selectedRowText(sess); got != "v-b" {
+			t.Errorf("highlight after Ctrl-F = %q, want the v-b group copy", got)
+		}
+	})
+}
+
+func TestModelPicker_FavoriteRemovalSelectsAdjacent(t *testing.T) {
+	three := []ModelFavorite{
+		{Provider: "vnc", ModelID: "v-b"},
+		{Provider: "openai", ModelID: "gpt-b"},
+		{Provider: "anthropic", ModelID: "claude-x"},
+	}
+	t.Run("previous, else next, else first group model", func(t *testing.T) {
+		a, _, _, _ := viewPickerApp(append(slices.Clone(three), ModelFavorite{Provider: "openai", ModelID: "gpt-a"})...)
+		sess := a.modelPicker
+		selectRowText(t, sess, "OpenAI · gpt-b")
+		pressCtrlF(a)
+		if got := selectedRowText(sess); got != "OpenAI · gpt-a" {
+			t.Fatalf("after removing OpenAI · gpt-b: highlight %q, want the previous OpenAI · gpt-a", got)
+		}
+		selectRowText(t, sess, "Anthropic · claude-x")
+		pressCtrlF(a)
+		if got := selectedRowText(sess); got != "OpenAI · gpt-a" {
+			t.Fatalf("after removing the first favorite: highlight %q, want the next OpenAI · gpt-a", got)
+		}
+		pressCtrlF(a)
+		if got := selectedRowText(sess); got != "Venice · v-b" {
+			t.Fatalf("after removing the first favorite: highlight %q, want the next Venice · v-b", got)
+		}
+		pressCtrlF(a)
+		row, _ := sess.table.GetSelection()
+		if got := selectedRowText(sess); got != "gpt-a" || sess.aliasRows[row] {
+			t.Fatalf("after removing the last favorite: highlight %q, want the first group model gpt-a", got)
+		}
+		if sess.effort == "" {
+			t.Error("effort cleared although a model is highlighted")
+		}
+	})
+
+	t.Run("specific provider view falls back to its first model", func(t *testing.T) {
+		a, _, _, _ := viewPickerApp(append(slices.Clone(three), ModelFavorite{Provider: "vnc", ModelID: "v-a"})...)
+		a.applyModelView(modelView{label: "Venice", provider: "vnc"})
+		sess := a.modelPicker
+		selectRowText(t, sess, "Venice · v-b")
+		pressCtrlF(a)
+		if got := selectedRowText(sess); got != "Venice · v-a" {
+			t.Fatalf("highlight %q, want the previous Venice · v-a", got)
+		}
+		pressCtrlF(a)
+		if got := tableTexts(sess.table); !reflect.DeepEqual(got, []string{"Venice", "v-a", "v-b"}) {
+			t.Fatalf("rows = %v, want only the Venice group", got)
+		}
+		if got := selectedRowText(sess); got != "v-a" {
+			t.Errorf("highlight %q, want the first Venice model v-a", got)
+		}
+	})
+
+	t.Run("favorites view empties in place", func(t *testing.T) {
+		a, _, store, applier := viewPickerApp(three[:2]...)
+		a.applyModelView(modelView{label: "Favorites", favorites: true})
+		sess := a.modelPicker
+		selectRowText(t, sess, "Venice · v-b")
+		pressCtrlF(a)
+		if got := selectedRowText(sess); got != "OpenAI · gpt-b" {
+			t.Fatalf("highlight %q, want the previous OpenAI · gpt-b", got)
+		}
+		pressCtrlF(a)
+		if len(store.list) != 0 {
+			t.Fatalf("favorites = %v, want none", store.list)
+		}
+		if !sess.view.favorites || sess.field.GetLabel() != "filter [Favorites]: " {
+			t.Errorf("view = %+v label %q, want Favorites kept", sess.view, sess.field.GetLabel())
+		}
+		assertEmptyModelResult(t, a, applier)
+	})
+
+	t.Run("toggle error leaves everything in place", func(t *testing.T) {
+		a, _, store, _ := viewPickerApp(three...)
+		a.applyModelView(modelView{label: "Favorites", favorites: true})
+		sess := a.modelPicker
+		selectRowText(t, sess, "OpenAI · gpt-b")
+		store.err = errors.New("disk full")
+		textsBefore := tableTexts(sess.table)
+		selBefore, _ := sess.table.GetSelection()
+		pressCtrlF(a)
+		if a.transcript.notice != "disk full" {
+			t.Errorf("notice = %q, want the toggle error", a.transcript.notice)
+		}
+		if got := tableTexts(sess.table); !reflect.DeepEqual(got, textsBefore) {
+			t.Errorf("rows = %v, want unchanged %v", got, textsBefore)
+		}
+		if sel, _ := sess.table.GetSelection(); sel != selBefore || !sess.view.favorites {
+			t.Errorf("selection %d view %+v, want row %d in Favorites", sel, sess.view, selBefore)
+		}
+	})
+}
+
+func TestModelPicker_ProviderChooserKeyboard(t *testing.T) {
+	favs := []ModelFavorite{{Provider: "anthropic", ModelID: "claude-x"}, {Provider: "vnc", ModelID: "v-b"}}
+	allLabels := []string{"All providers", "Favorites", "Anthropic", "OpenAI", "Venice"}
+	if want := "Enter confirm · ↑/↓ model · ←/→ effort · Ctrl-F favorite · Ctrl-P view · Ctrl-R refresh · Esc cancel"; modelPickerFooterHint != want {
+		t.Errorf("footer = %q, want %q", modelPickerFooterHint, want)
+	}
+
+	for _, route := range []string{"field", "table"} {
+		t.Run("Ctrl-P opens from the "+route, func(t *testing.T) {
+			a, _, _, _ := viewPickerApp(favs...)
+			send := a.modelPickerFieldKeys
+			if route == "table" {
+				send = a.modelPickerKeys()
+			}
+			if ret := send(tcell.NewEventKey(tcell.KeyCtrlP, 0, tcell.ModNone)); ret != nil {
+				t.Fatalf("Ctrl-P returned %v, want consumed", ret)
+			}
+			ch := a.modelPicker.chooser
+			if ch == nil || !a.pages.HasPage(modelViewChooserPage) || a.app.GetFocus() != ch.field {
+				t.Fatal("Ctrl-P did not open and focus the view chooser")
+			}
+			if got := chooserLabels(a); !reflect.DeepEqual(got, allLabels) {
+				t.Errorf("options = %v, want %v", got, allLabels)
+			}
+			if got := chooserHighlight(a); got != "All providers" {
+				t.Errorf("highlight = %q, want the active All providers", got)
+			}
+		})
+	}
+
+	t.Run("search, navigation and apply", func(t *testing.T) {
+		a, _, _, applier := viewPickerApp(favs...)
+		sess := a.modelPicker
+		selectRowText(t, sess, "gpt-b")
+		a.openModelViewChooser()
+		ch := sess.chooser
+
+		ch.field.SetText("a")
+		if got := chooserLabels(a); !reflect.DeepEqual(got, []string{"All providers", "Favorites", "Anthropic", "OpenAI"}) {
+			t.Fatalf("options for a = %v", got)
+		}
+		if ret := chooserKey(a, tcell.KeyUp); ret != nil || chooserHighlight(a) != "All providers" {
+			t.Errorf("Up at the top: returned %v highlight %q, want consumed and no wrap", ret, chooserHighlight(a))
+		}
+		for range 5 {
+			chooserKey(a, tcell.KeyDown)
+		}
+		if got := chooserHighlight(a); got != "OpenAI" {
+			t.Errorf("Down past the end: highlight %q, want OpenAI (no wrap)", got)
+		}
+		ch.field.SetText("VNC")
+		if got := chooserLabels(a); !reflect.DeepEqual(got, []string{"Venice"}) || chooserHighlight(a) != "Venice" {
+			t.Errorf("search by provider id: options %v highlight %q, want [Venice] highlighted", got, chooserHighlight(a))
+		}
+		ch.field.SetText("nai")
+		if got := chooserHighlight(a); got != "OpenAI" {
+			t.Errorf("search by label: highlight %q, want OpenAI", got)
+		}
+		ch.field.SetText("zzz")
+		if ret := chooserKey(a, tcell.KeyEnter); ret != nil || sess.chooser == nil || !sess.view.same(allProvidersView) {
+			t.Fatalf("Enter with no match: returned %v, chooser open %v, view %+v; want a consumed no-op", ret, sess.chooser != nil, sess.view)
+		}
+		ch.field.SetText("open")
+		chooserKey(a, tcell.KeyEnter)
+		if sess.chooser != nil || a.pages.HasPage(modelViewChooserPage) || a.app.GetFocus() != sess.field {
+			t.Fatal("Enter did not close the chooser and refocus the model filter")
+		}
+		if sess.view.provider != "openai" || sess.field.GetLabel() != "filter [OpenAI]: " {
+			t.Errorf("view %+v label %q, want OpenAI", sess.view, sess.field.GetLabel())
+		}
+		row, _ := sess.table.GetSelection()
+		if got := selectedRowText(sess); got != "gpt-b" || sess.aliasRows[row] {
+			t.Errorf("highlight %q, want the preserved gpt-b group copy", got)
+		}
+
+		a.openModelViewChooser()
+		if got := sess.chooser.field.GetText(); got != "" {
+			t.Errorf("reopened search = %q, want empty", got)
+		}
+		if got := chooserHighlight(a); got != "OpenAI" {
+			t.Errorf("reopened highlight = %q, want the active OpenAI", got)
+		}
+		sess.chooser.field.SetText("ven")
+		chooserKey(a, tcell.KeyEnter)
+		if got := selectedRowText(sess); got != "Venice · v-b" {
+			t.Errorf("highlight after switching to Venice = %q, want the first visible model", got)
+		}
+		if applier.calls != 0 {
+			t.Errorf("view changes applied a model %d time(s)", applier.calls)
+		}
+	})
+
+	t.Run("Esc cancels without changes", func(t *testing.T) {
+		a, _, _, _ := viewPickerApp(favs...)
+		sess := a.modelPicker
+		a.onModelFilterChanged("v")
+		selectRowText(t, sess, "v-b")
+		sess.table.SetOffset(1, 0)
+		textsBefore := tableTexts(sess.table)
+		selBefore, _ := sess.table.GetSelection()
+		offBefore, _ := sess.table.GetOffset()
+
+		a.openModelViewChooser()
+		sess.chooser.field.SetText("open")
+		a.HandleEsc()
+
+		if sess.chooser != nil || !a.modelPickerOpen || a.app.GetFocus() != sess.field {
+			t.Fatal("Esc did not close only the chooser and refocus the model filter")
+		}
+		if !sess.view.same(allProvidersView) || sess.query != "v" || sess.field.GetLabel() != "filter [All providers]: " {
+			t.Errorf("view %+v query %q label %q, want All providers / v", sess.view, sess.query, sess.field.GetLabel())
+		}
+		sel, _ := sess.table.GetSelection()
+		off, _ := sess.table.GetOffset()
+		if !reflect.DeepEqual(tableTexts(sess.table), textsBefore) || sel != selBefore || off != offBefore {
+			t.Errorf("table changed: sel %d off %d, want %d %d", sel, off, selBefore, offBefore)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		enter bool
+	}{{"refresh then Enter", true}, {"refresh then Esc", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			cat := viewCatalog()
+			fake := &refreshCatalogFake{}
+			store := &favoriteStore{list: slices.Clone(favs)}
+			applier := &providerModelApplierFake{}
+			a.SetModelPickerDeps(ModelPickerDeps{Catalog: cat, Applier: applier, RefreshCatalog: fake.refresh, Favorites: store.get, ToggleFavorite: store.toggle})
+			a.openModelPicker()
+			sess := a.modelPicker
+			selectRowText(t, sess, "Venice · v-b")
+			a.openModelViewChooser()
+			sess.chooser.field.SetText("ven")
+
+			cat.rows = slices.DeleteFunc(slices.Clone(cat.rows), func(r ProviderModel) bool { return r.Provider == "vnc" })
+			fake.calls[0].complete(ModelRefreshResult{Provider: "vnc", Outcome: ModelRefreshUpdated})
+
+			if got := tableTexts(sess.table); slices.Contains(got, "v-a") {
+				t.Fatalf("rows after refresh = %v, want Venice gone", got)
+			}
+			if sess.chooser == nil || !reflect.DeepEqual(sess.chooser.options, modelViewOptions(viewCatalog().rows)) {
+				t.Fatal("chooser closed or its options changed on refresh")
+			}
+			if tc.enter {
+				chooserKey(a, tcell.KeyEnter)
+				if sess.view.provider != "vnc" {
+					t.Fatalf("view = %+v, want Venice", sess.view)
+				}
+				assertEmptyModelResult(t, a, applier)
+				return
+			}
+			a.HandleEsc()
+			if sess.chooser != nil || !sess.view.same(allProvidersView) || sess.query != "" {
+				t.Fatalf("Esc after refresh: chooser %v view %+v query %q", sess.chooser != nil, sess.view, sess.query)
+			}
+			if got := selectedRowText(sess); got != "Anthropic · claude-x" {
+				t.Errorf("highlight = %q, want the first visible model", got)
+			}
+		})
+	}
 }

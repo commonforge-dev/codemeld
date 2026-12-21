@@ -380,19 +380,18 @@ func TestBasePrompt_AutoEditsProjectTreeContract(t *testing.T) {
 	for _, want := range []string{
 		"`create`, `edit`, `mkdir`, or `move`",
 		"whose resolved target is inside the project",
-		"**both** its source and its destination resolve inside the project",
-		"if either end is outside, the whole move pauses for permission",
+		"A `move` whose source and destination both resolve inside the project is covered; one that reaches outside the project pauses for permission unless the writable-folder rule below covers it",
 		"Auto edits is not blanket approval",
 		"On a host where codemeld's sandbox self-test passed, while the settings files are valid and the project's settings layer was admitted by project approval at launch, structured `edit`, `create` and `mkdir` calls whose resolved target is a folder listed in `writable_folders` or a descendant of it also run without pausing, apart from the history-store pause above",
 		"For these three tools that includes the listed folder itself, unlike `delete`",
-		"A `move` gets no authority from `writable_folders`: it is covered only when both its source and its destination resolve inside the project",
+		"Under the same conditions, a `move` whose source and destination are each inside the project or inside a listed folder also runs without pausing, but not when either end is the project root or a listed folder itself",
 		"Any other file-tool target outside the project apart from the deletes described below, and other out-of-scope or risky actions get no approval from this mode",
 		"When your run is limited to declared files or operations, including a child agent's declaration, that limit resolves before every file-tool rule in this mode: a call it does not cover is refused rather than auto-approved or offered for permission, even when its target is inside the project or inside a folder listed in `writable_folders`",
 		"they follow the ordinary rules, including saved grants, declared scopes and open reads, and otherwise pause for permission",
-		"Inside codemeld's sandbox, while the settings files are valid, shell commands run without an ordinary command-approval prompt. In Plan, network access goes only through codemeld's proxy and is approved per destination, not by the command's name; in Auto edits a command can also connect directly where a connect grant or the connect prompt allows, and to loopback TCP endpoints it bound itself",
-		"A version-control history rewrite such as `git rebase` or `hg strip` runs there without pausing, but the Git and Mercurial history stores of a repository that already exists at the project root or at a `writable_folders` root when a shell command starts are read-only to that command, so a rewrite or a shell commit that writes those stores fails; amend the last unpushed commit with the built-in `amend` action, which refuses a commit that has left this machine; Build mode's sandbox keeps those stores read-only to shell commands too, so leave any other rewrite of them to the user",
+		"Inside codemeld's sandbox, while the settings files are valid, shell commands run without an ordinary command-approval prompt. In Plan, network access goes only through codemeld's proxy and is approved per destination, not by the command's name; in Auto edits a command can also connect directly where a connect grant or the connect prompt allows, and to loopback TCP endpoints it bound itself and to a Unix socket it bound itself, as long as it is still the same socket",
+		"A version-control history rewrite such as `git rebase` or `hg strip` runs there without pausing, but the Git and Mercurial history stores of a repository that already exists at the project root or at a `writable_folders` root when a shell command starts are read-only to that command, so a rewrite or a shell commit that writes those stores fails; amend the last unpushed commit with the built-in `amend` action, which refuses a commit that local version-control data marks as shared (a Mercurial commit no longer in the draft or secret phase, a Git commit contained in a remote-tracking branch) without checking the remote; Build mode's sandbox keeps those stores read-only to shell commands too, so leave any other rewrite of them to the user",
 		"A repository created after a command starts is not protected for that command",
-		"Commit, amend, add and stash with codemeld's built-in version-control tools instead of shell commands: there, their write actions run without pausing when their templates are product-authored (codemeld's embedded built-ins or byte-identical reference copies), while customized global or project-overlay templates get no routine-write auto-approval; a matching saved grant or turn approval can still cover them",
+		"Commit, amend, add and stash with codemeld's built-in version-control tools instead of shell commands: there, their write actions run without pausing when their templates are product-authored (codemeld's embedded built-ins or copies whose actions run exactly the built-in commands), while customized global or project-overlay templates get no routine-write auto-approval; a matching saved grant or turn approval can still cover them",
 		"delete only what the user's request calls for",
 		"a `delete` call whose target is inside the project or inside a folder listed in `writable_folders`, but not that folder itself, except as described next; any other `delete` follows the ordinary rules and pauses unless a saved grant or another rule covers it",
 		"a `delete` call pauses for permission, with or without the sandbox and even when a saved grant or a turn approval would cover it, when its target is inside or equal to the Git or Mercurial history store of a repository at the project root or at the root of a `writable_folders` entry in effect (including a worktree's or submodule's `.git` pointer file), when it contains such a store, or when codemeld cannot discover those stores",
@@ -563,6 +562,26 @@ func TestPlanPromptForbidsArbitraryShell(t *testing.T) {
 	} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("Plan base prompt dropped the arbitrary-shell prohibition wording %q\n--- got ---\n%s", want, plan)
+		}
+	}
+}
+
+func TestPlanPromptOwnAggregationAndTextFilters(t *testing.T) {
+	phrases := []string{
+		"A missing aggregation tool never makes a request unanswerable",
+		"Never use a pipeline to search files",
+	}
+	plan := BasePrompt(mode.Plan)
+	for _, want := range phrases {
+		if !strings.Contains(plan, want) {
+			t.Errorf("Plan base prompt missing %q\n--- got ---\n%s", want, plan)
+		}
+	}
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+		for _, leak := range phrases {
+			if strings.Contains(BasePrompt(m), leak) {
+				t.Errorf("mode %q base prompt leaked the Plan-mode wording %q", m, leak)
+			}
 		}
 	}
 }

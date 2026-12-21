@@ -229,7 +229,7 @@ func TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter(t *testing.
 	}
 
 	plan := toolNames(advertisedTools(reg, mode.Plan, nil))
-	wantPlan := []string{"bash", "file_count", "general_agent", "glob", "grep", "list", "read", "read_image", "suggest_followup", "tree", "web_fetch", "web_search"}
+	wantPlan := []string{"bash", "file_count", "general_agent", "glob", "grep", "list", "read", "read_image", "session_report", "suggest_followup", "tree", "web_fetch", "web_search"}
 	if !slices.Equal(plan, wantPlan) {
 		t.Fatalf("Plan advertised %v, want %v (read-only filter keeps the read-only tools + general_agent + bash + suggest_followup + the default-on web tools)", plan, wantPlan)
 	}
@@ -240,7 +240,7 @@ func TestReadToolsIntegration_PlanAdvertisesReadOnlyToolsUnderFilter(t *testing.
 	}
 
 	build := toolNames(advertisedTools(reg, mode.Build, nil))
-	wantBuild := []string{"bash", "create", "delete", "edit", "file_count", "general_agent", "glob", "grep", "list", "mkdir", "move", "read", "read_image", "suggest_followup", "tree", "web_fetch", "web_search"}
+	wantBuild := []string{"bash", "create", "delete", "edit", "file_count", "general_agent", "glob", "grep", "list", "mkdir", "move", "read", "read_image", "session_report", "suggest_followup", "tree", "web_fetch", "web_search"}
 	if !slices.Equal(build, wantBuild) {
 		t.Fatalf("Build advertised %v, want %v (every tool + bash + suggest_followup + the default-on web tools, no read-only filter)", build, wantBuild)
 	}
@@ -625,7 +625,7 @@ func TestReadToolsIntegration_ReadCallRoundTripsThroughProductionTurn(t *testing
 	if len(perRound) != 2 {
 		t.Fatalf("provider rounds = %d, want 2 (tool-call round + continuation)", len(perRound))
 	}
-	want := []string{"bash", "create", "delete", "edit", "file_count", "glob", "grep", "list", "mkdir", "move", "read", "read_image", "suggest_followup", "tree", "web_fetch", "web_search"}
+	want := []string{"bash", "create", "delete", "edit", "file_count", "glob", "grep", "list", "mkdir", "move", "read", "read_image", "session_report", "suggest_followup", "tree", "web_fetch", "web_search"}
 	for i, got := range perRound {
 		if !slices.Equal(got, want) {
 			t.Fatalf("round %d advertised %v, want %v (Build advertises every tool on each round)", i, got, want)

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -36,7 +37,7 @@ type ActionTool struct {
 	// provenance and, only for trusted templates, explicit action declarations.
 	readOnly bool
 	vcsName  string
-	// reference marks an embedded built-in or a byte-identical first-run reference copy, whose argv
+	// reference marks an embedded built-in or a reference copy of one, whose argv
 	// is product-authored wherever the file lives; trusted marks a template loaded from the global
 	// directory, whose explicit class declarations bootstrap accepted.
 	reference bool
@@ -109,7 +110,7 @@ func configuredJJDescription(actionName string) string {
 }
 
 // builtinReadOnlyActions is the product-authored set of VCS template actions that only read
-// repository state in embedded built-ins and byte-identical first-run reference copies. The
+// repository state in embedded built-ins and their reference copies. The
 // complementary actions (add, commit, branch-create, branch-switch, restore-file, stash, stash-pop)
 // are always mutating: no template declaration can make one read-only. Detect is never a tool and
 // has no entry.
@@ -283,12 +284,15 @@ func (t *ActionTool) decodeOperands(ctx context.Context, args map[string]any) (m
 		return params, err
 	}
 	if path, ok := params["path"]; ok {
-		rel, absent, ok := literalPath(t.repoRoot, path)
+		rel, absent, ok := literalPath(t.vcsName, t.repoRoot, path)
 		if ok && absent {
 			ok = t.singleTrackedFile(ctx, rel)
 		}
 		if !ok {
 			return nil, fmt.Errorf("%s: path %q: %w", toolName(t.actionName), path, errOperand)
+		}
+		if t.vcsName == "hg" {
+			params["path"] = hgPath(rel)
 		}
 	}
 	if branch, ok := params["branch"]; ok {
@@ -335,8 +339,24 @@ func (t *ActionTool) namedBranch(ctx context.Context, branch string) bool {
 	return false
 }
 
-func literalPath(repoRoot, path string) (rel string, absent, ok bool) {
-	if path == "" || strings.HasPrefix(path, "-") || filepath.IsAbs(path) || strings.ContainsAny(path, "*?[]{}:|&~()'\"\\\n\r\x00") {
+// hg accepts any name because decodeOperands passes it on as path:<name>.
+func plainOperand(vcsName, path string) bool {
+	if path == "" || strings.HasPrefix(path, "-") || strings.ContainsAny(path, "\n\r\x00") {
+		return false
+	}
+	switch vcsName {
+	case "git":
+		return !strings.HasPrefix(path, ":") && !strings.ContainsAny(path, `*?[\`)
+	case "hg":
+		return true
+	case "jj":
+		return !strings.ContainsAny(path, `*?[]{}:|&~()'"\`)
+	}
+	return false
+}
+
+func literalPath(vcsName, repoRoot, path string) (rel string, absent, ok bool) {
+	if !plainOperand(vcsName, path) || filepath.IsAbs(path) {
 		return "", false, false
 	}
 	root, err := filepath.EvalSymlinks(repoRoot)
@@ -351,7 +371,8 @@ func literalPath(repoRoot, path string) (rel string, absent, ok bool) {
 	if !ok {
 		return "", false, false
 	}
-	if _, err := repoRelative(root, resolved); err != nil {
+	through, err := repoRelative(root, resolved)
+	if err != nil || vcsName == "jj" && strings.ContainsAny(through, `"\`) {
 		return "", false, false
 	}
 	info, err := os.Stat(resolved)
@@ -377,7 +398,19 @@ func (t *ActionTool) singleTrackedFile(ctx context.Context, rel string) bool {
 		return false
 	}
 	res, err := t.execProtectQuery(ctx, query(rel))
-	return err == nil && res.ExitCode == 0 && string(res.Stdout) == rel+"\n"
+	if err != nil || res.ExitCode != 0 {
+		return false
+	}
+	line, ok := strings.CutSuffix(string(res.Stdout), "\n")
+	if !ok {
+		return false
+	}
+	if t.vcsName == "git" && strings.HasPrefix(line, `"`) {
+		if line, err = strconv.Unquote(line); err != nil {
+			return false
+		}
+	}
+	return line == rel
 }
 
 func resolveExistingPrefix(path string) (string, bool) {
@@ -588,14 +621,14 @@ func (t *ActionTool) ProtectedStateRisk(ctx context.Context, args map[string]any
 	}
 	var targets []string
 	if rule.argPath {
-		targets, err = requestedTargets(resolvedRoot, params["path"])
+		targets, err = requestedTargets(t.vcsName, resolvedRoot, params["path"])
 		if err != nil {
 			return true
 		}
 	}
 	for _, candidate := range protected {
 		rel, err := repoRelative(resolvedRoot, candidate)
-		if err != nil {
+		if err != nil || t.vcsName == "jj" && strings.ContainsAny(rel, `"\`) {
 			return true
 		}
 		if rule.argPath && !selectsCandidate(targets, rel) {
@@ -612,7 +645,7 @@ func (t *ActionTool) ProtectedStateRisk(ctx context.Context, args map[string]any
 }
 
 // productArgv reports whether this action runs argv the product itself authored: the embedded
-// built-in command for a built-in or byte-identical reference template, or — only for a trusted
+// built-in command for a built-in or reference template, or — only for a trusted
 // global template — an explicit read_only declaration over that built-in's own read-only argv.
 func (t *ActionTool) productArgv() bool {
 	if t.reference {
@@ -665,8 +698,8 @@ func (t *ActionTool) execQueryIn(ctx context.Context, argv []string, cwd string)
 }
 
 // repoRelative converts an absolute protected candidate into the repository-relative path a query
-// may name. A path that escapes the repository, or one carrying a character an argument list or a
-// Jujutsu fileset cannot express unambiguously, has no safe query form.
+// may name. A path that escapes the repository, or one carrying a character an argument list cannot
+// carry, has no safe query form.
 func repoRelative(root, candidate string) (string, error) {
 	rel, err := filepath.Rel(root, candidate)
 	if err != nil {
@@ -675,7 +708,7 @@ func repoRelative(root, candidate string) (string, error) {
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", errProtectQuery
 	}
-	if strings.ContainsAny(rel, "\"\\\n\r\x00") {
+	if strings.ContainsAny(rel, "\n\r\x00") {
 		return "", errProtectQuery
 	}
 	return rel, nil
@@ -686,11 +719,10 @@ func jjFileset(rel string) string { return `root:"` + rel + `"` }
 func hgPath(rel string) string { return "path:" + rel }
 
 // requestedTargets converts an action's {path} argument into the repository-relative forms it can
-// select. An empty, flag-shaped, whole-tree, escaping argument, or one written in a backend's
-// pattern language (a git pathspec, a Mercurial pattern prefix, a Jujutsu fileset expression),
-// selects a set this check cannot bound, so it has no safe form and refuses.
-func requestedTargets(root, req string) ([]string, error) {
-	if req == "" || strings.HasPrefix(req, "-") || strings.ContainsAny(req, "*?[]{}:|&~()'") {
+// select. An empty, flag-shaped, whole-tree, escaping argument, or one the backend would read as
+// pattern syntax, selects a set this check cannot bound, so it has no safe form and refuses.
+func requestedTargets(vcsName, root, req string) ([]string, error) {
+	if !plainOperand(vcsName, req) {
 		return nil, errProtectQuery
 	}
 	abs := req

@@ -460,6 +460,51 @@ type App struct {
 	streamRenderPending bool
 	streamRenderGen     uint64
 	stopping            atomic.Bool
+	drainMu             sync.Mutex
+	drain               *turnDrain
+}
+
+type turnDrain struct {
+	begun   chan struct{}
+	drained <-chan struct{}
+}
+
+// holdsLoop reads drained only after begun is closed, because BeginTurnDrain sets it before closing begun.
+func (d *turnDrain) holdsLoop() bool {
+	select {
+	case <-d.begun:
+	default:
+		return false
+	}
+	select {
+	case <-d.drained:
+		return false
+	default:
+		return true
+	}
+}
+
+func (a *App) currentDrain() *turnDrain {
+	a.drainMu.Lock()
+	defer a.drainMu.Unlock()
+	if a.drain == nil {
+		a.drain = &turnDrain{begun: make(chan struct{})}
+	}
+	return a.drain
+}
+
+func (a *App) BeginTurnDrain(drained <-chan struct{}) {
+	d := a.currentDrain()
+	a.drainMu.Lock()
+	d.drained = drained
+	close(d.begun)
+	a.drainMu.Unlock()
+}
+
+func (a *App) EndTurnDrain() {
+	a.drainMu.Lock()
+	a.drain = nil
+	a.drainMu.Unlock()
 }
 
 // SetEffortDeps installs the effort surface the CTRL-E picker reads and

@@ -6,8 +6,13 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1126,4 +1131,321 @@ func transcriptText(t *testing.T, a *App) string {
 	var s string
 	a.app.QueueUpdate(func() { s = a.transcript.view.GetText(true) })
 	return s
+}
+
+func newBlockedApp(t *testing.T) (*App, func()) {
+	t.Helper()
+	a, stop := newRunningApp(t)
+	t.Cleanup(func() {
+		a.Stop()
+		waitClosed(t, a.Done(), "event loop exit")
+		stop()
+	})
+	return a, holdEventLoop(t, a)
+}
+
+func holdEventLoop(t *testing.T, a *App) func() {
+	var once sync.Once
+	gate := blockEventLoop(a)
+	release := func() { once.Do(gate) }
+	t.Cleanup(release)
+	return release
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s did not return within 2s", what)
+	}
+}
+
+func goReturned(call func()) <-chan struct{} {
+	returned := make(chan struct{})
+	go func() {
+		call()
+		close(returned)
+	}()
+	return returned
+}
+
+func shutdownWhileQueued(t *testing.T, a *App, call func()) {
+	t.Helper()
+	returned := goReturned(call)
+	time.Sleep(50 * time.Millisecond)
+	a.BeginShutdown()
+	waitClosed(t, returned, "the queued call after BeginShutdown")
+}
+
+// The loop picks between its stop event and a queued callback at random, so only
+// repeated runs catch a wait that returns only when the callback runs.
+func assertReturnsWhenLoopStops(t *testing.T, call func(a *App)) {
+	t.Helper()
+	for range 10 {
+		a, release := newBlockedApp(t)
+		returned := goReturned(func() { call(a) })
+		time.Sleep(20 * time.Millisecond)
+		a.app.Stop()
+		time.Sleep(20 * time.Millisecond)
+		release()
+		waitClosed(t, returned, "the queued call after the event loop stopped")
+		waitClosed(t, a.Done(), "event loop exit")
+	}
+}
+
+func TestNoticeFromBackground_ShutdownWithLoopBlockedDropsTheNotice(t *testing.T) {
+	a, release := newBlockedApp(t)
+	shutdownWhileQueued(t, a, func() { a.NoticeFromBackground("late notice") })
+	release()
+	a.app.QueueUpdate(func() {})
+	if got := a.NoticeText(); got != "" {
+		t.Fatalf("notice = %q after release, want the dropped notice never shown", got)
+	}
+}
+
+func TestAppendStreamDelta_ShutdownWithLoopBlockedDropsTheDelta(t *testing.T) {
+	a, release := newBlockedApp(t)
+	shutdownWhileQueued(t, a, func() { a.AppendStreamDelta("late delta") })
+	release()
+	var buf string
+	a.app.QueueUpdate(func() {
+		a.transcript.mu.Lock()
+		buf = a.transcript.streamBuf
+		a.transcript.mu.Unlock()
+	})
+	if buf != "" {
+		t.Fatalf("stream buffer = %q after release, want the dropped delta absent", buf)
+	}
+}
+
+func TestRunBackgroundAfterDraw_ShutdownWithLoopBlockedEndsTheWaitAndSkipsWork(t *testing.T) {
+	a, release := newBlockedApp(t)
+	var worked atomic.Bool
+	before := runtime.NumGoroutine()
+	a.RunBackgroundAfterDraw(func() error {
+		worked.Store(true)
+		return nil
+	}, func(error) {})
+	time.Sleep(50 * time.Millisecond)
+	a.BeginShutdown()
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > before+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("background goroutine still waiting 2s after BeginShutdown: %d goroutines, want at most %d", runtime.NumGoroutine(), before+1)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	release()
+	a.app.QueueUpdate(func() {})
+	if worked.Load() {
+		t.Fatal("work ran after shutdown began")
+	}
+}
+
+func TestStreamUpdate_ReturnsWhenTheEventLoopStops(t *testing.T) {
+	assertReturnsWhenLoopStops(t, func(a *App) { a.streamUpdate(func() {}) })
+}
+
+func TestStreamSurface_ConcurrentCallsAllReturnAcrossShutdown(t *testing.T) {
+	a, release := newBlockedApp(t)
+	release()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				a.NoticeFromBackground(fmt.Sprintf("notice %d", i))
+				a.AppendStreamDelta("x")
+				select {
+				case <-a.Done():
+					return
+				default:
+				}
+			}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	holdEventLoop(t, a)
+	time.Sleep(20 * time.Millisecond)
+	a.BeginShutdown()
+	waitClosed(t, goReturned(wg.Wait), "every concurrent caller")
+}
+
+type drainFixture struct {
+	begin, drain, end func()
+	began             chan struct{}
+	returned          <-chan struct{}
+}
+
+func holdLoopForDrain(t *testing.T, a *App) *drainFixture {
+	t.Helper()
+	gate, drained, gate2 := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var o1, o2, o3 sync.Once
+	f := &drainFixture{
+		begin: func() { o1.Do(func() { close(gate) }) },
+		drain: func() { o2.Do(func() { close(drained) }) },
+		end:   func() { o3.Do(func() { close(gate2) }) },
+		began: make(chan struct{}),
+	}
+	t.Cleanup(func() { f.begin(); f.drain(); f.end() })
+	holding := make(chan struct{})
+	f.returned = goReturned(func() {
+		a.app.QueueUpdate(func() {
+			close(holding)
+			<-gate
+			a.BeginTurnDrain(drained)
+			close(f.began)
+			<-drained
+			<-gate2
+			a.EndTurnDrain()
+		})
+	})
+	waitClosed(t, holding, "the drain callback start")
+	return f
+}
+
+func (f *drainFixture) start(t *testing.T) {
+	t.Helper()
+	f.begin()
+	waitClosed(t, f.began, "BeginTurnDrain")
+}
+
+func (f *drainFixture) finish(t *testing.T) {
+	t.Helper()
+	f.drain()
+	f.end()
+	waitClosed(t, f.returned, "the drain callback")
+}
+
+func newDrainApp(t *testing.T) (*App, *drainFixture) {
+	t.Helper()
+	a, release := newBlockedApp(t)
+	release()
+	return a, holdLoopForDrain(t, a)
+}
+
+func assertNotReturned(t *testing.T, returned <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-returned:
+		t.Fatalf("%s returned while the loop was held", what)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestTurnDrain_WaitingCallGivesUpWhenTheDrainBegins(t *testing.T) {
+	for name, notify := range map[string]func(*App, string){
+		"NoticeFromBackground": (*App).NoticeFromBackground,
+		"MCPApprovalNotice":    (*App).MCPApprovalNotice,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, f := newDrainApp(t)
+			returned := goReturned(func() { notify(a, "queued notice") })
+			assertNotReturned(t, returned, "the queued notice")
+			f.start(t)
+			waitClosed(t, returned, "the queued notice after the drain began")
+			f.finish(t)
+			a.app.QueueUpdate(func() {})
+			if got := a.NoticeText(); got != "" {
+				t.Fatalf("notice = %q after the drain, want the dropped notice never shown", got)
+			}
+		})
+	}
+}
+
+func TestTurnDrain_CallsDuringTheDrainReturnWithoutChangingTheTranscript(t *testing.T) {
+	a, f := newDrainApp(t)
+	f.start(t)
+	waitClosed(t, goReturned(func() { a.NoticeFromBackground("drain notice") }), "NoticeFromBackground")
+	waitClosed(t, goReturned(func() { a.AppendStreamDelta("drain delta") }), "AppendStreamDelta")
+	waitClosed(t, goReturned(func() { a.MCPApprovalNotice("mcp notice") }), "MCPApprovalNotice")
+	f.finish(t)
+	var buf string
+	a.app.QueueUpdate(func() {
+		a.transcript.mu.Lock()
+		buf = a.transcript.streamBuf
+		a.transcript.mu.Unlock()
+	})
+	if got := a.NoticeText(); got != "" || buf != "" {
+		t.Fatalf("notice = %q, stream buffer = %q after the drain, want both empty", got, buf)
+	}
+	if got := transcriptText(t, a); strings.Contains(got, "drain") {
+		t.Fatalf("transcript = %q, want no text from calls made during the drain", got)
+	}
+}
+
+func TestTurnDrain_MCPAsksDuringTheDrainReportBusy(t *testing.T) {
+	a, f := newDrainApp(t)
+	f.start(t)
+	var approvalErr, elicitErr error
+	waitClosed(t, goReturned(func() {
+		_, approvalErr = a.AskMCPApproval(context.Background(), MCPApprovalRequest{})
+	}), "AskMCPApproval")
+	waitClosed(t, goReturned(func() {
+		_, elicitErr = a.AskMCPElicitation(context.Background(), MCPElicitRequest{})
+	}), "AskMCPElicitation")
+	if !errors.Is(approvalErr, ErrMCPApprovalBusy) || !errors.Is(elicitErr, ErrMCPElicitBusy) {
+		t.Fatalf("errors = (%v, %v), want (%v, %v)", approvalErr, elicitErr, ErrMCPApprovalBusy, ErrMCPElicitBusy)
+	}
+}
+
+func TestTurnDrain_CallAfterDrainedClosesRunsOnceTheLoopIsFree(t *testing.T) {
+	a, f := newDrainApp(t)
+	f.start(t)
+	f.drain()
+	returned := goReturned(func() { a.NoticeFromBackground("after drained") })
+	assertNotReturned(t, returned, "the notice queued after drained closed")
+	f.finish(t)
+	waitClosed(t, returned, "the notice queued after drained closed")
+	a.app.QueueUpdate(func() {})
+	if got := a.NoticeText(); got != "after drained" {
+		t.Fatalf("notice = %q, want %q", got, "after drained")
+	}
+}
+
+func TestTurnDrain_EndsAndASecondDrainDropsAgain(t *testing.T) {
+	a, f := newDrainApp(t)
+	f.start(t)
+	f.finish(t)
+	waitClosed(t, goReturned(func() { a.NoticeFromBackground("between drains") }), "the notice between drains")
+	if got := a.NoticeText(); got != "between drains" {
+		t.Fatalf("notice = %q, want %q", got, "between drains")
+	}
+	second := holdLoopForDrain(t, a)
+	second.start(t)
+	waitClosed(t, goReturned(func() { a.NoticeFromBackground("second drain") }), "the notice during the second drain")
+	second.finish(t)
+	a.app.QueueUpdate(func() {})
+	if got := a.NoticeText(); got != "between drains" {
+		t.Fatalf("notice = %q, want the second drain to drop its notice", got)
+	}
+}
+
+func TestRunBackgroundAfterDraw_KeepsWaitingThroughADrain(t *testing.T) {
+	for name, queuedFirst := range map[string]bool{"started during the drain": false, "draw wait queued when the drain begins": true} {
+		t.Run(name, func(t *testing.T) {
+			a, f := newDrainApp(t)
+			if !queuedFirst {
+				f.start(t)
+			}
+			var worked atomic.Bool
+			completed := make(chan struct{})
+			a.RunBackgroundAfterDraw(func() error {
+				worked.Store(true)
+				return nil
+			}, func(error) { close(completed) })
+			time.Sleep(50 * time.Millisecond)
+			if queuedFirst {
+				f.start(t)
+				time.Sleep(50 * time.Millisecond)
+			}
+			f.finish(t)
+			waitClosed(t, completed, "the background completion")
+			if !worked.Load() {
+				t.Fatal("work did not run")
+			}
+		})
+	}
 }

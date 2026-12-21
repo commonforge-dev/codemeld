@@ -26,6 +26,7 @@ import (
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/mcpapproval"
 	"codemeld.dev/codemeld/internal/mcphost"
 	"codemeld.dev/codemeld/internal/mode"
@@ -41,6 +42,7 @@ import (
 	"codemeld.dev/codemeld/internal/subagenttool"
 	"codemeld.dev/codemeld/internal/systemone"
 	"codemeld.dev/codemeld/internal/tools"
+	"codemeld.dev/codemeld/internal/trust"
 	"codemeld.dev/codemeld/internal/tui"
 	"codemeld.dev/codemeld/internal/turn"
 )
@@ -63,7 +65,9 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.5.3"
+var codemeldVersion = "Beta 0.5.4"
+
+func Version() string { return codemeldVersion }
 
 const discoveryLaunchDirOnly = "launch-dir-only"
 
@@ -73,6 +77,25 @@ func newLaunchCache(result *BootstrapResult, composed map[string]any) (*config.C
 		return nil, err
 	}
 	cache.SetLocalAdmitted(vcsTemplatesApproved(result.TrustDecision))
+	var projectPath string
+	var globalSets, projectSets bool
+	for _, layer := range result.SettingsLayers {
+		if layer.Ignored {
+			continue
+		}
+		agent, _ := layer.Raw["agent"].(map[string]any)
+		_, sets := agent["max_concurrency"]
+		switch layer.Kind {
+		case securitystate.LayerGlobal:
+			globalSets = sets
+		case securitystate.LayerProject:
+			projectSets = sets
+			if vcsTemplatesApproved(result.TrustDecision) {
+				projectPath = layer.Path
+			}
+		}
+	}
+	cache.SetAgentMaxConcurrencyLayers(projectPath, globalSets, projectSets)
 	runner.SetHiddenEnv(cache.HiddenEnv())
 	return cache, nil
 }
@@ -152,7 +175,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	writes := &writeRefusalReports{}
 	_, stopBlockedDelivery := queueBlockedNotices(app, guard.Blocked, recordTransition, writes)
 	defer stopBlockedDelivery()
-	filetools.SetSwapReporter(app.CommitProviderError)
+	filetools.SetSwapReporter(app.ReportSwap)
 	defer filetools.SetSwapReporter(nil)
 	inherited, withheld := runner.InheritedEnvironment(os.Environ())
 	if !execution.SelfTestPassed {
@@ -801,6 +824,18 @@ var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.Acti
 				Hide:   func(name string) string { return editHiddenEnv(cache, name, true) },
 				Unhide: func(name string) string { return editHiddenEnv(cache, name, false) },
 			},
+			ProjectSettingsPath: cache.ProjectSettingsPath(),
+			AgentMaxConcurrency: func() (int, string) {
+				return cache.AgentMaxConcurrency(), cache.AgentMaxConcurrencySource()
+			},
+			SetAgentMaxConcurrency: func(n int, project bool) (bool, error) {
+				target := permissions.LayerGlobal
+				if project {
+					target = permissions.LayerProject
+				}
+				return cache.SetAgentMaxConcurrency(n, target)
+			},
+			IgnoredProjects: ignoredProjectSettings(writable.home, writable.projectRoot),
 		}),
 		Rows: authorizer.grants.LayeredPermissions,
 		// The /settings confirm runs on the event-loop goroutine, so revoke notices must
@@ -812,6 +847,37 @@ var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.Acti
 		Outside:  tui.OutsideCommandDeps{List: outside.list, Remove: outside.remove},
 		Approved: authorizer.display.projectApproved,
 		Boundary: cache.Discovery(),
+	}
+}
+
+func ignoredProjectSettings(home, projectRoot string) tui.IgnoredProjectSettings {
+	current := ""
+	if projectRoot != "" {
+		current, _ = sessions.CanonicalizeFolder(projectRoot)
+	}
+	isCurrent := func(root string) bool { return current != "" && root == current }
+	return tui.IgnoredProjectSettings{
+		List: func() ([]tui.IgnoredProjectRow, string) {
+			roots, ok := trust.IgnoredProjects(home)
+			if !ok {
+				return nil, trust.IgnoredStorePath(home) + " cannot be read or is malformed"
+			}
+			rows := make([]tui.IgnoredProjectRow, 0, len(roots))
+			for _, root := range roots {
+				rows = append(rows, tui.IgnoredProjectRow{Root: root, Current: isCurrent(root)})
+			}
+			return rows, ""
+		},
+		Remove: func(root string) string {
+			if err := trust.SetIgnored(home, root, false); err != nil {
+				return fserrors.CollapseControls("couldn't confirm update to " + trust.IgnoredStorePath(home) + ": " + err.Error() + "; check the refreshed list for its current state")
+			}
+			line := root + " removed from the ignored projects; codemeld asks about it at its next launch"
+			if isCurrent(root) {
+				line += ". This is the current project: its settings stay ignored until you restart codemeld here and approve it."
+			}
+			return fserrors.CollapseControls(line)
+		},
 	}
 }
 

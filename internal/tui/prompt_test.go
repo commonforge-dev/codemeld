@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -1077,7 +1078,7 @@ func startPrompt(t *testing.T, a *App, req PromptRequest) *promptHarness {
 	h := startPromptLoop(t, a)
 	h.decc = make(chan PromptDecision, 1)
 	go func() {
-		d, _ := a.PromptUser(req)
+		d, _ := a.PromptUser(context.Background(), req)
 		h.decc <- d
 	}()
 
@@ -3598,7 +3599,7 @@ func startLivePrompt(t *testing.T, req PromptRequest) *livePrompt {
 
 	decc := make(chan PromptDecision, 1)
 	go func() {
-		d, _ := a.PromptUser(req)
+		d, _ := a.PromptUser(context.Background(), req)
 		decc <- d
 	}()
 
@@ -4191,7 +4192,7 @@ func startPromptIndependent(t *testing.T, a *App, reqs []PromptRequest) *indepen
 	t.Helper()
 	h := &independentHarness{promptHarness: startPromptLoop(t, a), decsc: make(chan []PromptDecision, 1)}
 	go func() {
-		ds, _ := a.PromptIndependent(reqs)
+		ds, _ := a.PromptIndependent(context.Background(), reqs)
 		h.decsc <- ds
 	}()
 
@@ -4942,9 +4943,7 @@ func TestPromptNetwork_WithdrawalClosesOnlyItsOwnPromptAndALateAnswerIsIgnored(t
 	if got := awaitNetworkCall(t, a, first); !errors.Is(got.err, context.Canceled) || got.opt != OptionDeny {
 		t.Fatalf("cancelled prompt = %+v, want deny with context.Canceled", got)
 	}
-	if h.hasPage(promptBasePage) {
-		t.Fatal("a cancelled network prompt returned before its overlay was withdrawn")
-	}
+	h.waitPageGone(promptBasePage)
 
 	second := promptNetworkAsync(a, context.Background(), "two.example")
 	p2 := waitNetworkPrompt(t, a, "two.example")
@@ -5031,14 +5030,9 @@ func TestPromptNetwork_CancelBeforeTheQueuedShowRunsMountsNothing(t *testing.T) 
 	case <-time.After(50 * time.Millisecond):
 	}
 	cancel()
-	select {
-	case got := <-call:
-		release()
-		t.Fatalf("a cancelled PromptNetwork returned %+v before its withdrawal ran on the UI", got)
-	case <-time.After(50 * time.Millisecond):
-	}
+	got := awaitNetworkCall(t, a, call)
 	release()
-	if got := awaitNetworkCall(t, a, call); !errors.Is(got.err, context.Canceled) || got.opt != OptionDeny {
+	if !errors.Is(got.err, context.Canceled) || got.opt != OptionDeny {
 		t.Fatalf("cancelled prompt = %+v, want deny with context.Canceled", got)
 	}
 	mounted := true
@@ -5048,7 +5042,7 @@ func TestPromptNetwork_CancelBeforeTheQueuedShowRunsMountsNothing(t *testing.T) 
 	}
 }
 
-func TestPromptNetwork_ShutdownWithAQueuedWithdrawalReturnsWithoutTheLoop(t *testing.T) {
+func TestPromptNetwork_CancelReturnsWithoutTheLoop(t *testing.T) {
 	a := New(nil)
 	h := startPromptLoop(t, a)
 	defer func() {
@@ -5061,17 +5055,10 @@ func TestPromptNetwork_ShutdownWithAQueuedWithdrawalReturnsWithoutTheLoop(t *tes
 	waitNetworkPrompt(t, a, "one.example")
 	release := blockEventLoop(a)
 	cancel()
-	select {
-	case got := <-call:
-		release()
-		t.Fatalf("a cancelled PromptNetwork returned %+v before its withdrawal ran on the UI", got)
-	case <-time.After(50 * time.Millisecond):
-	}
-	a.BeginShutdown()
 	got := awaitNetworkCall(t, a, call)
 	release()
 	if !errors.Is(got.err, context.Canceled) || got.opt != OptionDeny {
-		t.Fatalf("prompt cancelled then shut down = %+v, want deny with context.Canceled", got)
+		t.Fatalf("cancelled prompt = %+v, want deny with context.Canceled", got)
 	}
 	h.waitPageGone(promptBasePage)
 	var current *networkPrompt
@@ -5079,6 +5066,294 @@ func TestPromptNetwork_ShutdownWithAQueuedWithdrawalReturnsWithoutTheLoop(t *tes
 	if current != nil {
 		t.Fatal("the queued withdrawal left its network prompt mounted")
 	}
+}
+
+type promptCall struct {
+	decisions []PromptDecision
+	err       error
+}
+
+func promptUserAsync(a *App, ctx context.Context, req PromptRequest) chan promptCall {
+	c := make(chan promptCall, 1)
+	go func() {
+		d, err := a.PromptUser(ctx, req)
+		c <- promptCall{[]PromptDecision{d}, err}
+	}()
+	return c
+}
+
+func promptIndependentAsync(a *App, ctx context.Context, reqs []PromptRequest) chan promptCall {
+	c := make(chan promptCall, 1)
+	go func() {
+		ds, err := a.PromptIndependent(ctx, reqs)
+		c <- promptCall{ds, err}
+	}()
+	return c
+}
+
+func awaitPromptCall(t *testing.T, a *App, c chan promptCall, release func()) promptCall {
+	t.Helper()
+	select {
+	case got := <-c:
+		return got
+	case <-time.After(2 * time.Second):
+		release()
+		a.app.Stop()
+		t.Fatal("the permission prompt did not return within 2s")
+		return promptCall{}
+	}
+}
+
+func assertAllDeny(t *testing.T, got promptCall, n int, wantErr error) {
+	t.Helper()
+	if !errors.Is(got.err, wantErr) || len(got.decisions) != n {
+		t.Fatalf("prompt = %+v, want %d deny decisions with %v", got, n, wantErr)
+	}
+	for _, d := range got.decisions {
+		if d.Option != OptionDeny || d.DenyEnvelope != permissions.BuildDenyEnvelope("") {
+			t.Fatalf("decision = %+v, want the default deny", d)
+		}
+	}
+}
+
+func assertNoPromptStaysUp(t *testing.T, a *App) {
+	t.Helper()
+	time.Sleep(50 * time.Millisecond)
+	open := true
+	waitOnLoop(t, a, "prompt state", func() bool {
+		open = a.promptOpen || a.pages.HasPage(promptBasePage)
+		return true
+	})
+	if open {
+		t.Fatal("a permission prompt is still on screen")
+	}
+}
+
+func TestPromptUser_ShutdownWithTheLoopBlockedReturnsDenyAndMountsNothingMore(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(a *App) chan promptCall
+		n     int
+	}{
+		{"single", func(a *App) chan promptCall { return promptUserAsync(a, context.Background(), fullPromptRequest()) }, 1},
+		{"group", func(a *App) chan promptCall {
+			return promptIndependentAsync(a, context.Background(), independentQuestionPromptRequests())
+		}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			h := startPromptLoop(t, a)
+			defer func() {
+				a.app.Stop()
+				<-h.errc
+			}()
+			call := tc.start(a)
+			h.waitPage(promptBasePage)
+			release := blockEventLoop(a)
+			a.BeginShutdown()
+			got := awaitPromptCall(t, a, call, release)
+			release()
+			assertAllDeny(t, got, tc.n, errPromptShutdown)
+
+			h.waitPageGone(promptBasePage)
+			assertNoPromptStaysUp(t, a)
+			if text := screenTextSync(a, h.screen); strings.Contains(text, "logo.png") {
+				t.Fatalf("the group's second question was mounted:\n%s", text)
+			}
+			h.typeText("s")
+			waitOnLoop(t, a, "the late keypress", func() bool { return strings.Contains(a.input.GetText(), "s") })
+			assertNoPromptStaysUp(t, a)
+		})
+	}
+}
+
+type endOnSecondCheckCtx struct {
+	context.Context
+	end   func()
+	armed atomic.Bool
+	seen  atomic.Bool
+}
+
+func (c *endOnSecondCheckCtx) Err() error {
+	if c.armed.Load() && c.seen.Swap(true) {
+		c.end()
+	}
+	return c.Context.Err()
+}
+
+func TestPromptIndependent_EndBetweenQuestionsWithdrawsTheAnsweredQuestion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+		end     func(a *App, cancel context.CancelFunc) func()
+	}{
+		{"cancel", context.Canceled, func(_ *App, cancel context.CancelFunc) func() { return cancel }},
+		{"shutdown", errPromptShutdown, func(a *App, _ context.CancelFunc) func() { return a.BeginShutdown }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			h := startPromptLoop(t, a)
+			defer func() {
+				a.app.Stop()
+				<-h.errc
+			}()
+			base, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := &endOnSecondCheckCtx{Context: base, end: tc.end(a, cancel)}
+			call := promptIndependentAsync(a, ctx, independentQuestionPromptRequests())
+			waitOnLoop(t, a, "question 1", func() bool { return strings.Contains(screenText(h.screen), "main.go") })
+			ctx.armed.Store(true)
+			h.key(tcell.KeyEnter)
+
+			assertAllDeny(t, awaitPromptCall(t, a, call, func() {}), 2, tc.wantErr)
+			h.waitPageGone(promptBasePage)
+			assertNoPromptStaysUp(t, a)
+			var overlays string
+			waitOnLoop(t, a, "overlay state", func() bool {
+				overlays = snapshotOverlays(a)
+				return true
+			})
+			if overlays != "" {
+				t.Fatalf("open overlays after the group ended = %q, want none", overlays)
+			}
+			if text := screenTextSync(a, h.screen); strings.Contains(text, "logo.png") {
+				t.Fatalf("the group's second question was mounted:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestPromptUser_CancelReturnsDenyWithTheLoopBlockedOrFree(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("loop blocked %v", blocked), func(t *testing.T) {
+			a := New(nil)
+			h := startPromptLoop(t, a)
+			defer func() {
+				a.app.Stop()
+				<-h.errc
+			}()
+			ctx, cancel := context.WithCancel(context.Background())
+			call := promptUserAsync(a, ctx, fullPromptRequest())
+			h.waitPage(promptBasePage)
+			release := func() {}
+			if blocked {
+				release = blockEventLoop(a)
+			}
+			cancel()
+			got := awaitPromptCall(t, a, call, release)
+			release()
+			assertAllDeny(t, got, 1, context.Canceled)
+			h.waitPageGone(promptBasePage)
+			assertNoPromptStaysUp(t, a)
+		})
+	}
+}
+
+type promptWatchScreen struct {
+	tcell.SimulationScreen
+	sawPrompt atomic.Bool
+}
+
+func (s *promptWatchScreen) Show() {
+	s.SimulationScreen.Show()
+	if strings.Contains(screenText(s.SimulationScreen), "permission required") {
+		s.sawPrompt.Store(true)
+	}
+}
+
+func TestPromptUser_CancelBeforeTheQueuedMountRunsShowsNothing(t *testing.T) {
+	a := New(nil)
+	screen := &promptWatchScreen{SimulationScreen: tcell.NewSimulationScreen("UTF-8")}
+	a.app.SetScreen(screen)
+	errc := make(chan error, 1)
+	go func() { errc <- a.app.Run() }()
+	defer func() {
+		a.app.Stop()
+		<-errc
+	}()
+	waitOnLoop(t, a, "the event loop", func() bool { return true })
+
+	release := blockEventLoop(a)
+	ctx, cancel := context.WithCancel(context.Background())
+	call := promptUserAsync(a, ctx, fullPromptRequest())
+	select {
+	case got := <-call:
+		release()
+		t.Fatalf("PromptUser returned %+v before its prompt could be shown", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	got := awaitPromptCall(t, a, call, release)
+	release()
+	assertAllDeny(t, got, 1, context.Canceled)
+	assertNoPromptStaysUp(t, a)
+	if screen.sawPrompt.Load() {
+		t.Fatal("the mount queued before the cancel drew the prompt")
+	}
+}
+
+func TestPromptUser_StaleWithdrawalLeavesTheNewerPromptOnScreen(t *testing.T) {
+	a := New(nil)
+	h := startPromptLoop(t, a)
+	defer func() {
+		a.app.Stop()
+		<-h.errc
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	first := promptUserAsync(a, ctx, fullPromptRequest())
+	waitOnLoop(t, a, "the first prompt", func() bool { return strings.Contains(screenText(h.screen), "git log") })
+	second := promptUserAsync(a, context.Background(), independentQuestionPromptRequests()[0])
+	waitOnLoop(t, a, "the second prompt", func() bool { return strings.Contains(screenText(h.screen), "main.go") })
+
+	cancel()
+	assertAllDeny(t, awaitPromptCall(t, a, first, func() {}), 1, context.Canceled)
+	time.Sleep(50 * time.Millisecond)
+	waitOnLoop(t, a, "the second prompt after the withdrawal", func() bool {
+		return a.pages.HasPage(promptBasePage) && strings.Contains(screenText(h.screen), "main.go")
+	})
+	h.key(tcell.KeyEnter)
+	if got := awaitPromptCall(t, a, second, func() {}); got.err != nil || got.decisions[0].Option != OptionAllowOnce {
+		t.Fatalf("second prompt = %+v, want allow once", got)
+	}
+	h.waitPageGone(promptBasePage)
+}
+
+func TestPromptUser_CancelWithABellQueuedReturnsAtOnceAndRingsNothing(t *testing.T) {
+	a := New(nil)
+	clk := newFakeNotifyClock()
+	writes := &recordingWriter{}
+	a.promptNotifyAfter = clk.after
+	a.promptNotifyWrite = writes.write
+	screen := &beepScreen{SimulationScreen: tcell.NewSimulationScreen("UTF-8")}
+	a.newScreen = func() (tcell.Screen, error) { return screen, nil }
+	errc := make(chan error, 1)
+	go func() { errc <- a.Run() }()
+	defer func() {
+		a.app.Stop()
+		<-errc
+	}()
+	waitOnLoop(t, a, "the running flag", func() bool { return a.running.Load() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	call := promptUserAsync(a, ctx, fullPromptRequest())
+	waitOnLoop(t, a, "the prompt", func() bool { return a.pages.HasPage(promptBasePage) })
+	release := blockEventLoop(a)
+	select {
+	case clk.tick <- time.Time{}:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("no notifier was waiting on the clock")
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	got := awaitPromptCall(t, a, call, release)
+	release()
+	assertAllDeny(t, got, 1, context.Canceled)
+	assertNoPromptStaysUp(t, a)
+	if n, beeps := writes.count(), screen.beeps.Load(); n != 0 || beeps != 0 {
+		t.Fatalf("after the cancel %d sequences were written and %d bells rung, want none", n, beeps)
+	}
+	clk.assertIdle(t)
 }
 
 func TestPromptNetwork_ProjectChoiceFollowsTheRunTrustAndGlobalStaysOffered(t *testing.T) {
@@ -6080,7 +6355,7 @@ func TestPromptNetwork_TwoHostsSharingALongPrefixAreEachShownWhole(t *testing.T)
 			h.screen.SetSize(80, 24)
 			h.decc = make(chan PromptDecision, 1)
 			go func() {
-				d, _ := a.PromptUser(req)
+				d, _ := a.PromptUser(context.Background(), req)
 				h.decc <- d
 			}()
 			h.waitPage(promptBasePage)
@@ -6105,7 +6380,7 @@ func TestPromptUser_AllowKeysDoNothingWhileTheRequestIsOffScreen(t *testing.T) {
 		h.screen.SetSize(sizes[0][0], sizes[0][1])
 		h.decc = make(chan PromptDecision, 1)
 		go func() {
-			d, _ := a.PromptUser(fullPromptRequest())
+			d, _ := a.PromptUser(context.Background(), fullPromptRequest())
 			h.decc <- d
 		}()
 		h.waitPage(promptBasePage)

@@ -414,6 +414,8 @@ func (a *App) AskMCPElicitation(ctx context.Context, req MCPElicitRequest) (MCPE
 	switch {
 	case errors.Is(err, errMCPApprovalStopped):
 		return MCPElicitAnswer{}, err
+	case errors.Is(err, errTurnDraining):
+		return MCPElicitAnswer{}, ErrMCPElicitBusy
 	case err != nil:
 		return abandon()
 	case busy:

@@ -61,7 +61,7 @@ safely.
     names or that you allow at the connect prompt; when its listening check
     passes too, the command can also listen on a loopback TCP port or a Unix
     socket inside its write roots, and connects without a prompt to a
-    loopback TCP endpoint it bound itself. Ordinary SSH does not
+    loopback TCP endpoint or a Unix socket it bound itself. Ordinary SSH does not
     use the proxy: it fails in Plan, and in Auto edits and Build unless a connect grant or
     the connect prompt allows the `IP:port` it connects to or the same command bound that
     endpoint itself, though an SSH client set up to tunnel
@@ -71,8 +71,12 @@ safely.
     rewrite of those stores fails; a nested repository below those roots
     stays writable, and a repository created after a command starts is not
     protected for that command. The version-control tools' write actions
-    (such as commit, add and stash) also run without asking when their
-    templates are codemeld's built-ins or byte-identical reference copies;
+    (such as commit, add and stash) also run without asking in Auto edits
+    while settings are valid, when their templates are codemeld's built-ins
+    or copies whose parsed actions and detection equal a built-in's
+    (formatting and comments may differ; `matchesBuiltinReference` in
+    `internal/vcs/template.go`, `sandboxedVCSWrite` in
+    `internal/permissions/orchestrate.go`);
     customized templates get no routine-write auto-approval; a matching saved
     grant or turn approval can still cover them. The status bar shows `sandbox: on`.
   - <a id="broken-settings"></a>**Self-test passed, then a settings file's blocked-path list breaks.** Plan and
@@ -227,7 +231,7 @@ codemeld itself connects only to:
   login. You open the sign-in URL in a browser yourself;
 - in Auto edits and Build, for a sandboxed shell command, a TCP endpoint or Unix socket
   that a `connect_grants` entry names or that the connect prompt allowed, and a
-  loopback TCP endpoint the same command bound; these direct connections can
+  loopback TCP endpoint or Unix socket the same command bound; these direct connections can
   reach this machine and the local network;
 - for a sandboxed shell command, the host and port it asked for through the
   session proxy, once a prompt answer or a saved `domain_grants` entry

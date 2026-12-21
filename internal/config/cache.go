@@ -103,6 +103,9 @@ type Cache struct {
 
 	discoveryBoundary      string
 	agentMaxConcurrency    int
+	agentConcurrencySource string
+	projectSetsConcurrency bool
+	projectSettingsPath    string
 	agentInstrMaxFileBytes int
 	retentionDays          int
 	maxToolOutputBytes     int
@@ -344,6 +347,59 @@ func (c *Cache) Discovery() string { return c.discoveryBoundary }
 
 // AgentMaxConcurrency returns agent.max_concurrency (default 3).
 func (c *Cache) AgentMaxConcurrency() int { return c.agentMaxConcurrency }
+
+func (c *Cache) AgentMaxConcurrencySource() string {
+	if c.agentConcurrencySource == "" {
+		return "default"
+	}
+	return c.agentConcurrencySource
+}
+
+func (c *Cache) ProjectSettingsPath() string { return c.projectSettingsPath }
+
+func (c *Cache) SetAgentMaxConcurrencyLayers(projectPath string, globalSets, projectSets bool) {
+	c.projectSettingsPath = projectPath
+	c.projectSetsConcurrency = projectSets
+	switch {
+	case projectSets:
+		c.agentConcurrencySource = string(permissions.LayerProject)
+	case globalSets:
+		c.agentConcurrencySource = string(permissions.LayerGlobal)
+	default:
+		c.agentConcurrencySource = ""
+	}
+}
+
+func (c *Cache) SetAgentMaxConcurrency(n int, target permissions.LayerKind) (shadowed bool, err error) {
+	if n < 1 {
+		return false, fmt.Errorf("config.SetAgentMaxConcurrency: n must be >= 1, got %d", n)
+	}
+	var path string
+	switch target {
+	case permissions.LayerGlobal:
+		if len(c.layerPaths) > 0 {
+			path = c.layerPaths[0]
+		}
+	case permissions.LayerProject:
+		path = c.projectSettingsPath
+	default:
+		return false, fmt.Errorf("config.SetAgentMaxConcurrency: unsupported target %q", target)
+	}
+	if path == "" {
+		return false, fmt.Errorf("config.SetAgentMaxConcurrency: no %s settings layer loaded", target)
+	}
+	if _, _, err := Persist(path, KeyAgentMaxConcurrency, n); err != nil {
+		return false, err
+	}
+	if target == permissions.LayerProject {
+		c.projectSetsConcurrency = true
+	} else if c.projectSetsConcurrency {
+		return true, nil
+	}
+	c.agentMaxConcurrency = n
+	c.agentConcurrencySource = string(target)
+	return false, nil
+}
 
 // AgentInstructionsMaxFileBytes returns agent_instructions.max_file_bytes
 // (default 65536).

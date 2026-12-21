@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,7 +18,10 @@ func (a *App) onModelFilterChanged(query string) {
 		return
 	}
 	sess.query = query
-	firstModelRow, _ := sess.repopulateTable(-1)
+	firstModelRow := sess.repopulateTable()
+	if firstModelRow < 0 {
+		firstModelRow = sess.firstVisibleRow()
+	}
 	if firstModelRow >= 0 {
 		sess.table.Select(firstModelRow, 0)
 		// Recompute explicitly rather than relying on the selection-changed func: when
@@ -120,7 +124,25 @@ func favoriteAliasOrder(rows []ProviderModel, favorites []ModelFavorite, query s
 		seen[i] = true
 		out = append(out, i)
 	}
+	slices.SortFunc(out, func(x, y int) int { return compareFavoriteRows(rows[x], rows[y]) })
 	return out
+}
+
+func compareProviderRows(a, b ProviderModel) int {
+	la, lb := providerHeaderLabel(a), providerHeaderLabel(b)
+	return cmp.Or(
+		strings.Compare(strings.ToLower(la), strings.ToLower(lb)),
+		strings.Compare(la, lb),
+		strings.Compare(a.Provider, b.Provider),
+	)
+}
+
+func compareFavoriteRows(a, b ProviderModel) int {
+	return cmp.Or(
+		compareProviderRows(a, b),
+		strings.Compare(strings.ToLower(a.ModelID), strings.ToLower(b.ModelID)),
+		strings.Compare(a.ModelID, b.ModelID),
+	)
 }
 
 func (a *App) currentFavorites() []ModelFavorite {
@@ -141,13 +163,22 @@ func (a *App) toggleHighlightedFavorite() {
 		return
 	}
 	r := sess.rows[di]
+	prefer := []modelRowKey{sess.keyAt(row)}
+	if sess.aliasRows[row] {
+		for _, adj := range []int{row - 1, row + 1} {
+			if sess.dataIndex(adj) >= 0 && sess.aliasRows[adj] {
+				prefer = append(prefer, sess.keyAt(adj))
+			}
+		}
+	}
 	favorites, err := a.modelPickerDeps.ToggleFavorite(r.Provider, r.ModelID)
 	if err != nil {
 		a.Notice(err.Error())
 		return
 	}
 	sess.favorites = favorites
-	a.rebuildModelPickerFromCatalog()
+	sess.rows = sess.cat.ProviderModels()
+	a.showModelRows(prefer...)
 }
 
 // Up/Down/Enter remain route-specific: the field handles them, while the table passes them to tview.
@@ -169,6 +200,8 @@ func (a *App) modelPickerSharedKeys(ev *tcell.EventKey) *tcell.EventKey {
 		a.forceRefreshHighlightedProvider()
 	case tcell.KeyCtrlF:
 		a.toggleHighlightedFavorite()
+	case tcell.KeyCtrlP:
+		a.openModelViewChooser()
 	default:
 		return ev
 	}

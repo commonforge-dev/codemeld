@@ -19,7 +19,10 @@ import (
 	"codemeld.dev/codemeld/internal/trust"
 )
 
-const approvePrompt = "Trust this folder?"
+const (
+	approvePrompt = "Trust this folder?"
+	ignoredUndo   = "you chose not to be asked about this project: remove it in /settings, settings tab, ignored projects, to be asked at the next launch\n"
+)
 
 func writeProjectSettings(t *testing.T, root, content string) {
 	t.Helper()
@@ -155,8 +158,8 @@ func TestGateTrust_TerminalAnswers(t *testing.T) {
 
 			switch tc.outcome {
 			case askedAgain:
-				if countNotices(stderr.String()) != 1 {
-					t.Fatalf("stderr = %q, want exactly one ignored-settings notice", stderr.String())
+				if countNotices(stderr.String()) != 1 || strings.Contains(stderr.String(), ignoredUndo) {
+					t.Fatalf("stderr = %q, want exactly one ignored-settings notice without the ignored-list hint", stderr.String())
 				}
 				trustStoreAbsent(t, home)
 				ignoredStoreAbsent(t, home)
@@ -164,15 +167,15 @@ func TestGateTrust_TerminalAnswers(t *testing.T) {
 					t.Fatalf("next launch decision = %#v, stderr = %q, want it asked again", nextDecision, next.String())
 				}
 			case stopAsking:
-				if countNotices(stderr.String()) != 1 {
-					t.Fatalf("stderr = %q, want exactly one ignored-settings notice", stderr.String())
+				if countNotices(stderr.String()) != 1 || !strings.Contains(stderr.String(), ignoredUndo) {
+					t.Fatalf("stderr = %q, want exactly one ignored-settings notice with the ignored-list hint", stderr.String())
 				}
 				trustStoreAbsent(t, home)
 				if got := ignoredRoots(t, home); !slices.Equal(got, []string{mustCanonical(t, root)}) {
 					t.Fatalf("ignored projects = %v, want exactly the canonical root", got)
 				}
-				if nextDecision.Trusted || strings.Contains(next.String(), approvePrompt) || countNotices(next.String()) != 1 {
-					t.Fatalf("next launch decision = %#v, stderr = %q, want an unapproved launch with no prompt and one notice", nextDecision, next.String())
+				if nextDecision.Trusted || strings.Contains(next.String(), approvePrompt) || countNotices(next.String()) != 1 || !strings.Contains(next.String(), ignoredUndo) {
+					t.Fatalf("next launch decision = %#v, stderr = %q, want an unapproved launch with no prompt and one notice with the ignored-list hint", nextDecision, next.String())
 				}
 			case approved:
 				if countNotices(stderr.String()) != 0 {
@@ -229,8 +232,8 @@ func TestGateTrust_HeadlessLaunchOfAnIgnoredProjectIsUnchanged(t *testing.T) {
 
 	decision := gateTrust(home, root, root, strings.NewReader("s\n"), &stderr, false)
 
-	if decision.Trusted || strings.Contains(stderr.String(), approvePrompt) || countNotices(stderr.String()) != 1 {
-		t.Fatalf("decision = %#v, stderr = %q, want an unapproved launch with no prompt and one notice", decision, stderr.String())
+	if decision.Trusted || strings.Contains(stderr.String(), approvePrompt) || countNotices(stderr.String()) != 1 || strings.Contains(stderr.String(), ignoredUndo) {
+		t.Fatalf("decision = %#v, stderr = %q, want an unapproved launch with no prompt and one notice without the ignored-list hint", decision, stderr.String())
 	}
 	trustStoreAbsent(t, home)
 	if after := mustReadFile(t, trust.IgnoredStorePath(home)); after != before {
@@ -247,8 +250,8 @@ func TestGateTrust_StopAskingWithAMalformedIgnoreFileAsksAgain(t *testing.T) {
 	decision := gateTrust(home, root, root, strings.NewReader("s\n"), &stderr, true)
 
 	failure := "codemeld: could not record that you chose not to be asked about " + root + "; codemeld will ask again next launch: trust: store is unreadable or malformed\n"
-	if decision.Trusted || !strings.Contains(stderr.String(), failure) || countNotices(stderr.String()) != 1 {
-		t.Fatalf("decision = %#v, stderr = %q, want unapproved with %q and one notice", decision, stderr.String(), failure)
+	if decision.Trusted || !strings.Contains(stderr.String(), failure) || countNotices(stderr.String()) != 1 || strings.Contains(stderr.String(), ignoredUndo) {
+		t.Fatalf("decision = %#v, stderr = %q, want unapproved with %q and one notice without the ignored-list hint", decision, stderr.String(), failure)
 	}
 	if got := mustReadFile(t, trust.IgnoredStorePath(home)); got != malformed {
 		t.Fatalf("ignore file = %q, want it unchanged %q", got, malformed)
@@ -778,7 +781,7 @@ func writeLocalProjectSettings(t *testing.T, root, content string) {
 }
 
 const (
-	stopAskingLine     = "Answer s to say no and stop asking about this folder.\n"
+	stopAskingLine     = "Answer s to say no and stop asking about this folder; you can undo that in /settings.\n"
 	controlName        = "proj\x1b[2J\nx\ry\u009bz"
 	escapedControlName = `proj\x1B[2J\x0Ax\x0Dy\u009Bz`
 	settingsOnlyBody   = "This folder has its own codemeld settings, which can let commands run and files be changed without asking you.\n" +

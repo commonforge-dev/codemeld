@@ -206,7 +206,7 @@ var protectedStateSubjects = set(
 )
 
 var blockedPathSubjects = set(
-	"read", "read_image", "grep", "glob", "list", "tree", "file_count", "skill",
+	"read", "read_image", "grep", "glob", "list", "tree", "file_count", "skill", "session_report",
 	"edit", "create", "delete", "mkdir", "move",
 	"vcs_branch_switch", "vcs_restore_file", "vcs_stash", "vcs_stash_pop",
 )

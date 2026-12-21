@@ -375,3 +375,31 @@ func TestIndicator_TickerStopsOnClear(t *testing.T) {
 		t.Fatalf("app.Run returned error: %v", err)
 	}
 }
+
+func TestIndicator_ClearDuringShutdownWithLoopBlockedReturnsAndTickerKeepsReturning(t *testing.T) {
+	a, release := newBlockedApp(t)
+	release()
+	a.indicatorInterval = 5 * time.Millisecond
+	var stop, stopped chan struct{}
+	a.app.QueueUpdate(func() {
+		a.ShowIndicator(0, 0)
+		stop, stopped = a.indicatorStop, a.indicatorStopped
+	})
+	gate := holdEventLoop(t, a)
+	time.Sleep(20 * time.Millisecond)
+
+	shutdownWhileQueued(t, a, a.ClearIndicator)
+	close(stop)
+	waitClosed(t, stopped, "the indicator ticker while the loop is blocked")
+
+	gate()
+	var active bool
+	a.app.QueueUpdate(func() {
+		a.indicatorMu.Lock()
+		active = a.indicatorActive
+		a.indicatorMu.Unlock()
+	})
+	if !active {
+		t.Fatal("the dropped clear ran after the loop was released")
+	}
+}

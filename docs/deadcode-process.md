@@ -22,7 +22,8 @@ run it separately and triage its output separately.
 
 ## Stale allowlist warnings
 
-`scripts/deadcode-check.sh` fails only on findings missing from `.deadcode-allow`. It also
+`scripts/deadcode-check.sh` also fails when `deadcode` itself fails to run (`set -euo pipefail`);
+among successful runs it fails only on findings missing from `.deadcode-allow`. It also
 warns, on stderr and without changing its exit status, about the inverse: allowlist entries
 `deadcode` no longer reports.
 

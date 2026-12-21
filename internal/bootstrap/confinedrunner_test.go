@@ -2965,8 +2965,8 @@ func TestConfinedFailure_RefusalLinesStayWithinTheOutputCap(t *testing.T) {
 		refusedLine("a.test:443", "not approved (no one to ask)"),
 		refusedLine(long+":443", "not approved (denied)"),
 	}
-	f := confinedFailureOf(failed, true, &refusalHelper{records: records}, nil)
-	if f == nil || confinedFailureOf(cmdrunner.RunResult{}, true, &refusalHelper{records: records}, nil) != nil {
+	f := confinedFailureOf(failed, true, &refusalHelper{records: records}, nil, "")
+	if f == nil || confinedFailureOf(cmdrunner.RunResult{}, true, &refusalHelper{records: records}, nil, "") != nil {
 		t.Fatalf("failure state = %+v, want one for the failed run and none for a successful one", f)
 	}
 
@@ -3369,7 +3369,7 @@ func TestConfinedShell_BuildOutsideDeclinedLineSurvivesTheMinimumOutputLimit(t *
 		offered bool
 	}{
 		{"short network refusal", network, refusedLine("a.test:80", network.Reason), true},
-		{"file refusal whose closing does not fit", file, fileRefusalLine(file), false},
+		{"file refusal whose closing does not fit", file, fileRefusalLine(file, ""), false},
 		{"oversized network refusal", oversized, refusedLine(oversized.Host+":80", oversized.Reason), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

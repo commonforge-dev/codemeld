@@ -56,9 +56,14 @@ func (a *App) overlays() []overlay {
 			dismiss: func() { a.dismissSystemOnePicker() },
 		},
 		{
-			name:    "modelPicker",
-			isOpen:  func() bool { return a.modelPickerOpen },
-			dismiss: func() { a.dismissModelPicker() },
+			name:   "modelPicker",
+			isOpen: func() bool { return a.modelPickerOpen },
+			dismiss: func() {
+				if a.closeModelViewChooser() {
+					return
+				}
+				a.dismissModelPicker()
+			},
 		},
 		{
 			name:    "reverseSearch",
@@ -83,6 +88,9 @@ func (a *App) overlays() []overlay {
 					return
 				}
 				if a.dismissWritableFoldersPage() {
+					return
+				}
+				if a.dismissIgnoredProjectsPage() {
 					return
 				}
 				a.dismissSettingsPicker()

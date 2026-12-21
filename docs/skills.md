@@ -108,8 +108,10 @@ the shell is read from disk when it runs.
 The exception applies to confined Plan, Auto edits, and Build shell commands: on a supported
 Linux host whose startup self-test passed (see
 [Confined shell commands](../README.md#confined-shell-commands-linux)). It does not apply to
-any command running outside the sandbox. A command you approve outside the sandbox is not checked
-against blocked paths at all.
+any command running outside the sandbox. A command you approve outside the sandbox gets no
+OS-enforced blocked-path protection, but a recognized read-only shell form is still refused by
+codemeld's own blocked-path check before it runs (`refuseReadOnlyStages` and `refuseReadOnlyLiteral`
+in `internal/dispatch/shell.go`).
 
 Confined commands may read and run files in the skills folder, at its real location after symlinks,
 unless any of these holds:

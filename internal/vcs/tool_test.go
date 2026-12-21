@@ -1036,22 +1036,44 @@ func TestActionTool_ProtectedStateRiskCandidatePathForms(t *testing.T) {
 	root := t.TempDir()
 	cases := []struct {
 		name      string
+		vcsName   string
 		candidate string
 	}{
-		{"escaping the repo root", filepath.Join(filepath.Dir(root), "outside", "settings.yaml")},
-		{"the repo root itself", root},
-		{"a quote a fileset cannot express", filepath.Join(root, `set"tings.yaml`)},
-		{"a newline an argument list cannot express", filepath.Join(root, "settings\n.yaml")},
+		{"escaping the repo root", "git", filepath.Join(filepath.Dir(root), "outside", "settings.yaml")},
+		{"the repo root itself", "git", root},
+		{"a quote a fileset cannot express", "jj", filepath.Join(root, `set"tings.yaml`)},
+		{"a backslash a fileset cannot express", "jj", filepath.Join(root, `set\tings.yaml`)},
+		{"a newline an argument list cannot express", "git", filepath.Join(root, "settings\n.yaml")},
+		{"a newline under hg", "hg", filepath.Join(root, "settings\n.yaml")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			run := &scriptRunner{}
-			tool := builtinAction(t, "git", "restore-file", root, run)
+			tool := builtinAction(t, tc.vcsName, "restore-file", root, run)
 			if !tool.ProtectedStateRisk(context.Background(), map[string]any{"path": "x"}, fixedProtected(tc.candidate)) {
 				t.Fatal("ProtectedStateRisk = false; a candidate with no safe query form must refuse")
 			}
 			if len(run.specs) != 0 {
 				t.Fatalf("ran %v; an unnameable candidate must refuse before any query", run.argvs())
+			}
+		})
+	}
+}
+
+func TestActionTool_ProtectedStateRiskQuotedCandidateLiteralQuery(t *testing.T) {
+	root := t.TempDir()
+	for vcsName, want := range map[string][]string{
+		"git": {"git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", `set"tings.yaml`},
+		"hg":  {"hg", "files", "--", `path:set"tings.yaml`},
+	} {
+		t.Run(vcsName, func(t *testing.T) {
+			run := &scriptRunner{results: []cmdrunner.RunResult{{ExitCode: 1}}}
+			tool := builtinAction(t, vcsName, "restore-file", root, run)
+			if tool.ProtectedStateRisk(context.Background(), map[string]any{"path": `set"tings.yaml`}, fixedProtected(filepath.Join(root, `set"tings.yaml`))) {
+				t.Fatalf("ProtectedStateRisk = true for an untracked candidate (queries run: %v)", run.argvs())
+			}
+			if got := run.argvs(); !slices.EqualFunc(got, [][]string{want}, slices.Equal) {
+				t.Fatalf("queries = %v, want %v", got, [][]string{want})
 			}
 		})
 	}
@@ -1083,6 +1105,7 @@ func TestActionTool_ProtectedStateRiskRestorePathScope(t *testing.T) {
 
 	cases := []struct {
 		name       string
+		vcsName    string
 		path       string
 		results    []cmdrunner.RunResult
 		want       bool
@@ -1124,14 +1147,27 @@ func TestActionTool_ProtectedStateRiskRestorePathScope(t *testing.T) {
 		{name: "a flag-shaped path", path: "--staged", want: true},
 		{name: "a wildcard", path: "*.yaml", want: true},
 		{name: "a git pathspec magic prefix", path: ":(glob)**/settings.yaml", want: true},
-		{name: "a Mercurial pattern prefix", path: "glob:**/settings.yaml", want: true},
-		{name: "a Jujutsu fileset expression", path: "all()", want: true},
+		{name: "a Mercurial pattern prefix under git", path: "glob:**/settings.yaml", want: true},
+		{name: "a Jujutsu fileset expression under git", path: "all()", want: false},
 		{name: "a path escaping the repository", path: "../elsewhere/settings.yaml", want: true},
+		{name: "a Mercurial pattern prefix under hg", vcsName: "hg", path: "glob:**/settings.yaml", want: false},
+		{name: "a wildcard under hg", vcsName: "hg", path: "*.yaml", want: false},
+		{
+			name: "the protected file under hg", vcsName: "hg", path: ".codemeld/settings.yaml",
+			results: []cmdrunner.RunResult{tracked}, want: true,
+			wantQuerie: [][]string{{"hg", "files", "--", "path:.codemeld/settings.yaml"}},
+		},
+		{name: "a Jujutsu fileset expression under jj", vcsName: "jj", path: "all()", want: true},
+		{name: "a quote under jj", vcsName: "jj", path: `a"b`, want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			run := &scriptRunner{results: tc.results}
-			tool := builtinAction(t, "git", "restore-file", root, run)
+			vcsName := tc.vcsName
+			if vcsName == "" {
+				vcsName = "git"
+			}
+			tool := builtinAction(t, vcsName, "restore-file", root, run)
 			if got := tool.ProtectedStateRisk(context.Background(), map[string]any{"path": tc.path}, protected); got != tc.want {
 				t.Fatalf("ProtectedStateRisk = %v, want %v (queries run: %v)", got, tc.want, run.argvs())
 			}
@@ -1356,8 +1392,8 @@ func TestActionTool_ProtectedStateRiskHgTerminal(t *testing.T) {
 	if terminalRisk(t, "hg", "restore-file", root, map[string]any{"path": "README.md"}, protected) {
 		t.Fatal("revert of an unrelated file was refused; a tracked settings file is not that file")
 	}
-	if !terminalRisk(t, "hg", "restore-file", root, map[string]any{"path": "glob:**"}, protected) {
-		t.Fatal("revert of a Mercurial pattern was allowed")
+	if terminalRisk(t, "hg", "restore-file", root, map[string]any{"path": "glob:**"}, protected) {
+		t.Fatal("revert of a name spelled like a Mercurial pattern was refused; the action reads it as path:glob:**")
 	}
 	if terminalRisk(t, "hg", "stash", root, nil, protected) {
 		t.Fatal("shelve of a clean working directory was refused")
@@ -1546,6 +1582,46 @@ func TestActionTool_RoutineVCSWriteMarksOnlyProductWrites(t *testing.T) {
 	}
 }
 
+func TestRegisterActions_CommentedGitCopyKeepsProductTrust(t *testing.T) {
+	text := builtinText(t, "git") + "\n# local edit\n"
+	changed := strings.Replace(text, "status, --short]", "status, --long]", 1)
+	if changed == text {
+		t.Fatal("git template has no status --short argv to change")
+	}
+	for _, tc := range []struct {
+		label   string
+		content string
+		product bool
+	}{
+		{"commented copy", text, true},
+		{"commented copy with a changed status token", changed, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			root := t.TempDir()
+			run := &scriptRunner{}
+			reg := tools.NewRegistry()
+			if err := RegisterActions(reg, loadTemplateText(t, "git", tc.content), root, run, newCapture().appendEvent, 64); err != nil {
+				t.Fatalf("RegisterActions: %v", err)
+			}
+			status, _ := reg.Lookup("vcs_status")
+			commit, _ := reg.Lookup("vcs_commit")
+			if got := status.Advertise().ReadOnly; got != tc.product {
+				t.Errorf("vcs_status ReadOnly = %v, want %v", got, tc.product)
+			}
+			if got := commit.Advertise().RoutineVCSWrite; got != tc.product {
+				t.Errorf("vcs_commit RoutineVCSWrite = %v, want %v", got, tc.product)
+			}
+			protected := fixedProtected(filepath.Join(root, ".codemeld", "settings.yaml"))
+			if got := status.(*ActionTool).ProtectedStateRisk(context.Background(), nil, protected); got == tc.product {
+				t.Errorf("vcs_status ProtectedStateRisk = %v, want %v", got, !tc.product)
+			}
+			if len(run.specs) != 0 {
+				t.Errorf("ran %v; vcs_status must not launch a query", run.argvs())
+			}
+		})
+	}
+}
+
 func newOperandRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -1641,12 +1717,6 @@ func invokeBothWays(t *testing.T, reg *tools.Registry, run *operandRunner, actio
 
 func TestActionTool_ProductWriteRefusesNonLiteralOperands(t *testing.T) {
 	root := newOperandRepo(t)
-	paths := []string{
-		"--all", "-I", "", "a\x00b", filepath.Join(root, "secret.txt"), "/etc/passwd",
-		"../x", "dir/../../x", "out/f", ".", "./", "dir/..", "dir", "dir/sub", "dirlink", "rootlink", "rootlink/dir",
-		"*.go", "dir/?.go", "[ab].go", "{a,b}", "glob:*.go", "path:secret.txt", "set:all()", "a|b", "a&b", "~a", "(a)", "it's",
-		"a\"b", "a\\b", "a\nb", "bad\x00/../secret.txt", "bad\n/../secret.txt", "gone", "gone/", "untracked.txt",
-	}
 	branches := []string{
 		"-f", "--force", "", "a\x00b", "a*", "a?", "[a]", "{a}", "x:y", "a|b", "a&b", "~a", "all()", "it's",
 		"@", "@-", "main@{1}", "HEAD^", "main~1", "$x", "rev(1)",
@@ -1655,26 +1725,13 @@ func TestActionTool_ProductWriteRefusesNonLiteralOperands(t *testing.T) {
 		"hg": {"null", "tip", ".", "0", "1a2b", "other"},
 		"jj": {"main+", "my branch", "abc", "other", "main-", "root"},
 	}
-	run := newOperandRunner(map[string][]string{"gone": {"gone/a.go", "gone/b.go"}})
+	run := newOperandRunner(nil)
 	run.branches = []string{"main", "main+", "my branch", "main-"}
 	for label, reg := range registeredOperandTools(t, root, run) {
 		for _, branch := range switches[strings.Fields(label)[0]] {
 			for _, inv := range invokeBothWays(t, reg, run, "branch-switch", map[string]any{"branch": branch}) {
 				if !errors.Is(inv.err, errOperand) {
 					t.Errorf("%s vcs_branch_switch branch %q: err = %v, want a refusal for a non-branch revision", label, branch, inv.err)
-				}
-			}
-		}
-		for _, action := range []string{"add", "restore-file"} {
-			for _, path := range paths {
-				run.queries = 0
-				for _, inv := range invokeBothWays(t, reg, run, action, map[string]any{"path": path}) {
-					if !errors.Is(inv.err, errOperand) {
-						t.Errorf("%s %s path %q: err = %v, want a literal-operand refusal", label, toolName(action), path, inv.err)
-					}
-				}
-				if absent := path == "gone" || path == "gone/" || path == "untracked.txt"; !absent && run.queries != 0 {
-					t.Errorf("%s %s path %q: %d tracked-file queries, want none", label, toolName(action), path, run.queries)
 				}
 			}
 		}
@@ -1843,19 +1900,13 @@ func TestActionTool_ProductWriteKeepsLiteralOperandsWhole(t *testing.T) {
 		key    string
 		value  string
 	}{
-		{"add", "path", "file with space.txt"},
-		{"add", "path", "dir/a.go"},
-		{"restore-file", "path", "deleted.txt"},
-		{"restore-file", "path", "dir/new file.go"},
-		{"restore-file", "path", "dirlink/a.go"},
-		{"restore-file", "path", "gone/a.go"},
 		{"branch-create", "branch", "feature-x"},
 		{"branch-switch", "branch", "my branch"},
 		{"branch-switch", "branch", "release/1.2"},
 		{"commit", "message", "fix: handle --all\n\nbody with  spaces"},
 		{"commit", "message", "--amend"},
 	}
-	run := newOperandRunner(map[string][]string{"deleted.txt": {"deleted.txt"}, "dir/new file.go": {"dir/new file.go"}, "gone/a.go": {"gone/a.go"}})
+	run := newOperandRunner(nil)
 	run.branches = []string{"main", "my branch", "release/1.2"}
 	for label, reg := range registeredOperandTools(t, root, run) {
 		for _, tc := range cases {
@@ -1871,6 +1922,132 @@ func TestActionTool_ProductWriteKeepsLiteralOperandsWhole(t *testing.T) {
 					t.Errorf("%s %s argv = %q (method %d), want %q as one element", label, toolName(tc.action), inv.argv, i, tc.value)
 				}
 			}
+		}
+	}
+}
+
+type pathRow struct {
+	path    string
+	argv    string
+	bounded bool
+}
+
+func TestActionTool_ProductWritePathOperandsPerBackend(t *testing.T) {
+	root := newOperandRepo(t)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	everyBackend := []string{"dir/a.go", "file with space.txt", "deleted.txt", "dir/new file.go", "dirlink/a.go", "gone/a.go"}
+	gitPlain := []string{"app/(auth)/page.tsx", "it's.txt", "a{b}.txt", "a|b&c~.txt", `q"r.txt`, "c]d.txt", "dir/a:b.txt", "qlink"}
+	hgPlain := []string{"a*b.txt", "a?b.txt", "f[g].txt", "c{d,e}.txt", `h\i.txt`, "x:y.txt", "notes:x.txt",
+		"glob:*.go", "path:secret.txt", "set:all()", "listfile:list.txt", "re:.*", "include:rules"}
+	gitRefused := []string{"*.go", "dir/?.go", "[ab].go", `a\b`, ":x", ":(top)a.go", ":!a.go"}
+	jjRefused := []string{"glob:*.go", "root:a.go", "~a", "(a)", "a|b"}
+	for _, c := range `*?[]{}:|&~()'"\` {
+		jjRefused = append(jjRefused, "a"+string(c)+"b.txt")
+	}
+	for _, name := range slices.Concat(gitPlain, hgPlain, gitRefused, jjRefused, []string{"a.txt"}) {
+		if name == "qlink" {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(root, `q"r.txt`), filepath.Join(root, "qlink")); err != nil {
+		t.Fatal(err)
+	}
+	shapes := []pathRow{
+		{"--all", "", false}, {"-I", "", false}, {"", "", false}, {filepath.Join(root, "secret.txt"), "", true},
+		{"/etc/passwd", "", false}, {"../x", "", false}, {"dir/../../x", "", false}, {"out/f", "", true},
+		{"a\x00b", "", false}, {"a\nb", "", false}, {"a\rb", "", false},
+		{"bad\x00/../secret.txt", "", false}, {"bad\n/../secret.txt", "", false},
+		{"dir", "", true}, {"dir/", "", true}, {".", "", false}, {"./", "", false}, {"dir/..", "", false},
+		{"dir/sub", "", true}, {"dirlink", "", true}, {"rootlink", "", true}, {"rootlink/dir", "", true},
+		{"gone", "", true}, {"gone/", "", true}, {"untracked.txt", "", true},
+	}
+	accept := func(prefix string, names ...[]string) []pathRow {
+		var rows []pathRow
+		for _, name := range slices.Concat(names...) {
+			rows = append(rows, pathRow{name, prefix + name, true})
+		}
+		return rows
+	}
+	refuse := func(names []string) []pathRow {
+		var rows []pathRow
+		for _, name := range names {
+			rows = append(rows, pathRow{name, "", false})
+		}
+		return rows
+	}
+	rows := map[string][]pathRow{
+		"git": slices.Concat(accept("", everyBackend, gitPlain), refuse(gitRefused), shapes),
+		"hg": slices.Concat(accept("path:", everyBackend, gitPlain, hgPlain),
+			[]pathRow{{"./a.txt", "path:a.txt", true}, {"dir/../a.txt", "path:a.txt", true}}, shapes),
+		"jj": slices.Concat(accept("", everyBackend), refuse(jjRefused), []pathRow{{"qlink", "", true}}, shapes),
+	}
+	absent := map[string]bool{"deleted.txt": true, "dir/new file.go": true, "gone/a.go": true, "gone": true, "gone/": true, "untracked.txt": true}
+	run := newOperandRunner(map[string][]string{
+		"deleted.txt": {"deleted.txt"}, "dir/new file.go": {"dir/new file.go"}, "gone/a.go": {"gone/a.go"}, "gone": {"gone/a.go", "gone/b.go"},
+	})
+	if _, err := requestedTargets("svn", resolvedRoot, "dir/a.go"); err == nil {
+		t.Error("requestedTargets bounded an operand for a backend the product does not author")
+	}
+	for label, reg := range registeredOperandTools(t, root, run) {
+		backend := strings.Fields(label)[0]
+		for _, row := range rows[backend] {
+			if _, err := requestedTargets(backend, resolvedRoot, row.path); (err == nil) != row.bounded {
+				t.Errorf("%s requestedTargets(%q) err = %v, want bounded %v", backend, row.path, err, row.bounded)
+			}
+			for _, action := range []string{"add", "restore-file"} {
+				run.queries = 0
+				launched := run.execCalls
+				for i, inv := range invokeBothWays(t, reg, run, action, map[string]any{"path": row.path}) {
+					if row.argv == "" {
+						if !errors.Is(inv.err, errOperand) || inv.argv != nil {
+							t.Errorf("%s %s %q (method %d): err = %v, argv = %q; want a refusal that launches nothing", label, toolName(action), row.path, i, inv.err, inv.argv)
+						}
+						continue
+					}
+					if inv.err != nil || !slices.Contains(inv.argv, row.argv) {
+						t.Errorf("%s %s %q (method %d): err = %v, argv = %q; want %q as one element", label, toolName(action), row.path, i, inv.err, inv.argv, row.argv)
+					}
+					if row.argv != row.path && slices.Contains(inv.argv, row.path) {
+						t.Errorf("%s %s %q (method %d): argv = %q carries the bare operand", label, toolName(action), row.path, i, inv.argv)
+					}
+				}
+				if row.argv == "" && run.execCalls != launched {
+					t.Errorf("%s %s %q: launched %v", label, toolName(action), row.path, run.gotSpec.Argv)
+				}
+				if row.argv == "" && !absent[row.path] && run.queries != 0 {
+					t.Errorf("%s %s %q: %d tracked-file queries, want none", label, toolName(action), row.path, run.queries)
+				}
+			}
+		}
+	}
+}
+
+func TestActionTool_GitRestoreReadsQuotedTrackedName(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		listed string
+		ok     bool
+	}{
+		{`"q\"r.txt"`, true},
+		{`"q\"s.txt"`, false},
+		{`"q\"r.txt`, false},
+	} {
+		run := newOperandRunner(map[string][]string{`q"r.txt`: {tc.listed}})
+		_, err := builtinAction(t, "git", "restore-file", root, run).Invoke(context.Background(), map[string]any{"path": `q"r.txt`})
+		if (err == nil) != tc.ok {
+			t.Errorf("ls-files %s: err = %v, want accepted %v", tc.listed, err, tc.ok)
+		}
+		if tc.ok && !slices.Equal(run.gotSpec.Argv, []string{"git", "restore", `q"r.txt`}) {
+			t.Errorf("ls-files %s: argv = %q", tc.listed, run.gotSpec.Argv)
 		}
 	}
 }
@@ -1894,6 +2071,12 @@ func TestActionTool_CustomizedWriteKeepsOperandInterpretation(t *testing.T) {
 		t.Fatalf("customized vcs_restore_file refused --all: %v", err)
 	}
 	if want := []string{"hg", "revert", "--all"}; !slices.Equal(run.gotSpec.Argv, want) {
+		t.Fatalf("argv = %q, want %q", run.gotSpec.Argv, want)
+	}
+	if _, err := tool.Invoke(context.Background(), map[string]any{"path": "dir/a.go"}); err != nil {
+		t.Fatalf("customized vcs_restore_file refused dir/a.go: %v", err)
+	}
+	if want := []string{"hg", "revert", "dir/a.go"}; !slices.Equal(run.gotSpec.Argv, want) {
 		t.Fatalf("argv = %q, want %q", run.gotSpec.Argv, want)
 	}
 }

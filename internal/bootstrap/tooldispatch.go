@@ -32,6 +32,7 @@ import (
 	"codemeld.dev/codemeld/internal/runner"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/sessionstool"
 	"codemeld.dev/codemeld/internal/skills"
 	"codemeld.dev/codemeld/internal/skilltool"
 	"codemeld.dev/codemeld/internal/subagent"
@@ -210,6 +211,11 @@ func (f *toolRegistryFactory) realize(cache *config.Cache, turnStore func() *ses
 	if err := reg.Register(tools.BuiltinSource, filetools.NewReadImageTool(home, processCWD, cache.ProjectRoot(), cache.MaxToolOutputBytes())); err != nil {
 		return nil, err
 	}
+	sessionReport := sessionstool.New(home, turnStore)
+	sessionReport.SetBlockedPaths(guard.Blocked)
+	if err := reg.Register(tools.BuiltinSource, sessionReport); err != nil {
+		return nil, err
+	}
 	// Without a parent to inherit from there is no child to start, so an unbound realization
 	// registers no general_agent tool at all.
 	if len(generalAgent) > 0 {
@@ -359,24 +365,6 @@ func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turn
 				Tools:           advertisedTools(reg, mode.Mode(modeName), nil),
 				Registered:      reg.List(),
 			}, true
-		},
-		ChildModel: func(sel model.Selection) (provider.Client, error) {
-			if serr := model.Validate(&sel, cache); serr != nil {
-				arg, value := "model", sel.Provider+"/"+sel.ID
-				if serr.Field == "effort" {
-					arg, value = "effort", sel.Effort
-				}
-				return nil, fmt.Errorf("argument %q %q: %s", arg, value, serr.Error())
-			}
-			entry, ok := cache.SelectableCatalog().Entry(sel.Provider)
-			var client provider.Client
-			if ok {
-				client, ok = buildTurnClient(sel.Provider, entry.AuthKind, cache, openaiauth.NewFlow(), SettingsPath(home))
-			}
-			if !ok {
-				return nil, fmt.Errorf("no client can be built for provider %q", sel.Provider)
-			}
-			return client, nil
 		},
 		// A child gets no approver, so even an interactive run authorizes its calls through
 		// the fail-closed headless authorizer.

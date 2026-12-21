@@ -5504,7 +5504,7 @@ func TestStartTUI_StatusApprovalDisclosureAgreesWithLaunchNotice(t *testing.T) {
 			result := degradedResult(t, root, withheld)
 
 			var notice strings.Builder
-			noticeUntrustedProject(&notice, root, result.WithheldInputs)
+			noticeUntrustedProject(&notice, root, result.WithheldInputs, false)
 			if notice.Len() == 0 {
 				t.Fatal("fixture produced no launch notice; the agreement check would be vacuous")
 			}
@@ -7325,9 +7325,16 @@ func waitTurnEndQueued(t *testing.T) {
 	buf := make([]byte, 1<<20)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-			if strings.Contains(g, "[chan receive") && strings.Contains(g, "(*App).UserMessagesUnsent.func") {
-				return
+		stacks := strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n")
+		for _, g := range stacks {
+			if !strings.Contains(g, "(*App).UserMessagesUnsent.func") || !strings.Contains(g, "(*App).runOnLoop") {
+				continue
+			}
+			id, _, _ := strings.Cut(strings.TrimPrefix(g, "goroutine "), " ")
+			for _, q := range stacks {
+				if strings.Contains(q, "[chan receive") && strings.Contains(q, "(*App).runOnLoop in goroutine "+id+"\n") {
+					return
+				}
 			}
 		}
 		if time.Now().After(deadline) {

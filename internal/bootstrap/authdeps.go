@@ -454,7 +454,7 @@ func (a *productionAuthorizer) buildIndependentPrompt(displays []PromptDisplay, 
 			return nil, err
 		}
 		defer a.prompts.gate.release()
-		decisions, err := a.prompts.showIndependent(requests)
+		decisions, err := a.prompts.showIndependent(ctx, requests)
 		if err != nil {
 			return nil, err
 		}
@@ -641,7 +641,7 @@ func (a *productionAuthorizer) buildBatchPrompt(displays []PromptDisplay, modeCt
 			return permissions.PromptOutcome{}, err
 		}
 		defer a.prompts.gate.release()
-		decision, err := a.prompts.show(promptReq)
+		decision, err := a.prompts.show(ctx, promptReq)
 		if err != nil {
 			return permissions.PromptOutcome{}, err
 		}

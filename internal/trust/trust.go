@@ -80,9 +80,10 @@ func Record(home, root string) error {
 }
 
 func updateStore(path, root string, add bool) error {
-	canonical, err := sessions.CanonicalizeFolder(root)
-	if root == "" || err != nil {
-		return fmt.Errorf("trust: unresolved root %q", root)
+	unresolved := fmt.Errorf("trust: unresolved root %q", root)
+	canonical, canonErr := sessions.CanonicalizeFolder(root)
+	if root == "" || (add && canonErr != nil) {
+		return unresolved
 	}
 
 	if _, _, err := fsutil.EnsureDir(filepath.Dir(path)); err != nil {
@@ -97,6 +98,13 @@ func updateStore(path, root string, add bool) error {
 	store, ok := loadStore(path)
 	if !ok {
 		return errors.New("trust: store is unreadable or malformed")
+	}
+	// A stored key is already canonical and may name a folder that no longer exists to resolve.
+	if !add && slices.Contains(store.Projects, root) {
+		canonical, canonErr = root, nil
+	}
+	if canonErr != nil {
+		return unresolved
 	}
 	if slices.Contains(store.Projects, canonical) == add {
 		return nil
@@ -208,6 +216,11 @@ func writeStore(path string, store Store) (fsutil.AtomicWriteStep, error) {
 	if got, ok := decodeStore(data); !ok || got.Version != store.Version || !slices.Equal(got.Projects, store.Projects) {
 		return fsutil.LoadStep, errors.New("encoded store does not read back as the store to write")
 	}
-	step, _, werr := fsutil.WriteAtomic(path, data, storePerm)
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fsutil.ParentSyncStep, err
+	}
+	defer func() { _ = dir.Close() }()
+	step, _, _, werr := fsutil.WriteAtomicReplaceAt(dir, filepath.Base(path), data, storePerm, nil, nil)
 	return step, werr
 }

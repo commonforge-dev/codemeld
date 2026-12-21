@@ -257,12 +257,16 @@ func (a *App) AskQuestions(ctx context.Context, req QuestionRequest) (QuestionRe
 		}
 	case <-ctx.Done():
 		return a.abandonQuestionForm(ctx, resultCh)
+	case <-a.lifecycle:
+		return a.shutdownQuestionForm(resultCh)
 	}
 	select {
 	case res := <-resultCh:
 		return res, nil
 	case <-ctx.Done():
 		return a.abandonQuestionForm(ctx, resultCh)
+	case <-a.lifecycle:
+		return a.shutdownQuestionForm(resultCh)
 	}
 }
 
@@ -272,13 +276,24 @@ func (a *App) AskQuestions(ctx context.Context, req QuestionRequest) (QuestionRe
 // channel identifies the abandoning request, because by the time the callback runs the
 // mounted form can belong to a different caller — one this request must not dismiss.
 func (a *App) abandonQuestionForm(ctx context.Context, resultCh chan QuestionResult) (QuestionResult, error) {
-	a.streamUpdate(func() {
+	a.streamUpdate(a.dismissQuestionForm(resultCh))
+	return QuestionResult{}, ctx.Err()
+}
+
+// Not through streamUpdate, which drops callbacks once shutdown begins, and not
+// waited on, because the loop may never run it.
+func (a *App) shutdownQuestionForm(resultCh chan QuestionResult) (QuestionResult, error) {
+	go a.app.QueueUpdateDraw(a.dismissQuestionForm(resultCh))
+	return QuestionResult{}, errPromptShutdown
+}
+
+func (a *App) dismissQuestionForm(resultCh chan QuestionResult) func() {
+	return func() {
 		if a.questionForm == nil || a.questionForm.resultCh != resultCh {
 			return
 		}
 		a.finishQuestionForm(QuestionResult{}, false)
-	})
-	return QuestionResult{}, ctx.Err()
+	}
 }
 
 func (a *App) openQuestionForm(req QuestionRequest, resultCh chan QuestionResult) bool {

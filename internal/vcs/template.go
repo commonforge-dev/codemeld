@@ -2,15 +2,16 @@
 package vcs
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/goccy/go-yaml"
 
@@ -81,9 +82,9 @@ type ActionSpec struct {
 }
 
 // Template is one loaded VCS template. Detect is nil when the file omits it (permitted only for built-in-name overrides).
-// BuiltinReferenceCopy reports that the raw bytes are byte-identical to the embedded built-in of the
-// same name (an unchanged first-run reference copy); it is a path-free property of the bytes, and
-// trust wiring that combines it with source location lives outside this package.
+// BuiltinReferenceCopy reports that the actions and detect marker equal those of the embedded
+// built-in of the same name; it is a path-free property of the template, and trust wiring that
+// combines it with source location lives outside this package.
 type Template struct {
 	Name                 string
 	Detect               *DetectSpec
@@ -288,19 +289,21 @@ func parseTemplateBytes(source, name string, b []byte) (*Template, error) {
 	if err := checkCompleteness(source, name, tmpl); err != nil {
 		return nil, err
 	}
-	tmpl.BuiltinReferenceCopy = matchesBuiltinReference(name, b)
+	tmpl.BuiltinReferenceCopy = isBuiltinTemplateSource(source) || matchesBuiltinReference(tmpl)
 	return tmpl, nil
 }
 
-// matchesBuiltinReference reports whether b is byte-identical to the embedded built-in template of
-// the given name. It compares raw bytes — never parsed or reserialized YAML — so a semantically
-// equivalent but reformatted copy is not treated as an unchanged reference. Non-built-in names never match.
-func matchesBuiltinReference(name string, b []byte) bool {
-	ref, ok := builtin.BuiltinTemplate(name)
-	if !ok {
-		return false
-	}
-	return bytes.Equal(ref, b)
+var (
+	parsedBuiltinsOnce sync.Once
+	parsedBuiltins     map[string]*Template
+)
+
+// matchesBuiltinReference must never run for a built-in source: LoadBuiltinTemplates parses those
+// through parseTemplateBytes and would re-enter parsedBuiltinsOnce.
+func matchesBuiltinReference(tmpl *Template) bool {
+	parsedBuiltinsOnce.Do(func() { parsedBuiltins, _ = LoadBuiltinTemplates() })
+	ref, ok := parsedBuiltins[tmpl.Name]
+	return ok && reflect.DeepEqual(ref.Actions, tmpl.Actions) && reflect.DeepEqual(ref.Detect, tmpl.Detect)
 }
 
 func validateDetect(path string, raw any) (*DetectSpec, error) {

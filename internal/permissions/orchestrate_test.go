@@ -598,6 +598,36 @@ func TestPlanModeDenyReasonGivesRecoveryGuidance(t *testing.T) {
 	}
 }
 
+func TestPlanModeUnsandboxedRefusalNamesTheUnprovenShape(t *testing.T) {
+	const base = "plan mode is read-only; codemeld could not prove this command read-only; do not use "
+	literal := func(input string) (MatchRequest, ModeContext) {
+		return MatchRequest{Kind: subjectKindLiteral, Subject: input, PathScope: scopeProj}, ModeContext{Mode: modePlan, Class: ClassMutating, LiteralRoute: true}
+	}
+	split := func(input string) (MatchRequest, ModeContext) { return shellReqCtxFor(t, modePlan, input) }
+	for _, tc := range []struct {
+		input string
+		build func(string) (MatchRequest, ModeContext)
+		shape string
+	}{
+		{"ls ~ # note", literal, "shell comments (#)"},
+		{"ls 'a", literal, "quoting codemeld cannot parse"},
+		{"rm 'a#b'", literal, "mutating shell commands"},
+		{"rm a#b", literal, "mutating shell commands"},
+		{"for f in a; do rm $f; done", literal, "shell loops"},
+		{"sh -c 'rm a'", split, "shell wrappers such as sh -c"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			f := newFixture(neverPrompt, nil)
+			req, mc := tc.build(tc.input)
+			d := mustAuthorizeMode(t, req, mc, f.deps)
+			_, reason := decodeDenyFields(t, d.DenyEnvelope)
+			if d.Outcome != outcomeDeny || d.DenialSource != outcomeSourceModeAuto || !strings.HasPrefix(reason, base+tc.shape) {
+				t.Fatalf("decision = %+v, reason %q; want a mode_auto deny starting %q", d, reason, base+tc.shape)
+			}
+		})
+	}
+}
+
 func TestPlanModeInvalidLinuxTopGetsBatchRecoveryGuidance(t *testing.T) {
 	withShellPlatform(t, "linux")
 	for _, input := range []string{"top", "top -n 1", "top -d 1", "top -b", "top -b -n 99999", "top -b -n 1 -u root"} {
@@ -1440,8 +1470,8 @@ func TestAuthorizePlanDeniesMutatingWithoutPrompt(t *testing.T) {
 	if env.DeniedBy != "mode" {
 		t.Fatalf("denied_by = %q, want \"mode\" (a policy denial must not look like a user denial)", env.DeniedBy)
 	}
-	if !strings.Contains(env.Reason, "plan") || !strings.Contains(env.Reason, "mutating") {
-		t.Fatalf("reason = %q, want it to name the plan mode and the mutating restriction", env.Reason)
+	if !strings.Contains(env.Reason, "plan") || !strings.Contains(env.Reason, "could not prove this command read-only") {
+		t.Fatalf("reason = %q, want it to name the plan mode and the read-only restriction", env.Reason)
 	}
 	if len(f.cap.records) != 0 || len(f.cap.appends) != 0 {
 		t.Fatalf("a mode decision must not touch the cache or grant table: records=%v appends=%v", f.cap.records, f.cap.appends)
@@ -1645,6 +1675,92 @@ func TestAuthorizeShellPathAskSkipsModePosture(t *testing.T) {
 			}
 		}
 	})
+
+	changing := func(t *testing.T, mode, input string) []BatchRequest {
+		t.Helper()
+		req, mc := shellReqCtxFor(t, mode, input)
+		if req.Kind != subjectKindLiteral {
+			t.Fatalf("%q kind = %q, want literal", input, req.Kind)
+		}
+		return []BatchRequest{{Req: req, ModeCtx: mc}}
+	}
+	const rmLine, touchLine = "ls ~; rm -rf build", "ls ~; touch build"
+	flags := []struct {
+		name string
+		set  func(*ModeContext)
+	}{
+		{"ShellPathAsk", func(mc *ModeContext) { mc.ShellPathAsk = true }},
+		{"ExternalRead", func(mc *ModeContext) { mc.ExternalRead = true }},
+	}
+	variants := []struct {
+		name  string
+		apply func(*testing.T, *orchFixture, []BatchRequest)
+	}{
+		{"no approval", func(*testing.T, *orchFixture, []BatchRequest) {}},
+		{"saved approval", func(_ *testing.T, f *orchFixture, reqs []BatchRequest) {
+			f.grants.entries = []PermissionEntry{literalGrant(reqs[0].Req.Subject, scopeProj, grantKindFolder)}
+		}},
+		{"turn cache", func(_ *testing.T, f *orchFixture, reqs []BatchRequest) {
+			f.cache.hits[turnCacheKeyOf(reqs[0].Req)] = outcomeOnce
+		}},
+	}
+	for _, flag := range flags {
+		for _, v := range variants {
+			for _, path := range authorizePaths {
+				t.Run(strings.Join([]string{"plan changing", flag.name, v.name, path}, "/"), func(t *testing.T) {
+					decs, cap := runShellShape(t, path, changing(t, modePlan, rmLine), flag.set, v.apply)
+					if d := decs[0]; cap.prompts != 0 || d.Outcome != outcomeDeny || d.DenialSource != outcomeSourceModeAuto {
+						t.Fatalf("decision = %+v, prompts = %d; want a mode_auto deny with no prompt", d, cap.prompts)
+					}
+				})
+				for _, m := range []string{modeBuild, modeAutoEdits} {
+					t.Run(strings.Join([]string{m + " changing", flag.name, v.name, path}, "/"), func(t *testing.T) {
+						decs, cap := runShellShape(t, path, changing(t, m, rmLine), flag.set, v.apply)
+						wantPrompts := 0
+						if v.name == "no approval" {
+							wantPrompts = 1
+						}
+						d := decs[0]
+						if d.Outcome == outcomeDeny || cap.prompts != wantPrompts || (v.name == "saved approval") != (d.Grant != nil) {
+							t.Fatalf("decision = %+v, prompts = %d; want the %s to decide", d, cap.prompts, v.name)
+						}
+						for _, ev := range cap.events {
+							if ev.outcomeSource == outcomeSourceModeAuto {
+								t.Fatalf("event %+v is mode_auto, want the fall-through", ev)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+
+	for _, path := range authorizePaths {
+		for _, flag := range flags {
+			t.Run(strings.Join([]string{"plan changing", flag.name, "allowing System One", path}, "/"), func(t *testing.T) {
+				calls := 0
+				decs, cap := runShellShape(t, path, changing(t, modePlan, touchLine), flag.set, func(_ *testing.T, f *orchFixture, _ []BatchRequest) {
+					f.deps.PrePromptCheck = func(context.Context, MatchRequest, ModeContext) PrePromptResult {
+						calls++
+						return PrePromptResult{Allow: true}
+					}
+				})
+				d := decs[0]
+				if flag.name == "ExternalRead" {
+					if calls != 0 || cap.prompts != 0 || d.Outcome != outcomeDeny || d.DenialSource != outcomeSourceModeAuto {
+						t.Fatalf("decision = %+v, hook calls = %d, prompts = %d; want a mode_auto deny without the hook", d, calls, cap.prompts)
+					}
+					return
+				}
+				if calls != 1 || cap.prompts != 0 || d.Outcome != outcomeOnce || !d.WithoutAsking {
+					t.Fatalf("decision = %+v, hook calls = %d, prompts = %d; want one System One allow", d, calls, cap.prompts)
+				}
+				if !slices.ContainsFunc(cap.events, func(ev orchEmitted) bool { return ev.outcomeSource == outcomeSourceSystemOneCheck }) {
+					t.Fatalf("events = %+v, want a system_one_check allow", cap.events)
+				}
+			})
+		}
+	}
 }
 
 func TestModePostureSandboxedBuildWildcardOnlyAsk(t *testing.T) {

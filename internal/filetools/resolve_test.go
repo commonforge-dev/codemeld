@@ -440,3 +440,83 @@ func mustSymlink(t *testing.T, target, link string) {
 		t.Fatalf("symlink %s: %v", link, err)
 	}
 }
+
+func readTargetError(t *testing.T, projectRoot, path string) string {
+	t.Helper()
+	_, _, err := ResolveReadTarget("", "", projectRoot, map[string]any{"path": path}, ReadTargetOptions{Kind: "grep"})
+	if err == nil {
+		t.Fatalf("ResolveReadTarget(%q) succeeded, want a rejection", path)
+	}
+	return err.Error()
+}
+
+func TestResolveReadTarget_UnusableParentFolderNamesFolderAndCause(t *testing.T) {
+	root := declRoot(t)
+	mustWriteFile(t, filepath.Join(root, "file.txt"), "x")
+	mustSymlink(t, filepath.Join(root, "nowhere"), filepath.Join(root, "dangling"))
+	mustSymlink(t, filepath.Join(root, "loop-b"), filepath.Join(root, "loop-a"))
+	mustSymlink(t, filepath.Join(root, "loop-a"), filepath.Join(root, "loop-b"))
+
+	cases := []struct {
+		name, rel, want string
+	}{
+		{"missing folder", "notes/index.md", "folder " + root + "/notes does not exist"},
+		{"dangling symlink", "dangling/index.md", "folder " + root + "/dangling does not exist"},
+		{"file inside the path", "file.txt/sub/x.md", root + "/file.txt/sub is not a folder: part of it is a file"},
+		{"parent is a file", "file.txt/x.md", root + "/file.txt is not a folder: part of it is a file"},
+		{"symlink loop", "loop-a/x.md", "cannot resolve folder " + root + "/loop-a: EvalSymlinks: too many links"},
+	}
+	for _, tc := range cases {
+		for form, path := range map[string]string{"relative": tc.rel, "absolute": root + "/" + tc.rel} {
+			t.Run(tc.name+"/"+form, func(t *testing.T) {
+				if got, want := readTargetError(t, root, path), "grep target rejected: "+tc.want; got != want {
+					t.Fatalf("error = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestResolveReadTarget_UnreadableParentFolderNamesFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores folder permissions")
+	}
+	root := declRoot(t)
+	locked := filepath.Join(root, "locked")
+	mustMkdirAll(t, filepath.Join(locked, "sub"))
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	want := "grep target rejected: folder " + root + "/locked/sub cannot be read"
+	for _, path := range []string{"locked/sub/x.md", root + "/locked/sub/x.md"} {
+		if got := readTargetError(t, root, path); got != want {
+			t.Errorf("path %q: error = %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestResolveReadTarget_MissingFolderUnderSymlinkedRootNamesRootAsWritten(t *testing.T) {
+	real := declRoot(t)
+	link := filepath.Join(declRoot(t), "project")
+	mustSymlink(t, real, link)
+
+	want := "grep target rejected: folder " + link + "/notes does not exist"
+	if got := readTargetError(t, link, "notes/index.md"); got != want {
+		t.Fatalf("error = %q, want %q", got, want)
+	}
+}
+
+func TestResolveFileTarget_MissingParentFolderNamesFolder(t *testing.T) {
+	cwd := declRoot(t)
+	precond := func(string, string) (string, string, string) {
+		t.Fatal("precondition must not run when the parent folder is missing")
+		return "", "", ""
+	}
+	_, _, err := resolveFileTarget("edit", "", cwd, cwd, map[string]any{"path": "missing/x.txt"}, precond)
+	want := "edit target rejected: folder " + cwd + "/missing does not exist"
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+}

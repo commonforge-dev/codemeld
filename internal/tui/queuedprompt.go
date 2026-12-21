@@ -143,6 +143,7 @@ func (a *App) UserMessageAdded(abort <-chan struct{}, store *sessions.Store, tex
 	select {
 	case <-done:
 	case <-abort:
+	case <-a.lifecycle:
 	}
 }
 

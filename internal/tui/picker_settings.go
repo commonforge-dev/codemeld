@@ -75,6 +75,7 @@ const (
 	retentionRowLabel      = "session retention (days)"
 	writableRowLabel       = "writable folders"
 	mcpRowLabel            = "MCP servers"
+	concurrencyRowLabel    = "agent max concurrency"
 )
 
 const (
@@ -86,6 +87,8 @@ const (
 	settingsRowWritable
 	settingsRowMCP
 	settingsRowHiddenEnv
+	settingsRowConcurrency
+	settingsRowIgnoredProjects
 )
 
 const (
@@ -111,11 +114,14 @@ type settingsPickerSession struct {
 	models       *openRouterModelsTable
 	session      SessionSettings
 	retention    *tview.InputField
+	concurrency  *tview.InputField
+	target       *tview.DropDown
 	writable     WritableFoldersView
 	writableList *wrapList
 	outside      WritableFoldersView
 	mcp          *mcpPage
 	hiddenEnv    *hiddenEnvPage
+	ignored      *ignoredProjectsPage
 }
 
 type maxPriceEditor struct {
@@ -154,9 +160,13 @@ type OpenRouterSettings struct {
 }
 
 type SessionSettings struct {
-	RetentionDays    func() int
-	SetRetentionDays func(int) error
-	HiddenEnv        HiddenEnvSettings
+	RetentionDays          func() int
+	SetRetentionDays       func(int) error
+	HiddenEnv              HiddenEnvSettings
+	ProjectSettingsPath    string
+	AgentMaxConcurrency    func() (n int, source string)
+	SetAgentMaxConcurrency func(n int, project bool) (shadowed bool, err error)
+	IgnoredProjects        IgnoredProjectSettings
 }
 
 type settingsPicker struct {
@@ -239,7 +249,7 @@ func (a *App) settingsPickerKeys(ev *tcell.EventKey) *tcell.EventKey {
 		return nil
 	case tcell.KeyEnter:
 		if pp := a.settingsPicker; pp != nil && (pp.activeTab == permTabIndexOpenRouter || pp.activeTab == permTabIndexSettings) {
-			if id, ok := settingsRowID(pp.deps, pp.activeTab, pp.list.GetCurrentItem()); ok {
+			if id, ok := pp.rowID(pp.activeTab, pp.list.GetCurrentItem()); ok {
 				a.actOnSettingsRow(id)
 			}
 			return nil
@@ -299,6 +309,13 @@ func (a *App) settingsTabRows(tab int) []string {
 		if pp != nil && pp.session.HiddenEnv.Rows != nil {
 			rows = append(rows, renderSettingsRow(hiddenEnvRowLabel, hiddenEnvRowValue(pp.session.HiddenEnv.Rows())))
 		}
+		if pp != nil && pp.session.AgentMaxConcurrency != nil {
+			n, source := pp.session.AgentMaxConcurrency()
+			rows = append(rows, renderSettingsRow(concurrencyRowLabel, strconv.Itoa(n)+" ("+source+")"))
+		}
+		if pp != nil && pp.session.IgnoredProjects.List != nil {
+			rows = append(rows, renderSettingsRow(ignoredProjectsRowLabel, ignoredProjectsRowValue(pp.session.IgnoredProjects)))
+		}
 		return rows
 	}
 	return nil
@@ -348,6 +365,38 @@ func settingsRowID(deps SettingsDeps, tab, index int) (int, bool) {
 		return settingsRowHiddenEnv, true
 	}
 	return 0, false
+}
+
+func (pp *settingsPickerSession) rowPlace(id int) (tab, index int) {
+	switch id {
+	case settingsRowConcurrency:
+		_, i := settingsRowPlace(pp.deps, settingsRowHiddenEnv)
+		if pp.session.HiddenEnv.Rows != nil {
+			i++
+		}
+		return permTabIndexSettings, i
+	case settingsRowIgnoredProjects:
+		_, i := pp.rowPlace(settingsRowConcurrency)
+		if pp.session.AgentMaxConcurrency != nil {
+			i++
+		}
+		return permTabIndexSettings, i
+	}
+	return settingsRowPlace(pp.deps, id)
+}
+
+func (pp *settingsPickerSession) rowID(tab, index int) (int, bool) {
+	if pp.session.IgnoredProjects.List != nil {
+		if t, i := pp.rowPlace(settingsRowIgnoredProjects); t == tab && i == index {
+			return settingsRowIgnoredProjects, true
+		}
+	}
+	if pp.session.AgentMaxConcurrency != nil {
+		if t, i := pp.rowPlace(settingsRowConcurrency); t == tab && i == index {
+			return settingsRowConcurrency, true
+		}
+	}
+	return settingsRowID(pp.deps, tab, index)
 }
 
 func (a *App) retentionRowValue() string {
@@ -432,6 +481,12 @@ func (a *App) actOnSettingsRow(row int) {
 	case settingsRowHiddenEnv:
 		a.openHiddenEnv()
 		return
+	case settingsRowConcurrency:
+		a.showConcurrencyEditor()
+		return
+	case settingsRowIgnoredProjects:
+		a.openIgnoredProjects()
+		return
 	default:
 		return
 	}
@@ -444,7 +499,7 @@ func (a *App) writeSettingsRow(row int, label string, write func() error) {
 	}
 	a.renderSettingsTab()
 	if pp := a.settingsPicker; pp != nil {
-		if tab, i := settingsRowPlace(pp.deps, row); tab == pp.activeTab {
+		if tab, i := pp.rowPlace(row); tab == pp.activeTab {
 			pp.list.SetCurrentItem(i)
 			a.updateRowHelp(i)
 		}
@@ -786,10 +841,13 @@ func (a *App) showRetentionEditor() {
 }
 
 // The Box filler is what clears the dialog's interior: a Flex leaves its own cells undrawn.
-func (a *App) showSettingsFieldDialog(title string, field *tview.InputField) {
+func (a *App) showSettingsFieldDialog(title string, field *tview.InputField, extra ...tview.Primitive) {
 	form := tview.NewFlex().SetDirection(tview.FlexRow).
-		AddItem(field, 1, 0, true).
-		AddItem(tview.NewBox(), 0, 1, false)
+		AddItem(field, 1, 0, true)
+	for _, p := range extra {
+		form.AddItem(p, 1, 0, false)
+	}
+	form.AddItem(tview.NewBox(), 0, 1, false)
 	form.SetBorder(true)
 	form.SetTitle(title)
 	frame := tview.NewFlex().
@@ -826,6 +884,69 @@ func (a *App) submitRetention(text string) {
 		write()
 		a.refocusSettingsList()
 	})
+}
+
+var concurrencyTargets = []string{"Global", "This project"}
+
+func (a *App) showConcurrencyEditor() {
+	pp := a.settingsPicker
+	if pp == nil || pp.session.AgentMaxConcurrency == nil || pp.session.SetAgentMaxConcurrency == nil {
+		return
+	}
+	n, source := pp.session.AgentMaxConcurrency()
+	targets, current := concurrencyTargets[:1], 0
+	if pp.session.ProjectSettingsPath != "" {
+		targets = concurrencyTargets
+		if source == "project" {
+			current = 1
+		}
+	}
+	field := newMaxPriceField("value  ", strconv.Itoa(n))
+	var target *tview.DropDown
+	submit := func() {
+		i, _ := target.GetCurrentOption()
+		a.submitConcurrency(field.GetText(), i == 1)
+	}
+	toField := func() { a.app.SetFocus(field) }
+	target = newDropDown(a.app, "target ", targets, current, map[tcell.Key]func(){
+		tcell.KeyEnter:   submit,
+		tcell.KeyTab:     toField,
+		tcell.KeyBacktab: toField,
+		tcell.KeyUp:      toField,
+	})
+	field.SetDoneFunc(func(key tcell.Key) {
+		switch key {
+		case tcell.KeyEnter:
+			submit()
+		case tcell.KeyTab, tcell.KeyBacktab:
+			a.app.SetFocus(target)
+		}
+	})
+	pp.concurrency, pp.target = field, target
+	a.showSettingsFieldDialog(" "+concurrencyRowLabel+" ", field, target)
+}
+
+func (a *App) submitConcurrency(text string, project bool) {
+	a.cancelSettingsDelete()
+	pp := a.settingsPicker
+	if pp == nil {
+		return
+	}
+	text = strings.TrimSpace(text)
+	n, err := strconv.Atoi(text)
+	if err != nil || n < 1 {
+		a.Notice(renderSettingFailedNotice(concurrencyRowLabel, fmt.Errorf("%q is not a whole number of at least 1", text)))
+		return
+	}
+	var shadowed bool
+	a.writeSettingsRow(settingsRowConcurrency, concurrencyRowLabel, func() (err error) {
+		shadowed, err = pp.session.SetAgentMaxConcurrency(n, project)
+		return err
+	})
+	if shadowed {
+		current, _ := pp.session.AgentMaxConcurrency()
+		a.Notice("updated the global settings file; " + fserrors.CollapseControls(pp.session.ProjectSettingsPath) + " sets " + concurrencyRowLabel + " to " + strconv.Itoa(current) + ", which this session keeps using")
+	}
 }
 
 func retentionConfirmText(days int) string {
@@ -879,7 +1000,7 @@ func (a *App) updateRowHelp(i int) {
 		return
 	}
 	text := ""
-	if id, ok := settingsRowID(pp.deps, pp.activeTab, i); ok {
+	if id, ok := pp.rowID(pp.activeTab, i); ok {
 		text = a.settingsRowHelp(id)
 	}
 	pp.help.SetText(text)
@@ -903,6 +1024,10 @@ func (a *App) settingsRowHelp(id int) string {
 		return "Servers this project declares, their state and tools; Enter opens the MCP page"
 	case settingsRowHiddenEnv:
 		return "Names codemeld hides from commands that run without asking; Enter lists them"
+	case settingsRowConcurrency:
+		return "Max tool calls and reads run at once in a turn; 1 runs them one at a time"
+	case settingsRowIgnoredProjects:
+		return "Projects you chose not to be asked about; Enter lists them"
 	}
 	return ""
 }
@@ -975,6 +1100,7 @@ func (a *App) dismissSettingsPicker() {
 	a.pages.RemovePage(settingsMCPPage)
 	a.pages.RemovePage(settingsMCPDetailPage)
 	a.pages.RemovePage(settingsHiddenEnvPage)
+	a.pages.RemovePage(settingsIgnoredProjectsPage)
 	for _, page := range openRouterModelsPages {
 		a.pages.RemovePage(page)
 	}
@@ -1147,6 +1273,7 @@ func (pp *settingsPickerSession) writableRowAt(i int) (WritableFolderRow, bool) 
 
 func (pp *settingsPickerSession) addWritableRows() {
 	pp.writable = pp.deps.Writable.List()
+	ignored := pp.currentProjectIgnored()
 	pp.writableList.Clear()
 	switch {
 	case pp.writable.Unreadable != "":
@@ -1164,14 +1291,17 @@ func (pp *settingsPickerSession) addWritableRows() {
 			} else {
 				text += " (settings.yaml)"
 			}
-			pp.writableList.AddItem(text+" — "+writableFolderStatus(pp.writable, row), "", 0, nil)
+			pp.writableList.AddItem(text+" — "+writableFolderStatus(pp.writable, row, ignored), "", 0, nil)
 		}
 	}
 }
 
-func writableFolderStatus(v WritableFoldersView, row WritableFolderRow) string {
+func writableFolderStatus(v WritableFoldersView, row WritableFolderRow, ignored bool) string {
 	switch {
 	case row.Local && !v.LocalAdmitted, !row.Local && !v.LayerAdmitted:
+		if ignored {
+			return "not active this launch; this project is on your ignored list (settings tab, ignored projects)"
+		}
 		return "not active this launch; restart and approve project settings"
 	case row.Invalid != "":
 		return "invalid: " + fserrors.CollapseControls(row.Invalid)
@@ -1281,7 +1411,10 @@ func (a *App) confirmSettingsRemove(text string, remove func() string) {
 	pp := a.settingsPicker
 	a.showSettingsConfirm(text, "Remove", func() {
 		list, repaint := pp.list, a.renderSettingsTab
-		if pp.writableList != nil {
+		switch {
+		case pp.ignored != nil:
+			list, repaint = pp.ignored.list, pp.ignored.fill
+		case pp.writableList != nil:
 			list, repaint = pp.writableList, pp.addWritableRows
 		}
 		prev := list.GetCurrentItem()
@@ -1491,6 +1624,8 @@ func (a *App) refocusSettingsList() {
 		list = pp.mcp.list
 	case pp != nil && pp.writableList != nil:
 		list = pp.writableList
+	case pp != nil && pp.ignored != nil:
+		list = pp.ignored.list
 	}
 	if list != nil {
 		a.app.SetFocus(list)
@@ -1603,7 +1738,7 @@ func (a *App) pressEnterOnSettingsRowForTest(row int) string {
 	if pp == nil {
 		return ""
 	}
-	tab, i := settingsRowPlace(pp.deps, row)
+	tab, i := pp.rowPlace(row)
 	pp.activeTab = tab
 	a.renderSettingsTab()
 	pp.list.SetCurrentItem(i)

@@ -2677,6 +2677,70 @@ func TestRewriteKey_RetentionDays_RejectsBadPayload(t *testing.T) {
 	}
 }
 
+func TestRewriteKey_AgentMaxConcurrency_Shapes(t *testing.T) {
+	t.Run("file absent", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "settings.yaml")
+		if step, cat, err := RewriteKey(target, KeyAgentMaxConcurrency, 2); err != nil || step != "" || cat != "" {
+			t.Fatalf("RewriteKey = (%q, %q, %v), want success", step, cat, err)
+		}
+		if got := readAt(t, target); got != "agent:\n  max_concurrency: 2\n" {
+			t.Fatalf("created file = %q", got)
+		}
+	})
+	for _, tc := range []rewriteCase{
+		{
+			name:  "agent absent",
+			input: "# top\nattribution: true # keep\n",
+			value: 1,
+			want:  "# top\nattribution: true # keep\nagent:\n  max_concurrency: 1\n",
+		},
+		{
+			name:  "agent present without the key",
+			input: "# top\nagent: # mine\n  other: x # keep\nattribution: false\n",
+			value: 5,
+			want:  "# top\nagent: # mine\n  other: x # keep\n  max_concurrency: 5\nattribution: false\n",
+		},
+		{
+			name:  "key present with a value",
+			input: "# head\nagent:\n  max_concurrency: 3 # tuned\n\nsessions:\n  retention_days: 7\n",
+			value: 8,
+			want:  "# head\nagent:\n  max_concurrency: 8 # tuned\n\nsessions:\n  retention_days: 7\n",
+		},
+	} {
+		tc.key = KeyAgentMaxConcurrency
+		t.Run(tc.name, func(t *testing.T) { tc.run(t) })
+	}
+}
+
+func TestRewriteKey_AgentMaxConcurrency_RejectsBadPayload(t *testing.T) {
+	const seed = "# keep\nagent:\n  max_concurrency: 3\n"
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"string payload", "2"},
+		{"float payload", 2.0},
+		{"zero", 0},
+		{"negative", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "settings.yaml")
+			writeAt(t, target, seed)
+
+			step, _, err := RewriteKey(target, KeyAgentMaxConcurrency, tc.value)
+			if err == nil {
+				t.Fatalf("RewriteKey accepted %v", tc.value)
+			}
+			if step != fsutil.LoadStep {
+				t.Fatalf("step = %q, want %q", step, fsutil.LoadStep)
+			}
+			if got := readAt(t, target); got != seed {
+				t.Fatalf("rejected write changed bytes:\n%q\nwant\n%q", got, seed)
+			}
+		})
+	}
+}
+
 func favoritesOnDisk(t *testing.T, path string) []Favorite {
 	t.Helper()
 	var raw map[string]any

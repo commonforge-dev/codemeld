@@ -163,7 +163,7 @@ func (a *App) acceptReverseSearch() {
 	}
 	match := a.reverseSearch.match
 	a.dismissReverseSearch()
-	a.input.SetText(match)
+	a.input.recall(match)
 }
 
 // dismissReverseSearch closes the overlay and restores focus to whatever held it when

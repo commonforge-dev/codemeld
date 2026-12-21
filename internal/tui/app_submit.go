@@ -29,7 +29,7 @@ func (a *App) submitCurrent() bool {
 	// Derive the outgoing prompt from the buffer: collapsed-paste placeholders expand back to
 	// their full text and image tokens are stripped, yielding the surviving attachments in
 	// buffer order. A rejected submit leaves the buffer (and its tokens) untouched.
-	rawText, tokenAtts := a.input.submitText()
+	rawText, tokenAtts, fileRefs := a.input.submitText()
 	text := strings.TrimSpace(rawText)
 	// Slash command dispatch stays text-only: a leading
 	// '/' means the input is routed to command dispatch, so image attachments are not
@@ -37,19 +37,24 @@ func (a *App) submitCurrent() bool {
 	// carry attachments to the model path. Any pending image token is dropped on the
 	// accepted clear below.
 	var imageParts []sessions.ContentPart
+	var rejections []imagePathRejection
+	historyText := text
+	var historyRefs []fileRefSegment
 	if !strings.HasPrefix(text, "/") {
 		// Typed paths are validated at the Enter boundary, not while the user is still
 		// editing. Pasted paths and clipboard/'@'-picker images are already pending image
 		// tokens; this is the final typed-path conversion/safety check on the stripped text.
-		var typed []imageAttachment
-		var rejection *imagePathRejection
-		text, typed, rejection = a.extractImagePathAttachments(a.dropFileRefAt(text))
-		if rejection != nil {
-			a.Notice(imageAttachErrorNotice(rejection.path, rejection.err))
-			return false
-		}
+		p := a.promptWithFileRefs(rawText, fileRefs)
+		text, historyText, historyRefs, rejections = p.text, p.history, p.historyRefs, p.rejections
+		typed := p.atts
 		// Token attachments first (buffer order), then any typed-path attachments.
 		for _, att := range tokenAtts {
+			if att.real != "" {
+				if _, ok := a.fileRefBlocked.Current().Blocking(att.real); ok {
+					rejections = append(rejections, imagePathRejection{path: att.displayName(), err: errImageBlocked})
+					continue
+				}
+			}
 			imageParts = append(imageParts, att.imagePart())
 		}
 		for _, att := range typed {
@@ -59,6 +64,9 @@ func (a *App) submitCurrent() bool {
 	// An image-only prompt (no typed text but at least one attachment) is accepted; a
 	// truly empty submission is not.
 	if (text == "" && len(imageParts) == 0) || a.submit == nil {
+		if len(rejections) > 0 {
+			a.Notice(imageRejectionsNotice(rejections))
+		}
 		return false
 	}
 	// Record every submitted entry at the Enter boundary, before dispatch decides
@@ -67,7 +75,8 @@ func (a *App) submitCurrent() bool {
 	// retained alike, with no dedup. An image-only submission has no text to recall,
 	// so nothing is appended for it.
 	if text != "" {
-		a.history.Append(text)
+		a.history.Append(historyText)
+		a.input.rememberFileRefs(historyText, historyRefs)
 	}
 	// Clear any pinned transient notice as a new submission is entered, so a prior
 	// turn's notice cannot carry into — and re-render below — this turn's output.
@@ -101,7 +110,18 @@ func (a *App) submitCurrent() bool {
 		a.transcript.append(userBlockLines(text, imageParts))
 	}
 	a.input.SetText("")
+	if len(rejections) > 0 {
+		a.Notice(imageRejectionsNotice(rejections))
+	}
 	return true
+}
+
+func imageRejectionsNotice(rejections []imagePathRejection) string {
+	notices := make([]string, len(rejections))
+	for i, r := range rejections {
+		notices[i] = imageAttachErrorNotice(r.path, r.err)
+	}
+	return strings.Join(notices, "; ")
 }
 
 func (a *App) ReplaceNextEcho(text string) { a.echoOverride = text }
@@ -166,7 +186,16 @@ func (a *App) handleInputKey(ev *tcell.EventKey) *tcell.EventKey {
 		if a.recallQueuedPrompt() {
 			return nil
 		}
-		a.input.SetText(a.history.Up(a.input.GetText()))
+		draft := a.input.GetText()
+		wasNavigating := a.history.navigating()
+		text := a.history.Up(draft)
+		if !a.history.navigating() {
+			return nil
+		}
+		if !wasNavigating {
+			a.input.historyFileRefs = a.input.liveFileRefs(draft)
+		}
+		a.input.recall(text)
 		return nil
 	case tcell.KeyDown:
 		if _, last := a.input.cursorLineEdges(); !last {
@@ -175,7 +204,10 @@ func (a *App) handleInputKey(ev *tcell.EventKey) *tcell.EventKey {
 		if !a.history.navigating() {
 			return nil // last line, no navigation underway: leave the draft untouched
 		}
-		a.input.SetText(a.history.Down())
+		a.input.recall(a.history.Down())
+		if !a.history.navigating() {
+			a.input.fileRefs, a.input.historyFileRefs = a.input.historyFileRefs, nil
+		}
 		return nil
 	}
 	return ev

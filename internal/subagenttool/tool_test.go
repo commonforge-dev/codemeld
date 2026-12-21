@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,10 +163,7 @@ type harness struct {
 	storeCalls  int
 	// storeAt is nil for a wired store; a test that needs an append failure returns nil for a
 	// chosen call index instead.
-	storeAt       func(call int) *sessions.Store
-	childClient   *scriptedClient
-	childModels   []model.Selection
-	childModelErr error
+	storeAt func(call int) *sessions.Store
 }
 
 func newHarness(t *testing.T, rounds ...func() (provider.Response, error)) *harness {
@@ -174,7 +172,7 @@ func newHarness(t *testing.T, rounds ...func() (provider.Response, error)) *harn
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	h := &harness{dir: dir, client: &scriptedClient{rounds: rounds}, childClient: &scriptedClient{}, snapshotOK: true}
+	h := &harness{dir: dir, client: &scriptedClient{rounds: rounds}, snapshotOK: true}
 	h.sessionPath = filepath.Join(t.TempDir(), "session.json")
 	h.session = &sessions.Session{Metadata: sessions.Metadata{
 		ID:            "01890000-0000-7000-8000-000000000001",
@@ -219,13 +217,6 @@ func newHarness(t *testing.T, rounds ...func() (provider.Response, error)) *harn
 			h.dispatcher = &stubDispatcher{}
 			h.dispatchers = append(h.dispatchers, h.dispatcher)
 			return h.dispatcher
-		},
-		ChildModel: func(sel model.Selection) (provider.Client, error) {
-			h.childModels = append(h.childModels, sel)
-			if h.childModelErr != nil {
-				return nil, h.childModelErr
-			}
-			return h.childClient, nil
 		},
 	}
 	return h
@@ -359,14 +350,21 @@ func TestGeneralAgent_AdvertiseMetadata(t *testing.T) {
 			t.Fatalf("%s property = %v, want a string", name, props[name])
 		}
 	}
-	if desc, _ := props["model"].(map[string]any)["description"].(string); !strings.Contains(desc, "provider/id") || !strings.Contains(desc, "codemeld run --model") {
-		t.Fatalf("model description = %q, want the provider/id form shared with codemeld run --model", desc)
+	if desc, _ := props["model"].(map[string]any)["description"].(string); desc != "Leave this out: the child always runs on the main agent's model." {
+		t.Fatalf("model description = %q, want it to say to leave model out", desc)
 	}
-	if desc, _ := props["effort"].(map[string]any)["description"].(string); !strings.Contains(desc, "Defaults to no-reasoning") || !strings.Contains(desc, "Only valid with model") {
-		t.Fatalf("effort description = %q, want its no-reasoning default and that it needs model", desc)
+	if desc, _ := props["effort"].(map[string]any)["description"].(string); desc != "Leave this out: the child always runs on the main agent's effort." {
+		t.Fatalf("effort description = %q, want it to say to leave effort out", desc)
 	}
-	if !strings.Contains(md.Description, "Omit model to run the child on this agent's model and effort; give model as provider/id to run it on another catalogued model.") {
-		t.Fatalf("Description = %q, want it to say how model chooses the child's model", md.Description)
+	if !strings.HasSuffix(md.Description, " The child always runs on the main agent's model and effort; leave out model and effort.") {
+		t.Fatalf("Description = %q, want it to end by saying the child runs on the main agent's model and effort", md.Description)
+	}
+	for _, text := range []string{md.Description, props["model"].(map[string]any)["description"].(string), props["effort"].(map[string]any)["description"].(string)} {
+		for _, invite := range []string{"catalogued", "provider/id", "another"} {
+			if strings.Contains(text, invite) {
+				t.Fatalf("description %q contains %q, which invites choosing a model", text, invite)
+			}
+		}
 	}
 	for name := range props {
 		if _, accepted := allowedArgs[name]; !accepted {
@@ -1030,6 +1028,15 @@ func TestConfinedDispatcher_DispatchRefusesANonPinnedNameDirectly(t *testing.T) 
 	}
 }
 
+func TestChildPermittedTools_ExcludesSessionReport(t *testing.T) {
+	registered := []tools.Tool{fakeTool{name: "session_report", meta: tools.Metadata{ReadOnly: true, Noncredential: true}}}
+	for _, readOnly := range []bool{true, false} {
+		if permitted := childPermittedTools(registered, readOnly); permitted["session_report"] {
+			t.Fatalf("childPermittedTools(readOnly=%v) = %v, want session_report excluded", readOnly, permitted)
+		}
+	}
+}
+
 func TestConfinedDispatcher_ChildOnlyRefusalSetsRefused(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -1254,47 +1261,147 @@ func modelArgs(instruction string, extra map[string]any) map[string]any {
 	return args
 }
 
-func TestGeneralAgent_AChosenModelRunsTheChildOnTheClientChildModelBuilt(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		extra      map[string]any
-		wantEffort string
-		wantSent   string
-	}{
-		{name: "effort omitted", extra: map[string]any{"model": "openai-chatgpt/gpt-6.1-sol"}, wantEffort: "no-reasoning", wantSent: ""},
-		{name: "effort given", extra: map[string]any{"model": "openai-chatgpt/gpt-6.1-sol", "effort": "xhigh"}, wantEffort: "xhigh", wantSent: "xhigh"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			parentSnapshot := h.deps.Snapshot
-			h.deps.Snapshot = func(ctx context.Context) (Snapshot, bool) {
-				snap, ok := parentSnapshot(ctx)
-				snap.SupportedEffort = func(string, string) []string { return []string{"high", "xhigh"} }
-				return snap, ok
-			}
+const modelChoiceRefusal = "general_agent: a child agent runs on the main agent's model and effort; leave out model and effort\n"
 
-			res, err := h.tool().Invoke(t.Context(), modelArgs("do it", tc.extra))
-			if err != nil || res.ExitCode != 0 {
-				t.Fatalf("Invoke = %+v, %v; want a completed child", res, err)
-			}
-			want := model.Selection{Provider: "openai-chatgpt", ID: "gpt-6.1-sol", Effort: tc.wantEffort}
-			if len(h.childModels) != 1 || h.childModels[0] != want {
-				t.Fatalf("ChildModel received %+v, want exactly %+v", h.childModels, want)
-			}
-			if len(h.client.requests) != 0 {
-				t.Fatalf("snapshot client requests = %d, want 0", len(h.client.requests))
-			}
-			if len(h.childClient.requests) != 1 {
-				t.Fatalf("chosen client requests = %d, want 1", len(h.childClient.requests))
-			}
-			if req := h.childClient.requests[0]; req.Model != "gpt-6.1-sol" || req.Effort != tc.wantSent {
-				t.Fatalf("child request model/effort = %q/%q, want gpt-6.1-sol/%q", req.Model, req.Effort, tc.wantSent)
-			}
-			start, _, _ := h.onePair(t)
-			if start.ProviderID != "openai-chatgpt" || start.ModelID != "gpt-6.1-sol" {
-				t.Fatalf("child_agent_start provider/model = %q/%q, want openai-chatgpt/gpt-6.1-sol", start.ProviderID, start.ModelID)
-			}
+func invokePrepared(t *testing.T, tool *Tool, args map[string]any) tools.Result {
+	t.Helper()
+	instruction, write, remove, moves, dirs, sel, _, err := tool.PrepareGeneralAgent(t.Context(), args)
+	if err != nil {
+		var refusal *PreparationError
+		if !errors.As(err, &refusal) {
+			t.Fatalf("PrepareGeneralAgent error = %v, want a *PreparationError", err)
+		}
+		return refusal.Result()
+	}
+	res, err := tool.InvokeWithPreparedGeneralAgent(t.Context(), instruction, write, remove, moves, dirs, sel)
+	if err != nil {
+		t.Fatalf("InvokeWithPreparedGeneralAgent error = %v, want nil", err)
+	}
+	return res
+}
+
+var generalAgentEntryPoints = []struct {
+	name   string
+	invoke func(t *testing.T, tool *Tool, args map[string]any) tools.Result
+}{
+	{name: "Invoke", invoke: func(t *testing.T, tool *Tool, args map[string]any) tools.Result {
+		t.Helper()
+		res, err := tool.Invoke(t.Context(), args)
+		if err != nil {
+			t.Fatalf("Invoke error = %v, want nil", err)
+		}
+		return res
+	}},
+	{name: "prepared", invoke: invokePrepared},
+}
+
+func TestGeneralAgent_RefusesEveryModelOrEffortThatIsNotTheMainTurns(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{name: "effort only", extra: map[string]any{"effort": "high"}},
+		{name: "empty model with effort", extra: map[string]any{"model": "", "effort": "high"}},
+		{name: "model only", extra: map[string]any{"model": "openai/gpt-5.5"}},
+		{name: "model with empty effort", extra: map[string]any{"model": "openai/gpt-5.5", "effort": ""}},
+		{name: "different provider", extra: map[string]any{"model": "openai-chatgpt/gpt-5.5", "effort": "high"}},
+		{name: "different id", extra: map[string]any{"model": "openai/gpt-6", "effort": "high"}},
+		{name: "higher effort", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "xhigh"}},
+		{name: "no-reasoning effort", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "no-reasoning"}},
+		{name: "model without a slash", extra: map[string]any{"model": "gpt-5.5", "effort": "high"}},
+		{name: "empty provider", extra: map[string]any{"model": "/gpt-5.5", "effort": "high"}},
+		{name: "empty id", extra: map[string]any{"model": "openai/", "effort": "high"}},
+		{name: "non-string model", extra: map[string]any{"model": 7.0}},
+		{name: "non-string effort", extra: map[string]any{"effort": true}},
+	} {
+		for _, entry := range generalAgentEntryPoints {
+			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
+				h := newHarness(t)
+
+				res := entry.invoke(t, h.tool(), modelArgs("do it", tc.extra))
+				if res.ExitCode != 1 || string(res.Stderr) != modelChoiceRefusal {
+					t.Fatalf("result = exit %d, stderr %q; want exit 1, stderr %q", res.ExitCode, res.Stderr, modelChoiceRefusal)
+				}
+				if starts, _, _ := h.childRecords(t); len(starts) != 0 {
+					t.Fatalf("child_agent_start records = %d, want none", len(starts))
+				}
+				if len(h.modeCtxs) != 0 || len(h.client.requests) != 0 || h.snapshotted > 1 {
+					t.Fatalf("dispatchers = %d, requests = %d, snapshots = %d; want 0, 0, at most 1", len(h.modeCtxs), len(h.client.requests), h.snapshotted)
+				}
+				if _, serr := os.Stat(filepath.Join(h.deps.Home, ".codemeld", "journals")); !os.IsNotExist(serr) {
+					t.Fatalf("journal storage exists (err=%v), want none", serr)
+				}
+			})
+		}
+	}
+}
+
+func TestGeneralAgent_OmittedOrTheMainTurnsExactSelectionRunsOnTheMainTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{name: "omitted", extra: nil},
+		{name: "empty model", extra: map[string]any{"model": ""}},
+		{name: "empty effort", extra: map[string]any{"effort": ""}},
+		{name: "both empty", extra: map[string]any{"model": "", "effort": ""}},
+		{name: "exact pair", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "high"}},
+	} {
+		for _, entry := range generalAgentEntryPoints {
+			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
+				h := newHarness(t)
+
+				res := entry.invoke(t, h.tool(), modelArgs("do it", tc.extra))
+				if res.ExitCode != 0 {
+					t.Fatalf("result = %+v, want a completed child", res)
+				}
+				start, _, raw := h.onePair(t)
+				if start.ProviderID != "openai" || start.ModelID != "gpt-5.5" || start.Effort != "high" {
+					t.Fatalf("child_agent_start = %s/%s/%s, want openai/gpt-5.5/high", start.ProviderID, start.ModelID, start.Effort)
+				}
+				if strings.Contains(string(raw), `"model_chosen"`) {
+					t.Fatalf("session carries model_chosen: %s", raw)
+				}
+				if len(h.client.requests) != 1 || h.client.requests[0].Model != "gpt-5.5" || h.client.requests[0].Effort != "high" {
+					t.Fatalf("snapshot client requests = %+v, want one on gpt-5.5 at high", h.client.requests)
+				}
+				if h.snapshotted != 1 {
+					t.Fatalf("snapshots = %d, want 1", h.snapshotted)
+				}
+			})
+		}
+	}
+}
+
+func TestGeneralAgent_ConcurrentCallsEachCompareTheirOwnSelection(t *testing.T) {
+	h := newHarness(t)
+	var mu sync.Mutex
+	snapshot := h.deps.Snapshot
+	h.deps.Snapshot = func(ctx context.Context) (Snapshot, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return snapshot(ctx)
+	}
+	tool := h.tool()
+
+	results := make([]tools.Result, 2)
+	var wg sync.WaitGroup
+	for i, extra := range []map[string]any{nil, {"model": "openai/gpt-6", "effort": "high"}} {
+		wg.Go(func() {
+			results[i], _ = tool.Invoke(context.Background(), modelArgs("do it", extra))
 		})
+	}
+	wg.Wait()
+
+	if results[0].ExitCode != 0 {
+		t.Fatalf("call without model = %+v, want a completed child", results[0])
+	}
+	if results[1].ExitCode != 1 || string(results[1].Stderr) != modelChoiceRefusal {
+		t.Fatalf("call with openai/gpt-6 = exit %d, stderr %q; want the refusal", results[1].ExitCode, results[1].Stderr)
+	}
+	start, _, _ := h.onePair(t)
+	if start.ProviderID != "openai" || start.ModelID != "gpt-5.5" {
+		t.Fatalf("child_agent_start provider/model = %q/%q, want openai/gpt-5.5", start.ProviderID, start.ModelID)
 	}
 }
 
@@ -1307,9 +1414,6 @@ func TestGeneralAgent_StartRecordsTheChildsEffortAndWhetherItsModelDiffers(t *te
 	}{
 		{name: "model omitted", extra: nil, wantEffort: "high", wantChosen: false},
 		{name: "parent's exact selection", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "high"}, wantEffort: "high", wantChosen: false},
-		{name: "different provider", extra: map[string]any{"model": "openai-chatgpt/gpt-5.5", "effort": "high"}, wantEffort: "high", wantChosen: true},
-		{name: "different id", extra: map[string]any{"model": "openai/gpt-6.1-sol", "effort": "high"}, wantEffort: "high", wantChosen: true},
-		{name: "different effort", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "xhigh"}, wantEffort: "xhigh", wantChosen: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -1342,113 +1446,12 @@ func TestGeneralAgent_WithoutModelTheChildKeepsTheParentsModel(t *testing.T) {
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Invoke = %+v, %v; want a completed child", res, err)
 	}
-	if len(h.childModels) != 0 || len(h.childClient.requests) != 0 {
-		t.Fatalf("ChildModel calls = %d, chosen client requests = %d, want neither", len(h.childModels), len(h.childClient.requests))
-	}
 	if len(h.client.requests) != 1 || h.client.requests[0].Model != "gpt-5.5" || h.client.requests[0].Effort != "high" {
 		t.Fatalf("snapshot client requests = %+v, want one on gpt-5.5 at high", h.client.requests)
 	}
 	start, _, _ := h.onePair(t)
 	if start.ProviderID != "openai" || start.ModelID != "gpt-5.5" {
 		t.Fatalf("child_agent_start provider/model = %q/%q, want openai/gpt-5.5", start.ProviderID, start.ModelID)
-	}
-}
-
-func TestGeneralAgent_PrepareSplitsTheModelOnTheFirstSlash(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		extra map[string]any
-		want  *model.Selection
-	}{
-		{name: "model omitted", extra: nil, want: nil},
-		{name: "id with a slash", extra: map[string]any{"model": "openrouter/anthropic/claude-x"}, want: &model.Selection{Provider: "openrouter", ID: "anthropic/claude-x", Effort: "no-reasoning"}},
-		{name: "effort given", extra: map[string]any{"model": "openai/gpt-6", "effort": "low"}, want: &model.Selection{Provider: "openai", ID: "gpt-6", Effort: "low"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			_, _, _, _, _, sel, _, err := h.tool().PrepareGeneralAgent(context.Background(), modelArgs("do it", tc.extra))
-			if err != nil {
-				t.Fatalf("PrepareGeneralAgent error = %v, want nil", err)
-			}
-			if !reflect.DeepEqual(sel, tc.want) {
-				t.Fatalf("prepared selection = %+v, want %+v", sel, tc.want)
-			}
-		})
-	}
-}
-
-func TestGeneralAgent_RefusesAMalformedModelChoiceBeforeAnyChildStarts(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		extra map[string]any
-		want  string
-	}{
-		{name: "effort without model", extra: map[string]any{"effort": "high"}, want: `argument "effort" "high" needs argument "model"`},
-		{name: "model without a slash", extra: map[string]any{"model": "gpt-6"}, want: `argument "model" "gpt-6" must have the form provider/id`},
-		{name: "empty provider", extra: map[string]any{"model": "/gpt-6"}, want: `argument "model" "/gpt-6" must have the form provider/id`},
-		{name: "empty id", extra: map[string]any{"model": "openai/"}, want: `argument "model" "openai/" must have the form provider/id`},
-		{name: "empty effort", extra: map[string]any{"model": "openai/gpt-6", "effort": ""}, want: `argument "effort" "" must not be empty`},
-		{name: "non-string model", extra: map[string]any{"model": 7.0}, want: `argument "model" must be a string; got 7`},
-		{name: "non-string effort", extra: map[string]any{"model": "openai/gpt-6", "effort": true}, want: `argument "effort" must be a string; got true`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			args := modelArgs("do it", tc.extra)
-
-			_, _, _, _, _, _, _, err := h.tool().PrepareGeneralAgent(context.Background(), args)
-			var refusal *PreparationError
-			if !errors.As(err, &refusal) || !strings.Contains(refusal.Error(), tc.want) {
-				t.Fatalf("PrepareGeneralAgent error = %v, want a *PreparationError containing %q", err, tc.want)
-			}
-			res, ierr := h.tool().Invoke(t.Context(), args)
-			if ierr != nil || res.ExitCode == 0 || !strings.Contains(string(res.Stderr), tc.want) {
-				t.Fatalf("Invoke = %+v, %v; want the same in-band refusal", res, ierr)
-			}
-			if len(h.childModels) != 0 || h.snapshotted != 0 {
-				t.Fatalf("ChildModel calls = %d, snapshots = %d, want neither", len(h.childModels), h.snapshotted)
-			}
-			if starts, _, _ := h.childRecords(t); len(starts) != 0 {
-				t.Fatalf("child_agent_start records = %d, want none", len(starts))
-			}
-		})
-	}
-}
-
-func TestGeneralAgent_AChildModelFailureStartsNoChild(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		setup func(h *harness)
-		want  string
-	}{
-		{
-			name:  "ChildModel refuses",
-			setup: func(h *harness) { h.childModelErr = errors.New("provider not in selectable catalog") },
-			want:  "provider not in selectable catalog",
-		},
-		{
-			name:  "no ChildModel wired",
-			setup: func(h *harness) { h.deps.ChildModel = nil },
-			want:  "no child agent started",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			tc.setup(h)
-
-			res, err := h.tool().Invoke(t.Context(), modelArgs("do it", map[string]any{"model": "nope/x"}))
-			if err != nil || res.ExitCode == 0 || !strings.Contains(string(res.Stderr), tc.want) {
-				t.Fatalf("Invoke = %+v, %v; want an in-band refusal containing %q", res, err, tc.want)
-			}
-			if len(h.client.requests)+len(h.childClient.requests) != 0 || len(h.modeCtxs) != 0 {
-				t.Fatalf("requests = %d/%d, dispatchers = %d, want no child started", len(h.client.requests), len(h.childClient.requests), len(h.modeCtxs))
-			}
-			if starts, ends, _ := h.childRecords(t); len(starts)+len(ends) != 0 {
-				t.Fatalf("child records = %d start / %d end, want none", len(starts), len(ends))
-			}
-			if _, serr := os.Stat(filepath.Join(h.deps.Home, ".codemeld", "journals")); !os.IsNotExist(serr) {
-				t.Fatalf("journal storage exists (err=%v), want none left behind", serr)
-			}
-		})
 	}
 }
 

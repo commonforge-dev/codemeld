@@ -80,8 +80,9 @@ capabilities and the declared reasoning-effort shapes, dropping unrelated respon
 
 `configuredEffortFromCapabilities` (`internal/provider/catalog.go`) keeps a model's options only when
 the cached entry set `supportsReasoningEffort`, de-duplicates them, and preserves the provider's own
-order, including values that did not exist when codemeld was built. Nothing is declared in source and
-nothing is inferred from a model id. The `openai-chatgpt` entry follows the same rule through the same
+order, including values that did not exist when codemeld was built. Effort values come from
+discovery and nothing is inferred from a model id; ChatGPT's discovered values are also filtered by
+the compiled `chatGPTAcceptedEfforts` list (`discoveredChatGPTModels` in `internal/provider/catalog.go`). The `openai-chatgpt` entry follows the same rule through the same
 walker, run at read time over its cached `supported_reasoning_levels` — so caches written before the
 table existed, including ones carrying the legacy `level` member, stay readable with no re-login or
 migration. A configured provider's cached entry gains newly readable options only after its next
@@ -90,8 +91,9 @@ refresh.
 `Catalog.SupportedEffort` reads that cache and is the single selectable-effort source for the picker,
 `/effort`, `/model`, `codemeld run --effort`, and selection validation. A model with no surviving
 cached options — metadata absent, `supportsReasoningEffort` false, or the options malformed — exposes
-only codemeld's own `no-reasoning` choice, which sends no reasoning-effort parameter at all. There is
-no static table and no static `default` fallback behind it. A provider that advertises a literal
+only codemeld's own `no-reasoning` choice, which sends no reasoning-effort parameter at all. No
+static table supplies options (the ChatGPT list only filters discovered ones), and there is no static
+`default` fallback behind it. A provider that advertises a literal
 `default` option is a separate case: that is an ordinary token, selectable and sent on the wire
 unchanged, not a request for omission.
 
@@ -131,8 +133,10 @@ A forced `openai-chatgpt` refresh first calls `EnsureFreshSession`, which renews
 session, then runs `RefreshChatGPTModelCache` in place of step 1, skips step 2, and finishes with
 steps 3 and 4. One timeout spans the session renewal and the discovery.
 
-Only after the durable write and live rebuild is a success reported, so the picker never shows ids that
-are not yet on disk. Concurrent picker requests for **one** provider share a single discovery attempt
+Only after the durable write and the live catalog reload is a success reported, so the picker never
+shows ids that are not yet on disk. A failed reread during that reload is ignored and can leave the
+live catalog without the discovered models until the next reload (`rebuildCatalogLocked` in
+`internal/config/cache.go`). Concurrent picker requests for **one** provider share a single discovery attempt
 and all receive the same result; requests for **different** providers proceed independently.
 
 ## Failure retention and secrets
@@ -145,7 +149,8 @@ classification carrying no API key, auth header, provider body, or raw upstream 
 - `refused` — not a configured API-key provider, an `openai-chatgpt` request that is unforced or has
   no login session source bound, or no store path; no discovery ran.
 - `fresh` — the entry is within the freshness window and the request was not forced.
-- `updated` — discovery, the store write, and the live rebuild all succeeded.
+- `updated` — discovery and the store write succeeded and the live catalog was reloaded; a failed
+  reread during that reload is ignored.
 - `failed` — any failure above.
 - `credential_unavailable` — no stored ChatGPT session, or its renewal was rejected; no discovery ran.
 

@@ -18,9 +18,10 @@ codemeld is a terminal coding assistant shipped as one static Go binary. Its mai
   version-control, web and child-agent tools the model can call.
 - **Permissions** (`permissions`, `trust`, `securitystate`): decide whether a tool call runs, asks,
   or is refused; project approval; protection of codemeld's own settings files.
-- **Commands and sandbox** (`runner`, `enforce`): `runner` runs every command except two: the
-  clipboard image helper (`runClipboardHelper` in `tui`) and the processes the startup self-test
-  starts (`startHelperProcess` in `enforce`); `enforce` holds the Linux sandbox helper and the
+- **Commands and sandbox** (`runner`, `enforce`): `runner` runs every command except three: the
+  clipboard image helper (`runClipboardHelper` in `tui`), the processes the startup self-test
+  starts (`startHelperProcess` in `enforce`), and approved local MCP server programs (`startLocal`
+  in `internal/mcphost/stdio.go`); `enforce` holds the Linux sandbox helper and the
   startup self-test.
 - **Sessions and settings** (`sessions`, `config`): the per-session log and the YAML settings files.
 
@@ -55,8 +56,10 @@ Legend: ✅ supported · ⚪ intentionally inactive · ⛔ no enforceable mechan
 ## Execution capability
 
 The execution capability is resolved at startup and recorded in the session log:
-**`constrained`** when the host is Linux amd64 or arm64 and every leg of the startup self-test
-passed, otherwise **`refused`** with a reason. While a settings file is broken the recorded value
+**`constrained`** when the host is Linux amd64 or arm64 and every leg of the base startup self-test
+passed, otherwise **`refused`** with a reason. The chained follow-on tests (slice, connect, full)
+only decide which network and listening abilities a command gets; their failure does not make the
+capability `refused` (`resolveLinux` in `internal/enforce/capability.go`). While a settings file is broken the recorded value
 is `refused`, and it returns when the file is fixed. There is no toggle and no no-op backend.
 
 ### The boundary
@@ -137,8 +140,8 @@ environment), and gives automatically allowed `hg`, `jj` and `ps` their own envi
   it admits depends on the broker mode: `slice` admits only the session proxy; `connect` also admits
   a TCP endpoint or Unix socket a connect grant or the connect prompt allows (`ConnectRules`);
   `full` also lets the command bind and listen on a loopback TCP port or a Unix socket inside its
-  write roots (`bindOrListen`), and admits without a prompt a connection to a TCP endpoint the same
-  command bound. Plan always gets `slice`; Auto edits and Build get `full`, `connect` or `slice`, the furthest
+  write roots (`bindOrListen`), and admits without a prompt a connection to a TCP endpoint or Unix
+  socket the same command bound. Plan always gets `slice`; Auto edits and Build get `full`, `connect` or `slice`, the furthest
   of the chained self-tests that passed (`launchConfinement` in `internal/bootstrap/starttui.go`,
   `confinement.policy` in `internal/bootstrap/confinedrunner.go`). The
   proxy asks per destination, admits saved `domain_grants`, and connects only to public addresses
@@ -193,13 +196,17 @@ codemeld itself connects only to:
   discovery (`lookupCodexVersion` in `internal/provider/openai_chatgpt_client.go`), only when the
   ChatGPT provider is used;
 - `mcp.exa.ai` for an approved `web_search`, and the page and redirects of an approved `web_fetch`;
+- remote MCP servers, only after you approved the server (`dialOnce` in
+  `internal/mcphost/remote.go`);
+- an MCP server's sign-in (OAuth) service, only once you start a sign-in for that server;
+  refreshing a saved sign-in reaches it again (`discover` in `internal/mcphost/oauth.go`);
 - for a sandboxed shell command, the host and port it asked for through the session proxy, once a
   prompt answer or a saved `domain_grants` entry approved it, and only at a public address that is
   not this machine's. This limit applies only to the proxy, not to the other destinations in this list;
 - for a sandboxed shell command in Auto edits and Build, the direct connections codemeld makes on
   its behalf: to a TCP endpoint or Unix socket a `connect_grants` entry or the connect prompt
-  allowed, which can be on this machine or the local network, and to a loopback TCP endpoint the
-  same command bound ([Direct connections](approvals.md#connect-grants)).
+  allowed, which can be on this machine or the local network, and to a loopback TCP endpoint or Unix
+  socket the same command bound ([Direct connections](approvals.md#connect-grants)).
 
 Any other network call codemeld makes itself is a bug. No telemetry exists: no analytics, crash
 reporting, or update checks, so there is no toggle; adding one is a design change that updates

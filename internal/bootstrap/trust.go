@@ -43,6 +43,7 @@ func gateTrust(home, projectRoot, launchDir string, stdin io.Reader, stderr io.W
 	}
 
 	present, determinate := presentGatedPaths(projectRoot)
+	ignored := false
 	switch {
 	case !determinate:
 		decision = trust.Decision{Reason: trust.ReasonUnreadable, Root: decision.Root}
@@ -51,7 +52,8 @@ func gateTrust(home, projectRoot, launchDir string, stdin io.Reader, stderr io.W
 	case len(present) == 0:
 		return decision
 	case interactive:
-		if ignored, ok := trust.IgnoredProjects(home); ok && slices.Contains(ignored, decision.Root) {
+		if roots, ok := trust.IgnoredProjects(home); ok && slices.Contains(roots, decision.Root) {
+			ignored = true
 			break
 		}
 		switch askTrust(stdin, stderr, projectRoot, present) {
@@ -64,11 +66,13 @@ func gateTrust(home, projectRoot, launchDir string, stdin io.Reader, stderr io.W
 		case trustStopAsking:
 			if err := trust.SetIgnored(home, decision.Root, true); err != nil {
 				_, _ = fmt.Fprintf(stderr, "codemeld: could not record that you chose not to be asked about %s; codemeld will ask again next launch: %s\n", permissions.SingleLineControlEscape(projectRoot), permissions.SingleLineControlEscape(err.Error()))
+			} else {
+				ignored = true
 			}
 		}
 	}
 
-	noticeUntrustedProject(stderr, projectRoot, withheldInputs(projectRoot, false))
+	noticeUntrustedProject(stderr, projectRoot, withheldInputs(projectRoot, false), ignored)
 	return decision
 }
 
@@ -147,7 +151,7 @@ func trustPrompt(projectRoot string, present []string) string {
 	case vcs:
 		body = "has its own codemeld settings and version-control commands, which can let commands run and files be changed without asking you.\nIf you say no, codemeld still runs but ignores those settings and commands."
 	}
-	return fmt.Sprintf("Do you trust %s?\nThis folder %s\nAnswer s to say no and stop asking about this folder.\nTrust this folder? [y/N/s] ", permissions.SingleLineControlEscape(projectRoot), body)
+	return fmt.Sprintf("Do you trust %s?\nThis folder %s\nAnswer s to say no and stop asking about this folder; you can undo that in /settings.\nTrust this folder? [y/N/s] ", permissions.SingleLineControlEscape(projectRoot), body)
 }
 
 // withheldInputs is the run-fixed record of what a degraded launch did not load. Both the
@@ -172,7 +176,7 @@ func withheldInputs(projectRoot string, trusted bool) []WithheldInput {
 	return withheld
 }
 
-func noticeUntrustedProject(stderr io.Writer, projectRoot string, withheld []WithheldInput) {
+func noticeUntrustedProject(stderr io.Writer, projectRoot string, withheld []WithheldInput, ignored bool) {
 	if len(withheld) == 0 {
 		return
 	}
@@ -180,7 +184,11 @@ func noticeUntrustedProject(stderr io.Writer, projectRoot string, withheld []Wit
 	for _, input := range withheld {
 		parts = append(parts, withheldLabel(input.Category)+" "+permissions.SingleLineControlEscape(input.Path))
 	}
-	_, _ = fmt.Fprintf(stderr, "codemeld: unapproved project %s: ignoring %s\n", permissions.SingleLineControlEscape(projectRoot), strings.Join(parts, " and "))
+	undo := ""
+	if ignored {
+		undo = "; you chose not to be asked about this project: remove it in /settings, settings tab, ignored projects, to be asked at the next launch"
+	}
+	_, _ = fmt.Fprintf(stderr, "codemeld: unapproved project %s: ignoring %s%s\n", permissions.SingleLineControlEscape(projectRoot), strings.Join(parts, " and "), undo)
 }
 
 func withheldLabel(category WithheldCategory) string {

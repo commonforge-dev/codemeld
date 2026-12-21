@@ -3414,3 +3414,43 @@ func TestQuestionPrompt_ReplyTextKeepsVisibleTextAroundUndrawableCharacters(t *t
 		t.Errorf("an undrawable character reached the screen:\n%s", text)
 	}
 }
+
+func askQuestionsAsync(a *App) <-chan error {
+	errc := make(chan error, 1)
+	go func() {
+		_, err := a.AskQuestions(context.Background(), questionFixture())
+		errc <- err
+	}()
+	return errc
+}
+
+func assertQuestionShutdown(t *testing.T, a *App, errc <-chan error, release func()) {
+	t.Helper()
+	time.Sleep(50 * time.Millisecond)
+	a.BeginShutdown()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, errPromptShutdown) {
+			t.Fatalf("AskQuestions error = %v, want errPromptShutdown", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("AskQuestions did not return within 2s of BeginShutdown")
+	}
+	release()
+	waitOnLoop(t, a, "question form teardown", func() bool {
+		return !a.pages.HasPage(questionFormPage) && !a.questionFormOpen
+	})
+}
+
+func TestAskQuestions_ShutdownWhileMountQueuedReturnsShutdownError(t *testing.T) {
+	a, release := newBlockedApp(t)
+	assertQuestionShutdown(t, a, askQuestionsAsync(a), release)
+}
+
+func TestAskQuestions_ShutdownWhileFormOpenReturnsShutdownErrorAndDismissesIt(t *testing.T) {
+	a, release := newBlockedApp(t)
+	release()
+	errc := askQuestionsAsync(a)
+	waitOnLoop(t, a, "question form mount", func() bool { return a.pages.HasPage(questionFormPage) })
+	assertQuestionShutdown(t, a, errc, holdEventLoop(t, a))
+}

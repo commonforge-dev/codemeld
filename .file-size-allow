@@ -13,7 +13,6 @@ internal/bootstrap/starttui.go
 internal/bootstrap/tooldispatch.go
 internal/bootstrap/turndeps.go
 internal/cli/sessions.go
-internal/cli/sessions_summary.go
 internal/config/cache.go
 internal/config/rewrite.go
 internal/dispatch/shell.go

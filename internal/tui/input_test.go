@@ -235,7 +235,7 @@ func pasteInto(in *inputField, text string) {
 // full text and image tokens stripped — from submitText, for the paste-expansion tests that
 // predate image tokens (the production submit path reads both returns).
 func submitTextOf(in *inputField) string {
-	text, _ := in.submitText()
+	text, _, _ := in.submitText()
 	return text
 }
 
@@ -511,7 +511,7 @@ func TestInputField_AddAttachmentInsertsToken(t *testing.T) {
 	if n := len(in.imageAttachments()); n != 1 {
 		t.Fatalf("attachments = %d, want 1", n)
 	}
-	text, atts := in.submitText()
+	text, atts, _ := in.submitText()
 	if got, want := strings.TrimSpace(text), "see"; got != want {
 		t.Errorf("submit text = %q, want %q (token stripped)", got, want)
 	}
@@ -568,7 +568,7 @@ func TestInputField_EditingTokenDropsAttachment(t *testing.T) {
 	if n := len(in.imageAttachments()); n != 0 {
 		t.Errorf("attachments after editing the token = %d, want 0 (edited token drops its image)", n)
 	}
-	if _, atts := in.submitText(); len(atts) != 0 {
+	if _, atts, _ := in.submitText(); len(atts) != 0 {
 		t.Errorf("submit attachments after edit = %d, want 0", len(atts))
 	}
 }
@@ -595,7 +595,7 @@ func TestInputField_TokensAndPasteCoexist(t *testing.T) {
 	in.Select(len(in.GetText()), len(in.GetText()))
 	in.addAttachment(testImg("a.png"), "a.png")
 
-	text, atts := in.submitText()
+	text, atts, _ := in.submitText()
 	if text != full {
 		t.Errorf("submit text = %q, want the expanded paste with the image token stripped (%q)", text, full)
 	}
@@ -630,7 +630,7 @@ func TestInputField_MultiByteEditRepinsBothSegmentKinds(t *testing.T) {
 		t.Errorf("image range = %v, want %v (shifted by 10 bytes, not 4 runes)", got, want)
 	}
 
-	text, atts := in.submitText()
+	text, atts, _ := in.submitText()
 	if want := prefix + full; text != want {
 		t.Errorf("submit text = %q, want %q (paste expanded, token stripped)", text, want)
 	}
@@ -659,7 +659,7 @@ func TestInputField_EditingOneSegmentKeepsTheOther(t *testing.T) {
 		in := setup(t)
 		in.Replace(len(ph)+1, len(ph)+2, "")
 
-		text, atts := in.submitText()
+		text, atts, _ := in.submitText()
 		if len(atts) != 0 {
 			t.Errorf("submit attachments = %+v, want none (the edited token drops its image)", atts)
 		}
@@ -672,7 +672,7 @@ func TestInputField_EditingOneSegmentKeepsTheOther(t *testing.T) {
 		in := setup(t)
 		in.Replace(len(ph)-1, len(ph), "")
 
-		text, atts := in.submitText()
+		text, atts, _ := in.submitText()
 		if strings.Contains(text, full) {
 			t.Errorf("submit text = %q, must not splice in the dropped paste %q", text, full)
 		}

@@ -1757,6 +1757,135 @@ func TestCacheSetRetentionDays_WriteFailureLeavesDiskAndSessionUnchanged(t *test
 	}
 }
 
+func agentConcurrencyCache(t *testing.T, globalSeed, projectSeed string, projectLoaded bool) (c *Cache, global, project string) {
+	t.Helper()
+	dir := t.TempDir()
+	global = filepath.Join(dir, "global-settings.yaml")
+	project = filepath.Join(dir, "project", ".codemeld", "settings.yaml")
+	composed := map[string]any{}
+	globalSets, projectSets := globalSeed != "", projectSeed != ""
+	if globalSets {
+		writeAt(t, global, globalSeed)
+		composed["agent"] = map[string]any{"max_concurrency": 4}
+	}
+	if projectSets {
+		if err := os.MkdirAll(filepath.Dir(project), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeAt(t, project, projectSeed)
+		composed["agent"] = map[string]any{"max_concurrency": 6}
+	}
+	c = newCacheOrFatal(t, composed, filepath.Join(dir, "project"), []string{global})
+	projectPath := ""
+	if projectLoaded {
+		projectPath = project
+	}
+	c.SetAgentMaxConcurrencyLayers(projectPath, globalSets, projectSets)
+	return c, global, project
+}
+
+func TestCacheSetAgentMaxConcurrency_GlobalWriteWithoutProjectValue(t *testing.T) {
+	c, global, project := agentConcurrencyCache(t, "", "", true)
+	if got := c.AgentMaxConcurrencySource(); got != "default" {
+		t.Fatalf("source = %q, want default", got)
+	}
+	shadowed, err := c.SetAgentMaxConcurrency(1, permissions.LayerGlobal)
+	if err != nil || shadowed {
+		t.Fatalf("= (%v, %v), want (false, nil)", shadowed, err)
+	}
+	if got := readAt(t, global); got != "agent:\n  max_concurrency: 1\n" {
+		t.Errorf("global = %q", got)
+	}
+	if _, err := os.Stat(project); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("project file touched by a global write: %v", err)
+	}
+	if got, src := c.AgentMaxConcurrency(), c.AgentMaxConcurrencySource(); got != 1 || src != "global" {
+		t.Errorf("value, source = %d, %q, want 1, global", got, src)
+	}
+}
+
+func TestCacheSetAgentMaxConcurrency_ProjectWrite(t *testing.T) {
+	c, global, project := agentConcurrencyCache(t, "agent:\n  max_concurrency: 4\n", "", true)
+	shadowed, err := c.SetAgentMaxConcurrency(2, permissions.LayerProject)
+	if err != nil || shadowed {
+		t.Fatalf("= (%v, %v), want (false, nil)", shadowed, err)
+	}
+	if got := readAt(t, project); got != "agent:\n  max_concurrency: 2\n" {
+		t.Errorf("project = %q", got)
+	}
+	if got := readAt(t, global); got != "agent:\n  max_concurrency: 4\n" {
+		t.Errorf("global changed by a project write: %q", got)
+	}
+	if got, src := c.AgentMaxConcurrency(), c.AgentMaxConcurrencySource(); got != 2 || src != "project" {
+		t.Errorf("value, source = %d, %q, want 2, project", got, src)
+	}
+
+	shadowed, err = c.SetAgentMaxConcurrency(7, permissions.LayerGlobal)
+	if err != nil || !shadowed {
+		t.Fatalf("global write after a project write = (%v, %v), want shadowed", shadowed, err)
+	}
+	if got := c.AgentMaxConcurrency(); got != 2 {
+		t.Errorf("value = %d after a shadowed write, want 2", got)
+	}
+}
+
+func TestCacheSetAgentMaxConcurrency_GlobalWriteShadowedByProject(t *testing.T) {
+	const projectSeed = "# mine\nagent:\n  max_concurrency: 6\n"
+	c, global, project := agentConcurrencyCache(t, "# g\nattribution: true\n", projectSeed, true)
+	if got := c.AgentMaxConcurrencySource(); got != "project" {
+		t.Fatalf("source = %q, want project", got)
+	}
+	shadowed, err := c.SetAgentMaxConcurrency(2, permissions.LayerGlobal)
+	if err != nil || !shadowed {
+		t.Fatalf("= (%v, %v), want (true, nil)", shadowed, err)
+	}
+	if got := readAt(t, global); got != "# g\nattribution: true\nagent:\n  max_concurrency: 2\n" {
+		t.Errorf("global = %q", got)
+	}
+	if got := readAt(t, project); got != projectSeed {
+		t.Errorf("project changed: %q", got)
+	}
+	if got, src := c.AgentMaxConcurrency(), c.AgentMaxConcurrencySource(); got != 6 || src != "project" {
+		t.Errorf("value, source = %d, %q, want 6, project", got, src)
+	}
+}
+
+func TestCacheSetAgentMaxConcurrency_ProjectTargetWithoutProjectLayerRefused(t *testing.T) {
+	c, global, project := agentConcurrencyCache(t, "", "", false)
+	if _, err := c.SetAgentMaxConcurrency(2, permissions.LayerProject); err == nil {
+		t.Fatal("project write accepted with no project layer loaded")
+	}
+	for _, p := range []string{global, project} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s exists after a refused write: %v", p, err)
+		}
+	}
+	if got, src := c.AgentMaxConcurrency(), c.AgentMaxConcurrencySource(); got != 3 || src != "default" {
+		t.Errorf("value, source = %d, %q, want 3, default", got, src)
+	}
+}
+
+func TestCacheSetAgentMaxConcurrency_RejectsBelowOne(t *testing.T) {
+	const globalSeed = "agent:\n  max_concurrency: 4\n"
+	c, global, project := agentConcurrencyCache(t, globalSeed, "", true)
+	for _, n := range []int{0, -1} {
+		for _, target := range []permissions.LayerKind{permissions.LayerGlobal, permissions.LayerProject} {
+			if _, err := c.SetAgentMaxConcurrency(n, target); err == nil {
+				t.Fatalf("SetAgentMaxConcurrency(%d, %s) accepted", n, target)
+			}
+		}
+	}
+	if got := readAt(t, global); got != globalSeed {
+		t.Errorf("global changed: %q", got)
+	}
+	if _, err := os.Stat(filepath.Dir(project)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("project settings folder created by a refused write: %v", err)
+	}
+	if got := c.AgentMaxConcurrency(); got != 4 {
+		t.Errorf("value = %d, want 4", got)
+	}
+}
+
 func TestCacheFavorites_DefensiveCopies(t *testing.T) {
 	favMap := map[string]any{"provider": "openai", "id": "gpt-5"}
 	list := []any{favMap, map[string]any{"provider": "anthropic", "id": "opus"}}

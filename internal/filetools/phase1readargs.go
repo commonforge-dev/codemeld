@@ -2,7 +2,6 @@ package filetools
 
 import (
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -294,8 +293,8 @@ func grepIncludeGlob(args map[string]any) (string, error) {
 		return "", igerr
 	}
 	if includeGlob != "" {
-		if _, merr := filepath.Match(includeGlob, "probe"); merr != nil {
-			return "", &TargetError{Kind: GrepToolName, Reason: fmt.Sprintf("malformed include glob %q: %v", includeGlob, merr)}
+		if !doublestar.ValidatePattern(includeGlob) {
+			return "", &TargetError{Kind: GrepToolName, Reason: fmt.Sprintf("malformed include glob %q", includeGlob)}
 		}
 	}
 	return includeGlob, nil

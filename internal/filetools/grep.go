@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bmatcuk/doublestar/v4"
+
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/tools"
 )
@@ -86,7 +88,7 @@ func (t *GrepTool) Advertise() tools.Metadata {
 				},
 				"include": map[string]any{
 					"type":        "string",
-					"description": "Glob matched against each file's name (the basename, not its path), e.g. \"*.go\". Only matching files are searched. Omit to search every file.",
+					"description": "Glob matched against each file's name (the basename, not its path), e.g. \"*.go\". Supports * (any run of characters), ?, character classes [...], and {alt,alt} alternatives. Only matching files are searched. Omit to search every file.",
 				},
 				"case_insensitive": map[string]any{
 					"type":        "boolean",
@@ -280,7 +282,7 @@ type grepCandidate struct {
 // grepCandidates selects the regular files to search from the walker entries: only EntryFile entries are
 // kept, so a symlink is never read through (the no-follow posture of — a symlink to a file outside
 // the root must not be searched), and directories are skipped. When includeGlob is non-empty each file's
-// basename must match it (filepath.Match). The result is sorted by ascending project-relative path
+// basename must match it. The result is sorted by ascending project-relative path
 // so the search emits matches in the deterministic order requires (a pure path sort, not the
 // walker's hierarchical emit order, so "a.go" precedes "a/b.go").
 func grepCandidates(entries []WalkEntry, includeGlob string) []grepCandidate {
@@ -296,7 +298,7 @@ func grepCandidates(entries []WalkEntry, includeGlob string) []grepCandidate {
 			}
 			// The pattern was validated up front, so a match error here is not expected; treat a
 			// non-match (including any defensive error) as "not included" rather than surfacing it.
-			if ok, _ := filepath.Match(includeGlob, base); !ok {
+			if ok, _ := doublestar.Match(includeGlob, base); !ok {
 				continue
 			}
 		}

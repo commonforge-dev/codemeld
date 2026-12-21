@@ -377,19 +377,89 @@ func TestLoadTemplates_UnchangedReferenceCopyProvenance(t *testing.T) {
 	}
 }
 
-func TestLoadTemplates_ChangedCopyIsNotReferenceProvenance(t *testing.T) {
-	ref, ok := builtin.BuiltinTemplate("git")
-	if !ok {
-		t.Fatal("built-in git not found")
+func TestLoadTemplates_ReferenceCopyComparesParsedActions(t *testing.T) {
+	cut := func(src, from, to string) string {
+		i := strings.Index(src, from)
+		j := strings.Index(src[i:], to)
+		if i < 0 || j < 0 {
+			t.Fatalf("%q..%q not found in template", from, to)
+		}
+		return src[:i] + src[i+j+len(to):]
 	}
-	// Append a YAML comment: bytes differ but the template still parses and stays a valid git override.
-	changed := string(ref) + "\n# local edit\n"
-	got, err := loadOne(t, "git.yaml", changed)
-	if err != nil {
-		t.Fatalf("LoadTemplates: %v", err)
+	cases := []struct {
+		name string
+		edit func(vcs, src string) string
+		want bool
+	}{
+		{"comment line added", func(_, src string) string { return src + "\n# local edit\n" }, true},
+		{"header comment removed", func(_, src string) string { return src[strings.Index(src, "detect:"):] }, true},
+		{"extra blank lines", func(_, src string) string { return strings.ReplaceAll(src, "\n\n", "\n\n\n\n") }, true},
+		{"actions reordered", func(_, src string) string {
+			body := src[strings.Index(src, "detect:"):]
+			blocks := strings.Split(strings.TrimSpace(body), "\n\n")
+			slices.Reverse(blocks)
+			return strings.Join(blocks, "\n\n") + "\n"
+		}, true},
+		{"argv as a block list", func(_, src string) string {
+			i := strings.Index(src, "status:\n  argv: [") + len("status:\n  argv: [")
+			j := strings.Index(src[i:], "]")
+			return src[:i-1] + "\n    - " + strings.Join(strings.Split(src[i:i+j], ", "), "\n    - ") + src[i+j+1:]
+		}, true},
+		{"tokens re-quoted", func(vcs, src string) string {
+			src = strings.ReplaceAll(src, "argv: ["+vcs+",", `argv: ["`+vcs+`",`)
+			return strings.ReplaceAll(src, `"20"`, `'20'`)
+		}, true},
+		{"argv token changed", func(_, src string) string { return strings.Replace(src, `"20"`, `"21"`, 1) }, false},
+		{"argv token added", func(_, src string) string { return strings.Replace(src, `"20"]`, `"20", --verbose]`, 1) }, false},
+		{"cwd added", func(_, src string) string { return strings.Replace(src, "status:\n", "status:\n  cwd: sub\n", 1) }, false},
+		{"status declares read_only", func(_, src string) string {
+			return strings.Replace(src, "status:\n", "status:\n  class: read_only\n", 1)
+		}, false},
+		{"commit declares mutating", func(_, src string) string {
+			return strings.Replace(src, "commit:\n", "commit:\n  class: mutating\n", 1)
+		}, false},
+		{"amend added or removed", func(vcs, src string) string {
+			if strings.Contains(src, "\namend:") {
+				return cut(src, "amend:\n", "\n\n")
+			}
+			return src + "\namend:\n  argv: [" + vcs + `, describe, -m, "{message}"]` + "\n"
+		}, false},
+		{"detect marker changed", func(vcs, src string) string {
+			return strings.Replace(src, "marker: ."+vcs, "marker: .other", 1)
+		}, false},
+		{"detect removed", func(_, src string) string { return cut(src, "detect:\n", "\n\n") }, false},
 	}
-	if got["git"].BuiltinReferenceCopy {
-		t.Error("changed git copy: BuiltinReferenceCopy = true, want false")
+	names := builtin.BuiltinNames()
+	for i, vcs := range names {
+		ref, ok := builtin.BuiltinTemplate(vcs)
+		if !ok {
+			t.Fatalf("built-in %q not found", vcs)
+		}
+		for _, tc := range cases {
+			t.Run(vcs+"/"+tc.name, func(t *testing.T) {
+				content := tc.edit(vcs, string(ref))
+				if content == string(ref) {
+					t.Fatal("edit left the template unchanged")
+				}
+				got, err := loadOne(t, vcs+".yaml", content)
+				if err != nil {
+					t.Fatalf("LoadTemplates: %v", err)
+				}
+				if got[vcs].BuiltinReferenceCopy != tc.want {
+					t.Errorf("BuiltinReferenceCopy = %v, want %v for\n%s", got[vcs].BuiltinReferenceCopy, tc.want, content)
+				}
+			})
+		}
+		t.Run(vcs+"/another built-in's bytes", func(t *testing.T) {
+			other, _ := builtin.BuiltinTemplate(names[(i+1)%len(names)])
+			got, err := loadOne(t, vcs+".yaml", string(other))
+			if err != nil {
+				t.Fatalf("LoadTemplates: %v", err)
+			}
+			if got[vcs].BuiltinReferenceCopy {
+				t.Errorf("%s bytes saved as %s.yaml: BuiltinReferenceCopy = true, want false", names[(i+1)%len(names)], vcs)
+			}
+		})
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -37,6 +38,7 @@ var mcpModes = [...]struct{ value, label string }{
 var (
 	ErrMCPApprovalBusy    = errors.New("another overlay is already open")
 	errMCPApprovalStopped = errors.New("the app is shutting down")
+	errTurnDraining       = errors.New("the screen is held while the turn drains")
 )
 
 type MCPApprovalRequest struct {
@@ -374,6 +376,8 @@ func (a *App) AskMCPApproval(ctx context.Context, req MCPApprovalRequest) (MCPAp
 	switch {
 	case errors.Is(err, errMCPApprovalStopped):
 		return MCPApprovalAnswer{}, err
+	case errors.Is(err, errTurnDraining):
+		return MCPApprovalAnswer{}, ErrMCPApprovalBusy
 	case err != nil:
 		return abandon()
 	case busy:
@@ -401,21 +405,39 @@ func (a *App) MCPApprovalNotice(text string) {
 // loop starting. tview's QueueUpdate cannot be withdrawn: if the loop ends with f still
 // queued, the submitting goroutine stays blocked until the process exits.
 func (a *App) onEventLoop(ctx context.Context, f func()) error {
+	d := a.currentDrain()
+	if d.holdsLoop() {
+		return errTurnDraining
+	}
+	begun := d.begun
+	var claimed atomic.Bool
 	ran := make(chan struct{})
 	go a.app.QueueUpdateDraw(func() {
-		if a.stopping.Load() {
+		if a.stopping.Load() || !claimed.CompareAndSwap(false, true) {
 			return
 		}
 		f()
 		close(ran)
 	})
-	select {
-	case <-ran:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-a.Done():
-		return errMCPApprovalStopped
+	for {
+		select {
+		case <-ran:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-a.Done():
+			return errMCPApprovalStopped
+		case <-begun:
+			if !d.holdsLoop() {
+				begun = nil
+				continue
+			}
+			if claimed.CompareAndSwap(false, true) {
+				return errTurnDraining
+			}
+			<-ran
+			return nil
+		}
 	}
 }
 

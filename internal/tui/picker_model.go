@@ -58,6 +58,9 @@ type modelPickerSession struct {
 	status       *tview.TextView
 	refreshToken int
 	refreshOwner int
+	aliasRows    []bool
+	view         modelView
+	chooser      *modelViewChooser
 }
 
 // openModelPicker opens the model picker overlay. It is a no-op while
@@ -177,7 +180,7 @@ func (a *App) buildModelPicker(rows []ProviderModel, initialRow int, inMemEffort
 	effortView.SetDynamicColors(true)
 
 	field := tview.NewInputField()
-	field.SetLabel(modelFilterLabel)
+	field.SetLabel(modelViewFilterLabel(allProvidersView))
 	// No accent on the label — inherit the terminal default rather than tview's
 	// built-in yellow, consistent with the terminal-default theme.
 	field.SetLabelStyle(tcell.StyleDefault.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault))
@@ -185,25 +188,21 @@ func (a *App) buildModelPicker(rows []ProviderModel, initialRow int, inMemEffort
 	status := tview.NewTextView()
 	status.SetDynamicColors(false)
 
-	sess := &modelPickerSession{rows: rows, favorites: a.currentFavorites(), effortView: effortView, cat: cat, table: modelTable, field: field, requested: map[string]bool{}, status: status}
+	sess := &modelPickerSession{rows: rows, favorites: a.currentFavorites(), effortView: effortView, cat: cat, table: modelTable, field: field, requested: map[string]bool{}, status: status, view: allProvidersView}
 	a.modelPicker = sess
 
 	// Seed the unfiltered table (empty query) and the initial highlight/effort before
 	// installing the changed func, so the seed cannot fire a spurious refresh
 	// (tview.Table.Select invokes the changed func).
-	favOrder := favoriteAliasOrder(rows, sess.favorites, "")
-	if len(favOrder) > 0 {
-		initialRow = favOrder[0]
+	sess.repopulateTable()
+	initialTableRow := sess.firstVisibleRow()
+	if initialTableRow >= 0 && !sess.aliasRows[initialTableRow] {
+		if r := sess.tableRowFor(modelRowKey{provider: rows[initialRow].Provider, modelID: rows[initialRow].ModelID}); r >= 0 {
+			initialTableRow = r
+		}
 	}
-	dataByRow, firstModelRow, initialTableRow := populateModelTable(modelTable, rows, favOrder, sortedRowOrder(rows), initialRow)
-	sess.dataByRow = dataByRow
-	if len(favOrder) > 0 {
-		initialTableRow = slices.Index(dataByRow, favOrder[0])
-	}
-	if initialTableRow < 0 {
-		initialTableRow = firstModelRow
-	}
-	if len(rows) > 0 {
+	if initialTableRow >= 0 {
+		initialRow = sess.dataIndex(initialTableRow)
 		sess.supported = cat.SupportedEfforts(rows[initialRow].Provider, rows[initialRow].ModelID)
 		sess.effort = modelPickerEffortFor(sess.supported, inMemEffort)
 		modelTable.Select(initialTableRow, 0)
@@ -292,64 +291,56 @@ func sortedRowOrder(rows []ProviderModel) []int {
 	return order
 }
 
-func populateModelTable(tbl *tview.Table, rows []ProviderModel, favOrder, order []int, wantFull int) (dataByRow []int, firstModelRow, wantTableRow int) {
+func populateModelTable(tbl *tview.Table, rows []ProviderModel, favOrder, order []int) (dataByRow []int, aliasRows []bool, firstModelRow int) {
 	tbl.Clear()
 	dataByRow = make([]int, 0, len(favOrder)+len(order))
-	firstModelRow, wantTableRow = -1, -1
+	aliasRows = make([]bool, 0, len(favOrder)+len(order))
+	firstModelRow = -1
+	add := func(cell *tview.TableCell, di int, alias bool) {
+		tbl.SetCell(tbl.GetRowCount(), 0, cell)
+		dataByRow = append(dataByRow, di)
+		aliasRows = append(aliasRows, alias)
+	}
 	if len(favOrder) > 0 {
-		hdrRow := tbl.GetRowCount()
-		tbl.SetCell(hdrRow, 0, tview.NewTableCell(favoritesHeaderLabel).
-			SetSelectable(false).
-			SetStyle(tcell.StyleDefault.Bold(true)))
-		dataByRow = append(dataByRow, -1)
+		add(tview.NewTableCell(favoritesHeaderLabel).SetSelectable(false).SetStyle(tcell.StyleDefault.Bold(true)), -1, false)
 		for _, i := range favOrder {
-			favRow := tbl.GetRowCount()
-			tbl.SetCell(favRow, 0, tview.NewTableCell(favoriteAliasLabel(rows[i])).
-				SetReference(i).
-				SetExpansion(1))
-			dataByRow = append(dataByRow, i)
+			add(tview.NewTableCell(favoriteAliasLabel(rows[i])).SetReference(i).SetExpansion(1), i, true)
 		}
-		spacerRow := tbl.GetRowCount()
-		tbl.SetCell(spacerRow, 0, tview.NewTableCell("").SetSelectable(false))
-		dataByRow = append(dataByRow, -1)
+		if len(order) > 0 {
+			add(tview.NewTableCell("").SetSelectable(false), -1, false)
+		}
 	}
 	prevProvider := ""
 	for _, i := range order {
 		r := rows[i]
 		if r.Provider != prevProvider {
 			if prevProvider != "" {
-				spacerRow := tbl.GetRowCount()
-				tbl.SetCell(spacerRow, 0, tview.NewTableCell("").SetSelectable(false))
-				dataByRow = append(dataByRow, -1)
+				add(tview.NewTableCell("").SetSelectable(false), -1, false)
 			}
-			hdrRow := tbl.GetRowCount()
-			tbl.SetCell(hdrRow, 0, tview.NewTableCell(providerHeaderLabel(r)).
-				SetSelectable(false).
-				SetStyle(tcell.StyleDefault.Bold(true)))
-			dataByRow = append(dataByRow, -1)
+			add(tview.NewTableCell(providerHeaderLabel(r)).SetSelectable(false).SetStyle(tcell.StyleDefault.Bold(true)), -1, false)
 			prevProvider = r.Provider
 		}
-		modelRow := tbl.GetRowCount()
-		tbl.SetCell(modelRow, 0, tview.NewTableCell(r.ModelID).
-			SetReference(i).
-			SetExpansion(1))
-		dataByRow = append(dataByRow, i)
 		if firstModelRow < 0 {
-			firstModelRow = modelRow
+			firstModelRow = tbl.GetRowCount()
 		}
-		if i == wantFull {
-			wantTableRow = modelRow
-		}
+		add(tview.NewTableCell(r.ModelID).SetReference(i).SetExpansion(1), i, false)
 	}
-	return dataByRow, firstModelRow, wantTableRow
+	return dataByRow, aliasRows, firstModelRow
 }
 
-func (s *modelPickerSession) repopulateTable(wantFull int) (firstModelRow, wantTableRow int) {
+func (s *modelPickerSession) repopulateTable() (firstModelRow int) {
 	favOrder := favoriteAliasOrder(s.rows, s.favorites, s.query)
-	order := filterModelRows(s.rows, s.query)
-	dataByRow, firstModelRow, wantTableRow := populateModelTable(s.table, s.rows, favOrder, order, wantFull)
-	s.dataByRow = dataByRow
-	return firstModelRow, wantTableRow
+	var order []int
+	if !s.view.favorites {
+		order = filterModelRows(s.rows, s.query)
+	}
+	if s.view.provider != "" {
+		other := func(i int) bool { return s.rows[i].Provider != s.view.provider }
+		favOrder = slices.DeleteFunc(favOrder, other)
+		order = slices.DeleteFunc(order, other)
+	}
+	s.dataByRow, s.aliasRows, firstModelRow = populateModelTable(s.table, s.rows, favOrder, order)
+	return firstModelRow
 }
 
 func (a *App) refreshHighlightedModel(di int) {
@@ -374,7 +365,7 @@ func applyPickerTableColors(t *tview.Table) {
 }
 
 // modelPickerFooterHint is the one-row key legend below the picker.
-const modelPickerFooterHint = "Enter confirm · ↑/↓ model · ←/→ effort · Ctrl-F favorite · Ctrl-R refresh · Esc cancel"
+const modelPickerFooterHint = "Enter confirm · ↑/↓ model · ←/→ effort · Ctrl-F favorite · Ctrl-P view · Ctrl-R refresh · Esc cancel"
 
 // confirmModelSelection handles Enter on a picker row: it dismisses the overlay,
 // then applies the chosen provider/model/effort through the provider-aware

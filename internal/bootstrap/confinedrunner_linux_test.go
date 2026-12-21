@@ -2629,6 +2629,34 @@ func TestConfinedConnectChild(t *testing.T) {
 		}
 		fmt.Println("served")
 		return
+	case "unix-serve":
+		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if err != nil {
+			fmt.Printf("socket %d\n", err)
+			return
+		}
+		defer func() { _ = unix.Close(fd) }()
+		sa := &unix.SockaddrUnix{Name: os.Args[i+2]}
+		if err := unix.Bind(fd, sa); err != nil {
+			fmt.Printf("bind %d\n", err)
+			return
+		}
+		if err := unix.Listen(fd, 1); err != nil {
+			fmt.Printf("listen %d\n", err)
+			return
+		}
+		peer, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if err != nil {
+			fmt.Printf("socket %d\n", err)
+			return
+		}
+		defer func() { _ = unix.Close(peer) }()
+		if err := unix.Connect(peer, sa); err != nil {
+			fmt.Printf("connect %d\n", err)
+			return
+		}
+		fmt.Println("served")
+		return
 	case "unix-bind":
 		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 		if err != nil {
@@ -3522,6 +3550,62 @@ func TestConfinedRunner_ConnectModeThroughTheRealHelper(t *testing.T) {
 			t.Errorf("prompts shown for %q, want %q", shown, []string{ungrantedReal})
 		}
 	})
+
+	t.Run("full mode connects to its own Unix listener without asking", func(t *testing.T) {
+		if !fullPassed {
+			t.Skip("unverified: the full self-test did not pass on this host")
+		}
+		full := resolution
+		full.FullSelfTestPassed = true
+		c := launch(full)
+		var mu sync.Mutex
+		var shown []string
+		gate := newPromptGateBuilder(nil)
+		gate.showConnect = func(_ context.Context, dest string) (tui.PromptOption, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			shown = append(shown, dest)
+			return tui.OptionDeny, nil
+		}
+		c.connectAsker = gate.AskConnect
+		asked := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(shown)
+		}
+		store := mkStore(t)
+		recorded := &confinedRunner{inner: &helperForwardingRunner{bin: bin}, conf: c, cap: 1 << 16, active: func() *sessions.Store { return store }}
+		runRecorded := func(args ...string) runner.RunResult {
+			t.Helper()
+			res, err := recorded.Exec(ctx, runner.RunSpec{InvocationID: ids.NewV7(),
+				Argv: append([]string{os.Args[0], "-test.run=^TestConfinedConnectChild$", "--"}, args...), Cwd: project})
+			if err != nil {
+				t.Fatalf("confined child %q: %v", args, err)
+			}
+			return res
+		}
+		realBindDir, err := filepath.EvalSymlinks(bindDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		own := filepath.Join(realBindDir, "own")
+		if res := runRecorded("unix-serve", own); firstLine(string(res.Stdout)) != "served" {
+			t.Errorf("Unix bind, listen and connect to its own listener: stdout %q, stderr %q; want served", res.Stdout, res.Stderr)
+		}
+		if got := asked(); len(got) != 0 {
+			t.Errorf("asked for %q; want no question for the command's own listener", got)
+		}
+		want := events.ConnectDecision{Destination: own, Decision: "allowed", Step: "own listener", Count: 1}
+		if got := decodeStoreEvents[events.ConnectDecision](t, reloadStore(t, store), "connect_decision"); !slices.Contains(got, want) {
+			t.Errorf("connect decisions %+v, want one %+v", got, want)
+		}
+		if res := runRecorded("unix-connect", ungranted); firstLine(string(res.Stdout)) != fmt.Sprintf("connect %d", syscall.EPERM) {
+			t.Errorf("connect to a socket the test bound: stdout %q, stderr %q; want EPERM after the denied question", res.Stdout, res.Stderr)
+		}
+		if got := asked(); !slices.Equal(got, []string{ungrantedReal}) {
+			t.Errorf("asked for %q, want %q", got, []string{ungrantedReal})
+		}
+	})
 }
 
 func TestConfinedVCS_ConnectDecisionsThroughTheRealHelper(t *testing.T) {
@@ -3632,6 +3716,15 @@ const (
 		"Plan allows writes only in its temporary folder, and writable_folders does not change Plan."
 )
 
+func hostSystemTempFolder(path string) string {
+	for _, folder := range []string{"/tmp", "/var/tmp"} {
+		if strings.HasPrefix(path, folder+"/") {
+			return folder
+		}
+	}
+	return ""
+}
+
 func TestConfinedShell_FileRefusalsThroughTheRealHelper(t *testing.T) {
 	for name, setup := range map[string]func(t *testing.T) (*confinement, string, string){
 		"auto_edits": func(t *testing.T) (*confinement, string, string) {
@@ -3680,6 +3773,9 @@ func TestConfinedShell_FileRefusalsThroughTheRealHelper(t *testing.T) {
 			if name == "plan" {
 				line = "codemeld: sandbox probably refused write: " + refused + " (mkdir)"
 				closing = wantPlanFileRefusalsClosing
+			}
+			if folder := hostSystemTempFolder(refused); folder != "" {
+				line = "codemeld: sandbox refused write to " + refused + "; instead of " + folder + " use $TMPDIR during this session"
 			}
 			if got, want := stderr("mkdir "+refused), "\n"+line+"\n"+closing+"\n"+confinedFailureNote; !strings.HasSuffix(got, want) {
 				t.Errorf("failed mkdir stderr:\n got %q\nwant it to end with %q", got, want)
@@ -3842,6 +3938,9 @@ func TestConfinedShell_OneProgramsRefusedWritesMergeIntoTheirSharedFolderThrough
 	}
 	stderr := dispatchedStderr(t, res.Content)
 	want := "codemeld: sandbox likely refused 3 writes under " + cache + " (mkdir; e.g. " + first + "; to allow, add the writable folder " + cache + " in /settings, settings tab, writable folders, key a)"
+	if folder := hostSystemTempFolder(cache); folder != "" {
+		want = "codemeld: sandbox refused 3 writes under " + folder + " (e.g. " + first + "); instead of " + folder + " use $TMPDIR during this session"
+	}
 	if got := strings.Count(stderr, "refused"); !strings.Contains(stderr, want+"\n") || got != 1 {
 		t.Errorf("stderr = %q, want exactly one refusal line %q", stderr, want)
 	}
@@ -3914,7 +4013,7 @@ func TestConfinedFailure_FileRefusalLinesAreEscapedAndFitTheRoom(t *testing.T) {
 		{File: true, Path: "/blocked/x", Process: "sh", Reason: "blocked path"},
 		{File: true, Path: "/" + strings.Repeat("y", 200), Process: "go", Candidate: "/"},
 	} {
-		f.files = appendNew(f.files, fileRefusalLine(r))
+		f.files = appendNew(f.files, fileRefusalLine(r, "/tmp/codemeld-session"))
 	}
 	lines := []string{
 		"codemeld: sandbox likely refused write: /a\\x0Ab\\x1B[2J� (go; to allow, add the writable folder /a in /settings, settings tab, writable folders, key a)",
@@ -3964,7 +4063,8 @@ func TestConfinedFailure_RefusedWritesMergePerProgramIntoTheirDeepestSuitableSha
 		{"same folder", []refusal{file("lint", at("c/e6/x")), file("lint", at("c/e6/y"))},
 			[]string{merged(2, at("c/e6"), "lint", at("c/e6/x"), at("c/e6"))}},
 		{"shared folder is the filesystem root", []refusal{file("lint", "/tmp/a/f"), file("lint", "/var/tmp/b/g")},
-			[]string{single("/tmp/a/f", "lint", "/tmp/a"), single("/var/tmp/b/g", "lint", "/var/tmp/b")}},
+			[]string{"codemeld: sandbox refused write to /tmp/a/f; instead of /tmp use $TMPDIR during this session",
+				"codemeld: sandbox refused write to /var/tmp/b/g; instead of /var/tmp use $TMPDIR during this session"}},
 		{"shared folder is home", []refusal{file("lint", at("h/x/f")), file("lint", at("h/y/g"))},
 			[]string{single(at("h/x/f"), "lint", at("h/x")), single(at("h/y/g"), "lint", at("h/y"))}},
 		{"shared folder holds the project", []refusal{file("lint", at("w/a/f")), file("lint", at("w/b/g"))},
@@ -3986,9 +4086,88 @@ func TestConfinedFailure_RefusedWritesMergePerProgramIntoTheirDeepestSuitableSha
 				"codemeld: sandbox probably refused write: " + at("s/keys/l") + " (lint; not grantable: blocked path)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := confinedFailureOf(runner.RunResult{ExitCode: 1}, true, &refusalHelper{records: tc.refusals}, conf.widen([]string{"GOCACHE=" + at("gc"), "TOOLCACHE=" + at("v/tc"), "DEEP=" + at("v/tc/deep")}, at("w/proj")))
+			f := confinedFailureOf(runner.RunResult{ExitCode: 1}, true, &refusalHelper{records: tc.refusals}, conf.widen([]string{"GOCACHE=" + at("gc"), "TOOLCACHE=" + at("v/tc"), "DEEP=" + at("v/tc/deep")}, at("w/proj")), root)
 			if !slices.Equal(f.files, tc.want) || len(f.refused) != len(tc.want) {
 				t.Errorf("lines:\n got %q\nwant %q\nrefused %+v", f.files, tc.want, f.refused)
+			}
+		})
+	}
+}
+
+func TestConfinedFailure_RefusedWritesUnderTheSystemTempFoldersPointAtTMPDIR(t *testing.T) {
+	const session = "/tmp/codemeld-session"
+	single := func(path, folder string) refusal {
+		return refusal{File: true, Path: path, Process: "pdftoppm", Candidate: folder}
+	}
+	merged := func(n int, under, example string) refusal {
+		return refusal{File: true, Path: example, Process: "lint", Candidate: under, count: n}
+	}
+	notGrantable := func(path string) refusal {
+		return refusal{File: true, Path: path, Process: "sh", Reason: "blocked path"}
+	}
+	for _, tc := range []struct {
+		name    string
+		refusal refusal
+		session string
+		want    string
+	}{
+		{"single under /tmp", single("/tmp/numbers-preview.png", "/tmp"), session,
+			"codemeld: sandbox refused write to /tmp/numbers-preview.png; instead of /tmp use $TMPDIR during this session"},
+		{"single under /var/tmp", single("/var/tmp/x/f", "/var/tmp/x"), session,
+			"codemeld: sandbox refused write to /var/tmp/x/f; instead of /var/tmp use $TMPDIR during this session"},
+		{"merged under /tmp", merged(3, "/tmp/c", "/tmp/c/e6/x"), session,
+			"codemeld: sandbox refused 3 writes under /tmp (e.g. /tmp/c/e6/x); instead of /tmp use $TMPDIR during this session"},
+		{"merged under /var/tmp", merged(2, "/var/tmp", "/var/tmp/a/x"), session,
+			"codemeld: sandbox refused 2 writes under /var/tmp (e.g. /var/tmp/a/x); instead of /var/tmp use $TMPDIR during this session"},
+		{"not grantable under /tmp", notGrantable("/tmp/k"), session,
+			"codemeld: sandbox refused write to /tmp/k; instead of /tmp use $TMPDIR during this session"},
+		{"not grantable under /var/tmp", notGrantable("/var/tmp/k"), session,
+			"codemeld: sandbox refused write to /var/tmp/k; instead of /var/tmp use $TMPDIR during this session"},
+		{"escaped", single("/tmp/a\nb", "/tmp"), session,
+			"codemeld: sandbox refused write to /tmp/a\\x0Ab; instead of /tmp use $TMPDIR during this session"},
+		{"merged past /var/tmp", merged(2, "/var", "/var/tmp/x"), session,
+			"codemeld: sandbox likely refused 2 writes under /var (lint; e.g. /var/tmp/x; to allow, add the writable folder /var in /settings, settings tab, writable folders, key a)"},
+		{"inside the session temp folder", single(session+"/f", session), session,
+			"codemeld: sandbox likely refused write: /tmp/codemeld-session/f (pdftoppm; to allow, add the writable folder /tmp/codemeld-session in /settings, settings tab, writable folders, key a)"},
+		{"outside the temp folders", single("/srv/data/out.txt", "/srv/data"), session,
+			"codemeld: sandbox likely refused write: /srv/data/out.txt (pdftoppm; to allow, add the writable folder /srv/data in /settings, settings tab, writable folders, key a)"},
+		{"lookalike /tmp prefix", single("/tmpdata/x", "/tmpdata"), session,
+			"codemeld: sandbox likely refused write: /tmpdata/x (pdftoppm; to allow, add the writable folder /tmpdata in /settings, settings tab, writable folders, key a)"},
+		{"lookalike /var/tmp prefix", notGrantable("/var/tmpfoo/x"), session,
+			"codemeld: sandbox probably refused write: /var/tmpfoo/x (sh; not grantable: blocked path)"},
+		{"no session temp folder", single("/tmp/out.png", "/tmp"), "",
+			"codemeld: sandbox likely refused write: /tmp/out.png (pdftoppm; to allow, add the writable folder /tmp in /settings, settings tab, writable folders, key a)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fileRefusalLine(tc.refusal, tc.session); got != tc.want {
+				t.Errorf("line:\n got %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfinedFailure_TMPDIRAdviceFollowsTheBuildRunsEffectiveTMPDIR(t *testing.T) {
+	const session = "/tmp/codemeld-session"
+	conf := &confinement{home: t.TempDir()}
+	r := refusal{File: true, Path: "/tmp/out.png", Process: "pdftoppm", Candidate: "/tmp"}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"user's own TMPDIR kept", []string{"TMPDIR=/srv/scratch"},
+			"codemeld: sandbox likely refused write: /tmp/out.png (pdftoppm; to allow, add the writable folder /tmp in /settings, settings tab, writable folders, key a)"},
+		{"session TMPDIR added", []string{"LANG=C"},
+			"codemeld: sandbox refused write to /tmp/out.png; instead of /tmp use $TMPDIR during this session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, err := conf.prepareBuild(runner.RunSpec{Cwd: t.TempDir(), Env: tc.env}, session, testBlocked(t), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := confinedFailureOf(runner.RunResult{ExitCode: 1}, true, &refusalHelper{records: []refusal{r}}, nil, sessionTemp(prepared.Env, session))
+			if !slices.Equal(f.files, []string{tc.want}) {
+				t.Errorf("lines:\n got %q\nwant %q\nenv %q", f.files, tc.want, prepared.Env)
 			}
 		})
 	}

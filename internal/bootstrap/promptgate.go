@@ -40,13 +40,13 @@ const (
 // production binding is (*tui.App).PromptUser; tests substitute a fake so the gate
 // serialization and the request/decision mapping are exercised without a terminal
 // driver.
-type promptShower func(tui.PromptRequest) (tui.PromptDecision, error)
+type promptShower func(context.Context, tui.PromptRequest) (tui.PromptDecision, error)
 
 // independentShower shows one authorization group as a single prompt window and returns one
 // decision per listed call, index-aligned with the requests. The production binding is
 // (*tui.App).PromptIndependent; a builder bound only to a promptShower falls back to asking each
 // call in turn through it.
-type independentShower func([]tui.PromptRequest) ([]tui.PromptDecision, error)
+type independentShower func(context.Context, []tui.PromptRequest) ([]tui.PromptDecision, error)
 
 // PromptDisplay carries the caller/run-scoped display data a permission prompt
 // shows that permissions.MatchRequest deliberately does not hold. Matching keys on
@@ -336,7 +336,8 @@ type PromptGateBuilder struct {
 // created per run and shared across every prompt source so only one permission
 // prompt is ever on screen.
 func NewPromptGateBuilder(app *tui.App) *PromptGateBuilder {
-	b := newPromptGateBuilder(app.PromptUser)
+	b := newPromptGateBuilder(nil)
+	b.show = app.PromptUser
 	b.showIndependent = app.PromptIndependent
 	b.showNetwork = app.PromptNetwork
 	b.showConnect = app.PromptConnect
@@ -465,15 +466,19 @@ func saveNetworkGrant(host, port string, persist func(config.DomainGrant) error)
 // newPromptGateBuilder is the shared core and the test seam: it binds the gate to
 // an arbitrary prompt shower so the mapping, serialization, and cancel-while-
 // waiting behavior can be exercised with a fake instead of a terminal-driven App.
-func newPromptGateBuilder(show promptShower) *PromptGateBuilder {
-	b := &PromptGateBuilder{gate: newPromptGate(), show: show, whileRunning: func(f func()) bool { f(); return true }}
+func newPromptGateBuilder(show func(tui.PromptRequest) (tui.PromptDecision, error)) *PromptGateBuilder {
+	b := &PromptGateBuilder{gate: newPromptGate(), whileRunning: func(f func()) bool { f(); return true }}
+	b.show = func(_ context.Context, req tui.PromptRequest) (tui.PromptDecision, error) { return show(req) }
 	b.persistGrant = b.saveDomainGrant
 	// A builder bound to a bare single-prompt shower still owes one decision per call, so it
 	// asks for each in turn instead of reusing one answer for the whole group.
-	b.showIndependent = func(reqs []tui.PromptRequest) ([]tui.PromptDecision, error) {
+	b.showIndependent = func(ctx context.Context, reqs []tui.PromptRequest) ([]tui.PromptDecision, error) {
 		decisions := make([]tui.PromptDecision, len(reqs))
 		for i, req := range reqs {
-			d, err := b.show(req)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			d, err := b.show(ctx, req)
 			if err != nil {
 				return nil, err
 			}
@@ -490,10 +495,7 @@ func newPromptGateBuilder(show promptShower) *PromptGateBuilder {
 // releases the gate, and maps the returned tui.PromptDecision to a
 // permissions.PromptOutcome. The request is built before the gate is acquired so a
 // malformed request fails without occupying the single prompt slot, and the gate is
-// released with defer so a prompt error never strands it. ctx gates only the wait for
-// the slot; once the prompt is on screen (*tui.App).PromptUser blocks until the user
-// decides (it takes no ctx), matching the permissions.Authorize contract that the permission prompt resolves
-// regardless of later cancellation.
+// released with defer so a prompt error never strands it.
 func (b *PromptGateBuilder) Build(req permissions.MatchRequest, display PromptDisplay) func(context.Context, permissions.ScopeEscalation) (permissions.PromptOutcome, error) {
 	return func(ctx context.Context, esc permissions.ScopeEscalation) (permissions.PromptOutcome, error) {
 		promptReq, err := buildPromptRequest(req, display, esc)
@@ -504,7 +506,7 @@ func (b *PromptGateBuilder) Build(req permissions.MatchRequest, display PromptDi
 			return permissions.PromptOutcome{}, err
 		}
 		defer b.gate.release()
-		decision, err := b.show(promptReq)
+		decision, err := b.show(ctx, promptReq)
 		if err != nil {
 			return permissions.PromptOutcome{}, err
 		}

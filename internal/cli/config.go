@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"codemeld.dev/codemeld/internal/bootstrap"
@@ -78,7 +79,9 @@ func newConfigCommand(stdout io.Writer) *ucli.Command {
 					"file is normal, and an absent global file is reported rather than generated.\n" +
 					"A shared or local project layer in a directory you have not approved yet is\n" +
 					"named as such and left unparsed; pass its path to check the file itself,\n" +
-					"which does not approve the project.\n\n" +
+					"which does not approve the project.\n" +
+					"For a project you chose to stop being asked about, the lines say so and how to\n" +
+					"remove it from the ignored projects in /settings.\n\n" +
 					"It exits non-zero only when a checked layer fails to load. Nothing is\n" +
 					"written, no settings are applied or cached, and checking a directory never\n" +
 					"approves it.",
@@ -175,14 +178,20 @@ func checkLaunchLayers(home string) ([]layerReport, error) {
 		return nil, ucli.Exit("codemeld: cannot locate a project settings file: "+err.Error(), 1)
 	}
 
-	approved := trust.Lookup(home, root).Trusted
+	decision := trust.Lookup(home, root)
+	approved := decision.Trusted
+	ignored := false
+	if !approved {
+		roots, ok := trust.IgnoredProjects(home)
+		ignored = ok && slices.Contains(roots, decision.Root)
+	}
 	shared := layerReport{path: filepath.Join(root, ".codemeld", "settings.yaml"), rules: projectLayerRules, status: statusAbsent}
 	switch {
 	case len(layers) == 0:
 	case approved:
 		shared, _ = validateLayer(layers[0], projectLayerRules)
 	default:
-		shared = unapprovedLayer(layers[0], projectLayerRules, root)
+		shared = unapprovedLayer(layers[0], projectLayerRules, root, ignored)
 	}
 
 	localPath := config.LocalSettingsPath(root)
@@ -190,22 +199,23 @@ func checkLaunchLayers(home string) ([]layerReport, error) {
 	if approved {
 		local, _ = validateLayer(localPath, localLayerRules)
 	} else {
-		local = unapprovedLocalLayer(localPath, root)
+		local = unapprovedLocalLayer(localPath, root, ignored)
 	}
 	return append(reports, shared, local), nil
 }
 
-func unapprovedLayer(path, rules, root string) layerReport {
-	return layerReport{
-		path:   path,
-		rules:  rules,
-		status: statusUnapproved,
-		detail: fmt.Sprintf("  a launch ignores this layer until you start codemeld in %s and approve the project;\n"+
-			"  to validate the file now, run 'codemeld config check %s'", root, path),
+func unapprovedLayer(path, rules, root string, ignored bool) layerReport {
+	detail := fmt.Sprintf("  a launch ignores this layer until you start codemeld in %s and approve the project;\n"+
+		"  to validate the file now, run 'codemeld config check %s'", root, path)
+	if ignored {
+		detail = fmt.Sprintf("  this project is on your ignored list, so a launch does not ask to approve it and ignores this layer;\n"+
+			"  remove it in /settings, settings tab, ignored projects, then start codemeld in %s and approve the project;\n"+
+			"  to validate the file now, run 'codemeld config check %s'", root, path)
 	}
+	return layerReport{path: path, rules: rules, status: statusUnapproved, detail: detail}
 }
 
-func unapprovedLocalLayer(path, root string) layerReport {
+func unapprovedLocalLayer(path, root string, ignored bool) layerReport {
 	_, err := osLstat(path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -218,7 +228,7 @@ func unapprovedLocalLayer(path, root string) layerReport {
 			detail: config.FormatLoadError(path, config.UnreadableFile, errUnsafeSettingsRead, checkConsequence),
 		}
 	}
-	return unapprovedLayer(path, localLayerRules, root)
+	return unapprovedLayer(path, localLayerRules, root, ignored)
 }
 
 // The decoded map is returned only so the global layer can supply discovery.boundary;

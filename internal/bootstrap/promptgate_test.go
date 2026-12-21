@@ -35,6 +35,7 @@ import (
 	"codemeld.dev/codemeld/internal/netproxy"
 	"codemeld.dev/codemeld/internal/permissions"
 	cmdrunner "codemeld.dev/codemeld/internal/runner"
+	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tui"
 )
 
@@ -1649,7 +1650,7 @@ func brokenSettingsBatch(modeName string, sources ...string) ([]permissions.Batc
 
 func TestPromptGate_BrokenSettingsDeletionKeepsAllowOnceOrDeny(t *testing.T) {
 	grantOptions := []tui.PromptOption{tui.OptionAllowSession, tui.OptionAllowFolder, tui.OptionAllowGlobal, tui.OptionAllowProject}
-	choose := func(option tui.PromptOption, shown *[]tui.PromptRequest) promptShower {
+	choose := func(option tui.PromptOption, shown *[]tui.PromptRequest) func(tui.PromptRequest) (tui.PromptDecision, error) {
 		return func(pr tui.PromptRequest) (tui.PromptDecision, error) {
 			*shown = append(*shown, pr)
 			return tui.PromptDecision{Option: option, StoredSubject: "rm :*"}, nil
@@ -1704,17 +1705,17 @@ func TestPromptGate_BrokenSettingsPlanDeletionKeepsAllowOnceOrDeny(t *testing.T)
 	if displays[0].ExceptionalAuthority != "file deletion" || displays[0].Action != "Allow file deletion" {
 		t.Fatalf("broken-settings plan display = %+v, want the file deletion marker", displays[0])
 	}
-	routes := map[string]func(promptShower) error{
-		"single": func(show promptShower) error {
+	routes := map[string]func(func(tui.PromptRequest) (tui.PromptDecision, error)) error{
+		"single": func(show func(tui.PromptRequest) (tui.PromptDecision, error)) error {
 			_, err := newPromptGateBuilder(show).Build(prompts[0].Req, displays[0])(context.Background(), permissions.ScopeEscalation{})
 			return err
 		},
-		"batched": func(show promptShower) error {
+		"batched": func(show func(tui.PromptRequest) (tui.PromptDecision, error)) error {
 			auth := &productionAuthorizer{prompts: newPromptGateBuilder(show)}
 			_, err := auth.buildBatchPrompt(displays, modeCtxs)(context.Background(), prompts)
 			return err
 		},
-		"independent": func(show promptShower) error {
+		"independent": func(show func(tui.PromptRequest) (tui.PromptDecision, error)) error {
 			auth := &productionAuthorizer{prompts: newPromptGateBuilder(show)}
 			_, err := auth.buildIndependentPrompt(displays, []string{"/work/x"})(context.Background(), prompts)
 			return err
@@ -1959,10 +1960,90 @@ func startLiveTUI(t *testing.T) (*tui.App, tcell.SimulationScreen) {
 	go func() { errc <- app.Run() }()
 	t.Cleanup(func() {
 		app.Stop()
-		<-errc
+		select {
+		case <-errc:
+		case <-time.After(5 * time.Second):
+			t.Error("the app loop did not exit within 5s")
+		}
 	})
 	onEventLoop(t, app, func() {})
 	return app, screen
+}
+
+type exitTestTurn struct {
+	cancel   context.CancelFunc
+	drained  <-chan struct{}
+	released <-chan struct{}
+}
+
+func (e exitTestTurn) Cancel() (int, bool) {
+	e.cancel()
+	return 0, true
+}
+
+func (e exitTestTurn) WaitTurnDrained() {
+	select {
+	case <-e.drained:
+	case <-e.released:
+	}
+}
+
+func flushOnExitOnEventLoop(t *testing.T, app *tui.App, store *sessions.Store, cancel context.CancelFunc, drained <-chan struct{}) {
+	t.Helper()
+	released := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(released) }) }
+	t.Cleanup(release)
+	ctrl := exitController{
+		activeStore:   func() *sessions.Store { return store },
+		beginShutdown: app.BeginShutdown,
+		ctx:           context.Background(),
+		turn:          exitTestTurn{cancel: cancel, drained: drained, released: released},
+	}
+	flushed := make(chan error, 1)
+	queued := make(chan struct{})
+	go func() {
+		defer close(queued)
+		app.RunOnEventLoopForTest(func() { flushed <- ctrl.FlushOnExit() })
+	}()
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Fatalf("FlushOnExit: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("FlushOnExit on the event loop did not complete within 2s with a prompt open")
+	}
+	select {
+	case <-queued:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the queued FlushOnExit call did not return")
+	}
+}
+
+func TestPromptGate_ExitOnTheEventLoopWithAPromptOpenCompletes(t *testing.T) {
+	app, screen := startLiveTUI(t)
+	b := NewPromptGateBuilder(app)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	drained := make(chan struct{})
+	var promptErr error
+	go func() {
+		defer close(drained)
+		req := permissions.MatchRequest{Kind: "tool", Subject: "Read", PathScope: "/work"}
+		_, promptErr = b.Build(req, PromptDisplay{Action: "Run tool", Subject: "Read"})(ctx, permissions.ScopeEscalation{})
+	}()
+	waitScreen(t, app, screen, "permission required", true)
+
+	flushOnExitOnEventLoop(t, app, mkStore(t), cancel, drained)
+	<-drained
+	if promptErr == nil {
+		t.Fatal("the prompt closure returned no error after /exit closed its prompt")
+	}
+	if len(b.gate.slot) != 0 {
+		t.Fatal("the prompt slot is still held after /exit")
+	}
 }
 
 func waitScreen(t *testing.T, app *tui.App, screen tcell.SimulationScreen, want string, shown bool) {
@@ -2100,7 +2181,7 @@ func TestPromptGateNetworkAsker_SessionAnswerIsAcceptedBeforeTheSlotIsReleased(t
 	}
 }
 
-func TestPromptGateNetworkAsker_CancellationWithdrawsOnlyItsPromptAfterTheUIAcknowledges(t *testing.T) {
+func TestPromptGateNetworkAsker_CancellationFreesTheSlotWithoutTheUIAndWithdrawsOnlyItsPrompt(t *testing.T) {
 	app, screen := startLiveTUI(t)
 	b := NewPromptGateBuilder(app)
 	server, endpoint := startTestProxy(t)
@@ -2114,23 +2195,30 @@ func TestPromptGateNetworkAsker_CancellationWithdrawsOnlyItsPromptAfterTheUIAckn
 	}
 	waitScreen(t, app, screen, "127.0.0.2", true)
 
-	release := blockTUILoop(app)
+	var once sync.Once
+	unblock := blockTUILoop(app)
+	release := func() { once.Do(unblock) }
+	t.Cleanup(release)
 	_ = first.conn.Close()
-	time.Sleep(100 * time.Millisecond)
-	if len(b.gate.slot) != 1 {
-		release()
-		t.Fatal("the prompt slot was released before the UI acknowledged the withdrawal")
-	}
-	release()
 	if got := waitRefusal(t, server, "127.0.0.2"); got != "not approved (command ended)" {
 		t.Fatalf("cancelled request refused %q, want not approved (command ended)", got)
 	}
 	waitSlotFree(t, b)
-	waitScreen(t, app, screen, "network access", false)
+	sendProxyRequest(t, endpoint, server.NewOwner(b.AskNetwork), "127.0.0.4")
+	deadline := time.Now().Add(10 * time.Second)
+	for len(b.gate.slot) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the second request did not take the prompt slot while the loop was blocked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	release()
+	waitScreen(t, app, screen, "127.0.0.4", true)
+	waitScreen(t, app, screen, "127.0.0.2", false)
 }
 
 func TestPromptGateNetworkAsker_ShutdownFreesTheSlotWithoutDrainingTheUI(t *testing.T) {
-	for _, tc := range []string{"before the acknowledgment wait", "during the acknowledgment wait"} {
+	for _, tc := range []string{"shutdown alone", "cancel then shutdown"} {
 		t.Run(tc, func(t *testing.T) {
 			app, screen := startLiveTUI(t)
 			b := NewPromptGateBuilder(app)
@@ -2140,7 +2228,7 @@ func TestPromptGateNetworkAsker_ShutdownFreesTheSlotWithoutDrainingTheUI(t *test
 
 			release := blockTUILoop(app)
 			want := "not approved (prompt failed)"
-			if tc == "during the acknowledgment wait" {
+			if tc == "cancel then shutdown" {
 				_ = call.conn.Close()
 				time.Sleep(50 * time.Millisecond)
 				want = "not approved (command ended)"
@@ -2208,7 +2296,7 @@ func TestPromptGateNetworkAsker_AppEndRefusesRequestsQueuedBehindAPermissionProm
 			app, screen := startLiveTUI(t)
 			b := NewPromptGateBuilder(app)
 			entered, release := make(chan struct{}), make(chan struct{})
-			b.show = func(tui.PromptRequest) (tui.PromptDecision, error) {
+			b.show = func(context.Context, tui.PromptRequest) (tui.PromptDecision, error) {
 				close(entered)
 				<-release
 				return tui.PromptDecision{Option: tui.OptionDeny}, nil

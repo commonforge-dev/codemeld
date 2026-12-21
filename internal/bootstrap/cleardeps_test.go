@@ -12,7 +12,12 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 
 	"codemeld.dev/codemeld/internal/agentinstr"
 	"codemeld.dev/codemeld/internal/enforce"
@@ -20,6 +25,7 @@ import (
 	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
+	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tui"
 )
@@ -934,4 +940,109 @@ func TestClear_TransitionQueuedDuringTheSwitchLandsInTheFreshSession(t *testing.
 			requireDiskCapabilities(t, fresh, capabilityFor(recovers), capabilityFor(!recovers))
 		})
 	}
+}
+
+type gatedFirstChunkDecoder struct {
+	ctx    context.Context
+	open   chan struct{}
+	gate   chan struct{}
+	served bool
+	cur    ssestream.Event
+	err    error
+}
+
+func (d *gatedFirstChunkDecoder) Next() bool {
+	if !d.served {
+		d.served = true
+		close(d.open)
+		select {
+		case <-d.gate:
+		case <-d.ctx.Done():
+			d.err = d.ctx.Err()
+			return false
+		}
+		d.cur = ssestream.Event{Data: contentChunk("Hi")}
+		return true
+	}
+	<-d.ctx.Done()
+	d.err = d.ctx.Err()
+	return false
+}
+func (d *gatedFirstChunkDecoder) Event() ssestream.Event { return d.cur }
+func (d *gatedFirstChunkDecoder) Close() error           { return nil }
+func (d *gatedFirstChunkDecoder) Err() error             { return d.err }
+
+func clearDuringTurn(t *testing.T, stream func(ctx context.Context) *ssestream.Stream[openai.ChatCompletionChunk], streamOpen <-chan struct{}, beforeClear func()) {
+	t.Helper()
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &stubTurnClient{fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+		return provider.Response{Stream: stream(ctx)}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	app, _ := startLiveTUI(t)
+	prior := storeAt(t, filepath.Join(t.TempDir(), "prior.json"), "prior", t.TempDir())
+	app.SetActiveStore(prior)
+	ctx := context.Background()
+	ctl := newTurnController(ctx, app, providerCache(t, t.TempDir()), turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
+	app.SetStreamCanceller(ctl)
+	deps := newClearDeps(ctx, app, &BootstrapResult{Home: t.TempDir(), Session: prior}, selectedState(), selectedModeState(), &resumeLockHolder{}, fixedRecorder(injectedResolution), nil)
+	status := newStatusState(app, providerCache(t, t.TempDir()), selectedState(), &BootstrapResult{LaunchDir: "/launch"}, enforce.Resolution{})
+	deps.Transcript = clearTranscriptResetter{app: app, status: status}
+	reg := tui.BuildRegistry(map[string]tui.HandlerFunc{"clear": tui.NewClearHandler(deps)})
+	app.SetSubmit(tui.NewSubmitFunc(reg, app, newPromptEntrypoint(ctx, app, ctl)))
+
+	var accepted bool
+	onEventLoop(t, app, func() { accepted = app.SubmitInput("hello") })
+	if !accepted {
+		t.Fatal("the prompt was not accepted")
+	}
+	within(t, "the provider stream opening", func() { <-streamOpen })
+
+	within(t, "/clear on the event loop", func() {
+		app.RunOnEventLoopForTest(func() {
+			if beforeClear != nil {
+				beforeClear()
+			}
+			app.SubmitInput("/clear")
+		})
+	})
+	within(t, "the cancelled turn goroutine", turns.Wait)
+	if app.ActiveStore() == prior {
+		t.Fatal("/clear did not switch to a fresh session")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var visible bool
+		onEventLoop(t, app, func() { visible = app.IndicatorVisible() })
+		if !visible {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the in-flight indicator is still shown 2s after /clear")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestClear_CompletesWhileTheTurnWaitsToAppendADelta(t *testing.T) {
+	open, gate := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	t.Cleanup(func() { release.Do(func() { close(gate) }) })
+	stream := func(ctx context.Context) *ssestream.Stream[openai.ChatCompletionChunk] {
+		return ssestream.NewStream[openai.ChatCompletionChunk](&gatedFirstChunkDecoder{ctx: ctx, open: open, gate: gate}, nil)
+	}
+	clearDuringTurn(t, stream, open, func() {
+		release.Do(func() { close(gate) })
+		time.Sleep(100 * time.Millisecond)
+	})
+}
+
+func TestClear_CompletesWhenTheCancelLandsOnAHeldTextToolCall(t *testing.T) {
+	ready := make(chan struct{})
+	stream := func(ctx context.Context) *ssestream.Stream[openai.ChatCompletionChunk] {
+		return blockingStream(ctx, contentChunk(`{"`), ready)
+	}
+	clearDuringTurn(t, stream, ready, nil)
 }

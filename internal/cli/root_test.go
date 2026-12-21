@@ -249,6 +249,11 @@ func TestRun_RootHelp_AllForms(t *testing.T) {
 				"codemeld sessions summary <session-id|path>",
 				"execution records, permission path scopes, turns, and tokens",
 				"codemeld [--resume [session-id]] [--no-agents | --no-dir-agent | --agents-file <absolute-path>]",
+				"codemeld [-v|--version]",
+				"codemeld --version                  print the version and exit",
+				"--version, -v",
+				"print the version\n",
+				"VERSION:\n   " + bootstrap.Version(),
 			} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("root help (%q) missing %q:\n%s", form, want, out)
@@ -263,6 +268,59 @@ func TestRun_RootHelp_AllForms(t *testing.T) {
 				t.Fatalf("root help (%q) lists the hidden %s command:\n%s", form, enforce.HelperCommand, out)
 			}
 		})
+	}
+}
+
+var rootVersionForms = [][]string{{"codemeld", "-v"}, {"codemeld", "--version"}}
+
+func assertPrintsVersion(t *testing.T, args []string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if want := "codemeld " + bootstrap.Version() + "\n"; stdout.String() != want || stderr.Len() != 0 {
+		t.Fatalf("stdout=%q stderr=%q, want stdout %q and empty stderr", stdout.String(), stderr.String(), want)
+	}
+}
+
+func TestRun_RootVersion_AllForms(t *testing.T) {
+	for _, form := range rootVersionForms {
+		t.Run(strings.Join(form, " "), func(t *testing.T) {
+			stubNoLaunch(t)
+			assertPrintsVersion(t, form)
+		})
+	}
+}
+
+func TestRun_ConfinedCommandStillShowsVersion(t *testing.T) {
+	for _, form := range rootVersionForms {
+		t.Run(strings.Join(form, " "), func(t *testing.T) {
+			stubNoLaunch(t)
+			stubConfinedCodemeldCommand(t, true)
+			assertPrintsVersion(t, form)
+		})
+	}
+}
+
+func TestRun_VersionFlagsRemainRootOnly(t *testing.T) {
+	for _, sub := range [][]string{{"run"}, {"auth"}, {"config"}, {"sessions"}, {"sessions", "list"}} {
+		for _, flag := range []string{"-v", "--version"} {
+			args := append(append([]string{"codemeld"}, sub...), flag)
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				stubNoSubcommandAction(t)
+				var stdout, stderr bytes.Buffer
+				if code := Run(context.Background(), args, &stdout, &stderr); code != 1 {
+					t.Fatalf("exit = %d, want 1 (stderr=%q)", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "flag provided but not defined") {
+					t.Fatalf("stderr = %q, want the unknown-flag error", stderr.String())
+				}
+				if strings.Contains(stdout.String(), bootstrap.Version()) {
+					t.Fatalf("stdout = %q, want no version", stdout.String())
+				}
+			})
+		}
 	}
 }
 
@@ -333,6 +391,8 @@ func TestRun_ConfigHelp_AllForms(t *testing.T) {
 		"A shared or local project layer in a directory you have not approved yet is",
 		"named as such and left unparsed; pass its path to check the file itself,",
 		"which does not approve the project.",
+		"For a project you chose to stop being asked about, the lines say so and how to",
+		"remove it from the ignored projects in /settings.",
 		"exits non-zero only when a checked layer fails to load",
 		"no settings are applied or cached, and checking a directory never",
 		"approves it.",

@@ -117,6 +117,10 @@ func openSession(path string, supported int) (*Session, VersionStatus, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	return parseSession(path, data, supported)
+}
+
+func parseSession(path string, data []byte, supported int) (*Session, VersionStatus, error) {
 	raw, err := rawSchemaVersion(data)
 	if err != nil {
 		return nil, "", err

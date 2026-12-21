@@ -268,10 +268,10 @@ func TestNotifyPromptWaiting_DropsATickOutsideTheRunningWindow(t *testing.T) {
 	w := &recordingWriter{}
 	a.promptNotifyWrite = w.write
 
-	a.notifyPromptWaiting()
+	a.notifyPromptWaiting(context.Background())
 	a.running.Store(true)
 	a.stopping.Store(true)
-	a.notifyPromptWaiting()
+	a.notifyPromptWaiting(context.Background())
 
 	if got := w.all(); len(got) != 0 {
 		t.Fatalf("wrote %q outside the running window", got)

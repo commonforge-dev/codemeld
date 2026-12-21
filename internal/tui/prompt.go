@@ -1061,13 +1061,19 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 // untouched. It is invoked from permission orchestration off the
 // tview event-loop goroutine, so it drives the UI through QueueUpdateDraw and
 // must not be called from a tview callback.
-func (a *App) PromptUser(req PromptRequest) (PromptDecision, error) {
+func (a *App) PromptUser(ctx context.Context, req PromptRequest) (PromptDecision, error) {
 	// One notifier covers the whole blocked window: the scope chooser, the compound
 	// chooser, and the Program confirm all resolve into this one channel.
-	notifier := StartPromptNotifier(context.Background(), a.promptNotifyAfter, a.notifyPromptWaiting)
-	decision := a.awaitPromptDecision(req)
+	notifier := StartPromptNotifier(ctx, a.promptNotifyAfter, func() { a.notifyPromptWaiting(ctx) })
+	var shown tview.Primitive
+	decision, err := a.awaitPromptDecision(ctx, req, &shown)
 	notifier.Stop()
-	a.closePromptOverlay()
+	if err == nil {
+		err = a.closePromptOverlay(ctx, &shown)
+	}
+	if err != nil {
+		return defaultDenyPromptDecision(), err
+	}
 	return decision, nil
 }
 
@@ -1076,29 +1082,52 @@ func (a *App) PromptUser(req PromptRequest) (PromptDecision, error) {
 // the previous one in place — so the group has one visible prompt owner while every question still
 // gets its own attributable choice. Each screen shows only the question it is deciding. A group of
 // one question is the ordinary single prompt.
-func (a *App) PromptIndependent(reqs []PromptRequest) ([]PromptDecision, error) {
+func (a *App) PromptIndependent(ctx context.Context, reqs []PromptRequest) ([]PromptDecision, error) {
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	notifier := StartPromptNotifier(context.Background(), a.promptNotifyAfter, a.notifyPromptWaiting)
+	notifier := StartPromptNotifier(ctx, a.promptNotifyAfter, func() { a.notifyPromptWaiting(ctx) })
 	decisions := make([]PromptDecision, len(reqs))
+	var shown tview.Primitive
+	var err error
 	for i, req := range reqs {
-		decisions[i] = a.awaitPromptDecision(req)
+		if decisions[i], err = a.awaitPromptDecision(ctx, req, &shown); err != nil {
+			break
+		}
 	}
 	notifier.Stop()
-	a.closePromptOverlay()
+	if err == nil {
+		err = a.closePromptOverlay(ctx, &shown)
+	}
+	if err != nil {
+		for i := range decisions {
+			decisions[i] = defaultDenyPromptDecision()
+		}
+		return decisions, err
+	}
 	return decisions, nil
 }
 
 // awaitPromptDecision puts one prompt on screen and blocks off the tview event loop until the user
 // chooses. It replaces any prompt already showing rather than layering a second one, so a group
 // walking its questions keeps one window and one focus save. It leaves the overlay up; the caller
-// closes it once the last decision is in.
-func (a *App) awaitPromptDecision(req PromptRequest) PromptDecision {
+// closes it once the last decision is in. shown is the page this call last mounted; only the event
+// loop touches it.
+func (a *App) awaitPromptDecision(ctx context.Context, req PromptRequest, shown *tview.Primitive) (PromptDecision, error) {
+	if err := a.promptEndErr(ctx); err != nil {
+		go a.app.QueueUpdateDraw(func() { a.unmountPromptIfShown(*shown) })
+		return defaultDenyPromptDecision(), err
+	}
 	decisionCh := make(chan PromptDecision, 1)
 	overlay, list := a.buildPromptOverlay(req, decisionCh)
+	page := wrapOverlayPage(overlay)
+	withdrawn := false
 
-	a.app.QueueUpdateDraw(func() {
+	// QueueUpdateDraw blocks until the loop runs it, and /exit's turn drain can occupy the loop.
+	go a.app.QueueUpdateDraw(func() {
+		if withdrawn || ctx.Err() != nil || a.shuttingDown() {
+			return
+		}
 		if !a.promptOpen {
 			a.promptPrev = a.app.GetFocus()
 		}
@@ -1109,15 +1138,55 @@ func (a *App) awaitPromptDecision(req PromptRequest) PromptDecision {
 		if a.pages.HasPage(promptBasePage) {
 			a.pages.RemovePage(promptBasePage)
 		}
-		a.pages.AddPage(promptBasePage, wrapOverlayPage(overlay), true, true)
+		a.pages.AddPage(promptBasePage, page, true, true)
+		*shown = page
 		a.app.SetFocus(list)
 	})
 
-	return <-decisionCh
+	select {
+	case d := <-decisionCh:
+		if a.promptEndErr(ctx) == nil {
+			return d, nil
+		}
+	case <-a.lifecycle:
+	case <-ctx.Done():
+	}
+	go a.app.QueueUpdateDraw(func() {
+		withdrawn = true
+		a.unmountPromptIfShown(*shown)
+	})
+	return defaultDenyPromptDecision(), a.promptEndErr(ctx)
 }
 
-func (a *App) closePromptOverlay() {
-	a.app.QueueUpdateDraw(a.unmountPrompt)
+func (a *App) promptEndErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.shuttingDown() {
+		return errPromptShutdown
+	}
+	return nil
+}
+
+func (a *App) closePromptOverlay(ctx context.Context, shown *tview.Primitive) error {
+	closed := make(chan struct{})
+	go a.app.QueueUpdateDraw(func() {
+		a.unmountPromptIfShown(*shown)
+		close(closed)
+	})
+	select {
+	case <-closed:
+		return nil
+	case <-a.lifecycle:
+	case <-ctx.Done():
+	}
+	return a.promptEndErr(ctx)
+}
+
+func (a *App) unmountPromptIfShown(page tview.Primitive) {
+	if page != nil && a.pages.GetPage(promptBasePage) == page {
+		a.unmountPrompt()
+	}
 }
 
 func (a *App) unmountPrompt() {
@@ -1194,15 +1263,7 @@ func (a *App) promptNetwork(p *networkPrompt) (PromptOption, error) {
 		return OptionDeny, errPromptShutdown
 	case <-ctx.Done():
 	}
-	withdrawn := make(chan struct{})
-	go a.app.QueueUpdateDraw(func() {
-		a.withdrawNetworkPrompt(p)
-		close(withdrawn)
-	})
-	select {
-	case <-withdrawn:
-	case <-a.lifecycle:
-	}
+	go a.app.QueueUpdateDraw(func() { a.withdrawNetworkPrompt(p) })
 	return OptionDeny, ctx.Err()
 }
 

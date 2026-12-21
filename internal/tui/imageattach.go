@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/paths"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
@@ -50,10 +52,9 @@ var (
 	errImageIgnored = errors.New("path is excluded by codemeldignore")
 	// errImageOutsideRoot means an explicit image-extension reference escapes the
 	// project root — an absolute or traversal path whose parent or target lies outside
-	// the root, or a path resolving through a symlink to outside it. Unlike a missing
-	// in-root name (left as prose), it must block submission so an out-of-root reference
-	// is never silently sent to the model as prompt text.
+	// the root, or a path resolving through a symlink to outside it.
 	errImageOutsideRoot = errors.New("path is outside the project root")
+	errImageBlocked     = errors.New("path is blocked")
 )
 
 // imageAttachment is one pending image attached to the prompt: the referenced path, an
@@ -70,6 +71,7 @@ type imageAttachment struct {
 	mime      string
 	sizeBytes int64
 	dataURI   string
+	real      string
 }
 
 // displayName is the name shown for the attachment in the input token and the transcript
@@ -129,32 +131,31 @@ func sniffImageMime(data []byte) string {
 // pending image attachment, honoring the same root-confinement and codemeldignore
 // rules the read-only navigation tools use. It rejects a path
 // whose extension is not an image extension (errNotAnImage), one that escapes the
-// project root or is not a regular file, one excluded by codemeldignore
-// (errImageIgnored), one over maxImageBytes (errImageTooLarge), and one whose bytes
-// do not sniff as a supported image (errNotAnImage). On success it base64-encodes
-// the bytes into a data:<mime>;base64,… URI. The bytes are read from the resolved
-// real file, never from rawPath directly, so a symlink cannot redirect the read out
-// of the project.
-func resolveImageAttachment(projectRoot, home, rawPath string) (imageAttachment, error) {
-	if !isImageExtension(rawPath) {
-		return imageAttachment{}, errNotAnImage
-	}
+// project root or is not a regular file, one on the blocked-paths list
+// (errImageBlocked), one excluded by codemeldignore (errImageIgnored), one over
+// maxImageBytes (errImageTooLarge), and one whose bytes do not sniff as a supported
+// image (errNotAnImage). On success it base64-encodes the bytes into a
+// data:<mime>;base64,… URI. The bytes are read from the checked real path without
+// following symlinks, so a path swapped after the checks is refused rather than read.
+func resolveImageAttachment(projectRoot, home string, blocked *permissions.BlockedPaths, rawPath string) (imageAttachment, error) {
 	target, _, err := filetools.ResolveReadTarget(home, "", projectRoot, map[string]any{"path": rawPath}, filetools.ReadTargetOptions{RequirePath: true, Kind: "read"})
 	if err != nil {
 		// An explicit reference whose parent or target escapes the project root — or that
-		// resolves through a symlink to outside it — is a concrete rejection that must block
-		// rather than become prompt text. Any other resolution failure (a
-		// missing parent directory, a ~user form) means the reference does not resolve to an
-		// in-root target and stays prose like any unresolved name.
+		// resolves through a symlink to outside it — is a concrete rejection. Any other
+		// resolution failure (a missing parent directory, a ~user form) means the reference
+		// does not resolve to an in-root target and stays prose like any unresolved name.
 		var te *filetools.TargetError
 		if errors.As(err, &te) && outsideRootReason(te.Reason) {
 			return imageAttachment{}, errImageOutsideRoot
 		}
 		return imageAttachment{}, fmt.Errorf("cannot read image: %w", err)
 	}
-	real, ok, reason := filetools.ResolveReadFile(target, projectRoot)
+	if !isImageExtension(rawPath) && !isImageExtension(target) {
+		return imageAttachment{}, errNotAnImage
+	}
+	real, ok, reason := resolveImageReal(target, projectRoot)
 	if !ok {
-		// A symlink escape surfaced here is out-of-root and blocks; an existing target that
+		// A symlink escape surfaced here is out-of-root; an existing target that
 		// is not a usable image (a directory, a special or unreadable file) is also a
 		// concrete rejection; only a target that genuinely does not exist stays prose.
 		if outsideRootReason(reason) {
@@ -165,12 +166,26 @@ func resolveImageAttachment(projectRoot, home, rawPath string) (imageAttachment,
 		}
 		return imageAttachment{}, errors.New(reason)
 	}
+	written, err := paths.Expand(home, rawPath)
+	if err != nil {
+		return imageAttachment{}, fmt.Errorf("cannot read image: %w", err)
+	}
+	if !filepath.IsAbs(written) {
+		written = filepath.Join(projectRoot, written)
+	}
+	current := blocked.Current()
+	for _, p := range []string{written, target, real} {
+		if _, ok := current.Blocking(p); ok {
+			return imageAttachment{}, errImageBlocked
+		}
+	}
 	if ignored, ierr := imagePathIgnored(projectRoot, home, real); ierr != nil {
 		return imageAttachment{}, ierr
 	} else if ignored {
 		return imageAttachment{}, errImageIgnored
 	}
-	data, err := readImageBytes(real)
+	beforeImageOpen()
+	data, err := readImageBytes(projectRoot, real)
 	if err != nil {
 		return imageAttachment{}, err
 	}
@@ -183,6 +198,7 @@ func resolveImageAttachment(projectRoot, home, rawPath string) (imageAttachment,
 		mime:      mime,
 		sizeBytes: int64(len(data)),
 		dataURI:   "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		real:      real,
 	}, nil
 }
 
@@ -210,13 +226,15 @@ func newClipboardAttachment(data []byte) (imageAttachment, error) {
 	}, nil
 }
 
-// readImageBytes reads real fully but rejects a file over maxImageBytes without
-// loading the whole oversize payload: it reads one byte past the cap and treats any
-// overflow as errImageTooLarge.
-func readImageBytes(real string) ([]byte, error) {
-	f, err := os.Open(real)
-	if err != nil {
-		return nil, fmt.Errorf("cannot open image: %w", err)
+var (
+	resolveImageReal = filetools.ResolveReadFile
+	beforeImageOpen  = func() {}
+)
+
+func readImageBytes(projectRoot, real string) ([]byte, error) {
+	f, reason := filetools.OpenNoFollowUnder(projectRoot, real)
+	if f == nil {
+		return nil, fmt.Errorf("cannot read image: %s", reason)
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxImageBytes+1))

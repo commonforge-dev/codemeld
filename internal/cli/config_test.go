@@ -300,6 +300,72 @@ func TestConfigCheck_UntrustedProjectLayerIsNamedAndStaysUntrusted(t *testing.T)
 	})
 }
 
+func TestConfigCheck_IgnoredProjectLayersPointToTheIgnoredList(t *testing.T) {
+	ignoredDetail := func(root, path string) string {
+		return "  this project is on your ignored list, so a launch does not ask to approve it and ignores this layer;\n" +
+			"  remove it in /settings, settings tab, ignored projects, then start codemeld in " + root + " and approve the project;\n" +
+			"  to validate the file now, run 'codemeld config check " + path + "'\n"
+	}
+	plainDetail := func(root, path string) string {
+		return "  a launch ignores this layer until you start codemeld in " + root + " and approve the project;\n" +
+			"  to validate the file now, run 'codemeld config check " + path + "'\n"
+	}
+	cases := []struct {
+		name    string
+		seed    func(t *testing.T, home, root string)
+		ignored bool
+	}{
+		{"ignored project", func(t *testing.T, home, root string) {
+			if err := trust.SetIgnored(home, root, true); err != nil {
+				t.Fatalf("SetIgnored: %v", err)
+			}
+		}, true},
+		{"another project ignored", func(t *testing.T, home, root string) {
+			if err := trust.SetIgnored(home, canonicalDir(t, t.TempDir()), true); err != nil {
+				t.Fatalf("SetIgnored: %v", err)
+			}
+		}, false},
+		{"malformed ignore file listing the project", func(t *testing.T, home, root string) {
+			path := trust.IgnoredStorePath(home)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+			}
+			if err := os.WriteFile(path, []byte("version: 1\nprojects: ["+root+"\n"), 0o600); err != nil {
+				t.Fatalf("write malformed ignore file: %v", err)
+			}
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home, project := t.TempDir(), t.TempDir()
+			writeGlobalSettings(t, home, "agent:\n  max_concurrency: 2\n")
+			shared := canonicalMarker(t, writeProjectSettings(t, project, "mode:\n  default: plan\n"))
+			writeLocalSettings(t, project, "mode:\n  default: plan\n")
+			local := localPathIn(t, project)
+			root := canonicalDir(t, project)
+			tc.seed(t, home, root)
+			stubConfigEnv(t, home, project)
+
+			code, stdout, stderr := runConfig(t, "config", "check")
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0 (stdout=%q stderr=%q)", code, stdout, stderr)
+			}
+			detail := plainDetail
+			if tc.ignored {
+				detail = ignoredDetail
+			}
+			mustContain(t, stdout,
+				shared+" (project layer rules): present, not approved\n"+detail(root, shared),
+				local+" (local layer rules): present, not approved\n"+detail(root, local),
+			)
+			if !tc.ignored {
+				mustNotContain(t, stdout, "ignored list", "in /settings,")
+			}
+			assertNoApprovalRecorded(t, home, project)
+		})
+	}
+}
+
 func TestConfigCheck_LeavesTheApprovalStoreByteIdentical(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	writeGlobalSettings(t, home, "agent:\n  max_concurrency: 2\n")

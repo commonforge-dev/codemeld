@@ -1714,6 +1714,7 @@ const (
 	helpDataCollection = "allow: may use providers that store or train on prompts; deny: avoid them"
 	helpModels         = "Price caps and quantizations, per OpenRouter model; Enter edits them"
 	helpRetention      = "Idle days before auto-deletion; pruning runs at a fresh launch, not on resume"
+	helpConcurrency    = "Max tool calls and reads run at once in a turn; 1 runs them one at a time"
 )
 
 func rowHelpWant(id int, sortText string) string {
@@ -1723,6 +1724,7 @@ func rowHelpWant(id int, sortText string) string {
 		settingsRowSort:           sortText,
 		settingsRowModels:         helpModels,
 		settingsRowRetention:      helpRetention,
+		settingsRowConcurrency:    helpConcurrency,
 	}[id]
 }
 
@@ -3204,6 +3206,31 @@ func TestSettingsPicker_WritablePageLocalRowFollowsLocalAdmission(t *testing.T) 
 	}
 }
 
+func TestSettingsPicker_WritablePageNamesTheIgnoredListForAnIgnoredProject(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		current bool
+		want    string
+	}{
+		{name: "ignored", current: true, want: "  /p (settings.yaml) — not active this launch; this project is on your ignored list (settings tab, ignored projects)"},
+		{name: "another project ignored", want: "  /p (settings.yaml) — not active this launch; restart and approve project settings"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &writableFake{view: WritableFoldersView{Mode: "auto_edits", Sandboxed: true, Rows: []WritableFolderRow{{Entry: "/p"}}}}
+			ignored := IgnoredProjectSettings{List: func() ([]IgnoredProjectRow, string) {
+				return []IgnoredProjectRow{{Root: "/src/x", Current: tc.current}}, ""
+			}}
+			a := New(nil)
+			deps := SettingsDeps{tab: permTabIndexSettings, Writable: WritableFolderDeps{List: func() WritableFoldersView { return f.view }}}
+			a.openSettingsPicker(nil, deps, SessionSettings{IgnoredProjects: ignored})
+			pressEnterOnRow(t, a, 1)
+			if got := writablePageRows(a); !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("page rows = %q, want [%q]", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSettingsPicker_WritablePagePlaceholderRowsBackNoEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3753,5 +3780,186 @@ func TestSettingsPicker_ClickOnTheFooterKeepsKeysOnTheList(t *testing.T) {
 	}
 	if got := pp.footer.GetText(false); got == before {
 		t.Errorf("footer stayed %q after Down onto a row with a different footer", got)
+	}
+}
+
+type concurrencyWrite struct {
+	n       int
+	project bool
+}
+
+type fakeConcurrency struct {
+	n           int
+	source      string
+	projectPath string
+	shadow      bool
+	wrote       []concurrencyWrite
+}
+
+func (f *fakeConcurrency) seam() SessionSettings {
+	return SessionSettings{
+		ProjectSettingsPath: f.projectPath,
+		AgentMaxConcurrency: func() (int, string) { return f.n, f.source },
+		SetAgentMaxConcurrency: func(n int, project bool) (bool, error) {
+			f.wrote = append(f.wrote, concurrencyWrite{n, project})
+			if f.shadow {
+				return true, nil
+			}
+			f.n, f.source = n, "global"
+			if project {
+				f.source = "project"
+			}
+			return false, nil
+		},
+	}
+}
+
+func openConcurrencyTab(t *testing.T, a *App, session SessionSettings) {
+	t.Helper()
+	NewSettingsPicker(a, OpenRouterSettings{}, session).Present(unlayeredPermissionRows(permissionsFixture()), SettingsDeps{})
+	a.stepSettingsTab(-1)
+	if a.settingsPicker.activeTab != permTabIndexSettings {
+		t.Fatalf("active tab = %d, want the settings tab", a.settingsPicker.activeTab)
+	}
+}
+
+func openConcurrencyEditor(t *testing.T, a *App, row int) (*tview.InputField, *tview.DropDown) {
+	t.Helper()
+	pressEnterOnRow(t, a, row)
+	pp := a.settingsPicker
+	if !a.pages.HasPage(settingsDeletePage) || pp.concurrency == nil || pp.target == nil || a.app.GetFocus() != pp.concurrency {
+		t.Fatal("Enter on the concurrency row opened no focused editor")
+	}
+	return pp.concurrency, pp.target
+}
+
+func TestSettingsPicker_ConcurrencyRowShowsValueSourceAndHelp(t *testing.T) {
+	for _, source := range []string{"default", "global", "project"} {
+		a := New(nil)
+		openConcurrencyTab(t, a, (&fakeConcurrency{n: 6, source: source}).seam())
+		assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default", "agent max concurrency   6 (" + source + ")"})
+		a.settingsPicker.list.SetCurrentItem(1)
+		a.updateRowHelp(1)
+		if got := permissionsHelp(a); got != rowHelpWant(settingsRowConcurrency, "") {
+			t.Errorf("help = %q, want %q", got, helpConcurrency)
+		}
+	}
+}
+
+func TestSettingsPicker_ConcurrencyRowFollowsHiddenEnvRow(t *testing.T) {
+	a := New(nil)
+	f := &fakeConcurrency{n: 3, source: "default"}
+	session := f.seam()
+	session.HiddenEnv.Rows = func() []HiddenEnvRow { return nil }
+	openConcurrencyTab(t, a, session)
+	rows := permissionsRowsOnTab(a)
+	if len(rows) != 3 || rows[2] != "agent max concurrency   3 (default)" {
+		t.Fatalf("rows = %v, want the concurrency row after the hidden env row", rows)
+	}
+	field, _ := openConcurrencyEditor(t, a, 2)
+	field.SetText("2")
+	sendFieldKey(a, field, tcell.KeyEnter)
+	if want := []concurrencyWrite{{2, false}}; !slices.Equal(f.wrote, want) {
+		t.Errorf("writes = %v, want %v", f.wrote, want)
+	}
+}
+
+func TestSettingsPicker_ConcurrencyEditorRejectsInvalidInput(t *testing.T) {
+	for _, text := range []string{"0", "abc", ""} {
+		a := New(nil)
+		f := &fakeConcurrency{n: 3, source: "default", projectPath: "/p/.codemeld/settings.yaml"}
+		openConcurrencyTab(t, a, f.seam())
+		field, _ := openConcurrencyEditor(t, a, 1)
+		field.SetText(text)
+		sendFieldKey(a, field, tcell.KeyEnter)
+		if len(f.wrote) != 0 {
+			t.Errorf("%q wrote %v, want no setter call", text, f.wrote)
+		}
+		if got := a.NoticeText(); !strings.HasPrefix(got, "couldn't change the agent max concurrency setting: ") {
+			t.Errorf("%q notice = %q, want the failed-setting notice", text, got)
+		}
+		if got := permissionsRowsOnTab(a)[1]; got != "agent max concurrency   3 (default)" {
+			t.Errorf("%q row = %q, want unchanged", text, got)
+		}
+	}
+}
+
+func TestSettingsPicker_ConcurrencyEditorTargets(t *testing.T) {
+	const projectPath = "/p/.codemeld/settings.yaml"
+	for _, tc := range []struct {
+		name, source, projectPath string
+		wantOptions               []string
+		wantCurrent               string
+	}{
+		{"project supplies", "project", projectPath, []string{"Global", "This project"}, "This project"},
+		{"global supplies", "global", projectPath, []string{"Global", "This project"}, "Global"},
+		{"default", "default", projectPath, []string{"Global", "This project"}, "Global"},
+		{"no project layer", "global", "", []string{"Global"}, "Global"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			openConcurrencyTab(t, a, (&fakeConcurrency{n: 4, source: tc.source, projectPath: tc.projectPath}).seam())
+			_, target := openConcurrencyEditor(t, a, 1)
+			var options []string
+			for i := range target.GetOptionCount() {
+				target.SetCurrentOption(i)
+				_, label := target.GetCurrentOption()
+				options = append(options, label)
+			}
+			a.cancelSettingsDelete()
+			_, target = openConcurrencyEditor(t, a, 1)
+			if !slices.Equal(options, tc.wantOptions) {
+				t.Errorf("targets = %v, want %v", options, tc.wantOptions)
+			}
+			if _, got := target.GetCurrentOption(); got != tc.wantCurrent {
+				t.Errorf("editor starts on %q, want %q", got, tc.wantCurrent)
+			}
+		})
+	}
+}
+
+func TestSettingsPicker_ConcurrencyEditorWritesTheChosenTarget(t *testing.T) {
+	a := New(nil)
+	f := &fakeConcurrency{n: 3, source: "default", projectPath: "/p/.codemeld/settings.yaml"}
+	openConcurrencyTab(t, a, f.seam())
+	field, target := openConcurrencyEditor(t, a, 1)
+	field.SetText(" 2 ")
+	sendFieldKey(a, field, tcell.KeyTab)
+	if a.app.GetFocus() != target {
+		t.Fatal("Tab in the value field did not move to the target choice")
+	}
+	target.InputHandler()(tcell.NewEventKey(tcell.KeyRight, 0, tcell.ModNone), func(p tview.Primitive) { a.app.SetFocus(p) })
+	target.InputHandler()(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone), func(p tview.Primitive) { a.app.SetFocus(p) })
+	if want := []concurrencyWrite{{2, true}}; !slices.Equal(f.wrote, want) {
+		t.Fatalf("writes = %v, want %v", f.wrote, want)
+	}
+	if a.pages.HasPage(settingsDeletePage) {
+		t.Error("editor still open after submit")
+	}
+	if got := permissionsRowsOnTab(a)[1]; got != "agent max concurrency   2 (project)" {
+		t.Errorf("row = %q", got)
+	}
+	if a.NoticeText() != "" {
+		t.Errorf("notice = %q, want none", a.NoticeText())
+	}
+}
+
+func TestSettingsPicker_ConcurrencyShadowedGlobalWriteNotifies(t *testing.T) {
+	a := New(nil)
+	f := &fakeConcurrency{n: 6, source: "project", projectPath: "/p/.codemeld/settings.yaml", shadow: true}
+	openConcurrencyTab(t, a, f.seam())
+	field, target := openConcurrencyEditor(t, a, 1)
+	target.SetCurrentOption(0)
+	field.SetText("2")
+	sendFieldKey(a, field, tcell.KeyEnter)
+	if want := []concurrencyWrite{{2, false}}; !slices.Equal(f.wrote, want) {
+		t.Fatalf("writes = %v, want %v", f.wrote, want)
+	}
+	want := "updated the global settings file; /p/.codemeld/settings.yaml sets agent max concurrency to 6, which this session keeps using"
+	if got := a.NoticeText(); got != want {
+		t.Errorf("notice = %q, want %q", got, want)
+	}
+	if got := permissionsRowsOnTab(a)[1]; got != "agent max concurrency   6 (project)" {
+		t.Errorf("row = %q, want the project value unchanged", got)
 	}
 }

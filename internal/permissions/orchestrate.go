@@ -881,7 +881,8 @@ func modePosture(ctx context.Context, req MatchRequest, mc ModeContext, deps Aut
 		}
 	}
 	sandboxedWildcard := mc.WildcardOnlyAsk && mc.Mode == modeBuild && req.Kind == subjectKindLiteral && confinedShell(req, mc) && !mc.SettingsBroken
-	if mc.ExternalRead || (mc.ShellPathAsk && !sandboxedWildcard) {
+	// A whole-line ShellPathAsk can come from a single read-only part.
+	if (mc.ExternalRead || (mc.ShellPathAsk && !sandboxedWildcard)) && (mc.Mode != modePlan || planOperationClass(req, mc) == ClassReadOnly) {
 		return Decision{}, false, nil
 	}
 	if mc.NetworkEgress {
@@ -942,7 +943,7 @@ func withDenyNote(reason, note string) string {
 }
 
 func modeDenyReason(req MatchRequest, mc ModeContext) string {
-	base := fmt.Sprintf("%s mode is read-only; this command is classified as mutating", mc.Mode)
+	base := fmt.Sprintf("%s mode is read-only; codemeld could not prove this command read-only", mc.Mode)
 	if req.Kind != subjectKindDirect && req.Kind != subjectKindLiteral {
 		return base
 	}
@@ -980,6 +981,13 @@ func blockedShellShape(command string) string {
 		return "a pipe combined with ;, &&, or || control-flow separators in one command"
 	case hasSeparatorEchoBlock(command):
 		return "echo separator blocks"
+	}
+	raw, err := tokenizeShell(command)
+	switch {
+	case err != nil:
+		return "quoting codemeld cannot parse"
+	case slices.ContainsFunc(raw, func(token ShellToken) bool { return strings.HasPrefix(token.Raw, "#") }):
+		return "shell comments (#)"
 	default:
 		return "mutating shell commands"
 	}

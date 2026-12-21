@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/goccy/go-yaml"
+	"golang.org/x/sys/unix"
 )
 
 func ignoreFile(home string) string {
@@ -136,5 +137,29 @@ func TestSetIgnored_LeavesTheApprovalStoreAlone(t *testing.T) {
 	mustSetIgnored(t, home, t.TempDir(), true)
 	if after := snapshot(t, approved(home)); after != before {
 		t.Fatalf("approval store changed:\n got=%#v\nwant=%#v", after, before)
+	}
+}
+
+func TestSetIgnored_RemovalUnderRestrictiveUmaskKeepsTheStoreReadable(t *testing.T) {
+	home, kept, removed := t.TempDir(), canonical(t, t.TempDir()), canonical(t, t.TempDir())
+	mustSetIgnored(t, home, kept, true)
+	mustSetIgnored(t, home, removed, true)
+
+	prev := unix.Umask(0o400)
+	err := SetIgnored(home, removed, false)
+	unix.Umask(prev)
+	if err != nil {
+		t.Fatalf("SetIgnored(%s, false) under umask 0400: %v", removed, err)
+	}
+
+	info, err := os.Lstat(ignoreFile(home))
+	if err != nil {
+		t.Fatalf("stat ignore file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("ignore file mode = %v, want 0600", info.Mode().Perm())
+	}
+	if got, ok := IgnoredProjects(home); !ok || !slices.Equal(got, []string{kept}) {
+		t.Fatalf("IgnoredProjects = %v, %v, want [%s], true", got, ok, kept)
 	}
 }

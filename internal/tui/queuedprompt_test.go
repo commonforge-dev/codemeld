@@ -1377,3 +1377,9 @@ func TestSubmitLiteral_ClearsOneShotMarkerOnEveryOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestUserMessageAdded_ReturnsWhenTheEventLoopStops(t *testing.T) {
+	assertReturnsWhenLoopStops(t, func(a *App) {
+		a.UserMessageAdded(make(chan struct{}), nil, "queued", nil)
+	})
+}

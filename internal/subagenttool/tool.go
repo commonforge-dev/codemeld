@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -74,7 +75,6 @@ type Deps struct {
 	// WritableFolders returns the symlink-resolved writable folders a child may be handed paths in
 	// right now, or none when the agent whose mode ctx carries could not write them itself without asking.
 	WritableFolders func(context.Context) []string
-	ChildModel      func(model.Selection) (provider.Client, error)
 }
 
 type Tool struct {
@@ -110,7 +110,7 @@ func (t *Tool) Advertise() tools.Metadata {
 			"codemeld appends one fixed sentence to the instructions asking the child to name each refused operation and its impact in its reply. " +
 			"Omit files, files_delete, files_move and files_mkdir, or pass them empty, to start a read-only child: it is offered only read tools, " +
 			"cannot create, edit, delete, move or make anything, and is the only form usable in Plan mode. " +
-			"Omit model to run the child on this agent's model and effort; give model as provider/id to run it on another catalogued model.",
+			"The child always runs on the main agent's model and effort; leave out model and effort.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -148,11 +148,11 @@ func (t *Tool) Advertise() tools.Metadata {
 				},
 				modelArg: map[string]any{
 					"type":        "string",
-					"description": "The model the child runs on, as provider/id (the same form as codemeld run --model), split on the first /. It must be a catalogued model. Optional; omit it to run on this agent's model and effort.",
+					"description": "Leave this out: the child always runs on the main agent's model.",
 				},
 				effortArg: map[string]any{
 					"type":        "string",
-					"description": "The reasoning effort for the chosen model: one it advertises, or no-reasoning. Defaults to no-reasoning. Only valid with model.",
+					"description": "Leave this out: the child always runs on the main agent's effort.",
 				},
 			},
 			"required":             []string{instructionsArg},
@@ -233,16 +233,8 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 	if !ok {
 		return failResult("no model is resolvable, so no child agent can start"), nil
 	}
-	chosen := sel != nil && *sel != snap.Model
-	if sel != nil {
-		if t.deps.ChildModel == nil {
-			return failResult("no child model can be built here, so no child agent started"), nil
-		}
-		client, err := t.deps.ChildModel(*sel)
-		if err != nil {
-			return failResult("the child agent's model cannot be used, so no child agent started: " + err.Error()), nil
-		}
-		snap.Model, snap.ModelSource, snap.Client = *sel, model.SourceProject, client
+	if sel != nil && *sel != snap.Model {
+		return failResult(refuseModelChoice), nil
 	}
 	ctx = vcs.WithConfinementMode(ctx, snap.Mode)
 	invocation := ids.NewV7()
@@ -280,7 +272,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 
 	// A failed start record stops the child, so the journal opened above has to be resolved by
 	// hand here: subagent.Run, which normally does it, is never reached.
-	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap, chosen)
+	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap, false)
 	if err := events.EmitChildAgentStart(store, t.deps.ProjectRoot, start, roots...); err != nil {
 		if journal != nil {
 			journal.Finish(subagent.ReasonFailed)
@@ -574,43 +566,28 @@ func (t *Tool) validate(ctx context.Context, args map[string]any) (string, map[s
 	return instruction, suppliedSet(write, filesGiven), suppliedSet(remove, deletesGiven), moves, dirs, sel, nil
 }
 
+const refuseModelChoice = "a child agent runs on the main agent's model and effort; leave out model and effort"
+
 func optionalSelection(args map[string]any) (*model.Selection, error) {
-	name, modelGiven, err := optionalString(args, modelArg)
-	if err != nil {
-		return nil, err
+	name, nameOK := selectionString(args, modelArg)
+	effort, effortOK := selectionString(args, effortArg)
+	if !nameOK || !effortOK {
+		return nil, errors.New(refuseModelChoice)
 	}
-	effort, effortGiven, err := optionalString(args, effortArg)
-	if err != nil {
-		return nil, err
-	}
-	if !modelGiven {
-		if effortGiven {
-			return nil, fmt.Errorf("argument %q %q needs argument %q; omit both to run on this agent's model and effort", effortArg, effort, modelArg)
-		}
+	if name == "" && effort == "" {
 		return nil, nil
 	}
 	providerID, id, ok := strings.Cut(name, "/")
-	if !ok || providerID == "" || id == "" {
-		return nil, fmt.Errorf("argument %q %q must have the form provider/id with both parts non-empty", modelArg, name)
-	}
-	if !effortGiven {
-		effort = model.EffortNoReasoning
-	} else if effort == "" {
-		return nil, fmt.Errorf("argument %q %q must not be empty; omit it for %s", effortArg, effort, model.EffortNoReasoning)
+	if effort == "" || !ok || providerID == "" || id == "" {
+		return nil, errors.New(refuseModelChoice)
 	}
 	return &model.Selection{Provider: providerID, ID: id, Effort: effort}, nil
 }
 
-func optionalString(args map[string]any, key string) (string, bool, error) {
-	raw, ok := args[key]
-	if !ok {
-		return "", false, nil
-	}
+func selectionString(args map[string]any, key string) (string, bool) {
+	raw, given := args[key]
 	s, ok := raw.(string)
-	if !ok {
-		return "", true, fmt.Errorf("argument %q must be a string; got %v", key, raw)
-	}
-	return s, true, nil
+	return s, ok || !given
 }
 
 const writableFolderNote = "; in Auto edits a path may also be inside a declared writable folder"

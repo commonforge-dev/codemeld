@@ -4097,8 +4097,12 @@ func TestDispatchTool_RoutineVCSWriteRunsWithoutAskingInSandboxedAutoEdits(t *te
 				if _, err := DispatchTool(context.Background(), "vcs_restore_file", map[string]any{"path": "gone.txt"}, t.TempDir(), repo, reg, auth); err != nil {
 					t.Fatalf("DispatchTool(vcs_restore_file gone.txt) = %v, want the deleted file restored", err)
 				}
-				if run.calls != 2 || run.gotSpec.Argv[len(run.gotSpec.Argv)-1] != "gone.txt" || slices.Contains(run.gotSpec.Argv, "--") {
-					t.Fatalf("exec=%d last argv=%q, want the query then the restore of gone.txt", run.calls, run.gotSpec.Argv)
+				wantOperand := map[string]string{"hg": "path:gone.txt"}[name]
+				if wantOperand == "" {
+					wantOperand = "gone.txt"
+				}
+				if run.calls != 2 || run.gotSpec.Argv[len(run.gotSpec.Argv)-1] != wantOperand || slices.Contains(run.gotSpec.Argv, "--") {
+					t.Fatalf("exec=%d last argv=%q, want the query then the restore of %s", run.calls, run.gotSpec.Argv, wantOperand)
 				}
 
 				expr, switchArgv := map[string]string{"hg": "null", "jj": "main+"}[name], map[string][]string{"hg": {"hg", "update", "main"}, "jj": {"jj", "edit", "main"}}[name]

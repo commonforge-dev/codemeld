@@ -340,6 +340,47 @@ func TestGrepTool_IncludeBasenameFilter(t *testing.T) {
 	}
 }
 
+func TestGrepTool_IncludePatternForms(t *testing.T) {
+	root := t.TempDir()
+	mkdirAll(t, filepath.Join(root, "sub"))
+	for _, name := range []string{"a.md", "b.md", "c.md", "x.go", filepath.Join("sub", "d.md")} {
+		writeFile(t, filepath.Join(root, name), "needle\n")
+	}
+	tool := newGrepToolIn(t, root)
+
+	cases := []struct {
+		include string
+		want    []string
+	}{
+		{"{a,b}.md", []string{"a.md", "b.md"}},
+		{"*.go", []string{"x.go"}},
+		{"?.md", []string{"a.md", "b.md", "c.md", "sub/d.md"}},
+		{"[ab].md", []string{"a.md", "b.md"}},
+		{"*.txt", nil},
+		{"sub/*.md", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.include, func(t *testing.T) {
+			res, _ := invokeGrep(t, tool, map[string]any{"pattern": "needle", "include": tc.include})
+			var want []string
+			for _, f := range tc.want {
+				want = append(want, f+":1:match:needle")
+			}
+			if got := grepLines(t, res); !reflect.DeepEqual(got, want) {
+				t.Fatalf("grep(include:%s) = %v, want %v", tc.include, got, want)
+			}
+		})
+	}
+}
+
+func TestGrepTool_IncludeDescriptionNamesAlternatives(t *testing.T) {
+	props := newGrepToolIn(t, t.TempDir()).Advertise().Parameters["properties"].(map[string]any)
+	desc, _ := props["include"].(map[string]any)["description"].(string)
+	if !strings.Contains(desc, "{alt,alt}") {
+		t.Fatalf("include description = %q, want it to name {alt,alt}", desc)
+	}
+}
+
 // TestGrepTool_BinarySkipped pins Done-when 5: a binary file is not searched and its bytes never
 // reach the output; a short notice records the skip.
 func TestGrepTool_BinarySkipped(t *testing.T) {
@@ -506,6 +547,8 @@ func TestGrepTool_ArgumentValidation(t *testing.T) {
 		{"pattern wrong type", map[string]any{"pattern": 5}, "must be a string"},
 		{"include wrong type", map[string]any{"pattern": "x", "include": 5}, "must be a string"},
 		{"malformed include glob", map[string]any{"pattern": "x", "include": "[abc"}, "malformed include glob"},
+		{"unbalanced include brace", map[string]any{"pattern": "x", "include": "{a,b.md"}, "malformed include glob"},
+		{"unbalanced include bracket", map[string]any{"pattern": "x", "include": "[a.md"}, "malformed include glob"},
 		{"limit zero", map[string]any{"pattern": "x", "limit": 0}, "limit must be >= 1"},
 		{"limit over max", map[string]any{"pattern": "x", "limit": GrepMaxLimit + 1}, "maximum of " + strconv.Itoa(GrepMaxLimit)},
 		{"limit wrong type", map[string]any{"pattern": "x", "limit": "ten"}, "must be an integer"},

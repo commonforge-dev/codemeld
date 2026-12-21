@@ -19,6 +19,7 @@ import (
 
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
@@ -291,89 +292,50 @@ func TestPasteMixedTextImagePathKeepsTokenInPlace(t *testing.T) {
 	}
 }
 
-// TestPasteOutOfRootImagePathBlocked proves a pasted image path that escapes the project
-// root (here an in-root symlink to an out-of-root file) is a concrete rejection at the paste
-// boundary: nothing is attached, the pasted text is left editable, a notice is shown, and a
-// subsequent submit is blocked rather than sending the rejected path as prose.
-func TestPasteOutOfRootImagePathBlocked(t *testing.T) {
-	var gotText []string
-	var gotParts [][]sessions.ContentPart
-	a, root := newImagePathApp(t, &gotText, &gotParts)
-	outside := t.TempDir()
-	writeFile(t, filepath.Join(outside, "secret.png"), pngMagic+"data")
-	if err := os.Symlink(filepath.Join(outside, "secret.png"), filepath.Join(root, "link.png")); err != nil {
-		t.Fatalf("symlink setup: %v", err)
+func blockImages(a *App, root string, names ...string) {
+	var entries []permissions.BlockedEntry
+	for _, name := range names {
+		entries = append(entries, permissions.BlockedEntry{Path: filepath.Join(root, name), Source: "test"})
 	}
+	a.SetFileRefBlocked(permissions.NewBlockedPaths(a.home, entries))
+}
 
-	pasteInto(a.input, "link.png")
-
-	if n := len(a.input.imageAttachments()); n != 0 {
-		t.Fatalf("pending attachments = %d, want 0 for an out-of-root pasted path", n)
+func assertSentWithRejectionNotice(t *testing.T, a *App, gotText []string, gotParts [][]sessions.ContentPart, wantText, wantNotice string) {
+	t.Helper()
+	if len(gotText) != 1 || gotText[0] != wantText {
+		t.Fatalf("submitted text = %q, want [%q] with the rejected path kept", gotText, wantText)
 	}
-	if got := a.input.GetText(); got != "link.png" {
-		t.Fatalf("input after rejected paste = %q, want the path retained for editing", got)
+	if len(gotParts) != 1 || len(gotParts[0]) != 0 {
+		t.Fatalf("submitted parts = %v, want no image part for the rejected path", gotParts)
 	}
-	if a.transcript.notice == "" {
-		t.Fatal("rejected pasted image path left no friendly notice")
+	if got := a.input.GetText(); got != "" {
+		t.Fatalf("input after submit = %q, want cleared", got)
 	}
-	if a.submitCurrent() {
-		t.Fatal("submitCurrent accepted a rejected pasted image reference")
-	}
-	if len(gotText) != 0 || len(gotParts) != 0 {
-		t.Fatalf("submit hook called with text=%v parts=%v, want no submission", gotText, gotParts)
+	if got := a.transcript.notice; got != wantNotice {
+		t.Fatalf("notice = %q, want %q", got, wantNotice)
 	}
 }
 
-// TestSubmitCurrent_BlocksConcreteImagePathRejections proves an image-like typed path
-// that resolves to a concrete rejected image reference does not silently become prose.
-func TestSubmitCurrent_BlocksConcreteImagePathRejections(t *testing.T) {
+func TestPasteRejectedImagePathIsSentWithNotice(t *testing.T) {
 	cases := []struct {
-		name string
-		// setup writes any fixtures under root and returns the token to type. Returning
-		// the token lets a case build an absolute out-of-root path or an in-root symlink
-		// whose name is not known until the temp dirs exist.
-		setup func(t *testing.T, root string) string
+		name, reason string
+		setup        func(t *testing.T, a *App, root string)
 	}{
 		{
-			name: "invalid image bytes",
-			setup: func(t *testing.T, root string) string {
-				writeFile(t, filepath.Join(root, "fake.png"), "not a png")
-				return "fake.png"
-			},
-		},
-		{
-			name: "oversize image",
-			setup: func(t *testing.T, root string) string {
-				writeFile(t, filepath.Join(root, "big.png"), pngMagic+strings.Repeat("\x00", maxImageBytes+1-len(pngMagic)))
-				return "big.png"
-			},
-		},
-		{
-			name: "ignored image",
-			setup: func(t *testing.T, root string) string {
-				writeFile(t, filepath.Join(root, "secrets", "key.png"), pngMagic+"data")
-				writeFile(t, filetools.ProjectCodemeldignorePath(root), "secrets\n")
-				return "secrets/key.png"
-			},
-		},
-		{
-			name: "absolute out-of-root png",
-			setup: func(t *testing.T, root string) string {
-				outside := t.TempDir()
-				token := filepath.Join(outside, "secret.png")
-				writeFile(t, token, pngMagic+"data")
-				return token
-			},
-		},
-		{
-			name: "in-root symlink to out-of-root png",
-			setup: func(t *testing.T, root string) string {
+			name:   "in-root symlink to out-of-root png",
+			reason: "path is outside the project root",
+			setup: func(t *testing.T, a *App, root string) {
 				outside := t.TempDir()
 				writeFile(t, filepath.Join(outside, "secret.png"), pngMagic+"data")
-				if err := os.Symlink(filepath.Join(outside, "secret.png"), filepath.Join(root, "link.png")); err != nil {
-					t.Fatalf("symlink setup: %v", err)
-				}
-				return "link.png"
+				symlink(t, filepath.Join(outside, "secret.png"), filepath.Join(root, "link.png"))
+			},
+		},
+		{
+			name:   "blocked in-project png",
+			reason: "path is blocked",
+			setup: func(t *testing.T, a *App, root string) {
+				writeFile(t, filepath.Join(root, "link.png"), pngMagic+"data")
+				blockImages(a, root, "link.png")
 			},
 		},
 	}
@@ -382,23 +344,214 @@ func TestSubmitCurrent_BlocksConcreteImagePathRejections(t *testing.T) {
 			var gotText []string
 			var gotParts [][]sessions.ContentPart
 			a, root := newImagePathApp(t, &gotText, &gotParts)
-			token := tc.setup(t, root)
-			input := "look at " + token
-			a.input.SetText(input)
+			tc.setup(t, a, root)
+			wantNotice := "cannot attach link.png: " + tc.reason
 
-			if a.submitCurrent() {
-				t.Fatal("submitCurrent accepted a rejected typed image reference")
+			pasteInto(a.input, "link.png")
+
+			if n := len(a.input.imageAttachments()); n != 0 {
+				t.Fatalf("pending attachments = %d, want 0 for a rejected pasted path", n)
 			}
-			if len(gotText) != 0 || len(gotParts) != 0 {
-				t.Fatalf("submit hook called with text=%v parts=%v, want no submission", gotText, gotParts)
+			if got := a.input.GetText(); got != "link.png" {
+				t.Fatalf("input after rejected paste = %q, want the path retained for editing", got)
 			}
-			if got := a.input.GetText(); got != input {
-				t.Fatalf("input after rejection = %q, want retained %q", got, input)
+			if got := a.transcript.notice; got != wantNotice {
+				t.Fatalf("paste notice = %q, want %q", got, wantNotice)
 			}
-			if a.transcript.notice == "" {
-				t.Fatal("rejected image path left no friendly notice")
+			a.ClearNotice()
+			if !a.submitCurrent() {
+				t.Fatal("submitCurrent refused a prompt with a rejected pasted image reference")
 			}
+			assertSentWithRejectionNotice(t, a, gotText, gotParts, "link.png", wantNotice)
 		})
+	}
+}
+
+func TestSubmitCurrent_SendsConcreteImagePathRejections(t *testing.T) {
+	cases := []struct {
+		name, reason string
+		setup        func(t *testing.T, a *App, root string) string
+	}{
+		{
+			name:   "invalid image bytes",
+			reason: "not a supported image file",
+			setup: func(t *testing.T, a *App, root string) string {
+				writeFile(t, filepath.Join(root, "fake.png"), "not a png")
+				return "fake.png"
+			},
+		},
+		{
+			name:   "oversize image",
+			reason: "image is larger than the 10 MB limit",
+			setup: func(t *testing.T, a *App, root string) string {
+				writeFile(t, filepath.Join(root, "big.png"), pngMagic+strings.Repeat("\x00", 10<<20+1-len(pngMagic)))
+				return "big.png"
+			},
+		},
+		{
+			name:   "ignored image",
+			reason: "path is excluded by codemeldignore",
+			setup: func(t *testing.T, a *App, root string) string {
+				writeFile(t, filepath.Join(root, "secrets", "key.png"), pngMagic+"data")
+				writeFile(t, filetools.ProjectCodemeldignorePath(root), "secrets\n")
+				return "secrets/key.png"
+			},
+		},
+		{
+			name:   "absolute out-of-root png",
+			reason: "path is outside the project root",
+			setup: func(t *testing.T, a *App, root string) string {
+				token := filepath.Join(t.TempDir(), "secret.png")
+				writeFile(t, token, pngMagic+"data")
+				return token
+			},
+		},
+		{
+			name:   "in-root symlink to out-of-root png",
+			reason: "path is outside the project root",
+			setup: func(t *testing.T, a *App, root string) string {
+				outside := t.TempDir()
+				writeFile(t, filepath.Join(outside, "secret.png"), pngMagic+"data")
+				symlink(t, filepath.Join(outside, "secret.png"), filepath.Join(root, "link.png"))
+				return "link.png"
+			},
+		},
+		{
+			name:   "blocked in-project png",
+			reason: "path is blocked",
+			setup: func(t *testing.T, a *App, root string) string {
+				writeFile(t, filepath.Join(root, "private.png"), pngMagic+"data")
+				blockImages(a, root, "private.png")
+				return "private.png"
+			},
+		},
+		{
+			name:   "@-prefixed blocked in-project png",
+			reason: "path is blocked",
+			setup: func(t *testing.T, a *App, root string) string {
+				writeFile(t, filepath.Join(root, "private.png"), pngMagic+"data")
+				blockImages(a, root, "private.png")
+				return "@private.png"
+			},
+		},
+		{
+			name:   "symlink to a blocked in-project png",
+			reason: "path is blocked",
+			setup: func(t *testing.T, a *App, root string) string {
+				writeFile(t, filepath.Join(root, "private.png"), pngMagic+"data")
+				symlink(t, filepath.Join(root, "private.png"), filepath.Join(root, "shot.png"))
+				blockImages(a, root, "private.png")
+				return "shot.png"
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotText []string
+			var gotParts [][]sessions.ContentPart
+			a, root := newImagePathApp(t, &gotText, &gotParts)
+			token := tc.setup(t, a, root)
+			sent := strings.TrimPrefix(token, "@")
+			a.input.SetText("look at " + token)
+
+			if !a.submitCurrent() {
+				t.Fatal("submitCurrent refused a prompt with a rejected typed image reference")
+			}
+			assertSentWithRejectionNotice(t, a, gotText, gotParts, "look at "+sent, "cannot attach "+filepath.Base(sent)+": "+tc.reason)
+		})
+	}
+}
+
+func TestImageAliasInBlockedFolderIsRefused(t *testing.T) {
+	cases := []struct {
+		name, token string
+		how         string
+		wantAttach  bool
+	}{
+		{name: "typed", token: "hidden/preview.png", how: "typed"},
+		{name: "@-prefixed", token: "@hidden/preview.png", how: "typed"},
+		{name: "pasted", token: "hidden/preview.png", how: "pasted"},
+		{name: "picked", token: "hidden/preview.png", how: "picked"},
+		{name: "permitted alias typed", token: "allowed.png", how: "typed", wantAttach: true},
+		{name: "permitted alias picked", token: "allowed.png", how: "picked", wantAttach: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotText []string
+			var gotParts [][]sessions.ContentPart
+			a, root := newImagePathApp(t, &gotText, &gotParts)
+			writeFile(t, filepath.Join(root, "public.png"), pngMagic+"data")
+			if err := os.MkdirAll(filepath.Join(root, "hidden"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, filepath.Join(root, "public.png"), filepath.Join(root, "hidden", "preview.png"))
+			symlink(t, filepath.Join(root, "public.png"), filepath.Join(root, "allowed.png"))
+			blockImages(a, root, "hidden")
+
+			switch tc.how {
+			case "picked":
+				field, _ := openFilePickerWithRows(t, a, "", tc.token)
+				pressPickerKey(field, tcell.KeyEnter)
+				atts := a.input.imageAttachments()
+				if tc.wantAttach {
+					if len(atts) != 1 {
+						t.Fatalf("attachments = %v, want the permitted alias attached", atts)
+					}
+					return
+				}
+				if len(atts) != 0 || !strings.Contains(a.transcript.notice, "path is blocked") {
+					t.Fatalf("attachments = %d, notice = %q; want none attached and a blocked notice", len(atts), a.transcript.notice)
+				}
+				return
+			case "pasted":
+				pasteInto(a.input, tc.token)
+				if n := len(a.input.imageAttachments()); n != 0 {
+					t.Fatalf("pending attachments = %d, want 0 for a pasted alias in a blocked folder", n)
+				}
+				a.ClearNotice()
+			default:
+				a.input.SetText("look " + tc.token)
+			}
+			if !a.submitCurrent() {
+				t.Fatal("submitCurrent refused the prompt")
+			}
+			if tc.wantAttach {
+				if len(gotParts) != 1 || len(gotParts[0]) != 1 {
+					t.Fatalf("submitted parts = %v, want the permitted alias attached", gotParts)
+				}
+				return
+			}
+			sent := strings.TrimPrefix(tc.token, "@")
+			if tc.how == "typed" {
+				sent = "look " + sent
+			}
+			assertSentWithRejectionNotice(t, a, gotText, gotParts, sent, "cannot attach preview.png: path is blocked")
+		})
+	}
+}
+
+func TestSubmitCurrent_NoticeNamesEveryRejectedImagePath(t *testing.T) {
+	var gotText []string
+	var gotParts [][]sessions.ContentPart
+	a, root := newImagePathApp(t, &gotText, &gotParts)
+	writeFile(t, filepath.Join(root, "fake.png"), "not a png")
+	writeFile(t, filepath.Join(root, "diagram.png"), pngMagic+"data")
+	outside := filepath.Join(t.TempDir(), "secret.png")
+	writeFile(t, outside, pngMagic+"data")
+
+	a.input.SetText("see fake.png diagram.png " + outside)
+	if !a.submitCurrent() {
+		t.Fatal("submitCurrent refused a prompt with rejected image references")
+	}
+	if len(gotText) != 1 || gotText[0] != "see fake.png "+outside {
+		t.Fatalf("submitted text = %q, want the rejected paths kept and the valid one removed", gotText)
+	}
+	if len(gotParts) != 1 || len(gotParts[0]) != 1 || gotParts[0][0].Type != "image_url" {
+		t.Fatalf("submitted parts = %v, want one image_url part for diagram.png", gotParts)
+	}
+	want := "cannot attach fake.png: not a supported image file; cannot attach secret.png: path is outside the project root"
+	if got := a.transcript.notice; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
 	}
 }
 
@@ -483,31 +636,20 @@ func TestSubmitCurrent_DropsFileRefAt(t *testing.T) {
 	}
 }
 
-func TestSubmitCurrent_FileRefAtOutOfRootImageBlocked(t *testing.T) {
-	var gotText []string
-	var gotParts [][]sessions.ContentPart
-	a, root := newImagePathApp(t, &gotText, &gotParts)
-	writeFile(t, filepath.Join(root, "..", "outside.png"), pngMagic+"data")
+func TestSubmitCurrent_FileRefAtOutOfRootImageSent(t *testing.T) {
+	for _, input := range []string{"look at ../outside.png", "look at @../outside.png"} {
+		t.Run(input, func(t *testing.T) {
+			var gotText []string
+			var gotParts [][]sessions.ContentPart
+			a, root := newImagePathApp(t, &gotText, &gotParts)
+			writeFile(t, filepath.Join(root, "..", "outside.png"), pngMagic+"data")
 
-	a.input.SetText("look at ../outside.png")
-	if a.submitCurrent() {
-		t.Fatal("submitCurrent accepted an out-of-root image path")
-	}
-	want := a.transcript.notice
-	if want == "" {
-		t.Fatal("out-of-root image path left no notice")
-	}
-	a.ClearNotice()
-
-	a.input.SetText("look at @../outside.png")
-	if a.submitCurrent() {
-		t.Fatal("submitCurrent accepted an out-of-root @ image path")
-	}
-	if len(gotText) != 0 {
-		t.Fatalf("submit hook called with %q, want no submission", gotText)
-	}
-	if got := a.transcript.notice; got != want {
-		t.Fatalf("notice = %q, want %q", got, want)
+			a.input.SetText(input)
+			if !a.submitCurrent() {
+				t.Fatal("submitCurrent refused a prompt with an out-of-root image path")
+			}
+			assertSentWithRejectionNotice(t, a, gotText, gotParts, "look at ../outside.png", "cannot attach outside.png: path is outside the project root")
+		})
 	}
 }
 
@@ -1851,38 +1993,39 @@ func TestApp_ShutdownEndsNetworkPromptWaitsWithQueuedCallbacksLeftInert(t *testi
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			var call chan networkCall
+			var got networkCall
 			var release func()
 			if tc == "queued show" {
 				release = blockEventLoop(a)
-				call = promptNetworkAsync(a, ctx, "one.example")
+				call := promptNetworkAsync(a, ctx, "one.example")
+				select {
+				case got := <-call:
+					release()
+					t.Fatalf("PromptNetwork returned %+v before shutdown while its UI callback was still queued", got)
+				case <-time.After(50 * time.Millisecond):
+				}
+				a.BeginShutdown()
+				got = awaitNetworkCall(t, a, call)
 			} else {
-				call = promptNetworkAsync(a, ctx, "one.example")
+				call := promptNetworkAsync(a, ctx, "one.example")
 				waitNetworkPrompt(t, a, "one.example")
 				release = blockEventLoop(a)
 				cancel()
+				got = awaitNetworkCall(t, a, call)
+				if !errors.Is(got.err, context.Canceled) {
+					release()
+					t.Fatalf("cancelled prompt = %+v, want context.Canceled before shutdown", got)
+				}
+				a.BeginShutdown()
 			}
-			select {
-			case got := <-call:
-				release()
-				t.Fatalf("PromptNetwork returned %+v before shutdown while its UI callback was still queued", got)
-			case <-time.After(50 * time.Millisecond):
-			}
-			a.BeginShutdown()
-			got := awaitNetworkCall(t, a, call)
 			release()
 			if got.err == nil || got.opt != OptionDeny {
 				t.Fatalf("prompt = %+v, want a refusal", got)
 			}
 
-			shown := true
-			waitOnLoop(t, a, "queued callbacks", func() bool {
-				shown = a.network != nil || a.pages.HasPage(promptBasePage)
-				return true
+			waitOnLoop(t, a, "no network prompt on screen after the queued callbacks", func() bool {
+				return a.network == nil && !a.pages.HasPage(promptBasePage)
 			})
-			if shown {
-				t.Fatal("a queued network prompt callback mounted a prompt after shutdown")
-			}
 		})
 	}
 }

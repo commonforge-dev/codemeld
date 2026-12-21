@@ -4161,3 +4161,84 @@ func TestF1940_OpenRouterModelsDialog_OfferedLevelsThroughProductionDepsAndStore
 		t.Fatalf("rejected dials = %d, want none", n)
 	}
 }
+
+func TestStartTUI_SettingsRemovesTheCurrentProjectFromTheIgnoredList(t *testing.T) {
+	home := t.TempDir()
+	project := mustCanonical(t, t.TempDir())
+	other := mustCanonical(t, t.TempDir())
+	for _, root := range []string{project, other} {
+		if err := trust.SetIgnored(home, root, true); err != nil {
+			t.Fatalf("seed ignored %s: %v", root, err)
+		}
+	}
+	result := &BootstrapResult{
+		Home: home, LaunchDir: project, ProjectRoot: project, Session: mkStore(t),
+		TrustDecision: trust.Decision{Reason: trust.ReasonNoRecord, Root: project},
+	}
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+	if !app.SubmitInput("/settings") {
+		t.Fatal("/settings rejected")
+	}
+
+	if !app.RemoveIgnoredProjectForTest(project) {
+		t.Fatal("the ignored projects page has no row for the current project")
+	}
+	if roots, ok := trust.IgnoredProjects(home); !ok || !slices.Equal(roots, []string{other}) {
+		t.Fatalf("ignored projects on disk = %q (readable %v), want only %q", roots, ok, other)
+	}
+	if want := "This is the current project: its settings stay ignored until you restart codemeld here and approve it."; !strings.Contains(app.NoticeText(), want) {
+		t.Fatalf("notice = %q, want it to contain %q", app.NoticeText(), want)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(projectSettingsPath(project)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectSettingsPath(project), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	gateTrust(home, project, project, strings.NewReader("\n"), &stderr, true)
+	if want := "Do you trust " + project + "?"; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("gateTrust after the removal printed %q, want the approval prompt", stderr.String())
+	}
+}
+
+func TestStartTUI_SettingsRemovesAnIgnoredProjectWhoseFolderIsGone(t *testing.T) {
+	home := t.TempDir()
+	project := mustCanonical(t, t.TempDir())
+	gone := filepath.Join(mustCanonical(t, t.TempDir()), "gone")
+	if err := os.Mkdir(gone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{project, gone} {
+		if err := trust.SetIgnored(home, root, true); err != nil {
+			t.Fatalf("seed ignored %s: %v", root, err)
+		}
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	result := &BootstrapResult{
+		Home: home, LaunchDir: project, ProjectRoot: project, Session: mkStore(t),
+		TrustDecision: trust.Decision{Reason: trust.ReasonNoRecord, Root: project},
+	}
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+	if !app.SubmitInput("/settings") {
+		t.Fatal("/settings rejected")
+	}
+
+	if !app.RemoveIgnoredProjectForTest(gone) {
+		t.Fatal("the ignored projects page has no row for the deleted folder")
+	}
+	if want := gone + " removed from the ignored projects"; !strings.HasPrefix(app.NoticeText(), want) {
+		t.Fatalf("notice = %q, want it to start with %q", app.NoticeText(), want)
+	}
+	if rows := app.IgnoredProjectsPageRowsForTest(); !slices.Equal(rows, []string{"  " + project + " — this project"}) {
+		t.Fatalf("refreshed page rows = %q, want only the current project", rows)
+	}
+	if roots, ok := trust.IgnoredProjects(home); !ok || !slices.Equal(roots, []string{project}) {
+		t.Fatalf("ignored projects on disk = %q (readable %v), want only %q", roots, ok, project)
+	}
+}

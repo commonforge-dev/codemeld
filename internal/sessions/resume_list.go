@@ -188,7 +188,11 @@ func ListResumableAll(home string) ([]ListEntry, []ListAllSkip, error) {
 		}
 		merged = append(merged, list...)
 	}
+	result, skips := dedupeListEntries(merged, skips)
+	return result, skips, nil
+}
 
+func dedupeListEntries(merged []ListEntry, skips []ListAllSkip) ([]ListEntry, []ListAllSkip) {
 	winners := map[string]ListEntry{}
 	for _, e := range merged {
 		kept, seen := winners[e.ID]
@@ -202,8 +206,7 @@ func ListResumableAll(home string) ([]ListEntry, []ListAllSkip, error) {
 		}
 		skips = append(skips, ListAllSkip{ID: loser.ID, Folder: loser.Folder, Duplicate: true})
 	}
-	result := slices.SortedFunc(maps.Values(winners), compareListEntries)
-	return result, skips, nil
+	return slices.SortedFunc(maps.Values(winners), compareListEntries), skips
 }
 
 func preferListEntry(a, b ListEntry) bool {
@@ -223,6 +226,17 @@ func scanListEntry(id, path, folderPath string) (ListEntry, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	entry, err := scanOpenedListEntry(id, path, f)
+	if err != nil {
+		return ListEntry{}, err
+	}
+	if err := checkFolderFileMatch(id, folderPath, entry.Folder); err != nil {
+		return ListEntry{}, err
+	}
+	return entry, nil
+}
+
+func scanOpenedListEntry(id, path string, f *os.File) (ListEntry, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return ListEntry{}, err
@@ -250,9 +264,6 @@ func scanListEntry(id, path, folderPath string) (ListEntry, error) {
 	}
 	meta, err := parseMetadataLine(metaLine)
 	if err != nil {
-		return ListEntry{}, err
-	}
-	if err := checkFolderFileMatch(id, folderPath, meta.Folder); err != nil {
 		return ListEntry{}, err
 	}
 

@@ -1625,8 +1625,6 @@ func TestSessionsShow_JSON_KeepsEmptyContentAndArgumentShapes(t *testing.T) {
 	}
 }
 
-// showKinds is a hand-written copy because internal/events publishes no
-// enumeration of its kind constants; this pins the copy to that source.
 func TestSessionsShow_KindListMatchesEventsPackage(t *testing.T) {
 	const payloadsPath = "../events/payloads.go"
 	file, err := parser.ParseFile(token.NewFileSet(), payloadsPath, nil, 0)
@@ -1663,13 +1661,19 @@ func TestSessionsShow_KindListMatchesEventsPackage(t *testing.T) {
 	if len(declared) == 0 {
 		t.Fatalf("no Kind… constants found in %s", payloadsPath)
 	}
+	var stdout, stderr bytes.Buffer
+	Run(context.Background(), []string{"codemeld", "sessions", "show", filepath.Join(t.TempDir(), "s.json"), "--kind", "nope"}, &stdout, &stderr)
+	_, list, found := strings.Cut(strings.TrimSpace(stderr.String()), "valid kinds: ")
+	if !found {
+		t.Fatalf("invalid --kind diagnostic lists no valid kinds: %q", stderr.String())
+	}
 	accepted := map[string]bool{}
-	for _, k := range showKinds {
+	for _, k := range strings.Split(list, ", ") {
 		accepted[k] = true
 	}
 	for k := range declared {
 		if !accepted[k] {
-			t.Errorf("--kind rejects recorded event kind %q; add it to showKinds", k)
+			t.Errorf("--kind rejects recorded event kind %q; add it to the accepted kinds", k)
 		}
 	}
 	for k := range accepted {
@@ -5397,7 +5401,10 @@ func TestSessionsList_ShowsGeneratedTitleFromDisk(t *testing.T) {
 	}
 
 	code, out, errOut = runList(t, "--json")
-	var rows []listRow
+	var rows []struct {
+		Name string `json:"name"`
+		ID   string `json:"id"`
+	}
 	if code != 0 || json.Unmarshal([]byte(out), &rows) != nil || len(rows) != 1 {
 		t.Fatalf("--json exit = %d stdout = %q stderr = %q", code, out, errOut)
 	}
@@ -5469,7 +5476,10 @@ func TestSessionsList_ControlCharactersInFilenameID(t *testing.T) {
 	}
 
 	code, out, _ := runList(t, "--all", "--json")
-	var rows []listRow
+	var rows []struct {
+		Name string `json:"name"`
+		ID   string `json:"id"`
+	}
 	if code != 0 || json.Unmarshal([]byte(out), &rows) != nil || len(rows) != len(stems)+1 {
 		t.Fatalf("--json exit = %d stdout = %s", code, out)
 	}
@@ -5584,12 +5594,14 @@ func TestSessionsListHelp(t *testing.T) {
 		out := stdout.String()
 		for _, want := range []string{
 			"codemeld sessions list [--all] [--json]", "--all", "--json", "every", "never writes, locks",
-			"stored title, whether you set it or it was generated",
-			"or its first message when it has no title (an empty name when it has neither)",
+			"stored title, or its first message when it has no", "title (an empty name when it has neither)",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("%v help missing %q:\n%s", args, want, out)
 			}
+		}
+		if strings.Contains(out, "whether you set it or it was generated") {
+			t.Errorf("%v help claims a title origin:\n%s", args, out)
 		}
 		if strings.Contains(out, "codemeld sessions doctor <session-id|path>  ") {
 			t.Errorf("%v printed the parent help:\n%s", args, out)

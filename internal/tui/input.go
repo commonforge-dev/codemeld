@@ -88,7 +88,10 @@ type inputField struct {
 	// ESC/CTRL-C clear, history recall) because the draft they belonged to is gone; a
 	// rejected submit and a failed pre-turn flush do not call SetText, so they survive a
 	// retry. Typed (Enter-validated) paths are ordinary text and never tokenized.
-	images []imageSegment
+	images          []imageSegment
+	fileRefs        []fileRefSegment
+	historyFileRefs []fileRefSegment
+	submittedRefs   map[string][]fileRefSegment
 	// clipboardCounter is the per-prompt monotonic source of the N in a clipboard image's
 	// "[Image N]" token. It increments on each clipboard attachment and never
 	// renumbers survivors when an earlier token is deleted, so the labels a user sees stay
@@ -120,7 +123,13 @@ type inputDraft struct {
 	text             string
 	pastes           []pasteSegment
 	images           []imageSegment
+	fileRefs         []fileRefSegment
 	clipboardCounter int
+}
+
+type fileRefSegment struct {
+	placeholder string
+	start, end  int
 }
 
 // newInput uses custom drawing because tview.Box can only draw a four-sided border, while
@@ -217,6 +226,7 @@ func (in *inputField) SetText(text string) *inputField {
 	// a rejected submit retains all of this because it never reaches SetText.
 	in.pastes = nil
 	in.images = nil
+	in.fileRefs = nil
 	in.clipboardCounter = 0
 	in.prevText = text
 	in.TextArea.SetText(text, true)
@@ -270,6 +280,7 @@ func (in *inputField) snapshotDraft() inputDraft {
 		}
 	}
 	d.images = in.liveImageSegments(text)
+	d.fileRefs = in.liveFileRefs(text)
 	return d
 }
 
@@ -277,6 +288,7 @@ func (in *inputField) restoreDraft(d inputDraft) {
 	in.SetText(d.text)
 	in.pastes = append([]pasteSegment(nil), d.pastes...)
 	in.images = append([]imageSegment(nil), d.images...)
+	in.fileRefs = append([]fileRefSegment(nil), d.fileRefs...)
 	in.clipboardCounter = d.clipboardCounter
 }
 
@@ -301,6 +313,37 @@ func (in *inputField) addAttachment(att imageAttachment, label string) {
 		start:       start,
 		end:         start + len(placeholder),
 	})
+}
+
+func (in *inputField) addFileRef(start, end int, ref string) {
+	in.Replace(start, end, ref)
+	in.fileRefs = append(in.fileRefs, fileRefSegment{placeholder: ref, start: start, end: start + len(ref)})
+}
+
+func (in *inputField) rememberFileRefs(text string, refs []fileRefSegment) {
+	if len(refs) == 0 {
+		return
+	}
+	if in.submittedRefs == nil {
+		in.submittedRefs = map[string][]fileRefSegment{}
+	}
+	in.submittedRefs[text] = refs
+}
+
+func (in *inputField) recall(text string) {
+	in.SetText(text)
+	in.fileRefs = append([]fileRefSegment(nil), in.submittedRefs[text]...)
+}
+
+func (in *inputField) liveFileRefs(buf string) []fileRefSegment {
+	var live []fileRefSegment
+	for _, seg := range in.fileRefs {
+		if rangeText(buf, seg.start, seg.end) == seg.placeholder {
+			live = append(live, seg)
+		}
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].start < live[j].start })
+	return live
 }
 
 // nextClipboardLabel returns the "Image N" label for the next clipboard image and advances
@@ -340,14 +383,16 @@ func (in *inputField) imageAttachments() []imageAttachment {
 
 // submitText returns the value submitCurrent sends: the visible buffer with every tracked
 // collapsed-paste placeholder expanded back to its full text and every surviving image token
-// stripped, plus those tokens' attachments in buffer order. It is the unified analogue
+// stripped, plus those tokens' attachments in buffer order and the live picked file
+// references' ranges within the returned text. It is the unified analogue
 // of expandedText — paste segments are spliced to their full text, image segments to the
 // empty string — applied back-to-front by start offset so each splice leaves the earlier
 // ranges' offsets intact. Only a segment whose pinned range still holds its exact placeholder
 // contributes, so an edited/deleted token strips nothing and stages no attachment, and a
 // user-typed literal "[Image 1]" (tracked by no segment) is left untouched.
-func (in *inputField) submitText() (string, []imageAttachment) {
+func (in *inputField) submitText() (string, []imageAttachment, []fileRefSegment) {
 	text := in.GetText()
+	refs := in.liveFileRefs(text)
 	type splice struct {
 		start, end int
 		repl       string
@@ -368,7 +413,16 @@ func (in *inputField) submitText() (string, []imageAttachment) {
 	for _, e := range edits {
 		text = text[:e.start] + e.repl + text[e.end:]
 	}
-	return text, atts
+	for i := range refs {
+		for _, e := range edits {
+			if e.end <= refs[i].start {
+				shift := len(e.repl) - (e.end - e.start)
+				refs[i].start += shift
+				refs[i].end += shift
+			}
+		}
+	}
+	return text, atts, refs
 }
 
 // SetChangedFunc registers the app's prompt-change handler. The TextArea's own change

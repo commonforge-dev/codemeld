@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -127,17 +128,17 @@ func (a *App) RunBackgroundAfterDraw(work func() error, complete func(error)) {
 		return
 	}
 	go func() {
-		a.streamUpdate(func() {})
+		a.runOnLoop(func() {}, true, false)
 		if a.stopping.Load() {
 			return
 		}
 		err := work()
-		a.streamUpdate(func() {
+		a.runOnLoop(func() {
 			if a.stopping.Load() {
 				return
 			}
 			complete(err)
-		})
+		}, true, false)
 	}()
 }
 
@@ -170,6 +171,15 @@ func (a *App) CommitProviderError(text string) {
 		a.invalidateStreamRender()
 		a.transcript.commitError(text)
 	})
+}
+
+// ReportSwap is also called on the event loop (image attach), so it must not wait for the loop.
+func (a *App) ReportSwap(line string) {
+	if !a.running.Load() {
+		a.CommitProviderError(line)
+		return
+	}
+	go a.CommitProviderError(line)
 }
 
 // ClearNotice clears the one-line transient notice without touching committed
@@ -249,13 +259,13 @@ func (a *App) AppendStreamDelta(delta string) {
 		a.transcript.appendDelta(delta)
 		return
 	}
-	a.app.QueueUpdate(func() {
+	a.runOnLoop(func() {
 		if a.stopping.Load() {
 			return
 		}
 		a.transcript.bufferDelta(delta)
 		a.armStreamRender()
-	})
+	}, false, true)
 }
 
 const streamRenderInterval = 50 * time.Millisecond
@@ -488,21 +498,67 @@ func (a *App) SuggestFollowup(label, prompt string) {
 
 // streamUpdate applies a transcript mutation safely for the off-event-loop
 // provider-runtime callers. While the event loop is running the mutation is
-// queued through QueueUpdateDraw (serialized with the draw loop, then redrawn);
-// before Run — unit tests and pre-Run wiring — the queue is never drained, so the
-// mutation runs directly rather than blocking forever on an undrained queue.
+// queued and redrawn on the loop; before Run — unit tests and pre-Run wiring — the
+// queue is never drained, so the mutation runs directly rather than blocking forever
+// on an undrained queue.
 //
 // Once shutdown has begun the mutation is dropped rather than queued, matching
 // AppendStreamDelta: the shutdown sequence blocks the event-loop goroutine while it
 // drains the cancelled turn, so a queued mutation from that draining turn would wait
 // on a loop that is itself waiting on the turn.
 func (a *App) streamUpdate(f func()) {
+	a.runOnLoop(f, true, true)
+}
+
+// runOnLoop reports whether f ran. Callers read what f produced as soon as it
+// returns, so a callback still queued when the wait is abandoned must never run
+// later: the callback and the abandoning caller race for one claim.
+func (a *App) runOnLoop(f func(), draw, drain bool) bool {
 	if a.stopping.Load() {
-		return
+		return false
 	}
-	if a.running.Load() {
-		a.app.QueueUpdateDraw(f)
-		return
+	if !a.running.Load() {
+		f()
+		return true
 	}
-	f()
+	var d *turnDrain
+	var begun <-chan struct{}
+	if drain {
+		if d = a.currentDrain(); d.holdsLoop() {
+			return false
+		}
+		begun = d.begun
+	}
+	var claimed atomic.Bool
+	done := make(chan struct{})
+	go a.app.QueueUpdate(func() {
+		if !claimed.CompareAndSwap(false, true) {
+			return
+		}
+		f()
+		if draw {
+			a.app.ForceDraw()
+		}
+		close(done)
+	})
+	giveUp := func() bool {
+		if claimed.CompareAndSwap(false, true) {
+			return false
+		}
+		<-done
+		return true
+	}
+	for {
+		select {
+		case <-done:
+			return true
+		case <-a.lifecycle:
+			return giveUp()
+		case <-begun:
+			if d.holdsLoop() {
+				return giveUp()
+			}
+			begun = nil
+		}
+	}
 }

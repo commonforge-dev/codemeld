@@ -4579,7 +4579,7 @@ func TestBuildIndependentPrompt_RejectsAMismatchedDecisionCount(t *testing.T) {
 		[2]string{"read", "/work/notes/b.md"},
 	)
 	auth := newProductionAuthorizer(app, emptyCache(t, cwd), permissions.NewTurnCache(), newPromptGateBuilder(nil), home, cwd, mode.NewActiveState(mode.Build, mode.SourceDefault))
-	auth.prompts.showIndependent = func([]tui.PromptRequest) ([]tui.PromptDecision, error) {
+	auth.prompts.showIndependent = func(context.Context, []tui.PromptRequest) ([]tui.PromptDecision, error) {
 		return nil, nil
 	}
 
@@ -7062,7 +7062,7 @@ func TestProductionAuthorizer_BuildOutsideBatchKeepsASharedFolderGrantForTheOthe
 }
 
 func alwaysOutsideShower(prompts *scriptedPrompts, subject string) promptShower {
-	return func(req tui.PromptRequest) (tui.PromptDecision, error) {
+	return func(_ context.Context, req tui.PromptRequest) (tui.PromptDecision, error) {
 		d, err := prompts.show(req)
 		if d.Option == tui.OptionAlwaysOutside {
 			d.StoredSubject = subject

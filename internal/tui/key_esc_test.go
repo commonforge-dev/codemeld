@@ -617,3 +617,42 @@ func onlyStreamInterruptedRecord(t *testing.T, records []sessions.Record) events
 	}
 	return payload
 }
+
+func TestHandleEsc_ModelPickerViewChooser(t *testing.T) {
+	a, store, canceller := escGuardApp(t, true)
+	a.dismissStatus()
+	a.input.SetText("typed")
+	a.SetModelPickerDeps(ModelPickerDeps{Catalog: selectedModelCatalog(), Applier: &providerModelApplierFake{}})
+	a.openModelPicker()
+	sess := a.modelPicker
+	a.onModelFilterChanged("gpt")
+	selBefore, _ := sess.table.GetSelection()
+	a.modelPickerFieldKeys(tcell.NewEventKey(tcell.KeyCtrlP, 0, tcell.ModNone))
+	if sess.chooser == nil {
+		t.Fatal("Ctrl-P did not open the view chooser")
+	}
+
+	escKey(a)
+
+	if sess.chooser != nil || a.pages.HasPage(modelViewChooserPage) {
+		t.Fatal("first ESC left the view chooser open")
+	}
+	if !a.modelPickerOpen || a.app.GetFocus() != sess.field {
+		t.Fatal("first ESC closed the model picker or did not refocus its filter")
+	}
+	if sel, _ := sess.table.GetSelection(); sel != selBefore || sess.query != "gpt" || !sess.view.same(allProvidersView) {
+		t.Errorf("model picker state changed: selection %d query %q view %+v", sel, sess.query, sess.view)
+	}
+
+	escKey(a)
+
+	if a.modelPickerOpen || a.pages.HasPage(modelPickerPage) {
+		t.Fatal("second ESC left the model picker open")
+	}
+	if canceller.calls != 0 || len(store.Records()) != 0 {
+		t.Fatalf("canceller calls %d records %d, want no stream interruption", canceller.calls, len(store.Records()))
+	}
+	if got := a.input.GetText(); got != "typed" {
+		t.Fatalf("input = %q, want preserved", got)
+	}
+}

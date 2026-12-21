@@ -140,26 +140,13 @@ func (a *App) rebuildModelPickerFromCatalog() {
 	if sess == nil || sess.table == nil {
 		return
 	}
-	prevProvider, prevModel := "", ""
 	row, _ := sess.table.GetSelection()
-	if di := sess.dataIndex(row); di >= 0 {
-		prevProvider = sess.rows[di].Provider
-		prevModel = sess.rows[di].ModelID
+	var prefer []modelRowKey
+	if sess.dataIndex(row) >= 0 {
+		prefer = append(prefer, sess.keyAt(row))
 	}
 	sess.rows = sess.cat.ProviderModels()
-	firstModelRow, wantTableRow := sess.repopulateTable(modelRowIndex(sess.rows, prevProvider, prevModel))
-	if wantTableRow < 0 {
-		wantTableRow = firstModelRow
-	}
-	if wantTableRow < 0 {
-		sess.supported = nil
-		sess.effort = ""
-		a.renderModelEffort()
-		return
-	}
-	sess.table.Select(wantTableRow, 0)
-	a.keepModelHeaderVisible(wantTableRow)
-	a.refreshHighlightedModel(sess.dataIndex(wantTableRow))
+	a.showModelRows(prefer...)
 }
 
 // The only CTRL-R entry point, so it owns the no-op message: reporting it from

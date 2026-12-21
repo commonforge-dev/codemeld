@@ -154,6 +154,21 @@ func (s *brkChildState) run(f []string) string {
 		return errName(rawSockaddrCall(unix.SYS_BIND, s.fd(f[1]), brkSockaddr(netip.MustParseAddrPort(addr))))
 	case "listen":
 		return errName(unix.Listen(s.fd(f[1]), 1))
+	case "accept":
+		fd, _, err := unix.Accept4(s.fd(f[1]), unix.SOCK_CLOEXEC)
+		return s.keep(f[2], fd, err)
+	case "write":
+		_, err := unix.Write(s.fd(f[1]), []byte(f[2]))
+		return errName(err)
+	case "read":
+		buf := make([]byte, 64)
+		n, err := unix.Read(s.fd(f[1]), buf)
+		if err != nil {
+			return errName(err)
+		}
+		return string(buf[:n])
+	case "close":
+		return errName(unix.Close(s.fd(f[1])))
 	case "linger":
 		return errName(unix.SetsockoptLinger(s.fd(f[1]), unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1}))
 	case "send":
@@ -2182,6 +2197,193 @@ func TestBrokerFullModeUnixListenAfterAConfinedBind(t *testing.T) {
 	c.expect(t, "raw l "+brkUnixAddr(path)+" bind", "0")
 	c.expect(t, "listen l", "0")
 	unixDestDial(t, &unix.SockaddrUnix{Name: path})
+}
+
+type brkAsks struct {
+	mu    sync.Mutex
+	asked []string
+}
+
+func (a *brkAsks) ask(_ context.Context, _ func() bool, _ netip.AddrPort, fd int) (string, string) {
+	dest, _ := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+	a.mu.Lock()
+	a.asked = append(a.asked, dest)
+	a.mu.Unlock()
+	return "", "not approved (test)"
+}
+
+func (a *brkAsks) list() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.asked)
+}
+
+func brkStartFullConnect(t *testing.T, policy Policy, ask ConnectAsker, denied ...string) (*brkChild, *Broker) {
+	t.Helper()
+	c := brkStart(t, "full")
+	deny := newDenyList(denied, nil)
+	t.Cleanup(deny.Close)
+	b, err := StartConnectBroker(c.take(), ConnectRules{Deny: deny, Policy: policy, Ask: ask}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Stop)
+	return c, b
+}
+
+func brkServeUnix(t *testing.T, c *brkChild, name, path string) {
+	t.Helper()
+	c.expect(t, "socket "+name+" unix", "0")
+	c.expect(t, "raw "+name+" "+brkUnixAddr(path)+" bind", "0")
+	c.expect(t, "listen "+name, "0")
+}
+
+func TestBrokerFullModeConnectToItsOwnUnixListenerIsNotAsked(t *testing.T) {
+	if abi, err := landlockABI(); err != nil || abi < 1 {
+		t.Skipf("unverified: Landlock unavailable (ABI %d, %v)", abi, err)
+	}
+	base := brkRealDir(t)
+	root := filepath.Join(base, "root")
+	brkMkdirs(t, root)
+	asks := &brkAsks{}
+	c, b := brkStartFullConnect(t, brkFullPolicy(t, base, root), asks.ask)
+	path := filepath.Join(root, "own.sock")
+	brkServeUnix(t, c, "l", path)
+	c.expect(t, "socket c unix", "0")
+	c.expect(t, "raw c "+brkUnixAddr(path), "0")
+	c.expect(t, "accept l a", "0")
+	c.expect(t, "write c payload", "0")
+	c.expect(t, "read a", "payload")
+	brkStop(t, b, brkBound)
+	if got := asks.list(); len(got) != 0 {
+		t.Errorf("asked for %q, want no question for the command's own listener", got)
+	}
+	want := []ConnectDecision{{Destination: path, Allowed: true, Step: "own listener", Count: 1}}
+	if got := b.Decisions(); !slices.Equal(got, want) {
+		t.Errorf("decisions:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestBrokerFullModeUnixConnectToAnyOtherSocketStillAsks(t *testing.T) {
+	if abi, err := landlockABI(); err != nil || abi < 1 {
+		t.Skipf("unverified: Landlock unavailable (ABI %d, %v)", abi, err)
+	}
+	type env struct {
+		c              *brkChild
+		root, out, own string
+		policy         Policy
+	}
+	foreign := func(t *testing.T, path string) string {
+		t.Helper()
+		unixDestListen(t, path)
+		return path
+	}
+	move := func(t *testing.T, from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		deny   bool
+		hook   bool
+		setup  func(t *testing.T, e env) string
+		reason string
+	}{
+		{name: "socket bound by the unconfined test process", setup: func(t *testing.T, e env) string {
+			return foreign(t, filepath.Join(e.root, "foreign.sock"))
+		}},
+		{name: "own socket's path replaced by a foreign socket", setup: func(t *testing.T, e env) string {
+			brkServeUnix(t, e.c, "o", e.own)
+			move(t, foreign(t, filepath.Join(e.root, "foreign.sock")), e.own)
+			return e.own
+		}},
+		{name: "own socket closed and unlinked, then a foreign socket bound at its path", setup: func(t *testing.T, e env) string {
+			brkServeUnix(t, e.c, "o", e.own)
+			e.c.expect(t, "close o", "0")
+			if err := os.Remove(e.own); err != nil {
+				t.Fatal(err)
+			}
+			return foreign(t, e.own)
+		}},
+		{name: "symlink in the write root to a foreign socket", setup: func(t *testing.T, e env) string {
+			brkServeUnix(t, e.c, "o", e.own)
+			link := filepath.Join(e.root, "link.sock")
+			if err := os.Symlink(foreign(t, filepath.Join(e.out, "foreign.sock")), link); err != nil {
+				t.Fatal(err)
+			}
+			return link
+		}},
+		{name: "hard link in the write root to a foreign socket", reason: "Unix socket path not checkable", setup: func(t *testing.T, e env) string {
+			hard := filepath.Join(e.root, "hard.sock")
+			if err := os.Link(foreign(t, filepath.Join(e.out, "foreign.sock")), hard); err != nil {
+				t.Fatal(err)
+			}
+			return hard
+		}},
+		{name: "own socket on the deny list", deny: true, reason: "always denied: ", setup: func(t *testing.T, e env) string {
+			brkServeUnix(t, e.c, "o", e.own)
+			return e.own
+		}},
+		{name: "socket bound by another broker's confined command", setup: func(t *testing.T, e env) string {
+			other, _ := brkStartFullConnect(t, e.policy, nil)
+			path := filepath.Join(e.root, "other.sock")
+			brkServeUnix(t, other, "o", path)
+			return path
+		}},
+		{name: "foreign socket renamed over the own path before the identity capture", hook: true, setup: func(t *testing.T, e env) string {
+			f := foreign(t, filepath.Join(e.root, "foreign.sock"))
+			var once sync.Once
+			beforeUnixIdentity = func() { once.Do(func() { move(t, f, e.own) }) }
+			t.Cleanup(func() { beforeUnixIdentity = func() {} })
+			brkServeUnix(t, e.c, "o", e.own)
+			return e.own
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := brkRealDir(t)
+			e := env{root: filepath.Join(base, "root"), out: filepath.Join(base, "out")}
+			brkMkdirs(t, e.root, e.out)
+			e.own, e.policy = filepath.Join(e.root, "own.sock"), brkFullPolicy(t, base, e.root)
+			var denied []string
+			if tc.deny {
+				denied = []string{e.own}
+			}
+			asks := &brkAsks{}
+			var b *Broker
+			e.c, b = brkStartFullConnect(t, e.policy, asks.ask, denied...)
+			dest := tc.setup(t, e)
+			if tc.hook {
+				b.mu.Lock()
+				recorded := len(b.ownUnix)
+				b.mu.Unlock()
+				if recorded != 0 {
+					t.Errorf("a socket whose path was replaced before the identity capture was recorded as own (%d records)", recorded)
+				}
+			}
+			e.c.expect(t, "socket c unix", "0")
+			e.c.expect(t, "raw c "+brkUnixAddr(dest), "EPERM")
+			brkStop(t, b, brkBound)
+			if asked := asks.list(); tc.reason == "" && len(asked) != 1 || tc.reason != "" && len(asked) != 0 {
+				t.Errorf("asked for %q; want one question unless refused with %q", asked, tc.reason)
+			}
+			if tc.reason != "" {
+				want := tc.reason
+				if tc.deny {
+					want += e.own
+				}
+				if got := b.Refusals(); len(got) != 1 || got[0].Reason != want {
+					t.Errorf("refusals %+v, want one with reason %q", got, want)
+				}
+			}
+			for _, d := range b.Decisions() {
+				if d.Step == "own listener" {
+					t.Errorf("decision %+v took the own-listener step", d)
+				}
+			}
+		})
+	}
 }
 
 func brkPauseBoundedCaseOtherInterleavingsAreADocumentedLimit(t *testing.T, nr int32, afterSyscall bool) (<-chan struct{}, func()) {

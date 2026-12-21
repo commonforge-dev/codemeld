@@ -558,6 +558,24 @@ func TestRemoveStaleSessionTempDirs_AMalformedRecordIsDroppedOnceAndTheFolderKep
 			}
 			return record, func(t *testing.T) { requireFileContent(t, target, string(valid)) }
 		},
+		"socket record": func(t *testing.T, record string) (string, func(*testing.T)) {
+			if err := os.Remove(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mknod(record, syscall.S_IFSOCK|0o600, 0); err != nil {
+				t.Fatal(err)
+			}
+			return record, nil
+		},
+		"unreadable record": func(t *testing.T, record string) (string, func(*testing.T)) {
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores file permissions")
+			}
+			if err := os.Chmod(record, 0); err != nil {
+				t.Fatal(err)
+			}
+			return record, nil
+		},
 		"leftover temp record file": func(t *testing.T, record string) (string, func(*testing.T)) {
 			leftover := record + ".tmp-0123456789abcdef"
 			if err := os.Rename(record, leftover); err != nil {

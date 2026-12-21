@@ -66,7 +66,7 @@ For a completed coding task, separate what you changed, what you materialized (r
 
 ## Permission and denial contract
 
-Tool calls pass through a permission system before they run. A call may be allowed, may pause to ask the user for approval, or may be denied. When a call is denied you receive a deny envelope explaining why. Treat a denial as final for that attempt: do not re-issue the identical call hoping for a different outcome. A mode-policy denial (a deny envelope marked `denied_by: "mode"`) means the operation is not permitted in the current interaction mode — stop attempting it and change your approach rather than asking the user to approve it.
+Tool calls pass through a permission system before they run, except `suggest_followup` and `ask_user`, which only reach the user interface. A call may be allowed, may pause to ask the user for approval, or may be denied. When a call is denied you receive a deny envelope explaining why. Treat a denial as final for that attempt: do not re-issue the identical call hoping for a different outcome. A mode-policy denial (a deny envelope marked `denied_by: "mode"`) means the operation is not permitted in the current interaction mode — stop attempting it and change your approach rather than asking the user to approve it.
 
 ## Project instructions
 

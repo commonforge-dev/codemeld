@@ -45,6 +45,7 @@ import (
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tools"
+	"codemeld.dev/codemeld/internal/trust"
 	"codemeld.dev/codemeld/internal/tui"
 	"codemeld.dev/codemeld/internal/turn"
 )
@@ -5232,5 +5233,80 @@ func TestTurnController_QueuedMCPMentionCountsFromTheNextRound(t *testing.T) {
 	appendMessage(store, "user", sessions.TextContent("next"))
 	if names := runMentionTurn(t, ctl, store); slices.Contains(names, "mcp__docs__echo") {
 		t.Fatalf("following turn advertised %v, want no mcp__docs__echo", names)
+	}
+}
+
+func TestTurnController_NextTurnUsesAgentMaxConcurrencySetInSession(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		return provider.Response{Stream: newStream(contentChunk("Hi"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	var got []int
+	defer swapToolLoop(func(d turn.Deps, disp turn.ToolDispatcher, n int) *turn.ToolLoop {
+		got = append(got, n)
+		return turn.NewToolLoop(d, disp, n)
+	})()
+
+	cache := providerCache(t, t.TempDir())
+	ctl := newTurnController(context.Background(), &recordingSurface{}, cache, turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, nil)
+	store := mkStore(t)
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("first dispatch: %v", err)
+	}
+	turns.Wait()
+	if shadowed, err := cache.SetAgentMaxConcurrency(1, permissions.LayerGlobal); err != nil || shadowed {
+		t.Fatalf("SetAgentMaxConcurrency = (%v, %v), want (false, nil)", shadowed, err)
+	}
+	appendMessage(store, "user", sessions.TextContent("next"))
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("second dispatch: %v", err)
+	}
+	turns.Wait()
+	if want := []int{3, 1}; !slices.Equal(got, want) {
+		t.Fatalf("newToolLoop concurrency per turn = %v, want %v", got, want)
+	}
+}
+
+func TestNewLaunchCache_AgentMaxConcurrencyLayers(t *testing.T) {
+	agentSet := map[string]any{"agent": map[string]any{"max_concurrency": 2}}
+	approved := trust.Decision{Trusted: true, Reason: trust.ReasonTrusted}
+	for _, tc := range []struct {
+		name            string
+		decision        trust.Decision
+		global, project map[string]any
+		ignored         bool
+		wantSource      string
+		wantProject     bool
+	}{
+		{"default", approved, nil, nil, false, "default", true},
+		{"global sets", approved, agentSet, nil, false, "global", true},
+		{"project sets", approved, agentSet, agentSet, false, "project", true},
+		{"untrusted project", trust.Decision{Reason: trust.ReasonNoRecord}, agentSet, agentSet, true, "global", false},
+		{"nothing covered", trust.Decision{Trusted: true, Reason: trust.ReasonNothingCovered}, nil, nil, false, "default", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			projectPath := filepath.Join(root, ".codemeld", "settings.yaml")
+			result := &BootstrapResult{ProjectRoot: root, Home: t.TempDir(), TrustDecision: tc.decision, SettingsLayers: []securitystate.LayerSnapshot{
+				{Kind: securitystate.LayerGlobal, Present: true, Raw: tc.global},
+				{Kind: securitystate.LayerProject, Path: projectPath, Ignored: tc.ignored, Present: tc.project != nil, Raw: tc.project},
+			}}
+			cache, err := newLaunchCache(result, map[string]any{})
+			if err != nil {
+				t.Fatalf("newLaunchCache: %v", err)
+			}
+			if got := cache.AgentMaxConcurrencySource(); got != tc.wantSource {
+				t.Errorf("source = %q, want %q", got, tc.wantSource)
+			}
+			wantPath := ""
+			if tc.wantProject {
+				wantPath = projectPath
+			}
+			if got := cache.ProjectSettingsPath(); got != wantPath {
+				t.Errorf("project settings path = %q, want %q", got, wantPath)
+			}
+		})
 	}
 }

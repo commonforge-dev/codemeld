@@ -10,8 +10,10 @@
 - **0.6.0:** Local models: Ollama on local machine or another, llama.cpp, and any OpenAI-compatible
 
 ## Ongoing
+
+## Completed
 - **0.5.4 Beta — December 2026:**
-  - A prompt is still sent when an image can't be attached, with a notice naming each file left out
+  - A prompt is still sent when an image can't be attached, with a notice naming each file left out; a prompt that was only that image sends nothing
   - Clearer messages: a missing folder in a file tool names the folder and cause, and a refused /tmp write points the agent at its own temp folder
   - Documentation corrections found by the v0.5.3 release review
   - Fix: built-in version-control commands accept file names with characters the version-control program reads literally
@@ -27,8 +29,6 @@
   - Set how many child agents run at once from settings
   - Show codemeld's version from the command line
   - The agent can read the reports on a past session by its ID, in every mode
-
-## Completed
 - **0.5.3 Beta — December 2026:**
   - Commands codemeld runs because it judged them read-only (or the System One check allowed them), in Build too, get your environment without secret-looking variables, and a global setting adds variables to hide or shows ones hidden by default; /settings lists the hidden variables and why, and hides or shows one
   - Fix: a turn that fails before its request is sent shows the real error instead of a generic "did not finish cleanly" line

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // noClipboardHelperNotice is the friendly one-line message shown when CTRL-V finds no
@@ -72,16 +73,16 @@ type imagePathRejection struct {
 // supported in-root images, returning the text with those tokens removed and the resolved
 // attachments. It is used at submit for typed paths and after short pastes for
 // pasted paths. Only tokens with an image extension touch the filesystem. Missing/unresolved
-// names stay prose, while concrete image-reference rejections (oversize, ignored, existing
-// file with non-image bytes) are reported so callers can show a notice and avoid silently
-// sending them as text.
-func (a *App) extractImagePathAttachments(text string) (string, []imageAttachment, *imagePathRejection) {
+// names stay prose, while concrete image-reference rejections (oversize, ignored, blocked,
+// out-of-root, existing file with non-image bytes) stay in the text and are all reported so
+// callers can show a notice.
+func (a *App) extractImagePathAttachments(text string) (string, []imageAttachment, []imagePathRejection) {
 	projectRoot := a.refProjectRoot()
 	if projectRoot == "" || a.home == "" || text == "" {
 		return text, nil, nil
 	}
 	var atts []imageAttachment
-	var rejection *imagePathRejection
+	var rejections []imagePathRejection
 	var b strings.Builder
 	for i := 0; i < len(text); {
 		// One segment is the leading whitespace run plus the token after it. Dropping a
@@ -97,16 +98,16 @@ func (a *App) extractImagePathAttachments(text string) (string, []imageAttachmen
 		}
 		token := text[tokenStart:i]
 		if token != "" && isImageExtension(token) {
-			if att, err := resolveImageAttachment(projectRoot, a.home, token); err == nil {
+			if att, err := resolveImageAttachment(projectRoot, a.home, a.fileRefBlocked, token); err == nil {
 				atts = append(atts, att)
 				continue // drop the recognized path segment from the prompt text
-			} else if rejection == nil && isConcreteImageRejection(err) {
-				rejection = &imagePathRejection{path: token, err: err}
+			} else if isConcreteImageRejection(err) {
+				rejections = append(rejections, imagePathRejection{path: token, err: err})
 			}
 		}
 		b.WriteString(text[segStart:i])
 	}
-	return strings.TrimSpace(b.String()), atts, rejection
+	return b.String(), atts, rejections
 }
 
 // pastedImagePath is one recognized image path found in a short paste: the [start,end) byte
@@ -122,7 +123,7 @@ type pastedImagePath struct {
 
 // scanPastedImagePaths finds the whitespace-delimited image paths in a short paste that resolve
 // to supported in-root images, returning each one's in-text range, attachment, and basename
-// label, plus the first concrete rejection (oversize/ignored/non-image/out-of-root) so the
+// label, plus the first concrete rejection (oversize/ignored/blocked/non-image/out-of-root) so the
 // caller can show a notice. It shares extractImagePathAttachments' tokenizer and resolution
 // rules but keeps positions so the pasted-path promotion can place tokens in place rather than
 // collapse them out of the text.
@@ -145,7 +146,7 @@ func (a *App) scanPastedImagePaths(text string) ([]pastedImagePath, *imagePathRe
 		if token == "" || !isImageExtension(token) {
 			continue
 		}
-		if att, err := resolveImageAttachment(projectRoot, a.home, token); err == nil {
+		if att, err := resolveImageAttachment(projectRoot, a.home, a.fileRefBlocked, token); err == nil {
 			paths = append(paths, pastedImagePath{start: tokenStart, end: i, att: att, label: filepath.Base(att.path)})
 		} else if rejection == nil && isConcreteImageRejection(err) {
 			rejection = &imagePathRejection{path: token, err: err}
@@ -156,18 +157,17 @@ func (a *App) scanPastedImagePaths(text string) ([]pastedImagePath, *imagePathRe
 
 // isConcreteImageRejection reports whether err means the token identified a file that
 // should have been an attachment but cannot be sent. A missing relative name is left as
-// prose; these errors must surface to the user instead of silently becoming prompt text.
-// errImageOutsideRoot covers an explicit out-of-root or symlink-escaping reference: the
-// read is refused, and the UI must block it with a notice rather than send the rejected
-// path as text.
+// prose; these errors are named in a notice so the user knows the file was not attached.
 func isConcreteImageRejection(err error) bool {
 	return errors.Is(err, errNotAnImage) || errors.Is(err, errImageTooLarge) ||
-		errors.Is(err, errImageIgnored) || errors.Is(err, errImageOutsideRoot)
+		errors.Is(err, errImageIgnored) || errors.Is(err, errImageOutsideRoot) ||
+		errors.Is(err, errImageBlocked)
 }
 
 // attachPastedImagePaths promotes supported image paths in a short paste to pending
 // attachments immediately. Invalid concrete image references leave the pasted text editable
-// and show a notice; submitCurrent will block them if the user presses Enter unchanged.
+// and show a notice; if the user presses Enter unchanged, submitCurrent sends the text and
+// notices them again.
 func (a *App) attachPastedImagePaths(pasted string, start, end int) {
 	if strings.HasPrefix(strings.TrimSpace(a.input.GetText()), "/") {
 		return
@@ -196,6 +196,71 @@ func (a *App) attachPastedImagePaths(pasted string, start, end int) {
 	if rejection != nil {
 		a.Notice(imageAttachErrorNotice(rejection.path, rejection.err))
 	}
+}
+
+type promptSubmission struct {
+	text        string
+	history     string
+	historyRefs []fileRefSegment
+	atts        []imageAttachment
+	rejections  []imagePathRejection
+}
+
+func (a *App) promptWithFileRefs(text string, refs []fileRefSegment) promptSubmission {
+	var b strings.Builder
+	var p promptSubmission
+	typed := func(s string) {
+		s, more, rejected := a.extractImagePathAttachments(a.dropFileRefAt(s))
+		b.WriteString(s)
+		p.atts = append(p.atts, more...)
+		p.rejections = append(p.rejections, rejected...)
+	}
+	var spans [][2]int
+	prev := 0
+	for _, ref := range refs {
+		typed(text[prev:ref.start])
+		start := b.Len()
+		b.WriteString(text[ref.start+len(fileRefLabel) : ref.end])
+		spans = append(spans, [2]int{start, b.Len()})
+		prev = ref.end
+	}
+	typed(text[prev:])
+	out := b.String()
+	lo := 0
+	if len(spans) == 0 {
+		out = strings.TrimSpace(out)
+	} else {
+		lo = min(len(out)-len(strings.TrimLeftFunc(out, unicode.IsSpace)), spans[0][0])
+		hi := max(len(strings.TrimRightFunc(out, unicode.IsSpace)), spans[len(spans)-1][1])
+		out = out[lo:hi]
+	}
+	final := strings.TrimSpace(out)
+	command := ParseSlashInput(final).Kind != KindNotASlashCommand
+	pickedLead := len(spans) > 0 && spans[0][0] == lo
+	protect := pickedLead && (command || strings.HasPrefix(final, "/"))
+	if protect || (strings.HasPrefix(strings.TrimSpace(text), fileRefLabel) && command) {
+		out = fileRefLabel + out
+		lo -= len(fileRefLabel)
+	}
+	p.text = out
+	var h strings.Builder
+	pos := 0
+	for i, s := range spans {
+		start, end := s[0]-lo, s[1]-lo
+		at := fileRefLabel
+		if i == 0 && protect {
+			start -= len(fileRefLabel)
+			at = ""
+		}
+		h.WriteString(out[pos:start])
+		ref := at + out[start:end]
+		p.historyRefs = append(p.historyRefs, fileRefSegment{placeholder: ref, start: h.Len(), end: h.Len() + len(ref)})
+		h.WriteString(ref)
+		pos = end
+	}
+	h.WriteString(out[pos:])
+	p.history = h.String()
+	return p
 }
 
 func (a *App) dropFileRefAt(text string) string {

@@ -101,11 +101,18 @@ func nestedHelpArgs(root *ucli.Command, args []string) []string {
 	return append(rewritten, "--help")
 }
 
+func init() {
+	ucli.VersionPrinter = func(cmd *ucli.Command) {
+		fmt.Fprintf(cmd.Root().Writer, "%s %s\n", cmd.Name, cmd.Version)
+	}
+}
+
 func newRootCommand(stdout, stderr io.Writer) *ucli.Command {
 	cmd := &ucli.Command{
 		Name:      "codemeld",
 		Usage:     "agentic editor",
-		UsageText: "codemeld [--resume [session-id]] [--no-agents | --no-dir-agent | --agents-file <absolute-path>]\n   codemeld <command> [command options]",
+		Version:   bootstrap.Version(),
+		UsageText: "codemeld [--resume [session-id]] [--no-agents | --no-dir-agent | --agents-file <absolute-path>]\n   codemeld [-v|--version]\n   codemeld <command> [command options]",
 		Description: "codemeld is an agentic editor: it opens an interactive, AI-backed editing\n" +
 			"session for the project in the current working directory.\n\n" +
 			"Run codemeld with no arguments to start a fresh session. Use --resume to\n" +
@@ -117,6 +124,7 @@ func newRootCommand(stdout, stderr io.Writer) *ucli.Command {
 			"   codemeld --resume                   choose a recent session to continue\n" +
 			"   codemeld --resume <session-id>      resume a specific session by id\n" +
 			"   codemeld --no-agents                start a new session without any AGENTS.md file\n" +
+			"   codemeld --version                  print the version and exit\n" +
 			"   codemeld run \"summarize main.go\"     run the agent once headlessly and print the reply\n" +
 			"   codemeld auth status                show OpenAI authentication state\n" +
 			"   codemeld auth login openai-chatgpt  sign in with a ChatGPT subscription\n" +

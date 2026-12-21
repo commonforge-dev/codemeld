@@ -446,7 +446,7 @@ func dropUntrustedRecord(records *os.File, name string, untrusted error) error {
 func readSessionTempRecord(records *os.File, name string) (sessionTempRecord, error) {
 	recordPath := filepath.Join(records.Name(), name)
 	fd, err := unix.Openat(int(records.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ELOOP) {
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
 		return sessionTempRecord{}, fmt.Errorf("bootstrap: %w: %w", errUntrustedRecord, &os.PathError{Op: "open", Path: recordPath, Err: err})
 	}
 	if err != nil {

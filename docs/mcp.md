@@ -151,10 +151,11 @@ Every token is replaced with `[redacted]` in the tool descriptions and results a
 (`Redactor` in `internal/mcphost/redact.go`), and a tool whose name contains a token is skipped
 (`(*Manager).admitLocked`).
 
-Project files cannot give a remote server a token: a `url` entry accepts only `name` and `url`, and a
-`command` entry only `name`, `command`, `args` and `env` (`schemas/settings.schema.json`), so a
-project declares a remote server's address but not its credential, and a token goes only to the
-origin you bound it to.
+A `url` entry accepts only `name`, `id` and `url`, and a `command` entry only `name`, `id`,
+`command`, `args` and `env` (`schemas/settings.schema.json`), so a project cannot set
+`mcp_credentials` or an authorization header, and your token goes only to the origin you bound it
+to. A project's `url` is sent as written, though, so it can carry the project's own token in its
+query string (`allowedMCPURL` in `internal/config/mcp_validate.go`).
 
 ## Mentioning a server
 
@@ -305,8 +306,9 @@ no credential, and shows `sign-in required` when a server reached without a toke
 (`(*Manager).connectLocked` in `internal/mcphost/manager.go`, `failureReason` in
 `internal/mcphost/remote.go`).
 
-The key opens a screen with the authorization server's origin and the full sign-in URL as plain
-text, which you open in a browser yourself: codemeld opens no browser (`renderMCPSignIn` in
+The key opens a screen with the authorization server's origin and the full sign-in URL as a
+clickable terminal link, which `c` also copies; you open it in a browser yourself: codemeld opens no
+browser (`renderMCPSignIn` in
 `internal/tui/mcp_signin.go`). The browser must reach `127.0.0.1:<port>` on this machine, where
 codemeld waits for one callback (`listenCallback` in `internal/mcphost/oauth.go`). It waits up to 5
 minutes for that callback; after that, or when you press Esc, the sign-in ends and nothing is saved

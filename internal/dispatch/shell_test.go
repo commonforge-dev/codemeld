@@ -3,6 +3,7 @@
 package dispatch
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -2191,6 +2192,7 @@ func (g *grantList) AppendPermission(e permissions.PermissionEntry) { *g = appen
 
 type promptingAuthorizer struct {
 	root     string
+	mode     string
 	grants   grantList
 	cache    *permissions.TurnCache
 	answers  []permissions.PromptChoice
@@ -2204,7 +2206,7 @@ func (a *promptingAuthorizer) prepare(req *permissions.MatchRequest, modeCtx *pe
 		a.rewrite(req)
 	}
 	a.requests = append(a.requests, *req)
-	modeCtx.Mode = "build"
+	modeCtx.Mode = cmp.Or(a.mode, "build")
 	modeCtx.ProjectRoot = a.root
 }
 
@@ -6673,6 +6675,133 @@ func TestDispatchShell_CommentRerouteRefusesARunningSavedOutsideCommand(t *testi
 			}
 			if len(auth.requests)+auth.prompts+len(run.calls)+len(run.runs) != 0 {
 				t.Fatalf("requests %+v, runs %q; want the refusal before anything is authorized or started", auth.requests, specArgv(run.calls))
+			}
+		})
+	}
+}
+
+func literalLineGrant(t *testing.T, line, scope string) permissions.PermissionEntry {
+	t.Helper()
+	canonical, err := permissions.CanonicalLiteralForm(line)
+	if err != nil {
+		t.Fatalf("CanonicalLiteralForm(%q): %v", line, err)
+	}
+	return permissions.PermissionEntry{Kind: "literal", Subject: canonical, ArgumentHash: permissions.ComputeArgumentHash(canonical), PathScope: scope, GrantKind: "folder"}
+}
+
+func assertPlanRefused(t *testing.T, err error, a *promptingAuthorizer, run *confinementRunner) {
+	t.Helper()
+	var denied *DeniedError
+	if !errors.As(err, &denied) || !strings.Contains(denied.Envelope, "plan mode is read-only") {
+		t.Fatalf("err = %v, want Plan's mode refusal", err)
+	}
+	if a.prompts != 0 || len(run.calls) != 0 {
+		t.Fatalf("prompts = %d, runs %q; want no prompt and nothing started", a.prompts, specArgv(run.calls))
+	}
+}
+
+func TestDispatchShell_PlanUnsandboxedRefusesAChangingLineWithAPathQuestion(t *testing.T) {
+	prependFixturePrograms(t, "ls", "rm")
+	const line = "ls ~; rm -rf build # note"
+	for _, saved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved %v", saved), func(t *testing.T) {
+			home, cwd, _, guard := blockedSSHGuard(t)
+			a := &promptingAuthorizer{root: cwd, mode: "plan", cache: permissions.NewTurnCache()}
+			if saved {
+				a.grants = grantList{literalLineGrant(t, line, cwd)}
+			}
+			run := &confinementRunner{}
+			_, err := DispatchShell(context.Background(), line, home, cwd, a, run, guard)
+			assertPlanRefused(t, err, a, run)
+		})
+	}
+}
+
+func TestDispatchShell_PlanUnsandboxedChangingLineBypasses(t *testing.T) {
+	prependFixturePrograms(t, "ls", "rm", "touch")
+	home, cwd, _, guard := blockedSSHGuard(t)
+	same := func(s string) string { return s }
+	triggers := []struct {
+		name          string
+		first, second func(string) string
+		tail          string
+	}{
+		{"comment", same, same, " # note"},
+		{"escape in first", func(s string) string { return s + ` a\` }, same, ""},
+		{"expansion in first", func(s string) string { return s + " ${v:-a #b}" }, same, ""},
+		{"expansion in second", same, func(s string) string { return s + " ${v:-a #b}" }, ""},
+	}
+	for _, read := range []string{"ls ~", "ls $HOME", "ls " + home, "ls -I~/x"} {
+		for _, op := range []string{";", "&&", "||", "|"} {
+			for _, changeFirst := range []bool{true, false} {
+				for _, trig := range triggers {
+					for _, approval := range []string{"none", "exact", "compound"} {
+						change := "rm -rf build"
+						if approval == "compound" {
+							change = "touch build"
+						}
+						first, second := read, change
+						if changeFirst {
+							first, second = change, read
+						}
+						line := trig.first(first) + " " + op + " " + trig.second(second) + trig.tail
+						t.Run(approval+"/"+line, func(t *testing.T) {
+							fake := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+							_, _ = DispatchShell(context.Background(), line, home, cwd, fake, &confinementRunner{}, guard)
+							if len(fake.requests) != 1 || fake.requests[0].Kind != "literal" || !fake.modeCtxs[0].ShellPathAsk {
+								t.Fatalf("requests %+v; want one whole-line literal request carrying ShellPathAsk", fake.requests)
+							}
+
+							a := &promptingAuthorizer{root: cwd, mode: "plan", cache: permissions.NewTurnCache()}
+							switch approval {
+							case "exact":
+								a.grants = grantList{literalLineGrant(t, line, cwd)}
+							case "compound":
+								var stages []string
+								for _, part := range []string{first, second} {
+									fields := strings.Fields(part)
+									stages = append(stages, permissions.ExactSubject(fields[0], fields[1:]))
+								}
+								subject, err := permissions.EncodeCompoundSubject(false, stages, []string{op})
+								if err != nil {
+									t.Fatalf("EncodeCompoundSubject(%q): %v", stages, err)
+								}
+								a.grants = grantList{{Kind: "literal", Subject: subject, ArgumentHash: permissions.ComputeArgumentHash(subject), PathScope: cwd, GrantKind: "folder"}}
+							}
+							run := &confinementRunner{}
+							_, err := DispatchShell(context.Background(), line, home, cwd, a, run, guard)
+							assertPlanRefused(t, err, a, run)
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestDispatchShell_PlanUnsandboxedReadOnlyLineWithAPathQuestionStillPrompts(t *testing.T) {
+	prependFixturePrograms(t, "ls")
+	const line = "ls ~ && ls # note"
+	home, cwd, _, guard := blockedSSHGuard(t)
+	fake := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+	_, _ = DispatchShell(context.Background(), line, home, cwd, fake, &confinementRunner{}, guard)
+	if len(fake.requests) != 1 || fake.requests[0].Kind != "literal" || !fake.modeCtxs[0].ShellPathAsk || !permissions.ReadOnlyShell(fake.requests[0], fake.modeCtxs[0]) {
+		t.Fatalf("requests %+v; want one read-only whole-line literal request carrying ShellPathAsk", fake.requests)
+	}
+	for _, choice := range []permissions.PromptChoice{permissions.PromptAllowOnce, permissions.PromptDeny} {
+		t.Run(fmt.Sprint(choice), func(t *testing.T) {
+			a := &promptingAuthorizer{root: cwd, mode: "plan", cache: permissions.NewTurnCache(), answers: []permissions.PromptChoice{choice}}
+			run := &confinementRunner{}
+			_, err := DispatchShell(context.Background(), line, home, cwd, a, run, guard)
+			if a.prompts != 1 {
+				t.Fatalf("prompts = %d, want 1", a.prompts)
+			}
+			var denied *DeniedError
+			if choice == permissions.PromptAllowOnce && (err != nil || len(run.calls) != 1) {
+				t.Fatalf("err = %v, runs %q; want one run after Allow once", err, specArgv(run.calls))
+			}
+			if choice == permissions.PromptDeny && (!errors.As(err, &denied) || len(run.calls) != 0) {
+				t.Fatalf("err = %v, runs %q; want a denial and nothing run", err, specArgv(run.calls))
 			}
 		})
 	}

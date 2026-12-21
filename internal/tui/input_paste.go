@@ -155,7 +155,7 @@ func (in *inputField) expandCollapsedPaste(text string) bool {
 func (in *inputField) reconcileSegments(cur string) {
 	prev := in.prevText
 	in.prevText = cur
-	if len(in.pastes) == 0 && len(in.images) == 0 {
+	if len(in.pastes) == 0 && len(in.images) == 0 && len(in.fileRefs) == 0 {
 		return
 	}
 	prefix := commonPrefixLen(prev, cur)
@@ -182,6 +182,15 @@ func (in *inputField) reconcileSegments(cur string) {
 		}
 	}
 	in.images = keptImages
+
+	keptRefs := in.fileRefs[:0]
+	for _, seg := range in.fileRefs {
+		if start, end, ok := shiftPinnedRange(prev, cur, seg.placeholder, seg.start, seg.end, editStart, editEnd, delta, cursor); ok {
+			seg.start, seg.end = start, end
+			keptRefs = append(keptRefs, seg)
+		}
+	}
+	in.fileRefs = keptRefs
 }
 
 // shiftPinnedRange recomputes one pinned [start,end) placeholder range against a single

@@ -247,6 +247,13 @@ type queuedMessageSurface interface {
 
 var _ queuedMessageSurface = (*tui.App)(nil)
 
+type turnDrainSurface interface {
+	BeginTurnDrain(drained <-chan struct{})
+	EndTurnDrain()
+}
+
+var _ turnDrainSurface = (*tui.App)(nil)
+
 type turnNoticeRenderer struct{ surface turnSurface }
 
 func (r turnNoticeRenderer) Notice(text string) { r.surface.NoticeFromBackground(text) }
@@ -509,7 +516,14 @@ func (c *turnController) WaitTurnDrained() {
 	c.mu.Unlock()
 	if live != nil {
 		live.drainOnce.Do(func() { close(live.draining) })
+		drainSurface, ok := c.surface.(turnDrainSurface)
+		if ok {
+			drainSurface.BeginTurnDrain(live.drained)
+		}
 		<-live.drained
+		if ok {
+			drainSurface.EndTurnDrain()
+		}
 	}
 	if s, ok := c.surface.(queuedMessageSurface); ok {
 		s.DiscardHeldPrompts()

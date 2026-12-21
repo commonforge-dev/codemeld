@@ -71,17 +71,26 @@ func (n *PromptNotifier) Stop() {
 // notifyPromptWaiting rings the bell and emits the sequence on the tview event-loop
 // goroutine, which owns the terminal. Outside the running window the tick is dropped:
 // QueueUpdate blocks until the loop executes it, and there is no loop to do so.
-func (a *App) notifyPromptWaiting() {
+func (a *App) notifyPromptWaiting(ctx context.Context) {
 	if a.stopping.Load() || !a.running.Load() {
 		return
 	}
-	a.app.QueueUpdate(func() {
-		if a.stopping.Load() {
-			return
-		}
-		a.beep()
-		a.promptNotifyWrite(PromptNotifySequence())
-	})
+	rung := make(chan struct{})
+	go func() {
+		a.app.QueueUpdate(func() {
+			if a.stopping.Load() || ctx.Err() != nil {
+				return
+			}
+			a.beep()
+			a.promptNotifyWrite(PromptNotifySequence())
+		})
+		close(rung)
+	}()
+	select {
+	case <-rung:
+	case <-a.lifecycle:
+	case <-ctx.Done():
+	}
 }
 
 func defaultPromptNotifyWrite(seq string) {

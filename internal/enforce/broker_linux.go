@@ -46,12 +46,13 @@ const (
 )
 
 var (
-	pidfdGetfd        = unix.PidfdGetfd
-	socketCookie      = func(sock int) (uint64, error) { return unix.GetsockoptUint64(sock, unix.SOL_SOCKET, unix.SO_COOKIE) }
-	bindOrListenPause = func(nr int32, afterSyscall bool) {}
-	afterConfinedBind = func() {}
-	watchWait         = time.Second
-	watchSlots        = make(chan struct{}, 64)
+	pidfdGetfd         = unix.PidfdGetfd
+	socketCookie       = func(sock int) (uint64, error) { return unix.GetsockoptUint64(sock, unix.SOL_SOCKET, unix.SO_COOKIE) }
+	bindOrListenPause  = func(nr int32, afterSyscall bool) {}
+	afterConfinedBind  = func() {}
+	beforeUnixIdentity = func() {}
+	watchWait          = time.Second
+	watchSlots         = make(chan struct{}, 64)
 
 	ErrWatchNoParent    = errors.New("parent folder missing")
 	ErrWatchUnsupported = errors.New("path shape not modelled")
@@ -106,6 +107,7 @@ type Broker struct {
 	registered map[uint64]bool
 	bound      map[uint64]bool
 	own        map[netip.AddrPort]bool
+	ownUnix    map[uint64]unixFileID
 	refusals   []Refusal
 	decisions  []ConnectDecision
 
@@ -182,6 +184,7 @@ func newBroker(fd int, decide ConnectDecider) *Broker {
 		registered: map[uint64]bool{},
 		bound:      map[uint64]bool{},
 		own:        map[netip.AddrPort]bool{},
+		ownUnix:    map[uint64]unixFileID{},
 		loopDone:   make(chan struct{}),
 	}
 }

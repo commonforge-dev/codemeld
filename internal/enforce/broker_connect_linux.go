@@ -40,9 +40,13 @@ func (b *Broker) connectUnix(id uint64, tid uint32, sock int, addr []byte) (secc
 	}
 	var step string
 	ok, reason := b.rules.decideUnix(fd)
-	if ok {
+	switch {
+	case ok:
 		step = stepGrant
-	} else if reason != refusedOpaque && !strings.HasPrefix(reason, refusedAlways) {
+	case reason == refusedOpaque || strings.HasPrefix(reason, refusedAlways):
+	case b.ownUnixDest(fd):
+		step = stepOwnListener
+	default:
 		step, reason = b.ask(id, netip.AddrPort{}, fd, reason)
 	}
 	if step == "" {
@@ -53,6 +57,21 @@ func (b *Broker) connectUnix(id uint64, tid uint32, sock int, addr []byte) (secc
 		return resp, &Refusal{Path: path, Reason: failed}, &ConnectDecision{Destination: dest, Reason: failed}, ok
 	}
 	return resp, nil, &ConnectDecision{Destination: dest, Allowed: true, Step: step}, ok
+}
+
+func (b *Broker) ownUnixDest(fd int) bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return false
+	}
+	cookie, ok := boundUnixCookie(&st)
+	if !ok {
+		return false
+	}
+	b.mu.Lock()
+	id, own := b.ownUnix[cookie]
+	b.mu.Unlock()
+	return own && id == unixFileID{dev: st.Dev, ino: st.Ino}
 }
 
 func (r *ConnectRules) grantsTCP(dest netip.AddrPort) bool {
@@ -284,7 +303,7 @@ func (b *Broker) connect(id uint64, sock int, addr []byte, register bool) (secco
 	return seccompNotificationResponse{ID: id, Error: -int32(e)}, "", true
 }
 
-func (b *Broker) bindOrListen(n seccompNotification, sock int, addr []byte, confined func() (unix.Errno, *Refusal)) (seccompNotificationResponse, *Refusal, bool) {
+func (b *Broker) bindOrListen(n seccompNotification, sock int, addr []byte, confined func() (unix.Errno, *unixFileID, *Refusal)) (seccompNotificationResponse, *Refusal, bool) {
 	deny := denial(n.ID)
 	cookie, err := unix.GetsockoptUint64(sock, unix.SOL_SOCKET, unix.SO_COOKIE)
 	if err != nil {
@@ -309,6 +328,7 @@ func (b *Broker) bindOrListen(n seccompNotification, sock int, addr []byte, conf
 		return deny, nil, true
 	}
 	var e unix.Errno
+	var file *unixFileID
 	switch {
 	case n.Nr == unix.SYS_LISTEN:
 		if !bound {
@@ -317,7 +337,7 @@ func (b *Broker) bindOrListen(n seccompNotification, sock int, addr []byte, conf
 		_, _, e = unix.Syscall(unix.SYS_LISTEN, uintptr(sock), uintptr(n.Args[1]), 0)
 	case confined != nil:
 		var why *Refusal
-		if e, why = confined(); why != nil {
+		if e, file, why = confined(); why != nil {
 			return deny, why, true
 		}
 	default:
@@ -339,6 +359,9 @@ func (b *Broker) bindOrListen(n seccompNotification, sock int, addr []byte, conf
 		return deny, nil, true
 	}
 	b.bound[cookie] = true
+	if file != nil {
+		b.ownUnix[cookie] = *file
+	}
 	if local.Port() != 0 {
 		b.own[local] = true
 	}
@@ -372,12 +395,16 @@ func (b *Broker) bindUnix(n seccompNotification, sock int, addr []byte) (seccomp
 		return deny, failed(fmt.Errorf("open the caller's working folder: %w", err)), true
 	}
 	defer func() { _ = unix.Close(cwd) }()
-	return b.bindOrListen(n, sock, addr, func() (unix.Errno, *Refusal) {
+	return b.bindOrListen(n, sock, addr, func() (unix.Errno, *unixFileID, *Refusal) {
 		e, err := bindOnConfinedThread(rules, umask, cwd, sock, addr)
 		if err != nil {
-			return 0, failed(err)
+			return 0, nil, failed(err)
 		}
-		return e, nil
+		if e != 0 {
+			return e, nil, nil
+		}
+		beforeUnixIdentity()
+		return 0, boundUnixFile(cwd, path, sock), nil
 	})
 }
 

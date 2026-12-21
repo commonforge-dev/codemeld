@@ -288,18 +288,12 @@ func (a *App) confirmFileRef() {
 	}
 	server := idx < len(sess.servers)
 	var path, abs string
-	blockedImage := false
 	if server {
 		path = sess.servers[idx]
 	} else {
 		row := sess.shown[idx-len(sess.servers)]
 		path = sess.fileRefToken(row)
 		abs = sess.fileRefAbs(row)
-		_, blockedImage = a.fileRefBlocked.Current().Blocking(abs)
-		if real, err := filepath.EvalSymlinks(abs); err == nil {
-			abs = real
-		}
-		blockedImage = blockedImage && isImageExtension(path)
 	}
 	atByte := sess.atByte
 	projectRoot := a.refProjectRoot()
@@ -309,14 +303,9 @@ func (a *App) confirmFileRef() {
 		return
 	}
 	end := fileRefTokenEnd(text, atByte)
-	if blockedImage {
-		a.input.Replace(atByte, end, "")
-		a.Notice(imageAttachErrorNotice(path, errors.New("path is blocked")))
-		return
-	}
 	if !server && isImageExtension(path) && projectRoot != "" && a.home != "" {
-		// Read the file the blocked check saw; the token is user syntax ("~" expands to home).
-		att, err := resolveImageAttachment(projectRoot, a.home, abs)
+		// Pass the row's absolute path; the token is user syntax ("~" expands to home).
+		att, err := resolveImageAttachment(projectRoot, a.home, a.fileRefBlocked, abs)
 		att.path = path
 		switch {
 		case err == nil:
@@ -335,7 +324,14 @@ func (a *App) confirmFileRef() {
 			return
 		}
 	}
-	a.input.Replace(atByte, end, fileRefLabel+path)
+	if server {
+		a.input.Replace(atByte, end, fileRefLabel+path)
+		return
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		path = "./" + path
+	}
+	a.input.addFileRef(atByte, end, fileRefLabel+path)
 }
 
 // attachedImageNotice is the one-line confirmation shown when a referenced image is

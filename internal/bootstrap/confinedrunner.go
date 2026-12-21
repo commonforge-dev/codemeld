@@ -1208,7 +1208,7 @@ func (r *confinedRunner) Exec(ctx context.Context, spec runner.RunSpec) (runner.
 	}
 	res, err := bounded.ExecBounded(ctx, prepared, r.cap)
 	if err == nil {
-		failure := confinedFailureOf(res, proxyRoute, prepared.Helper, r.conf.widen(prepared.Env, spec.Cwd))
+		failure := confinedFailureOf(res, proxyRoute, prepared.Helper, r.conf.widen(prepared.Env, spec.Cwd), sessionTemp(prepared.Env, tmpDir))
 		if failure != nil && !failure.plan {
 			err = recordWriteRefusals(r.active, r.conf.writes.fresh(failedCommand(ctx, spec, res), failure.refused))
 		}
@@ -1263,7 +1263,7 @@ var invocationRefusals = func(helper runner.HelperLaunch) []refusal {
 	return h.refusals()
 }
 
-func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.HelperLaunch, widen func([]refusal) []refusal) *confinedFailure {
+func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.HelperLaunch, widen func([]refusal) []refusal, sessionTmp string) *confinedFailure {
 	if !confinedRunFailed(res) {
 		return nil
 	}
@@ -1288,7 +1288,7 @@ func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.Help
 		f.refused = widen(f.refused)
 	}
 	for _, r := range f.refused {
-		f.files = appendNew(f.files, fileRefusalLine(r))
+		f.files = appendNew(f.files, fileRefusalLine(r, sessionTmp))
 	}
 	if h, ok := helper.(interface{ fileReport() (int, bool) }); ok {
 		f.unjudged, f.plan = h.fileReport()
@@ -1296,7 +1296,33 @@ func confinedFailureOf(res runner.RunResult, proxyRoute bool, helper runner.Help
 	return f
 }
 
-func fileRefusalLine(r refusal) string {
+func sessionTemp(env []string, tmpDir string) string {
+	for _, e := range slices.Backward(env) {
+		if value, ok := strings.CutPrefix(e, "TMPDIR="); ok {
+			if value == tmpDir {
+				return tmpDir
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func fileRefusalLine(r refusal, sessionTmp string) string {
+	scope := r.Path
+	if r.count > 1 {
+		scope = r.Candidate
+	}
+	for _, folder := range []string{"/tmp", "/var/tmp"} {
+		if sessionTmp == "" || pathWithin(r.Path, sessionTmp) || !pathWithin(scope, folder) {
+			continue
+		}
+		if r.count > 1 {
+			return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox refused %d writes under %s (e.g. %s); instead of %s use $TMPDIR during this session",
+				r.count, folder, r.Path, folder))
+		}
+		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox refused write to %s; instead of %s use $TMPDIR during this session", r.Path, folder))
+	}
 	detail := cmp.Or(r.Process, "unknown process")
 	if r.count > 1 {
 		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)",
@@ -1551,7 +1577,7 @@ func (r *confinedShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (ru
 		prepared.StdoutCapture = r.conf.pipeBytes
 	}
 	res, failure, err := r.events.execBoundedPrepared(ctx, spec, prepared, r.events.cap, func(res runner.RunResult) *confinedFailure {
-		f := confinedFailureOf(res, proxyRoute, prepared.Helper, r.conf.widen(prepared.Env, spec.Cwd))
+		f := confinedFailureOf(res, proxyRoute, prepared.Helper, r.conf.widen(prepared.Env, spec.Cwd), sessionTemp(prepared.Env, tmpDir))
 		if f != nil && mode.Mode(current) == mode.Build && len(f.lines)+len(f.files) > 0 {
 			subject := dispatch.ShellSubject(ctx)
 			var reasons []string

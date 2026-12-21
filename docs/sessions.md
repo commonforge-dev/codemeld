@@ -13,8 +13,8 @@ If you do not yet know which session to look at, list them first:
 
 - `codemeld sessions list` — the inventory. It takes no arguments and lists the sessions recorded
   for the folder you run it from: the same sessions `codemeld --resume` offers, but it never
-  resumes one. Each row shows the session's stored title, whether you set it or it was generated
-  (or its first message when there is no title), the full session id, the folder it was recorded
+  resumes one. Each row shows the session's stored title, or its first message when it has no title
+  (an empty name when it has neither), then the full session id, the folder it was recorded
   in, and its started and last-updated times (UTC).
   Rows are ordered by last-updated time, newest first, then by id. Pass `--all` to list the
   sessions of every recorded folder instead; when the same session id appears in more than one
@@ -57,6 +57,19 @@ refresh a session, so running them is always safe. They do print stored session 
 so their output is as sensitive as the session file itself — treat a pasted report the same way
 you would treat the session.
 
+The agent can run the same six reports itself with its `session_report` tool, in every mode and
+without a permission prompt. The tool takes a session id, never a path, and finds the session in
+any project's folder, the same way these commands do. `show` without `turn`, `kind` or `last`
+returns the last 50 records and says so. The agent's ordinary file tools still refuse to read
+anything under `~/.codemeld`, including the session files themselves.
+`session_report` refuses a session whose recorded project folder, or whose session file, is under one
+of your `blocked_paths` entries, checked against the current list on every call, and `list` leaves
+such sessions out with a stderr line naming the entry and how many it left out. The always-blocked
+`~/.codemeld` also refuses other projects' folders inside it, but never the current project's own
+sessions. An entry that covers the sessions store (`~/.codemeld/sessions` or a folder above it, such
+as `~`) refuses every report, `list` included. While the blocked-path list is broken, only the
+current folder's sessions are reported (`sessionBlock` in `internal/sessionstool/tool.go`).
+
 ## Source of truth
 
 `internal/events/payloads.go` is authoritative and always current. Start with `payloads.go`'s kind
@@ -71,10 +84,11 @@ One combination is easy to misread, so it is worth naming here: a `permission_de
 `grant_host_scope` on a host prompt) — is an **allow this once** approval: the user approved that
 one call. No durable or session grant was stored; a cacheable allow-once decision still covers the
 same tool or command in the same folder, or the same tool and host for a web request, for the
-rest of the turn. A granted decision that carries both grant fields
+rest of the turn. For a path or host subject, a granted decision that carries both grant fields
 records the requested grant: session, folder, or global for a path subject, and session or project
-for a host subject. Grant fields record the requested grant. Check later `permission_persist_failed`
-records before treating folder/global/project persistence as successful. A
+for a host subject. An MCP tool grant records its `grant_kind` (session or project) without
+`grant_path_scope` (`PermissionDecision.validate` in `internal/events/payloads.go`). Grant fields record the requested grant. Check later `permission_persist_failed`
+records before treating folder/global/project persistence as successful. For a path or host grant, a
 partial pair (one field without the other) is invalid and never written. Every answered prompt
 therefore has exactly one `permission_decision`, so `permission_prompt_shown` and `permission_decision` counts match for a
 session in which the user answered every prompt.
@@ -88,7 +102,7 @@ allow-once or denied decision (no grant was requested), and also absent on every
 before the field existed — an absent `grant_subject` on a granted decision that carries grant fields
 means an older session, not a subject equal to `subject`.
 
-Replaying a **direct command** permission check needs two inputs, and they live on two different
+Replaying a **direct command** permission check needs several inputs, and they live on two different
 records. The request side is `permission_prompt_shown.direct_tokens`: the exact canonical token
 sequence the matcher was given, one array element per shell token, so an argument that contains
 whitespace (`git commit -m "First task"`) stays one element. The event's own `subject` is the same
@@ -96,7 +110,11 @@ tokens flattened with spaces and is *lossy* — re-splitting it would turn that 
 and can invent a scope escalation that never happened, so never tokenize `subject`. The grant side
 stays `permission_decision.grant_subject`, kept as the raw stored spelling: a bare trailing `:*` is
 wildcard syntax, while a quoted `":*"` or escaped `:\*` is a literal argument that matches nothing
-wider. Together they let an auditor re-run the same comparison the live matcher made.
+wider. The request side also needs the prompt's `direct_command_subject` and
+`direct_request_subject` (the command's leading assignments and environment clearing), and the
+decision its own copies of them; without them the report shows no escalation (`findEscalation` and
+`escalationCandidate` in `internal/sessionreport/permissions.go`). Together they let an auditor
+re-run the same comparison the live matcher made.
 
 `direct_tokens` is absent on literal, tool, and host prompts, which have no direct token sequence.
 It is also absent on every direct prompt written before the field existed: that absence means the
@@ -165,8 +183,11 @@ session switch that closed the store the prompt was recording into all leave no 
 
 ### `permission_revoke_requested`: what a revocation record does and does not prove
 
-The `/settings` revoke control is the only writer of `permission_revoke_requested`: `source` is a
-closed vocabulary whose single value is `permissions_ui`. It appends one record per qualifying
+Two actions write `permission_revoke_requested`, both through `recordRevokeRequest` in
+`internal/bootstrap/authdeps.go`: the `/settings` revoke control, and removing an MCP server, which
+revokes that server's tool grants (`revokeGrant` in `internal/bootstrap/mcpdeps.go`). `source` is a
+closed vocabulary whose single value is `permissions_ui`, written by both, so it does not tell them
+apart. It appends one record per qualifying
 revoke — a session grant the live table really removed, or a persisted grant that the delete, run
 under the settings file's lock, actually removed from that file. A stale, duplicate, cancelled,
 skipped, or failed revoke appends nothing; that includes a persisted grant that was still in the
@@ -249,9 +270,11 @@ event — at the moment the child is created, after the summary came back — no
 record, which is written afterwards as part of the parent's terminal batch. The child is written and owned before the parent
 is touched.
 
-The **parent**'s durable stream then ends with exactly two records, committed atomically together:
-the `slash_command` record for `compact` with `outcome: "success"`, immediately followed by the
-`session_forked` marker whose `to_session_id` names that child. The parent is sealed in-process
+The **parent**'s durable stream then ends with exactly two records: the `slash_command` record for
+`compact` with `outcome: "success"`, immediately followed by the `session_forked` marker whose
+`to_session_id` names that child. They are appended as one batch and synced to disk; a reported
+write failure rolls the batch back, but a crash during the append can leave only the first record
+(`commitLocked` and `appendFileSync` in `internal/sessions/store.go`). The parent is sealed in-process
 afterwards; its file stays on disk and stays resumable. Reading the parent back is the check that
 matters — a compact success record with no `session_forked` after it, or in the other order, means
 the ordering contract broke.
@@ -611,9 +634,12 @@ drawn from a closed set, and every label is backed by a record:
 
 - **`candidate`** — a `web_search` result listed that address.
 - **`selected`** — a later `web_fetch` call asked for that exact address. Selection is a
-  comparison of two persisted calls, never an inference about why the model chose one. Only a
-  candidate-first search source can earn it: a legacy auto-fetched source was already read when the
-  search ran, so a later fetch of the same address is a second retrieval, not a selection.
+  comparison of two persisted calls, never an inference about why the model chose one. On the search
+  side only a candidate-first search source can earn it: a legacy auto-fetched source was already
+  read when the search ran, so a later fetch of the same address is a second retrieval, not a
+  selection. On the fetch side, a later `web_fetch` is marked `selected` when any earlier search
+  listed its address, a legacy auto-fetched one included (`markSelections` and `offeredEarlier` in
+  `internal/sessionreport/research.go`).
 - **`retrieved`** / **`failed`** — the fetch result recorded `outcome: "ok"`, or one of the bounded
   failure outcomes the fetch contract emits (`request_failed`, `response_too_large`,
   `unsupported_content`, `extraction_failed`). Any other string is reported as unclassified
@@ -853,7 +879,7 @@ connect /home/u/.ssh/agent denied: always denied: /home/u/.ssh/agent
 how to grant: it is always denied; no grant opens it
 ```
 
-- **Allowed** names what let the connection through: `proxy`, `own listener` (a TCP endpoint the
+- **Allowed** names what let the connection through: `proxy`, `own listener` (a TCP endpoint or Unix socket the
   same command bound, `stepOwnListener` in `internal/enforce/broker_linux.go`), `grant`, `session approval` (an earlier *allow for this session*), or
   `prompt once` / `prompt session` (an answer at the connect prompt). A `proxy` line names the
   session proxy's own address, not the host the proxy then reached.

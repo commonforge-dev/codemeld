@@ -13,14 +13,14 @@ else
   exit 2
 fi
 
-# The include list mirrors the "Ships" set in private/release.md. Everything not
+# This include list is the only source of the ship list (private/release/release.md,
+# Allowlist): a file ships only if it is listed here. Everything not
 # listed here is withheld and never scanned — the prdwise apparatus (specs/,
 # tasks/, archives/, adrs/, reviews/, work-done.md), private/, the root
 # CLAUDE.md / AGENTS.md, private-source mise config (.mise.toml, mise.local.toml),
 # and private task-apparatus scripts such as scripts/wiring-stub-check.sh. The
 # public .gitignore excludes the same withheld set by whole path; this helper
-# covers the content side, so the two must stay in sync (see private/release.md /
-# ignore.md).
+# covers the content side, so the two must stay in sync (see private/ignore.md).
 #
 # The OSS gate machinery (scripts/oss-*.sh, .oss-reference-allow) ships but is
 # left out of the scan list: by design these hold the very tokens and path
