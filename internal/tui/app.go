@@ -306,6 +306,7 @@ type App struct {
 	followupDebug followupDebugContext
 
 	submit SubmitFunc
+	child  childModelState
 
 	// clipboard is the OS-clipboard image reader the CTRL-V action reads through.
 	// New installs the default platform-helper reader; tests inject a fake

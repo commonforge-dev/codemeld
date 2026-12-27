@@ -39,7 +39,7 @@ const (
 	// chatGPTAccountHeader carries the stored account id alongside the bearer token.
 	// Its value is a credential-derived secret for redaction.
 	chatGPTAccountHeader      = "ChatGPT-Account-ID"
-	chatGPTCodexClientVersion = "0.179.0"
+	chatGPTCodexClientVersion = "0.180.0"
 	// chatGPTCodexOriginator is the Codex client originator/User-Agent identity the
 	// discovery endpoint expects alongside the ChatGPT credentials.
 	chatGPTCodexOriginator     = "codex_cli_rs"
@@ -359,6 +359,8 @@ type responsesTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	Parameters  map[string]any `json:"parameters,omitempty"`
+	// Always sent: when the key is missing, the API makes every declared argument required.
+	Strict bool `json:"strict"`
 }
 
 // responsesInput is one Responses input item. It models the three shapes codemeld

@@ -379,6 +379,41 @@ func TestCacheModeDefault(t *testing.T) {
 	}
 }
 
+func TestCacheModeLocked(t *testing.T) {
+	locked := func(v any) map[string]any { return map[string]any{"mode": map[string]any{"locked": v}} }
+	defaultOnly := map[string]any{"mode": map[string]any{"default": "plan"}}
+	cases := []struct {
+		name                   string
+		global, project, local map[string]any
+		want                   bool
+	}{
+		{"absent", nil, nil, nil, false},
+		{"mode without locked", nil, defaultOnly, nil, false},
+		{"global locks", locked(true), nil, nil, true},
+		{"project locks", nil, locked(true), nil, true},
+		{"local locks", nil, nil, locked(true), true},
+		{"project unlocks global", locked(true), locked(false), nil, false},
+		{"local unlocks project", nil, locked(true), locked(false), false},
+		{"local locks over project", nil, locked(false), locked(true), true},
+		{"local default keeps the project lock", nil, locked(true), defaultOnly, true},
+		{"string true", nil, locked("true"), nil, false},
+		{"number one", nil, locked(1), nil, false},
+		{"null", nil, locked(nil), nil, false},
+		{"mode is not a mapping", nil, map[string]any{"mode": true}, nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			composed, err := Compose(tc.global, tc.project, tc.local)
+			if err != nil {
+				t.Fatalf("Compose: %v", err)
+			}
+			if got := newCacheOrFatal(t, composed, "/r", nil).ModeLocked(); got != tc.want {
+				t.Errorf("ModeLocked() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCacheWebResearch(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1388,7 +1423,7 @@ func TestCacheSetAttribution_WriteFailureLeavesDiskAndSessionUnchanged(t *testin
 	}
 }
 
-var validatedSystemOneNames = []string{"openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1"}
+var validatedSystemOneNames = []string{"openrouter:typesafe/jev-1.13", "venice:jev-latest"}
 
 func systemOneOnDisk(t *testing.T, path string) any {
 	t.Helper()
@@ -1400,7 +1435,7 @@ func systemOneOnDisk(t *testing.T, path string) any {
 }
 
 func TestCacheSystemOne_LoadsFromGlobalFile(t *testing.T) {
-	for _, name := range append([]string{"off"}, validatedSystemOneNames...) {
+	for _, name := range append([]string{"off", "openrouter:liquid/d1"}, validatedSystemOneNames...) {
 		t.Run(name, func(t *testing.T) {
 			global := filepath.Join(t.TempDir(), "settings.yaml")
 			writeAt(t, global, fmt.Sprintf("system_one: %q\n", name))
@@ -1452,6 +1487,30 @@ func TestCacheSetSystemOne_WritesGlobalLayerAndPublishesToSession(t *testing.T) 
 	}
 	if got := other.SystemOne(); got != "off" {
 		t.Errorf("a second cache sharing the global file reloaded the write: %q", got)
+	}
+}
+
+func TestCacheSetSystemOne_ReplacesRetiredValue(t *testing.T) {
+	for name, written := range map[string]string{"off": `"off"`, "openrouter:typesafe/jev-1.13": "openrouter:typesafe/jev-1.13"} {
+		t.Run(name, func(t *testing.T) {
+			global := filepath.Join(t.TempDir(), "settings.yaml")
+			const before, after = "# keep me\nsystem_one: ", " # my choice\nattribution: false\n"
+			writeAt(t, global, before+`"openrouter:liquid/d1"`+after)
+			_, raw, cat, err := LoadYAML(global)
+			if cat != LoadOK || err != nil {
+				t.Fatalf("LoadYAML = (%q, %v)", cat, err)
+			}
+			c := newCacheOrFatal(t, raw, "/r", []string{global})
+			if reason, cat, err := c.SetSystemOne(name); reason != ReasonNone || err != nil {
+				t.Fatalf("SetSystemOne = (%q, %q, %v), want success", reason, cat, err)
+			}
+			if got := c.SystemOne(); got != name {
+				t.Errorf("SystemOne() = %q, want %q", got, name)
+			}
+			if got, want := readAt(t, global), before+written+after; got != want {
+				t.Errorf("global file = %q, want %q", got, want)
+			}
+		})
 	}
 }
 

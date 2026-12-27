@@ -111,10 +111,10 @@ func TestEmitPromptShown(t *testing.T) {
 }
 
 func TestEmitPromptShown_HostForm(t *testing.T) {
-	for _, subject := range []string{"web_fetch", "web_search"} {
+	for subject, host := range map[string]string{"web_fetch": "docs.example.com", "web_search": "mcp.exa.ai"} {
 		t.Run(subject, func(t *testing.T) {
 			sess, store := emitFixture()
-			if err := EmitPromptShown(store, "host", subject, "docs.example.com", nil, "", ""); err != nil {
+			if err := EmitPromptShown(store, "host", subject, host, nil, "", ""); err != nil {
 				t.Fatalf("EmitPromptShown() error = %v", err)
 			}
 			ev := reloadOnly(t, sess)
@@ -128,11 +128,42 @@ func TestEmitPromptShown_HostForm(t *testing.T) {
 			if err := json.Unmarshal(ev.Payload, &got); err != nil {
 				t.Fatalf("unmarshal payload: %v", err)
 			}
-			want := PermissionPromptShown{SubjectKind: "host", Subject: subject, HostScope: "docs.example.com"}
+			want := PermissionPromptShown{SubjectKind: "host", Subject: subject, HostScope: host}
 			if got != want {
 				t.Errorf("persisted payload = %#v, want %#v", got, want)
 			}
 		})
+	}
+}
+
+func TestSearchConsentEvents_RoundTrip(t *testing.T) {
+	sess, store := emitFixture()
+	if err := EmitPromptShown(store, "host", "web_search", "mcp.exa.ai", nil, "", ""); err != nil {
+		t.Fatalf("EmitPromptShown() error = %v", err)
+	}
+	if err := EmitDecisionGrant(store, "host", "web_search", "mcp.exa.ai", "global", "mcp.exa.ai", "web_search", "", ""); err != nil {
+		t.Fatalf("EmitDecisionGrant() error = %v", err)
+	}
+	if err := EmitDecision(store, "host", "web_search", "mcp.exa.ai", "denied", "", "", "", ""); err != nil {
+		t.Fatalf("EmitDecision() error = %v", err)
+	}
+	if err := emitMatched(store, "host", "web_search", "mcp.exa.ai", "global", "mcp.exa.ai", "global_grant", "grant", "", ""); err != nil {
+		t.Fatalf("EmitMatched() error = %v", err)
+	}
+	want := []struct{ kind, raw string }{
+		{"permission_prompt_shown", `{"subject_kind":"host","subject":"web_search","host_scope":"mcp.exa.ai"}`},
+		{"permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"granted","grant_kind":"global","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai","grant_subject":"web_search"}`},
+		{"permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"denied","host_scope":"mcp.exa.ai"}`},
+		{"permission_matched", `{"subject_kind":"host","subject":"web_search","grant_kind":"global","outcome":"global_grant","outcome_source":"grant","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai"}`},
+	}
+	got := reloadRecords(t, sess)
+	if len(got) != len(want) {
+		t.Fatalf("reloaded %d records, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if got[i].Kind != w.kind || string(got[i].Payload) != w.raw {
+			t.Errorf("record %d = %s %s, want %s %s", i, got[i].Kind, got[i].Payload, w.kind, w.raw)
+		}
 	}
 }
 

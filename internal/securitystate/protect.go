@@ -64,6 +64,16 @@ var walkTools = map[string]bool{
 	filetools.FileCountToolName: true,
 }
 
+var readTools = map[string]bool{
+	filetools.ReadToolName:      true,
+	filetools.ReadImageToolName: true,
+	filetools.GrepToolName:      true,
+	filetools.GlobToolName:      true,
+	filetools.ListToolName:      true,
+	filetools.TreeToolName:      true,
+	filetools.FileCountToolName: true,
+}
+
 var blockedTools = map[string]bool{
 	filetools.ReadToolName:      true,
 	filetools.ReadImageToolName: true,
@@ -95,6 +105,11 @@ func (p Policy) RefuseNominal(tool string, args map[string]any, home, baseDir st
 	}
 	if !blockedTools[tool] {
 		return nil
+	}
+	for _, raw := range endpointArgs(tool, args) {
+		if refusal := p.refuseProc(tool, p.writtenEndpoint(home, raw)); refusal != nil {
+			return refusal
+		}
 	}
 	for _, raw := range endpointArgs(tool, args) {
 		// A relative endpoint is left to the resolved check, because read tools resolve it against the
@@ -268,6 +283,9 @@ func (p Policy) RefuseResolved(tool string, endpoints ...string) *Refusal {
 			continue
 		}
 		clean := filepath.Clean(endpoint)
+		if refusal := p.refuseProc(tool, clean); refusal != nil {
+			return refusal
+		}
 		if entry, ok := p.Blocked.Blocking(clean); ok {
 			return p.blockedRefusal(tool, clean, entry)
 		}
@@ -349,6 +367,22 @@ func nominalEndpoint(home, baseDir, raw string) string {
 	return filepath.Join(parent, filepath.Base(clean))
 }
 
+// Resolving a symlink here would lose a path written through /proc, such as /proc/self/root/<file>.
+func (p Policy) writtenEndpoint(home, raw string) string {
+	expanded, err := paths.Expand(home, raw)
+	if err != nil || expanded == "" {
+		return ""
+	}
+	if !filepath.IsAbs(expanded) {
+		root := p.Blocked.ProjectRoot()
+		if root == "" {
+			return ""
+		}
+		expanded = filepath.Join(root, expanded)
+	}
+	return filepath.Clean(expanded)
+}
+
 func endpointArgs(tool string, args map[string]any) []string {
 	if tool == filetools.MoveToolName {
 		return []string{stringArg(args, "source"), stringArg(args, "destination")}
@@ -386,6 +420,15 @@ func (p Policy) blockedRefusal(tool, endpoint string, entry permissions.BlockedE
 		Entry:       entry.Path,
 		EntrySource: entry.Source,
 	}
+}
+
+func (p Policy) refuseProc(tool, endpoint string) *Refusal {
+	if endpoint == "" || !readTools[tool] || !permissions.UnderProc(endpoint) {
+		return nil
+	}
+	refusal := p.blockedRefusal(tool, endpoint, permissions.BlockedEntry{Path: "/proc"})
+	refusal.Envelope = permissions.BuildProcDenyEnvelope(underHome(p.Blocked.Home(), endpoint, p.Blocked.FoldCase()))
+	return refusal
 }
 
 func underHome(home, path string, foldCase bool) string {

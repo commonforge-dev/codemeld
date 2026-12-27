@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1128,6 +1130,84 @@ func TestPrepareTool_BlockedListSetsOpenReadForOutsideReads(t *testing.T) {
 				t.Fatalf("PreparedTool.ExternalRead() = %v, want %v", prepared.ExternalRead(), tc.wantOpen)
 			}
 		})
+	}
+}
+
+func TestPrepareTool_RefusesProcPathsOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc is refused on Linux only")
+	}
+	home := mustEval(t, t.TempDir())
+	project := mustEval(t, t.TempDir())
+	ext := mustEval(t, t.TempDir())
+	processCWD := mustEval(t, t.TempDir())
+	for _, f := range []string{filepath.Join(project, "a.txt"), filepath.Join(ext, "a.txt")} {
+		if err := os.WriteFile(f, []byte("hi\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	for link, target := range map[string]string{
+		filepath.Join(home, "proclink"):   "/proc/self",
+		filepath.Join(ext, "env"):         "/proc/self/environ",
+		filepath.Join(ext, "self"):        "/proc/self",
+		filepath.Join(project, "env"):     "/proc/self/environ",
+		filepath.Join(project, "procdir"): "/proc/self",
+		filepath.Join(project, "outside"): filepath.Join(ext, "a.txt"),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+	}
+	readTools := []tools.Tool{
+		filetools.NewReadTool(home, processCWD, project, 65536),
+		filetools.NewReadImageTool(home, processCWD, project, 65536),
+		filetools.NewGrepTool(home, processCWD, project, 65536),
+		filetools.NewGlobTool(home, processCWD, project, 65536),
+		filetools.NewListTool(home, processCWD, project, 65536),
+		filetools.NewTreeTool(home, processCWD, project, 65536),
+		filetools.NewFileCountTool(home, processCWD, project, 65536),
+	}
+	reg := tools.NewRegistry()
+	for _, tool := range readTools {
+		if err := reg.Register(tools.BuiltinSource, tool); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	guard := securitystate.Policy{Blocked: permissions.NewLiveBlockedPaths(home, project, nil, nil)}
+	prepare := func(tool, path string) error {
+		_, err := PrepareTool(context.Background(), tool, map[string]any{"path": path}, home, processCWD, reg, guard)
+		return err
+	}
+
+	for _, tool := range readTools {
+		for _, path := range []string{
+			"/proc",
+			"/proc/self/environ",
+			"/proc/" + strconv.Itoa(os.Getpid()),
+			"/proc/self/../self/environ",
+			"//proc/self/environ",
+			"/proc/self/root" + filepath.Join(project, "a.txt"),
+			"~/proclink/environ",
+			filepath.Join(ext, "env"),
+			filepath.Join(ext, "self", "environ"),
+			"env",
+			"procdir/environ",
+		} {
+			t.Run(tool.Name()+" "+path, func(t *testing.T) {
+				refusal := asRefusal(t, prepare(tool.Name(), path))
+				if refusal.Entry != "/proc" || !strings.Contains(refusal.Envelope, `"denied_by":"guard"`) || !strings.Contains(refusal.Envelope, "is under /proc") {
+					t.Fatalf("refusal = %+v, want a guard refusal naming /proc", refusal)
+				}
+			})
+		}
+	}
+
+	if err := prepare("read", "a.txt"); err != nil {
+		t.Fatalf("read a.txt: %v", err)
+	}
+	var target *filetools.TargetError
+	if err := prepare("read", "outside"); !errors.As(err, &target) {
+		t.Fatalf("read outside = %v (%T), want a *filetools.TargetError", err, err)
 	}
 }
 

@@ -6666,3 +6666,338 @@ func TestPromptOverlay_FirstOptionSaysWhatItKeeps(t *testing.T) {
 		})
 	}
 }
+
+func searchPromptRequest() PromptRequest {
+	const query = "golang [red]error[-] wrapping"
+	return PromptRequest{
+		Kind:                    SubjectHost,
+		HostTool:                "web_search",
+		HostRequest:             query,
+		Host:                    "mcp.exa.ai",
+		CapabilityStoredSubject: permissions.CapabilityRead,
+		Summary: permissions.PromptSummary(
+			permissions.MatchRequest{Kind: "host", Subject: "web_search", Host: "mcp.exa.ai"},
+			permissions.PromptSummaryInput{HostRequest: query},
+		),
+	}
+}
+
+func refusedSearchRequests() map[string]PromptRequest {
+	reqs := map[string]PromptRequest{}
+	for name, change := range map[string]func(*PromptRequest){
+		"untrusted project":  func(r *PromptRequest) { r.ProjectUntrusted = true },
+		"fresh confirmation": func(r *PromptRequest) { r.FreshConfirmation = true },
+		"missing host":       func(r *PromptRequest) { r.Host = "" },
+		"other host":         func(r *PromptRequest) { r.Host = "docs.example.com" },
+		"subdomain":          func(r *PromptRequest) { r.Host = "a.mcp.exa.ai" },
+		"suffixed host":      func(r *PromptRequest) { r.Host = "mcp.exa.ai.evil.test" },
+		"uppercase host":     func(r *PromptRequest) { r.Host = "MCP.EXA.AI" },
+	} {
+		req := searchPromptRequest()
+		change(&req)
+		reqs[name] = req
+	}
+	return reqs
+}
+
+func listLabels(list *wrapList) []string {
+	var labels []string
+	for i := range list.GetItemCount() {
+		label, _ := list.GetItemText(i)
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func (h *promptHarness) requireUndecided(what string) {
+	h.t.Helper()
+	readScreenSync(h.t, h.a, h.screen)
+	select {
+	case d := <-h.decc:
+		h.a.app.Stop()
+		h.t.Fatalf("%s decided the prompt: %+v", what, d)
+	default:
+	}
+	if !h.hasPage(promptBasePage) {
+		h.a.app.Stop()
+		h.t.Fatalf("%s closed the prompt", what)
+	}
+}
+
+func TestPromptOverlay_SearchOffersOnlyDenyThenAllowAcrossAllProjects(t *testing.T) {
+	req := searchPromptRequest()
+	_, list := New(nil).buildPromptOverlay(req, make(chan PromptDecision, 1))
+	if got, want := listLabels(list), []string{"Deny", "Allow across all projects"}; !slices.Equal(got, want) {
+		t.Fatalf("search rows = %q, want %q", got, want)
+	}
+	if got := list.GetCurrentItem(); got != 0 {
+		t.Fatalf("initial row = %d, want 0 (Deny)", got)
+	}
+
+	h := startPrompt(t, New(nil), req)
+	h.screen.SetSize(80, 24)
+	screen := readScreenSync(t, h.a, h.screen)
+	for _, want := range []string{"Tool: web_search", "Request: golang [red]error[-] wrapping", "Host: mcp.exa.ai", "Allow across all projects is saved permanently"} {
+		if !strings.Contains(screen, want) {
+			h.a.app.Stop()
+			t.Fatalf("search prompt does not show %q:\n%s", want, screen)
+		}
+	}
+	for _, banned := range []string{"this session", "in this project", "this turn", "once", "globally"} {
+		if strings.Contains(screen, banned) {
+			h.a.app.Stop()
+			t.Fatalf("search prompt offers a narrower or generic choice %q:\n%s", banned, screen)
+		}
+	}
+	h.key(tcell.KeyEscape)
+	h.await()
+}
+
+func TestPromptOverlay_RefusedSearchOffersOnlyDeny(t *testing.T) {
+	for name, req := range refusedSearchRequests() {
+		t.Run(name, func(t *testing.T) {
+			_, list := New(nil).buildPromptOverlay(req, make(chan PromptDecision, 1))
+			if got := listLabels(list); !slices.Equal(got, []string{"Deny"}) {
+				t.Fatalf("rows = %q, want only Deny", got)
+			}
+			if facts := renderPromptFacts(req); strings.Contains(facts, "Allow across all projects") || !strings.Contains(facts, "cannot be approved") {
+				t.Fatalf("facts = %q, want no offer to approve", facts)
+			}
+
+			h := startPrompt(t, New(nil), req)
+			h.screen.SetSize(80, 24)
+			readScreenSync(t, h.a, h.screen)
+			h.typeText("gGoOsSpPfFaAeEyY12345")
+			h.requireUndecided("a letter or digit")
+			h.key(tcell.KeyDown)
+			h.key(tcell.KeyEnter)
+			if d := h.await(); d.Option != OptionDeny || d.StoredSubject != "" {
+				t.Fatalf("decision = %+v, want a denial", d)
+			}
+		})
+	}
+}
+
+func TestPromptUser_SearchKeyboard(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		press func(*promptHarness)
+		want  PromptOption
+	}{
+		{"initial Enter", func(h *promptHarness) { h.key(tcell.KeyEnter) }, OptionDeny},
+		{"Escape", func(h *promptHarness) { h.key(tcell.KeyEscape) }, OptionDeny},
+		{"d", func(h *promptHarness) { h.typeText("d") }, OptionDeny},
+		{"D", func(h *promptHarness) { h.typeText("D") }, OptionDeny},
+		{"d on the allow row", func(h *promptHarness) { h.down(1); h.typeText("d") }, OptionDeny},
+		{"Escape on the allow row", func(h *promptHarness) { h.down(1); h.key(tcell.KeyEscape) }, OptionDeny},
+		{"down then Enter", func(h *promptHarness) { h.down(1); h.key(tcell.KeyEnter) }, OptionAllowGlobal},
+		{"down, up, Enter", func(h *promptHarness) { h.down(1); h.key(tcell.KeyUp); h.key(tcell.KeyEnter) }, OptionDeny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startPrompt(t, New(nil), searchPromptRequest())
+			h.screen.SetSize(80, 24)
+			readScreenSync(t, h.a, h.screen)
+			tc.press(h)
+			d := h.await()
+			if d.Option != tc.want || d.StoredSubject != "" {
+				t.Fatalf("decision = %+v, want option %d with no stored subject", d, tc.want)
+			}
+			if tc.want == OptionDeny && d.DenyEnvelope != permissions.BuildDenyEnvelope("") {
+				t.Fatalf("deny envelope = %q, want the default one", d.DenyEnvelope)
+			}
+		})
+	}
+}
+
+func TestPromptUser_SearchHasNoApprovalShortcut(t *testing.T) {
+	const keys = "gGoOsSpPfFaAeEyYnN0123456789 "
+	h := startPrompt(t, New(nil), searchPromptRequest())
+	h.screen.SetSize(80, 24)
+	readScreenSync(t, h.a, h.screen)
+
+	h.typeText(keys)
+	h.requireUndecided("a shortcut on the deny row")
+	h.key(tcell.KeyDown)
+	waitRow(h, 1)
+	h.typeText(keys)
+	h.key(tcell.KeyUp)
+	waitRow(h, 0)
+	h.requireUndecided("a shortcut on the allow row")
+	h.key(tcell.KeyEnter)
+	if d := h.await(); d.Option != OptionDeny {
+		t.Fatalf("decision = %+v, want the untouched Deny row", d)
+	}
+}
+
+func searchPromptOnScreen(t *testing.T, width, height int) (h *promptHarness, preview, facts, list [4]int) {
+	t.Helper()
+	interval := tview.DoubleClickInterval
+	tview.DoubleClickInterval = 0
+	t.Cleanup(func() { tview.DoubleClickInterval = interval })
+	a := New(nil)
+	h = startPromptLoop(t, a)
+	h.screen.SetSize(width, height)
+	h.decc = make(chan PromptDecision, 1)
+	go func() {
+		d, _ := a.PromptUser(context.Background(), searchPromptRequest())
+		h.decc <- d
+	}()
+	h.waitPage(promptBasePage)
+	readScreenSync(t, a, h.screen)
+	rect := func(p tview.Primitive) [4]int {
+		x, y, w, ht := p.GetRect()
+		return [4]int{x, y, w, ht}
+	}
+	a.app.QueueUpdate(func() {
+		body := a.pages.GetPage(promptBasePage).(*overlayBackground).inner.(*tview.Flex)
+		preview, facts, list = rect(body.GetItem(0)), rect(body.GetItem(2)), rect(body.GetItem(3))
+	})
+	return h, preview, facts, list
+}
+
+func (h *promptHarness) click(x, y int) {
+	h.screen.InjectMouse(x, y, tcell.Button1, tcell.ModNone)
+	h.screen.InjectMouse(x, y, tcell.ButtonNone, tcell.ModNone)
+}
+
+// The coordinates come from the drawn layout, so this cannot show that a terminal delivers the
+// click or that a person's pointer lands on the row it appears to be over.
+func TestPromptUser_SearchClicks(t *testing.T) {
+	for _, tc := range []struct{ width, height, allowLines int }{{80, 24, 1}, {20, 24, 2}} {
+		size := fmt.Sprintf("%dx%d", tc.width, tc.height)
+		for line := range 1 + tc.allowLines {
+			t.Run(fmt.Sprintf("%s list line %d", size, line), func(t *testing.T) {
+				h, _, _, list := searchPromptOnScreen(t, tc.width, tc.height)
+				if list[3] != 1+tc.allowLines {
+					h.a.app.Stop()
+					t.Fatalf("list height = %d, want %d", list[3], 1+tc.allowLines)
+				}
+				h.click(list[0]+1, list[1]+line)
+				want := OptionAllowGlobal
+				if line == 0 {
+					want = OptionDeny
+				}
+				if d := h.await(); d.Option != want || d.StoredSubject != "" {
+					t.Fatalf("click on list line %d = %+v, want option %d", line, d, want)
+				}
+			})
+		}
+		t.Run(size+" elsewhere", func(t *testing.T) {
+			h, preview, facts, list := searchPromptOnScreen(t, tc.width, tc.height)
+			for what, at := range map[string][2]int{
+				"the preview":      {preview[0] + 1, preview[1]},
+				"the facts":        {facts[0] + 1, facts[1]},
+				"the divider":      {list[0] + 1, facts[1] - 1},
+				"the frame beside": {list[0] - 1, list[1] + 1},
+				"the frame below":  {list[0] + 1, list[1] + list[3]},
+			} {
+				h.click(at[0], at[1])
+				h.requireUndecided("a click on " + what)
+			}
+			if row, ok := focusedListItem(h); !ok || row != 0 {
+				h.a.app.Stop()
+				t.Fatalf("focused row = %d (list focused %v), want the Deny row still selected", row, ok)
+			}
+			h.key(tcell.KeyEnter)
+			if d := h.await(); d.Option != OptionDeny {
+				t.Fatalf("Enter after the clicks = %+v, want deny", d)
+			}
+		})
+	}
+}
+
+func TestPromptUser_SearchRowClickRightAfterAnotherClick(t *testing.T) {
+	for _, tc := range []struct{ width, height, listLines int }{{80, 24, 2}, {20, 24, 3}} {
+		for line := range tc.listLines {
+			for _, first := range []string{"preview", "facts"} {
+				t.Run(fmt.Sprintf("%dx%d %s then list line %d", tc.width, tc.height, first, line), func(t *testing.T) {
+					h, preview, facts, list := searchPromptOnScreen(t, tc.width, tc.height)
+					tview.DoubleClickInterval = time.Minute
+					from := preview
+					if first == "facts" {
+						from = facts
+					}
+					h.click(from[0]+1, from[1])
+					h.requireUndecided("a click on the " + first)
+					h.click(list[0]+1, list[1]+line)
+					want := OptionAllowGlobal
+					if line == 0 {
+						want = OptionDeny
+					}
+					if d := h.await(); d.Option != want || d.StoredSubject != "" {
+						t.Fatalf("second click on list line %d = %+v, want option %d", line, d, want)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("hidden request", func(t *testing.T) {
+		h, _, _, _ := searchPromptOnScreen(t, 80, 24)
+		tview.DoubleClickInterval = time.Minute
+		h.screen.SetSize(80, 6)
+		readScreenSync(t, h.a, h.screen)
+		var x, y int
+		h.a.app.QueueUpdate(func() { x, y, _, _ = h.a.app.GetFocus().(*wrapList).GetRect() })
+		h.click(x+1, y+1)
+		h.click(x+1, y+1)
+		h.requireUndecided("a double-click on the allow row with the request hidden")
+		h.key(tcell.KeyEscape)
+		h.await()
+	})
+}
+
+func TestPromptOverlay_SearchClickNeedsItsOwnPressOnTheRow(t *testing.T) {
+	a := New(nil)
+	decisions := make(chan PromptDecision, 1)
+	overlay, list := a.buildPromptOverlay(searchPromptRequest(), decisions)
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatalf("screen init: %v", err)
+	}
+	screen.SetSize(80, 24)
+	overlay.SetRect(0, 0, 80, 24)
+	overlay.Draw(screen)
+	x, y, _, _ := list.GetRect()
+	send := func(action tview.MouseAction, column, row int) {
+		overlay.MouseHandler()(action, tcell.NewEventMouse(x+column, y+row, tcell.Button1, tcell.ModNone), func(tview.Primitive) {})
+		select {
+		case d := <-decisions:
+			t.Fatalf("a click without its own press on the row decided %+v", d)
+		default:
+		}
+	}
+
+	send(tview.MouseLeftDown, 1, 1)
+	send(tview.MouseLeftDoubleClick, 1, 1)
+	send(tview.MouseLeftDown, -1, 1)
+	send(tview.MouseLeftClick, 1, 1)
+	send(tview.MouseLeftDown, 1, 0)
+	send(tview.MouseLeftDoubleClick, 1, 1)
+	send(tview.MouseLeftDown, 1, 0)
+	send(tview.MouseLeftClick, 1, 1)
+	send(tview.MouseLeftDown, -1, 1)
+	send(tview.MouseLeftClick, 1, 1)
+}
+
+func TestPromptUser_SearchAllowDoesNothingWhileTheRequestIsOffScreen(t *testing.T) {
+	h, _, _, _ := searchPromptOnScreen(t, 80, 24)
+	h.screen.SetSize(80, 6)
+	readScreenSync(t, h.a, h.screen)
+	h.key(tcell.KeyDown)
+	waitRow(h, 1)
+	h.key(tcell.KeyEnter)
+	h.requireUndecided("Enter on the allow row with the request hidden")
+
+	var x, y int
+	h.a.app.QueueUpdate(func() { x, y, _, _ = h.a.app.GetFocus().(*wrapList).GetRect() })
+	h.click(x+1, y+1)
+	h.requireUndecided("a click on the allow row with the request hidden")
+
+	h.screen.SetSize(80, 24)
+	readScreenSync(t, h.a, h.screen)
+	h.key(tcell.KeyEnter)
+	if d := h.await(); d.Option != OptionAllowGlobal {
+		t.Fatalf("Enter once the request is visible = %+v, want the global approval", d)
+	}
+}

@@ -137,6 +137,9 @@ func ValidateProjectSettingsBytes(b []byte, path string) (raw map[string]any, ca
 	if permErr := ValidatePermissionEntries(path, raw); permErr != nil {
 		return nil, SchemaValidationError, permErr
 	}
+	if hostErr := rejectProjectGlobalHostGrants(path, raw); hostErr != nil {
+		return nil, SchemaValidationError, hostErr
+	}
 	if globalOnlyErr := EnforceGlobalOnly(path, raw); globalOnlyErr != nil {
 		return nil, SchemaValidationError, globalOnlyErr
 	}
@@ -214,10 +217,23 @@ func rejectGlobalHostGrants(path string, raw map[string]any) error {
 			continue
 		}
 		entry, err := permissions.ParseEntry(m, path, i)
-		if err != nil || entry.HostScope == "" {
+		if err != nil || entry.HostScope == "" || entry.GrantKind == "global" {
 			continue
 		}
 		return fmt.Errorf("%s: schema validation failed at permissions.%d: %s", path, i, globalHostGrantDetail)
+	}
+	return nil
+}
+
+const projectGlobalHostGrantDetail = "a global host grant is user-only and must be moved to ~/.codemeld/global/settings.yaml"
+
+func rejectProjectGlobalHostGrants(path string, raw map[string]any) error {
+	list, _ := raw["permissions"].([]any)
+	for i, item := range list {
+		m, _ := item.(map[string]any)
+		if _, isHost := m["host_scope"]; isHost && m["grant_kind"] == "global" {
+			return fmt.Errorf("%s: schema validation failed at permissions.%d: %s", path, i, projectGlobalHostGrantDetail)
+		}
 	}
 	return nil
 }

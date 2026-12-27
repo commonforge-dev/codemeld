@@ -90,6 +90,8 @@ func (deps SystemOneDeps) status(withChoices bool) string {
 			key = "API key: none, run /connect " + c.Provider
 		}
 		segments = append(segments, key)
+	} else if current != "off" {
+		segments[0] += " is no longer available, so no check runs; choose another model or off"
 	}
 	if withChoices {
 		segments = append(segments, "choices: "+strings.Join(deps.rowNames(), ", "))

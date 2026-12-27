@@ -38,6 +38,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
+
 	"codemeld.dev/codemeld/internal/agentinstr"
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/events"
@@ -1099,5 +1101,235 @@ func TestModesIntegration_FreshSessionToolCallRoundTripsWithAdvertisedTools(t *t
 	asst := messagesByRole(reloaded, "assistant")
 	if len(asst) == 0 || asst[len(asst)-1].Content.Text() != "done" {
 		t.Fatalf("final assistant message = %+v, want the loop to re-issue to %q", asst, "done")
+	}
+}
+
+func assertModeLockNotice(t *testing.T, notice string) {
+	t.Helper()
+	for _, want := range []string{"mode is locked by project settings", "codemeld run --mode", "mode.locked: false", "settings.local.yaml", "restart"} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("notice = %q, want it to contain %q", notice, want)
+		}
+	}
+}
+
+func submitModeCommand(t *testing.T, app *tui.App, input string) (accepted bool, notice, kept string) {
+	t.Helper()
+	onEventLoop(t, app, func() {
+		app.ClearNotice()
+		accepted = app.SubmitInput(input)
+		notice, kept = app.NoticeText(), app.InputText()
+	})
+	return accepted, notice, kept
+}
+
+func pressShiftTabForNotice(t *testing.T, app *tui.App, screen tcell.SimulationScreen) string {
+	t.Helper()
+	onEventLoop(t, app, app.ClearNotice)
+	screen.InjectKey(tcell.KeyBacktab, 0, tcell.ModNone)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if notice := app.NoticeText(); notice != "" {
+			return notice
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("shift+tab showed no notice within 5s")
+	return ""
+}
+
+func assertModeCommandRefused(t *testing.T, app *tui.App, input string) {
+	t.Helper()
+	accepted, notice, kept := submitModeCommand(t, app, input)
+	if accepted || kept != input {
+		t.Fatalf("submit %q = accepted %v with input %q, want it refused and the input kept", input, accepted, kept)
+	}
+	assertModeLockNotice(t, notice)
+}
+
+func TestModesIntegration_LockedModeRefusesEverySwitch(t *testing.T) {
+	commands := []struct {
+		input string
+		args  []string
+	}{
+		{"/mode", []string{}},
+		{"/mode plan", []string{"plan"}},
+		{"/mode build", []string{"build"}},
+		{"/mode auto-edits", []string{"auto-edits"}},
+		{"/mode auto_edits", []string{"auto_edits"}},
+		{"/mode PLAN", []string{"PLAN"}},
+		{`/mode "plan"`, []string{`"plan"`}},
+		{"/mode 'build'", []string{"'build'"}},
+		{"  /mode plan", []string{"plan"}},
+		{"/mode   build  ", []string{"build"}},
+	}
+	for _, launched := range []mode.Mode{mode.Plan, mode.Build, mode.AutoEdits} {
+		t.Run(string(launched), func(t *testing.T) {
+			store := mkStore(t)
+			active := mode.NewActiveState(launched, mode.SourceConfig)
+			app, screen := startRunningOnScreen(t, &BootstrapResult{
+				Home:      t.TempDir(),
+				LaunchDir: "/launch",
+				Session:   store,
+				Config:    map[string]any{"mode": map[string]any{"locked": true}},
+				Mode:      active,
+			})
+			assertUnswitched := func(after string, wantCommands int) {
+				t.Helper()
+				if m, src := active.Current(); m != launched || src != mode.SourceConfig {
+					t.Fatalf("after %s mode = (%q, %q), want (%q, config)", after, m, src, launched)
+				}
+				disk := readSessionFile(t, store.Path())
+				if im := diskInteractionMode(t, disk); len(im) != 0 {
+					t.Fatalf("after %s interaction_mode = %+v, want none", after, im)
+				}
+				if got := diskSlashCommands(t, disk); len(got) != wantCommands {
+					t.Fatalf("after %s slash_command = %+v, want %d records", after, got, wantCommands)
+				}
+			}
+
+			for i, tc := range commands {
+				assertModeCommandRefused(t, app, tc.input)
+				assertUnswitched(tc.input, i+1)
+				got := diskSlashCommands(t, readSessionFile(t, store.Path()))[i]
+				if got.Name != "mode" || got.Outcome != "error" || !slices.Equal(got.Args, tc.args) {
+					t.Fatalf("%q recorded %+v, want {mode, %v, error}", tc.input, got, tc.args)
+				}
+				assertModeLockNotice(t, got.ErrorDetail)
+			}
+
+			assertModeLockNotice(t, pressShiftTabForNotice(t, app, screen))
+			assertUnswitched("shift+tab", len(commands))
+
+			accepted, notice, kept := submitModeCommand(t, app, "/mode plan extra")
+			if accepted || kept != "/mode plan extra" || notice != "/mode takes at most one argument, got 2" {
+				t.Fatalf("/mode plan extra = accepted %v, notice %q, input %q; want the wrong-argument-count refusal", accepted, notice, kept)
+			}
+			if _, _, err := store.Flush(context.Background()); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			assertUnswitched("/mode plan extra", len(commands))
+		})
+	}
+}
+
+func TestModesIntegration_ClearKeepsTheModeLock(t *testing.T) {
+	prior := mkStore(t)
+	active := mode.NewActiveState(mode.Plan, mode.SourceConfig)
+	app, screen := startRunningOnScreen(t, &BootstrapResult{
+		Home:        t.TempDir(),
+		LaunchDir:   "/launch",
+		ProjectRoot: "/launch",
+		Session:     prior,
+		Config:      map[string]any{"mode": map[string]any{"locked": true}},
+		Mode:        active,
+	})
+	if !submitOnEventLoop(t, app, "/clear") {
+		t.Fatal("/clear rejected")
+	}
+	fresh := app.ActiveStore()
+	if fresh == prior {
+		t.Fatal("/clear did not swap the active session")
+	}
+
+	assertModeCommandRefused(t, app, "/mode build")
+	assertModeLockNotice(t, pressShiftTabForNotice(t, app, screen))
+
+	if m, src := active.Current(); m != mode.Plan || src != mode.SourceConfig {
+		t.Fatalf("mode = (%q, %q), want (plan, config)", m, src)
+	}
+	disk := readSessionFile(t, fresh.Path())
+	im := diskInteractionMode(t, disk)
+	if len(im) != 1 || im[0].Mode != "plan" || im[0].Trigger != "clear" {
+		t.Fatalf("fresh session interaction_mode = %+v, want only the /clear record", im)
+	}
+	if got := diskSlashCommands(t, disk); len(got) != 1 || got[0].Name != "mode" || got[0].Outcome != "error" {
+		t.Fatalf("fresh session slash_command = %+v, want one {mode, error}", got)
+	}
+}
+
+func TestModesIntegration_ModeLockIsReadAtLaunchAndResumeOnly(t *testing.T) {
+	const (
+		lockedYAML   = "mode:\n  default: plan\n  locked: true\n"
+		unlockedYAML = "mode:\n  default: plan\n  locked: false\n"
+	)
+	var order []string
+	fresh, home, projectRoot := localLayerFixture(t, &order, true, map[string]string{"settings.yaml": lockedYAML})
+	fresh.InitMode = DefaultFreshSteps(io.Discard, io.Discard).InitMode
+	launch := func(t *testing.T) *BootstrapResult {
+		t.Helper()
+		store := mkStore(t)
+		fresh.EnsureFreshSession = func(string, string) (*sessions.Store, error) { return store, nil }
+		res, err := RunFresh(context.Background(), projectRoot, fresh)
+		if err != nil {
+			t.Fatalf("RunFresh: %v", err)
+		}
+		return res
+	}
+	resume := func(t *testing.T) *BootstrapResult {
+		t.Helper()
+		prior := mkStore(t)
+		if _, _, err := prior.Flush(context.Background()); err != nil {
+			t.Fatalf("seed session: %v", err)
+		}
+		production := DefaultResumeSteps(strings.NewReader(""), io.Discard, io.Discard)
+		steps := recordingResumeSteps(&order)
+		steps.ResolveResume = func(string, string, string) (string, *sessions.Session, error) {
+			return prior.Path(), readSessionFile(t, prior.Path()), nil
+		}
+		steps.ResolveProjectRoot = production.ResolveProjectRoot
+		steps.GateTrust = production.GateTrust
+		steps.ComposeConfig = production.ComposeConfig
+		steps.InitMode = production.InitMode
+		res, err := runResumeWithID(context.Background(), home, projectRoot, "the-id", steps)
+		if err != nil {
+			t.Fatalf("runResumeWithID: %v", err)
+		}
+		return res
+	}
+	writeLocal := func(t *testing.T, content string) {
+		t.Helper()
+		if err := os.WriteFile(config.LocalSettingsPath(projectRoot), []byte(content), 0o600); err != nil {
+			t.Fatalf("write settings.local.yaml: %v", err)
+		}
+	}
+
+	for _, start := range []struct {
+		name string
+		run  func(*testing.T) *BootstrapResult
+	}{{"launch", launch}, {"cold resume", resume}} {
+		t.Run(start.name, func(t *testing.T) {
+			writeLocal(t, "")
+			t.Run("locked and edited mid-run", func(t *testing.T) {
+				res := start.run(t)
+				app := startRunning(t, res)
+				assertModeCommandRefused(t, app, "/mode build")
+				writeLocal(t, "mode:\n  locked: false\n")
+				writeProjectSettings(t, projectRoot, unlockedYAML)
+				assertModeCommandRefused(t, app, "/mode build")
+				if m, _ := res.Mode.(*mode.ActiveState).Current(); m != mode.Plan {
+					t.Fatalf("mode = %q, want plan", m)
+				}
+			})
+			writeProjectSettings(t, projectRoot, lockedYAML)
+			t.Run("unlocked by the local file and edited mid-run", func(t *testing.T) {
+				res := start.run(t)
+				app := startRunning(t, res)
+				writeLocal(t, "")
+				if accepted, notice, _ := submitModeCommand(t, app, "/mode build"); !accepted {
+					t.Fatalf("/mode build refused with %q, want the unlock read at start to hold", notice)
+				}
+				if m, src := res.Mode.(*mode.ActiveState).Current(); m != mode.Build || src != mode.SourceUserCommand {
+					t.Fatalf("mode = (%q, %q), want (build, user_command)", m, src)
+				}
+				got := diskSlashCommands(t, readSessionFile(t, res.Session.Path()))
+				if len(got) != 1 || got[0].Name != "mode" || got[0].Outcome != "success" {
+					t.Fatalf("slash_command = %+v, want one {mode, success}", got)
+				}
+			})
+			t.Run("locked again", func(t *testing.T) {
+				assertModeCommandRefused(t, startRunning(t, start.run(t)), "/mode build")
+			})
+		})
 	}
 }

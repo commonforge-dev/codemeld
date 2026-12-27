@@ -4,6 +4,7 @@ package securitystate
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -747,4 +748,70 @@ func TestPolicy_RefusesTheLocalSettingsFileForEveryGuardedTool(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPolicy_RefusesProcForReadTools(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc is refused on Linux only")
+	}
+	home := mustEval(t, t.TempDir())
+	project := mustEval(t, t.TempDir())
+	elsewhere := mustEval(t, t.TempDir())
+	link := filepath.Join(project, "env")
+	symlink(t, "/proc/self/environ", link)
+	file := filepath.Join(project, "a.txt")
+	writeFile(t, file, "x\n")
+	policy := Policy{Blocked: permissions.NewLiveBlockedPaths(home, project, nil, nil)}
+	rootless := Policy{Blocked: permissions.NewBlockedPaths(home, nil)}
+	args := func(path string) map[string]any { return map[string]any{"path": path} }
+	t.Chdir(project)
+
+	for tool, walks := range map[string]bool{
+		"read": false, "read_image": false, "grep": true, "glob": true, "list": true, "tree": true, "file_count": true,
+	} {
+		t.Run(tool, func(t *testing.T) {
+			for _, c := range []struct {
+				name     string
+				got      *Refusal
+				endpoint string
+			}{
+				{"nominal", policy.RefuseNominal(tool, args("/proc/self/environ"), home, elsewhere), "/proc/self/environ"},
+				{"nominal relative", policy.RefuseNominal(tool, args("env"), home, elsewhere), link},
+				{"resolved", policy.RefuseResolved(tool, link), link},
+			} {
+				if c.got == nil {
+					t.Errorf("%s = nil, want a refusal", c.name)
+					continue
+				}
+				wantScope := filepath.Dir(c.endpoint)
+				if walks {
+					wantScope = c.endpoint
+				}
+				if c.got.Source != "blocked_path" || c.got.Entry != "/proc" || c.got.EntrySource != "" || c.got.PathScope != wantScope {
+					t.Errorf("%s = %+v, want source blocked_path, entry /proc, no entry source and scope %q", c.name, c.got, wantScope)
+				}
+				if !strings.Contains(c.got.Envelope, c.endpoint+" is under /proc") || !permissions.IsModeDenyEnvelope(c.got.Envelope) {
+					t.Errorf("%s envelope = %q, want a recoverable one saying %q is under /proc", c.name, c.got.Envelope, c.endpoint)
+				}
+			}
+			for name, got := range map[string]*Refusal{
+				"relative without a project root": rootless.RefuseNominal(tool, args("env"), home, project),
+				"file nominal":                    policy.RefuseNominal(tool, args(file), home, elsewhere),
+				"file resolved":                   policy.RefuseResolved(tool, file),
+			} {
+				if got != nil {
+					t.Errorf("%s = %+v, want nil", name, got)
+				}
+			}
+		})
+	}
+
+	for _, tool := range []string{"edit", "create", "delete", "mkdir"} {
+		if got := policy.RefuseNominal(tool, args("/proc/self/environ"), home, elsewhere); got != nil {
+			t.Errorf("RefuseNominal(%s) = %+v, want nil", tool, got)
+		}
+		if got := policy.RefuseResolved(tool, "/proc/self/environ"); got != nil {
+			t.Errorf("RefuseResolved(%s) = %+v, want nil", tool, got)
+		}
+	}
 }

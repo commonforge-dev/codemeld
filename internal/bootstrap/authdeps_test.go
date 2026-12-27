@@ -28,12 +28,14 @@ import (
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/fsutil"
 	"codemeld.dev/codemeld/internal/locks"
 	"codemeld.dev/codemeld/internal/mode"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/skills"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/trust"
 	"codemeld.dev/codemeld/internal/tui"
@@ -754,7 +756,7 @@ func TestProductionAuthorizer_WebToolNeverAutoAllowedEndToEnd(t *testing.T) {
 		{"auto_edits", mode.NewActiveState(mode.AutoEdits, mode.SourceConfig)},
 		{"plan", mode.NewActiveState(mode.Plan, mode.SourceConfig)},
 	}
-	for _, name := range []string{webSearchToolName, webFetchToolName} {
+	for _, name := range []string{webFetchToolName} {
 		for _, m := range modes {
 			for _, readOnly := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/read_only=%v", name, m.name, readOnly), func(t *testing.T) {
@@ -807,7 +809,7 @@ func TestProductionAuthorizer_WebToolNeverAutoAllowedEndToEnd(t *testing.T) {
 }
 
 func TestProductionAuthorizer_WebToolApprovedInvokesEndToEnd(t *testing.T) {
-	for _, name := range []string{webSearchToolName, webFetchToolName} {
+	for _, name := range []string{webFetchToolName} {
 		t.Run(name, func(t *testing.T) {
 			cwd := t.TempDir()
 			home := t.TempDir()
@@ -847,6 +849,101 @@ func TestProductionAuthorizer_WebToolApprovedInvokesEndToEnd(t *testing.T) {
 			}
 			if !invoked {
 				t.Fatal("a granted web tool must be invoked")
+			}
+		})
+	}
+}
+
+func TestProductionAuthorizer_ToolSearchRequestIsAnErrorInEveryMode(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits, mode.Plan} {
+		for _, readOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read_only=%v", m, readOnly), func(t *testing.T) {
+				home := t.TempDir()
+				project := recordedProject(t, home)
+				seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+				prompts := 0
+				auth, store, _ := interactiveSearchAuthorizer(t, home, project, &prompts)
+				auth.modeActive = mode.NewActiveState(m, mode.SourceConfig)
+
+				requireToolSearchRefused(t, auth, store, home, project, readOnly)
+				if prompts != 0 {
+					t.Fatalf("prompts = %d, want none", prompts)
+				}
+			})
+		}
+	}
+}
+
+func requireToolSearchRefused(t *testing.T, auth dispatch.Authorizer, store *sessions.Store, home, project string, readOnly bool) {
+	t.Helper()
+	invoked := false
+	reg := tools.NewRegistry()
+	if err := reg.Register(tools.BuiltinSource, authTestTool{name: "web_search", readOnly: readOnly, invoked: &invoked}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_, err := dispatch.DispatchTool(context.Background(), "web_search", map[string]any{"query": "codemeld"}, home, project, reg, auth)
+	var denied *dispatch.DeniedError
+	if err == nil || errors.As(err, &denied) || !strings.Contains(err.Error(), "web_search") {
+		t.Fatalf("DispatchTool err = %v, want an error naming web_search that is not a denial", err)
+	}
+	if invoked {
+		t.Fatal("web_search ran as an ordinary tool request")
+	}
+	if kinds := permissionEventKinds(store); len(kinds) != 0 {
+		t.Fatalf("events = %v, want no prompt, match or decision", kinds)
+	}
+}
+
+func TestProductionAuthorizer_HostSearchPromptsOnceInEveryModeAndDenyIsForThatRequest(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits, mode.Plan} {
+		t.Run(string(m), func(t *testing.T) {
+			home := t.TempDir()
+			project := recordedProject(t, home)
+			prompts := 0
+			auth, store, _ := interactiveSearchAuthorizer(t, home, project, &prompts)
+			auth.modeActive = mode.NewActiveState(m, mode.SourceConfig)
+			req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+
+			for want := 1; want <= 2; want++ {
+				dec, err := auth.Authorize(context.Background(), req, disp, modeCtx)
+				if err != nil || dec.Outcome != "deny" || dec.Grant != nil || dec.DenyEnvelope != permissions.BuildDenyEnvelope("") {
+					t.Fatalf("Authorize = %+v, %v; want the user's denial", dec, err)
+				}
+				if prompts != want {
+					t.Fatalf("prompts after request %d = %d, want one each", want, prompts)
+				}
+			}
+			if n := countPermissionEvents(store, "permission_matched"); n != 0 {
+				t.Fatalf("permission_matched events = %d, want none", n)
+			}
+			mustNotExist(t, SettingsPath(home), "a denied search must save nothing")
+		})
+	}
+}
+
+func TestProductionAuthorizer_HostSearchApprovalIsSavedAndReusedInEveryMode(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits, mode.Plan} {
+		t.Run(string(m), func(t *testing.T) {
+			home := t.TempDir()
+			project := recordedProject(t, home)
+			auth, _, _ := interactiveSearchAuthorizer(t, home, project, new(int))
+			auth.modeActive = mode.NewActiveState(m, mode.SourceConfig)
+			prompts := 0
+			auth.prompts = newPromptGateBuilder(func(tui.PromptRequest) (tui.PromptDecision, error) {
+				prompts++
+				return tui.PromptDecision{Option: tui.OptionAllowGlobal}, nil
+			})
+			req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+
+			for range 2 {
+				dec, err := auth.Authorize(context.Background(), req, disp, modeCtx)
+				if err != nil || dec.Outcome != "global_grant" || dec.DenyEnvelope != "" {
+					t.Fatalf("Authorize = %+v, %v; want the global grant", dec, err)
+				}
+				requireSearchGrantsOnDisk(t, home, project, globalSearchGrant())
+			}
+			if prompts != 1 {
+				t.Fatalf("prompts = %d, want 1", prompts)
 			}
 		})
 	}
@@ -2668,12 +2765,12 @@ func TestProductionAuthorizer_ProjectHostGrantFailureDegradesToSessionHost(t *te
 	}
 	auth := newProductionAuthorizer(app, emptyCache(t, cwd), permissions.NewTurnCache(), newPromptGateBuilder(show), home, cwd, mode.NewActiveState(mode.Build, mode.SourceDefault))
 
-	entry := projectHostGrant("web_search", "mcp.exa.ai")
+	entry := projectHostGrant("web_fetch", "docs.example.com")
 	got, err := auth.persistGrant(store, "")(entry)
 	if err == nil {
 		t.Fatalf("persistGrant error = nil, want the surfaced project host persist failure")
 	}
-	want := permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "session"}
+	want := permissions.PermissionEntry{Kind: "tool", Subject: "web_fetch", HostScope: "docs.example.com", GrantKind: "session"}
 	if got != want {
 		t.Fatalf("degraded entry = %+v, want %+v (same tool and host, session lifetime)", got, want)
 	}
@@ -2682,8 +2779,8 @@ func TestProductionAuthorizer_ProjectHostGrantFailureDegradesToSessionHost(t *te
 	if err := json.Unmarshal(firstEvent(t, store, events.KindPermissionPersistFailed).Payload, &p); err != nil {
 		t.Fatalf("unmarshal permission_persist_failed: %v", err)
 	}
-	if p.SubjectKind != "host" || p.GrantKind != "project" || p.HostScope != "mcp.exa.ai" {
-		t.Errorf("event subject_kind/grant_kind/host_scope = %q/%q/%q, want host/project/mcp.exa.ai", p.SubjectKind, p.GrantKind, p.HostScope)
+	if p.SubjectKind != "host" || p.GrantKind != "project" || p.HostScope != "docs.example.com" {
+		t.Errorf("event subject_kind/grant_kind/host_scope = %q/%q/%q, want host/project/docs.example.com", p.SubjectKind, p.GrantKind, p.HostScope)
 	}
 	if p.DegradedToPathScope != "" {
 		t.Errorf("event degraded_to_path_scope = %q, want absent for a host grant", p.DegradedToPathScope)
@@ -2695,6 +2792,287 @@ func TestProductionAuthorizer_ProjectHostGrantFailureDegradesToSessionHost(t *te
 		t.Errorf("permission_persist_failed events = %d, want exactly 1 (the write is never retried)", n)
 	}
 	mustNotExist(t, SettingsPath(home), "a failed project host persist must not fall back to the global settings file")
+}
+
+func globalSearchGrant() permissions.PermissionEntry {
+	return permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"}
+}
+
+const legacySearchSettings = "permissions:\n  - kind: tool\n    subject: web_search\n    host_scope: mcp.exa.ai\n    grant_kind: project\n"
+
+func composedSettingsFromDisk(t *testing.T, home, project string) map[string]any {
+	t.Helper()
+	var global map[string]any
+	if _, err := os.Stat(SettingsPath(home)); err == nil {
+		_, raw, cat, err := config.LoadYAML(SettingsPath(home))
+		if err != nil || cat != config.LoadOK {
+			t.Fatalf("LoadYAML global settings: cat=%v err=%v", cat, err)
+		}
+		global = raw
+	}
+	composition, err := defaultComposeConfig(global, project)
+	if err != nil {
+		t.Fatalf("compose settings for %s: %v", project, err)
+	}
+	return composition.Config
+}
+
+func settingsCacheFromDisk(t *testing.T, home, project string) *config.Cache {
+	t.Helper()
+	cache, err := config.NewCache(composedSettingsFromDisk(t, home, project), project, nil)
+	if err != nil {
+		t.Fatalf("config.NewCache: %v", err)
+	}
+	return cache
+}
+
+func requireSearchGrantsOnDisk(t *testing.T, home, project string, want ...permissions.PermissionEntry) {
+	t.Helper()
+	var got []permissions.PermissionEntry
+	for _, e := range settingsCacheFromDisk(t, home, project).Permissions() {
+		if e.Subject == "web_search" {
+			e.Layer = ""
+			got = append(got, e)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("web_search grants reloaded in %s = %+v, want %+v", project, got, want)
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Fatalf("web_search grants reloaded in %s = %+v, want %+v", project, got, want)
+		}
+	}
+}
+
+type persistFunc = func(permissions.PermissionEntry) (permissions.PermissionEntry, error)
+
+func requireSearchGrantSavedForAllProjects(t *testing.T, home, project string, store *sessions.Store, notices *recordingNotices, persist persistFunc) {
+	t.Helper()
+	writeProjectSettings(t, project, legacySearchSettings)
+	other := t.TempDir()
+	otherLocal := writeLocalSettings(t, other, legacySearchSettings)
+
+	for range 2 {
+		got, err := persist(globalSearchGrant())
+		if err != nil || got != globalSearchGrant() {
+			t.Fatalf("persistGrant = %+v, %v; want the approved entry and no error", got, err)
+		}
+	}
+
+	if got := findGrant(t, readPersistedPermissions(t, SettingsPath(home), project), "web_search"); got != globalSearchGrant() {
+		t.Fatalf("global settings hold %+v, want %+v", got, globalSearchGrant())
+	}
+	legacy := projectHostGrant("web_search", "mcp.exa.ai")
+	requireSearchGrantsOnDisk(t, home, project, globalSearchGrant(), legacy)
+	requireSearchGrantsOnDisk(t, home, other, globalSearchGrant(), legacy)
+	requireFileBytes(t, projectSettingsPath(project), legacySearchSettings)
+	requireFileBytes(t, otherLocal, legacySearchSettings)
+	mustNotExist(t, config.LocalSettingsPath(project), "a global search grant must not create local settings")
+	mustNotExist(t, projectSettingsPath(other), "a global search grant must not create project settings")
+	if n := countPermissionEvents(store, events.KindPermissionPersistFailed); n != 0 {
+		t.Fatalf("permission_persist_failed events = %d, want 0", n)
+	}
+	if len(notices.texts) != 0 {
+		t.Fatalf("notices = %q, want none for a global write", notices.texts)
+	}
+
+	if _, err := persist(projectHostGrant("web_fetch", "docs.example.com")); err != nil {
+		t.Fatalf("persistGrant web_fetch: %v", err)
+	}
+	want := tui.RenderLocalSettingsIgnoreNotice(config.LocalSettingsPath(project), config.LocalSettingsLockPath(project))
+	if !slices.Equal(notices.texts, []string{want}) {
+		t.Fatalf("notices = %q, want the local notice still available for the first local write", notices.texts)
+	}
+}
+
+func requireFailedSearchSave(t *testing.T, home, project string, store *sessions.Store, notices *recordingNotices, persist persistFunc) error {
+	t.Helper()
+	got, err := persist(globalSearchGrant())
+	if err == nil || got != (permissions.PermissionEntry{}) {
+		t.Fatalf("persistGrant = %+v, %v; want a zero entry and an error", got, err)
+	}
+	if len(notices.texts) != 0 {
+		t.Fatalf("notices = %q, want no fallback notice", notices.texts)
+	}
+	mustNotExist(t, projectSettingsPath(project), "a failed global save must not fall back to project settings")
+	mustNotExist(t, config.LocalSettingsPath(project), "a failed global save must not fall back to local settings")
+	if n := countPermissionEvents(store, events.KindPermissionPersistFailed); n != 1 {
+		t.Fatalf("permission_persist_failed events = %d, want 1", n)
+	}
+	var p events.PermissionPersistFailed
+	if uerr := json.Unmarshal(firstEvent(t, store, events.KindPermissionPersistFailed).Payload, &p); uerr != nil {
+		t.Fatalf("unmarshal permission_persist_failed: %v", uerr)
+	}
+	want := events.PermissionPersistFailed{
+		TargetPath: SettingsPath(home), GrantKind: "global", SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai",
+		Reason: "parent_dir_error", ErrorCategory: p.ErrorCategory, ErrorDetail: err.Error(),
+	}
+	if p != want {
+		t.Fatalf("event = %+v, want %+v", p, want)
+	}
+	return err
+}
+
+func blockGlobalSettings(t *testing.T, home string) (unblock func()) {
+	t.Helper()
+	dir := filepath.Dir(SettingsPath(home))
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove %s: %v", dir, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatalf("block %s: %v", dir, err)
+	}
+	return func() {
+		if err := os.Remove(dir); err != nil {
+			t.Fatalf("unblock %s: %v", dir, err)
+		}
+	}
+}
+
+func failGlobalSettingsDirSync(t *testing.T, home string) error {
+	t.Helper()
+	forced := errors.New("forced global settings folder sync failure")
+	dir := filepath.Dir(SettingsPath(home))
+	t.Cleanup(fsutil.SetSyncDirForTest(func(f *os.File) error {
+		if f.Name() == dir {
+			return forced
+		}
+		return f.Sync()
+	}))
+	return forced
+}
+
+func interactiveSearchAuthorizer(t *testing.T, home, project string, prompts *int) (*productionAuthorizer, *sessions.Store, *recordingNotices) {
+	t.Helper()
+	app := tui.New(nil)
+	store := mkStore(t)
+	app.SetActiveStore(store)
+	auth := newInteractiveAuthorizer(app, settingsCacheFromDisk(t, home, project), &BootstrapResult{
+		Home: home, LaunchDir: project, ProjectRoot: project, TrustDecision: trust.Lookup(home, project),
+	}, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	auth.prompts = newPromptGateBuilder(func(tui.PromptRequest) (tui.PromptDecision, error) {
+		*prompts++
+		return tui.PromptDecision{Option: tui.OptionDeny}, nil
+	})
+	notices := &recordingNotices{}
+	auth.notices = notices
+	return auth, store, notices
+}
+
+func requireUntrustedSearchBlocked(t *testing.T, auth dispatch.Authorizer, store *sessions.Store) {
+	t.Helper()
+	const envelope = `{"denied_by":"mode","reason":"web_search is blocked because this project is not trusted; no approval or saved grant can allow it here"}`
+	host, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+	for _, req := range []permissions.MatchRequest{host, {Kind: "tool", Subject: "web_search", PathScope: "/proj"}} {
+		dec, err := auth.Authorize(context.Background(), req, disp, modeCtx)
+		if err != nil || dec.DenyEnvelope != envelope || dec.Outcome != "deny" || dec.Grant != nil {
+			t.Fatalf("Authorize(%s) = %+v, %v; want the untrusted-project refusal", req.Kind, dec, err)
+		}
+	}
+
+	backend := &stubSearchBackend{}
+	res, err := webSearchDispatcherWith(t, auth, nil, 65536, backend, map[string]any{"enabled": true}).
+		Dispatch(context.Background(), webSearchCall("codemeld"))
+	if err != nil || !res.Denied || res.Content != envelope {
+		t.Fatalf("Dispatch = %+v, %v; want the untrusted-project refusal", res, err)
+	}
+	if got := backend.calls(); len(got) != 0 {
+		t.Fatalf("search requests = %v, want none", got)
+	}
+	if kinds := permissionEventKinds(store); len(kinds) != 0 {
+		t.Fatalf("events = %v, want no prompt, match or decision", kinds)
+	}
+}
+
+func TestProductionAuthorizer_UntrustedProjectBlocksSearchBeforeAnyCollaborator(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved=%v", saved), func(t *testing.T) {
+			home := t.TempDir()
+			project := mustCanonical(t, trustProject(t, "model: {}\n"))
+			if saved {
+				seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+			}
+			prompts := 0
+			auth, store, _ := interactiveSearchAuthorizer(t, home, project, &prompts)
+
+			requireUntrustedSearchBlocked(t, auth, store)
+			if prompts != 0 {
+				t.Fatalf("prompts = %d, want 0", prompts)
+			}
+			if saved {
+				requireSearchGrantsOnDisk(t, home, project, globalSearchGrant())
+			} else {
+				requireSearchGrantsOnDisk(t, home, project)
+			}
+
+			shell := permissions.MatchRequest{Kind: "literal", Subject: "web_search", PathScope: project}
+			if _, err := auth.Authorize(context.Background(), shell, dispatch.PromptDisplay{Subject: "web_search"}, permissions.ModeContext{Class: permissions.ClassMutating}); err != nil {
+				t.Fatalf("Authorize shell command: %v", err)
+			}
+			if prompts != 1 {
+				t.Fatalf("prompts for a shell command named web_search = %d, want 1", prompts)
+			}
+
+			auth.prompts, auth.grants, auth.inflight, auth.activeStore = nil, nil, nil, nil
+			req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+			if dec, err := auth.Authorize(context.Background(), req, disp, modeCtx); err != nil || dec.DenyEnvelope == "" {
+				t.Fatalf("Authorize without a prompt or grant table = %+v, %v; want a refusal", dec, err)
+			}
+		})
+	}
+}
+
+func TestProductionAuthorizer_TrustedProjectSendsSearchToPermissions(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved=%v", saved), func(t *testing.T) {
+			home := t.TempDir()
+			project := recordedProject(t, home)
+			if saved {
+				seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+			}
+			prompts := 0
+			auth, store, _ := interactiveSearchAuthorizer(t, home, project, &prompts)
+
+			req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+			_, _ = auth.Authorize(context.Background(), req, disp, modeCtx)
+			if len(permissionEventKinds(store)) == 0 {
+				t.Fatal("no permission event recorded, want the trusted search to reach permissions.Authorize")
+			}
+		})
+	}
+}
+
+func TestProductionAuthorizer_GlobalSearchGrantReloadsInOtherTrustedProjects(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	auth, store, notices := interactiveSearchAuthorizer(t, home, project, new(int))
+	requireSearchGrantSavedForAllProjects(t, home, project, store, notices, auth.persistGrant(store, ""))
+}
+
+func TestProductionAuthorizer_GlobalSearchGrantFailureKeepsNoConsent(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	auth, store, notices := interactiveSearchAuthorizer(t, home, project, new(int))
+	unblock := blockGlobalSettings(t, home)
+
+	_ = requireFailedSearchSave(t, home, project, store, notices, auth.persistGrant(store, ""))
+
+	unblock()
+	requireSearchGrantsOnDisk(t, home, project)
+	requireSearchGrantsOnDisk(t, home, t.TempDir())
+}
+
+func TestProductionAuthorizer_GlobalSearchGrantSyncFailureReportsErrorAndKeepsTheFile(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	auth, store, notices := interactiveSearchAuthorizer(t, home, project, new(int))
+	forced := failGlobalSettingsDirSync(t, home)
+
+	if err := requireFailedSearchSave(t, home, project, store, notices, auth.persistGrant(store, "")); !errors.Is(err, forced) {
+		t.Fatalf("persistGrant error = %v, want %v", err, forced)
+	}
+	requireSearchGrantsOnDisk(t, home, t.TempDir(), globalSearchGrant())
 }
 
 func TestProductionAuthorizer_RevokeProjectHostGrantRemovesOnlyExactEntry(t *testing.T) {
@@ -5758,9 +6136,9 @@ func TestStartTUI_AuthorizerCarriesTheSelfTestResultAtEverySite(t *testing.T) {
 			swapResolveExecutionCapability(t, tc.resolution)
 			var auth *productionAuthorizer
 			production := newSettingsDeps
-			newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+			newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 				auth = a
-				return production(app, cache, active, a, writable)
+				return production(app, cache, active, a, writable, loaded)
 			}
 			t.Cleanup(func() { newSettingsDeps = production })
 			project := t.TempDir()

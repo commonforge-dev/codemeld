@@ -116,6 +116,7 @@ type Cache struct {
 	hiddenEnvShow          []string
 	modeDefault            string
 	modeConfigured         bool
+	modeLocked             bool
 	attribution            bool
 
 	retry RetrySettings
@@ -240,6 +241,8 @@ func NewCache(composed map[string]any, projectRoot string, layerPaths []string, 
 	}
 	c.rebuildCatalogLocked()
 	c.modeDefault, c.modeConfigured = resolveModeDefault(composed)
+	locked, _ := nestedRaw(composed, "mode", "locked")
+	c.modeLocked, _ = locked.(bool)
 	c.retry = resolveRetry(composed)
 	c.attribution = defaultAttribution
 	if b, ok := composed["attribution"].(bool); ok {
@@ -763,6 +766,8 @@ func (c *Cache) WebResearchAPIKey() string { return c.webResearchAPIKey }
 func (c *Cache) ModeDefault() (mode string, configured bool) {
 	return c.modeDefault, c.modeConfigured
 }
+
+func (c *Cache) ModeLocked() bool { return c.modeLocked }
 
 // Provider returns a copy of the named provider entry and whether it is
 // configured. The boolean distinguishes a missing provider from one configured

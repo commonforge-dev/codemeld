@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -72,7 +73,9 @@ var validPayloads = []struct {
 	{"permission_decision/granted-once", PermissionDecision{SubjectKind: "tool", Subject: "vcs_commit", PathScope: "/home/u/proj", Outcome: "granted"}},
 	{"permission_decision/denied", PermissionDecision{SubjectKind: "direct", Subject: "rm -rf /", PathScope: "/home/u/proj", Outcome: "denied"}},
 	{"permission_decision/host-granted-project", PermissionDecision{SubjectKind: "host", Subject: "web_fetch", Outcome: "granted", GrantKind: "project", HostScope: "docs.example.com", GrantHostScope: "docs.example.com"}},
-	{"permission_decision/host-granted-session", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "session", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"permission_decision/host-granted-session", PermissionDecision{SubjectKind: "host", Subject: "web_fetch", Outcome: "granted", GrantKind: "session", HostScope: "docs.example.com", GrantHostScope: "docs.example.com"}},
+	{"permission_decision/host-search-global", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai", GrantSubject: "web_search"}},
+	{"permission_decision/host-search-denied", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "denied", HostScope: "mcp.exa.ai"}},
 	{"permission_decision/host-granted-once", PermissionDecision{SubjectKind: "host", Subject: "web_fetch", Outcome: "granted", HostScope: "docs.example.com"}},
 	{"permission_decision/host-denied", PermissionDecision{SubjectKind: "host", Subject: "web_fetch", Outcome: "denied", HostScope: "docs.example.com"}},
 	{"permission_decision/host-ip-literal", PermissionDecision{SubjectKind: "host", Subject: "web_fetch", Outcome: "granted", GrantKind: "project", HostScope: "2001:db8::1", GrantHostScope: "2001:db8::1"}},
@@ -83,7 +86,8 @@ var validPayloads = []struct {
 	{"permission_matched/grant-global", PermissionMatched{SubjectKind: "tool", Subject: "Read", PathScope: "/home/u/proj", GrantKind: "global", GrantPathScope: "*", Outcome: "global_grant", OutcomeSource: "grant"}},
 	{"permission_matched/literal-hash", PermissionMatched{SubjectKind: "literal", Subject: "npm test", PathScope: "/home/u/proj", GrantKind: "session", GrantPathScope: "/home/u/proj", Outcome: "session_grant", OutcomeSource: "grant", ArgumentHash: litHash("npm test")}},
 	{"permission_matched/host-grant-project", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", GrantKind: "project", Outcome: "project_grant", OutcomeSource: "grant", HostScope: "docs.example.com", GrantHostScope: "docs.example.com"}},
-	{"permission_matched/host-grant-session", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "session", Outcome: "session_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"permission_matched/host-grant-session", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", GrantKind: "session", Outcome: "session_grant", OutcomeSource: "grant", HostScope: "docs.example.com", GrantHostScope: "docs.example.com"}},
+	{"permission_matched/host-search-global", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
 	{"permission_matched/host-cache-once", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", Outcome: "once", OutcomeSource: "cache", HostScope: "docs.example.com"}},
 	{"permission_matched/host-cache-deny", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", Outcome: "deny", OutcomeSource: "cache", HostScope: "docs.example.com"}},
 	{"permission_matched/mode-auto-once", PermissionMatched{SubjectKind: "tool", Subject: "read_file", PathScope: "/home/u/proj", Outcome: "once", OutcomeSource: "mode_auto"}},
@@ -116,7 +120,9 @@ var validPayloads = []struct {
 	{"session_write_failed", SessionWriteFailed{TargetPath: "/home/u/.codemeld/sessions/s.json", Reason: "write_error", ErrorCategory: "no_space", ErrorDetail: "write: no space left on device"}},
 	{"permission_persist_failed/global", PermissionPersistFailed{TargetPath: "/home/u/.codemeld/global/settings.yaml", GrantKind: "global", SubjectKind: "direct", Subject: "git status", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "write: io error", DegradedToPathScope: "/home/u/proj"}},
 	{"permission_persist_failed/host-project", PermissionPersistFailed{TargetPath: "/home/u/proj/.codemeld/settings.yaml", GrantKind: "project", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "write: io error", HostScope: "docs.example.com"}},
-	{"permission_persist_failed/host-lock-timeout", PermissionPersistFailed{TargetPath: "/home/u/proj/.codemeld/settings.yaml", GrantKind: "project", SubjectKind: "host", Subject: "web_search", Reason: "lock_timeout", ErrorDetail: lockTimeoutDetail, HostScope: "mcp.exa.ai"}},
+	{"permission_persist_failed/host-global-search", PermissionPersistFailed{TargetPath: "/home/u/.codemeld/global/settings.yaml", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "write: io error", HostScope: "mcp.exa.ai"}},
+	{"permission_persist_failed/host-lock-timeout", PermissionPersistFailed{TargetPath: "/home/u/proj/.codemeld/settings.yaml", GrantKind: "project", SubjectKind: "host", Subject: "web_fetch", Reason: "lock_timeout", ErrorDetail: lockTimeoutDetail, HostScope: "docs.example.com"}},
+	{"permission_persist_failed/host-global-search-lock-timeout", PermissionPersistFailed{TargetPath: "/home/u/.codemeld/global/settings.yaml", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "lock_timeout", ErrorDetail: "lock acquisition timed out", HostScope: "mcp.exa.ai"}},
 	{"permission_persist_failed/folder-lock-timeout", PermissionPersistFailed{TargetPath: "/home/u/proj/.codemeld/settings.yaml", GrantKind: "folder", SubjectKind: "tool", Subject: "Read", Reason: "lock_timeout", ErrorDetail: lockTimeoutDetail}},
 	{"model_turn", ModelTurn{Provider: "openai", ModelID: "gpt-5", Effort: "high", Source: "project"}},
 	{"model_turn/no-reasoning", ModelTurn{Provider: "openai", ModelID: "gpt-5", Effort: "no-reasoning", Source: "project"}},
@@ -684,10 +690,42 @@ var invalidPayloads = []struct {
 	{"matched/host-mode-auto", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", Outcome: "once", OutcomeSource: "mode_auto", HostScope: "docs.example.com"}},
 	{"matched/host-with-argument-hash", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", GrantKind: "project", Outcome: "project_grant", OutcomeSource: "grant", HostScope: "docs.example.com", GrantHostScope: "docs.example.com", ArgumentHash: hex64}},
 	{"persist_failed/host-global-lifetime", PermissionPersistFailed{TargetPath: "/p", GrantKind: "global", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "docs.example.com"}},
+	{"persist_failed/host-global-fetch-at-exa", PermissionPersistFailed{TargetPath: "/p", GrantKind: "global", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "mcp.exa.ai"}},
+	{"persist_failed/host-global-search-other-host", PermissionPersistFailed{TargetPath: "/p", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "docs.example.com"}},
+	{"persist_failed/host-global-search-uppercase-host", PermissionPersistFailed{TargetPath: "/p", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "MCP.exa.ai"}},
+	{"persist_failed/host-global-search-with-degraded-path", PermissionPersistFailed{TargetPath: "/p", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "mcp.exa.ai", DegradedToPathScope: "/home/u/proj"}},
+	{"persist_failed/host-global-search-relative-target", PermissionPersistFailed{TargetPath: "settings.yaml", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "mcp.exa.ai"}},
+	{"persist_failed/host-global-search-bad-reason", PermissionPersistFailed{TargetPath: "/p", GrantKind: "global", SubjectKind: "host", Subject: "web_search", Reason: "nope", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "mcp.exa.ai"}},
 	{"persist_failed/host-session-lifetime", PermissionPersistFailed{TargetPath: "/p", GrantKind: "session", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "docs.example.com"}},
 	{"persist_failed/host-missing-scope", PermissionPersistFailed{TargetPath: "/p", GrantKind: "project", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x"}},
 	{"persist_failed/host-wildcard", PermissionPersistFailed{TargetPath: "/p", GrantKind: "project", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "*"}},
 	{"persist_failed/host-with-degraded-path", PermissionPersistFailed{TargetPath: "/p", GrantKind: "project", SubjectKind: "host", Subject: "web_fetch", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "docs.example.com", DegradedToPathScope: "/home/u/proj"}},
+	{"prompt_shown/search-wildcard-host", PermissionPromptShown{SubjectKind: "host", Subject: "web_search", HostScope: "*"}},
+	{"prompt_shown/search-uppercase-host", PermissionPromptShown{SubjectKind: "host", Subject: "web_search", HostScope: "MCP.exa.ai"}},
+	{"prompt_shown/search-with-path-scope", PermissionPromptShown{SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai", PathScope: "/p"}},
+	{"decision/search-global-other-host", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "docs.example.com", GrantHostScope: "docs.example.com"}},
+	{"decision/search-global-scope-mismatch", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "docs.example.com"}},
+	{"decision/search-session-scope-mismatch", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "session", HostScope: "mcp.exa.ai", GrantHostScope: "docs.example.com"}},
+	{"decision/search-global-without-scope", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai"}},
+	{"decision/search-denied-with-grant", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "denied", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"decision/search-with-path-scope", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai", PathScope: "/p"}},
+	{"decision/search-with-grant-path-scope", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", GrantPathScope: "*", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"decision/search-global-fetch-subject", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai", GrantSubject: "web_fetch"}},
+	{"decision/search-global-other-subject", PermissionDecision{SubjectKind: "host", Subject: "web_search", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai", GrantSubject: "other_tool"}},
+	{"decision/fetch-global-at-exa", PermissionDecision{SubjectKind: "host", Subject: "web_fetch", Outcome: "granted", GrantKind: "global", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-global-other-host", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "docs.example.com", GrantHostScope: "docs.example.com"}},
+	{"matched/search-global-scope-mismatch", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "docs.example.com"}},
+	{"matched/search-global-from-cache", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "cache", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-global-from-unknown-source", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "policy_engine", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-mode-auto", PermissionMatched{SubjectKind: "host", Subject: "web_search", Outcome: "once", OutcomeSource: "mode_auto", HostScope: "mcp.exa.ai"}},
+	{"matched/search-global-mode-auto", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "mode_auto", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-global-kind-with-session-outcome", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "session_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-global-outcome-with-session-kind", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "session", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-with-path-scope", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai", PathScope: "/p"}},
+	{"matched/search-with-grant-path-scope", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", GrantPathScope: "*", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"matched/search-with-argument-hash", PermissionMatched{SubjectKind: "host", Subject: "web_search", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai", ArgumentHash: hex64}},
+	{"matched/fetch-global-at-exa", PermissionMatched{SubjectKind: "host", Subject: "web_fetch", GrantKind: "global", Outcome: "global_grant", OutcomeSource: "grant", HostScope: "mcp.exa.ai", GrantHostScope: "mcp.exa.ai"}},
+	{"persist_failed/search-project-with-degraded-path", PermissionPersistFailed{TargetPath: "/p", GrantKind: "project", SubjectKind: "host", Subject: "web_search", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "mcp.exa.ai", DegradedToPathScope: "/home/u/proj"}},
 	{"persist_failed/path-with-host-scope", PermissionPersistFailed{TargetPath: "/p", GrantKind: "folder", SubjectKind: "tool", Subject: "Read", Reason: "write_error", ErrorCategory: "io_error", ErrorDetail: "x", HostScope: "docs.example.com"}},
 	{"matched/source-prompt", PermissionMatched{SubjectKind: "direct", Subject: "x", PathScope: "/p", GrantKind: "folder", GrantPathScope: "/p", Outcome: "folder_grant", OutcomeSource: "prompt"}},
 	{"matched/outcome-mismatch", PermissionMatched{SubjectKind: "direct", Subject: "x", PathScope: "/p", GrantKind: "folder", GrantPathScope: "/p", Outcome: "global_grant", OutcomeSource: "grant"}},
@@ -869,6 +907,57 @@ func TestAppend_RejectsInvalidPayloads(t *testing.T) {
 				t.Errorf("ValidatePayload() accepted invalid payload: %s", raw)
 			}
 		})
+	}
+}
+
+func TestAppend_RejectsOldSearchRecordsThatStillLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, raw string
+	}{
+		{"prompt at another host", "permission_prompt_shown", `{"subject_kind":"host","subject":"web_search","host_scope":"docs.example.com"}`},
+		{"once decision", "permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"granted","host_scope":"mcp.exa.ai"}`},
+		{"denial at another host", "permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"denied","host_scope":"docs.example.com"}`},
+		{"session decision", "permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"granted","grant_kind":"session","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai","grant_subject":"web_search"}`},
+		{"project decision", "permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"granted","grant_kind":"project","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai"}`},
+		{"session decision naming another tool", "permission_decision", `{"subject_kind":"host","subject":"web_search","outcome":"granted","grant_kind":"session","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai","grant_subject":"web_fetch"}`},
+		{"session match", "permission_matched", `{"subject_kind":"host","subject":"web_search","grant_kind":"session","outcome":"session_grant","outcome_source":"grant","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai"}`},
+		{"project match", "permission_matched", `{"subject_kind":"host","subject":"web_search","grant_kind":"project","outcome":"project_grant","outcome_source":"grant","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai"}`},
+		{"cached once", "permission_matched", `{"subject_kind":"host","subject":"web_search","outcome":"once","outcome_source":"cache","host_scope":"mcp.exa.ai"}`},
+		{"cached denial", "permission_matched", `{"subject_kind":"host","subject":"web_search","outcome":"deny","outcome_source":"cache","host_scope":"mcp.exa.ai"}`},
+		{"cached session grant", "permission_matched", `{"subject_kind":"host","subject":"web_search","grant_kind":"session","outcome":"session_grant","outcome_source":"cache","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai"}`},
+		{"project persist failure", "permission_persist_failed", `{"target_path":"/home/u/proj/.codemeld/settings.yaml","grant_kind":"project","subject_kind":"host","subject":"web_search","reason":"write_error","error_category":"io_error","error_detail":"write: io error","host_scope":"mcp.exa.ai"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidatePayload(tc.kind, json.RawMessage(tc.raw)); err != nil {
+				t.Fatalf("ValidatePayload() rejected an old record: %v", err)
+			}
+			p, err := unmarshalPayload(tc.kind, json.RawMessage(tc.raw))
+			if err != nil {
+				t.Fatalf("unmarshalPayload() error = %v", err)
+			}
+			store := newStore()
+			if _, err := Append(store, p); err == nil {
+				t.Fatal("Append() accepted a search record that is not global consent or a denial")
+			}
+			if got := len(store.Records()); got != 0 {
+				t.Fatalf("rejected payload still appended %d record(s)", got)
+			}
+		})
+	}
+}
+
+func TestValidatePayload_GlobalSearchDecisionNamesOnlySearch(t *testing.T) {
+	const decision = `{"subject_kind":"host","subject":"web_search","outcome":"granted","grant_kind":"global","host_scope":"mcp.exa.ai","grant_host_scope":"mcp.exa.ai"%s}`
+	for subject, valid := range map[string]bool{
+		"":                              true,
+		`,"grant_subject":"web_search"`: true,
+		`,"grant_subject":"web_fetch"`:  false,
+		`,"grant_subject":"other_tool"`: false,
+	} {
+		raw := fmt.Sprintf(decision, subject)
+		if err := ValidatePayload("permission_decision", json.RawMessage(raw)); (err == nil) != valid {
+			t.Errorf("ValidatePayload(%s) = %v, want accepted = %v", raw, err, valid)
+		}
 	}
 }
 

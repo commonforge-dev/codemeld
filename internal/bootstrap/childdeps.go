@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"codemeld.dev/codemeld/internal/agentinstr"
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/sessionfork"
@@ -17,6 +18,7 @@ import (
 type preparedChildLifecycle struct {
 	ctx      context.Context
 	home     string
+	agents   []agentinstr.LoadEntry
 	app      *tui.App
 	holder   *resumeLockHolder
 	banner   func() []string
@@ -59,6 +61,9 @@ func (l preparedChildLifecycle) Prepare(parent *sessions.Store, title string, ch
 			return undo, err
 		}
 		tmpDir = folder
+		if err := agentinstr.Replay(child, l.agents); err != nil {
+			return undo, err
+		}
 		capability = l.recorder.current()
 		return undo, recordExecutionCapability(l.ctx, child, capability, nil, notices)
 	}

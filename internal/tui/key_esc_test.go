@@ -299,6 +299,12 @@ func TestOverlays_RosterCoversEveryOpenFlag(t *testing.T) {
 		}
 		*open = false
 	}
+	a.child.open = true
+	if idx := slices.IndexFunc(roster, func(o overlay) bool { return o.name == "childModel" }); idx < 0 || !roster[idx].isOpen() {
+		t.Error("overlays() has no childModel entry reading App.child.open")
+	}
+	a.child.open = false
+	flags++
 	if flags != len(roster) {
 		t.Errorf("overlays() has %d entries for %d App overlay flags", len(roster), flags)
 	}

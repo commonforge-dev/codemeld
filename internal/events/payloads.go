@@ -101,8 +101,10 @@ const (
 	// invocation id the child's own tool and permission events also carry. Like the timing
 	// events they are a non-breaking addition: a parent's own events omit the attribution
 	// field, so older sessions load unchanged with no schema_version bump.
-	KindChildAgentStart = "child_agent_start"
-	KindChildAgentEnd   = "child_agent_end"
+	KindChildAgentStart       = "child_agent_start"
+	KindChildAgentEnd         = "child_agent_end"
+	KindChildAgentStartFailed = "child_agent_start_failed"
+	KindChildToolRefused      = "child_tool_refused"
 
 	KindExecutionCapability = "execution_capability"
 	KindSkillLoaded         = "skill_loaded"
@@ -159,7 +161,14 @@ const subjectKindTool = "tool"
 
 const grantKindProject = "project"
 
-var hostSubjects = set("web_search", "web_fetch")
+const grantKindGlobal = "global"
+
+const (
+	webSearchSubject = "web_search"
+	webSearchHost    = "mcp.exa.ai"
+)
+
+var hostSubjects = set(webSearchSubject, "web_fetch")
 
 // Mirrors the keys of internal/permissions's capability-subject table, which cannot be imported
 // here because that package's own tests import this one.
@@ -462,6 +471,15 @@ type PermissionPromptShown struct {
 
 func (PermissionPromptShown) Kind() string { return KindPermissionPromptShown }
 func (p PermissionPromptShown) validate() error {
+	if isSearchRecord(p.SubjectKind, p.Subject) {
+		if err := searchRequestFields(KindPermissionPromptShown, p.HostScope, p.PathScope); err != nil {
+			return err
+		}
+	}
+	return p.validateLoad()
+}
+
+func (p PermissionPromptShown) validateLoad() error {
 	const k = KindPermissionPromptShown
 	if err := optionalV7(k, "child_invocation_id", p.ChildInvocationID); err != nil {
 		return err
@@ -558,8 +576,12 @@ type PermissionDecision struct {
 	ChildInvocationID string `json:"child_invocation_id,omitempty"`
 }
 
-func (PermissionDecision) Kind() string { return KindPermissionDecision }
-func (p PermissionDecision) validate() error {
+func (PermissionDecision) Kind() string      { return KindPermissionDecision }
+func (p PermissionDecision) validate() error { return p.check(false) }
+
+func (p PermissionDecision) validateLoad() error { return p.check(true) }
+
+func (p PermissionDecision) check(loading bool) error {
 	const k = KindPermissionDecision
 	if err := optionalV7(k, "child_invocation_id", p.ChildInvocationID); err != nil {
 		return err
@@ -573,6 +595,11 @@ func (p PermissionDecision) validate() error {
 		}
 		if p.GrantKind == "" {
 			return fmt.Errorf("%s: grant_subject must be absent when grant_kind is absent", k)
+		}
+	}
+	if isSearchRecord(p.SubjectKind, p.Subject) {
+		if err := p.validateSearch(); err == nil || !loading {
+			return err
 		}
 	}
 	if p.SubjectKind == subjectKindHost {
@@ -612,6 +639,26 @@ func (p PermissionDecision) validate() error {
 		return err
 	}
 	return grantPathScopePairing(k, p.GrantKind, p.GrantPathScope)
+}
+
+func (p PermissionDecision) validateSearch() error {
+	const k = KindPermissionDecision
+	if err := searchRequestFields(k, p.HostScope, p.PathScope); err != nil {
+		return err
+	}
+	if p.GrantPathScope != "" {
+		return fmt.Errorf("%s: grant_path_scope must be absent for %s", k, webSearchSubject)
+	}
+	if p.GrantSubject != "" && p.GrantSubject != webSearchSubject {
+		return fmt.Errorf("%s: grant_subject must be %q for %s, got %q", k, webSearchSubject, webSearchSubject, p.GrantSubject)
+	}
+	switch {
+	case p.Outcome == "denied" && p.GrantKind == "" && p.GrantHostScope == "":
+		return nil
+	case p.Outcome == "granted" && p.GrantKind == grantKindGlobal && p.GrantHostScope == webSearchHost:
+		return nil
+	}
+	return fmt.Errorf("%s: a %s decision must be granted with a global grant at %s or denied without a grant", k, webSearchSubject, webSearchHost)
 }
 
 func (p PermissionDecision) validateHost() error {
@@ -667,10 +714,12 @@ func (p PermissionMatched) validate() error { return p.check(false) }
 
 // validateLoad is the load-time entry ValidatePayload uses. It accepts a shape-valid
 // unrecognized outcome_source so one record written by a newer build cannot fail a whole
-// session, while the append-time vocabulary this file's validate() enforces stays closed.
+// session, while the append-time vocabulary this file's validate() enforces stays closed. The
+// other validateLoad methods keep loading web_search records written before approvals became
+// global only.
 func (p PermissionMatched) validateLoad() error { return p.check(true) }
 
-func (p PermissionMatched) check(allowUnknownSource bool) error {
+func (p PermissionMatched) check(loading bool) error {
 	if err := optionalV7(KindPermissionMatched, "child_invocation_id", p.ChildInvocationID); err != nil {
 		return err
 	}
@@ -678,13 +727,18 @@ func (p PermissionMatched) check(allowUnknownSource bool) error {
 		return fmt.Errorf("%s: direct_request_subject is only present when subject_kind is %q, got %q",
 			KindPermissionMatched, subjectKindDirect, p.SubjectKind)
 	}
-	if err := p.checkBlockedEntry(allowUnknownSource); err != nil {
+	if err := p.checkBlockedEntry(loading); err != nil {
 		return err
 	}
-	if p.SubjectKind == subjectKindHost {
-		return p.checkHost(allowUnknownSource)
+	if isSearchRecord(p.SubjectKind, p.Subject) {
+		if err := p.validateSearch(); err == nil || !loading {
+			return err
+		}
 	}
-	return p.checkPath(allowUnknownSource)
+	if p.SubjectKind == subjectKindHost {
+		return p.checkHost(loading)
+	}
+	return p.checkPath(loading)
 }
 
 func (p PermissionMatched) checkBlockedEntry(allowUnknownSource bool) error {
@@ -852,6 +906,20 @@ func (p PermissionMatched) checkArgumentHash() error {
 	// but mismatched hash cannot belong to the recorded subject.
 	if want := literalArgumentHash(p.Subject); p.ArgumentHash != want {
 		return fmt.Errorf("%s.argument_hash: %q is not the SHA-256 of subject %q (expected %q)", k, p.ArgumentHash, p.Subject, want)
+	}
+	return nil
+}
+
+func (p PermissionMatched) validateSearch() error {
+	const k = KindPermissionMatched
+	if err := searchRequestFields(k, p.HostScope, p.PathScope); err != nil {
+		return err
+	}
+	if p.GrantPathScope != "" || p.ArgumentHash != "" {
+		return fmt.Errorf("%s: grant_path_scope and argument_hash must be absent for %s", k, webSearchSubject)
+	}
+	if p.Outcome != "global_grant" || p.OutcomeSource != outcomeSourceGrant || p.GrantKind != grantKindGlobal || p.GrantHostScope != webSearchHost {
+		return fmt.Errorf("%s: a %s match must be global_grant from a stored global grant at %s", k, webSearchSubject, webSearchHost)
 	}
 	return nil
 }
@@ -1389,6 +1457,13 @@ type PermissionPersistFailed struct {
 
 func (PermissionPersistFailed) Kind() string { return KindPermissionPersistFailed }
 func (p PermissionPersistFailed) validate() error {
+	if isSearchRecord(p.SubjectKind, p.Subject) && p.GrantKind != grantKindGlobal {
+		return fmt.Errorf("%s: grant_kind must be %q for %s, got %q", KindPermissionPersistFailed, grantKindGlobal, webSearchSubject, p.GrantKind)
+	}
+	return p.validateLoad()
+}
+
+func (p PermissionPersistFailed) validateLoad() error {
 	const k = KindPermissionPersistFailed
 	if p.SubjectKind == subjectKindHost {
 		return p.validateHost()
@@ -1443,8 +1518,9 @@ func (p PermissionPersistFailed) validateHost() error {
 	if err := absCleanPath(k, "target_path", p.TargetPath); err != nil {
 		return err
 	}
-	if p.GrantKind != grantKindProject {
-		return fmt.Errorf("%s: grant_kind must be %q when subject_kind is %q, got %q", k, grantKindProject, subjectKindHost, p.GrantKind)
+	globalSearch := p.GrantKind == grantKindGlobal && p.Subject == webSearchSubject && p.HostScope == webSearchHost
+	if p.GrantKind != grantKindProject && !globalSearch {
+		return fmt.Errorf("%s: grant_kind must be %q, or \"global\" for web_search at mcp.exa.ai, when subject_kind is %q, got %q", k, grantKindProject, subjectKindHost, p.GrantKind)
 	}
 	if err := hostRequestFields(k, p.Subject, p.HostScope, ""); err != nil {
 		return err
@@ -1818,6 +1894,11 @@ type ProviderRoundTrip struct {
 	UpstreamProvider string `json:"upstream_provider,omitempty"`
 	Chunks           int64  `json:"chunks,omitempty"`
 	ReasoningChars   int64  `json:"reasoning_chars,omitempty"`
+
+	InputTokens       *int64   `json:"input_tokens,omitempty"`
+	OutputTokens      *int64   `json:"output_tokens,omitempty"`
+	CachedInputTokens *int64   `json:"cached_input_tokens,omitempty"`
+	CostUSD           *float64 `json:"cost_usd,omitempty"`
 }
 
 func (ProviderRoundTrip) Kind() string { return KindProviderRoundTrip }
@@ -1836,6 +1917,9 @@ func (p ProviderRoundTrip) validate() error {
 		return err
 	}
 	if err := nonNegative(k, "reasoning_chars", p.ReasoningChars); err != nil {
+		return err
+	}
+	if err := reportedUsage(k, p.InputTokens, p.OutputTokens, p.CachedInputTokens, p.CostUSD); err != nil {
 		return err
 	}
 	if p.TurnID == "" && p.RoundID == "" {
@@ -2319,8 +2403,8 @@ func ValidatePayload(kind string, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	if pm, ok := p.(PermissionMatched); ok {
-		return pm.validateLoad()
+	if l, ok := p.(interface{ validateLoad() error }); ok {
+		return l.validateLoad()
 	}
 	return p.validate()
 }
@@ -2414,6 +2498,10 @@ func unmarshalPayload(kind string, raw json.RawMessage) (EventPayload, error) {
 		return decode[ChildAgentStart](kind, raw)
 	case KindChildAgentEnd:
 		return decode[ChildAgentEnd](kind, raw)
+	case KindChildAgentStartFailed:
+		return decode[ChildAgentStartFailed](kind, raw)
+	case KindChildToolRefused:
+		return decode[ChildToolRefused](kind, raw)
 	case KindSkillLoaded:
 		return decode[SkillLoaded](kind, raw)
 	case KindConnectDecision:
@@ -2668,6 +2756,23 @@ func nonNegative(kind, field string, value int64) error {
 	return nil
 }
 
+func reportedUsage(kind string, input, output, cached *int64, cost *float64) error {
+	for _, count := range []struct {
+		field string
+		value *int64
+	}{{"input_tokens", input}, {"output_tokens", output}, {"cached_input_tokens", cached}} {
+		if count.value != nil {
+			if err := nonNegative(kind, count.field, *count.value); err != nil {
+				return err
+			}
+		}
+	}
+	if cost != nil {
+		return nonNegativeFinite(kind, "cost_usd", *cost)
+	}
+	return nil
+}
+
 func nonNegativeFinite(kind, field string, value float64) error {
 	if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return fmt.Errorf("%s.%s: must be a finite number >= 0, got %v", kind, field, value)
@@ -2731,6 +2836,20 @@ func isMCPToolSubject(subjectKind, subject string) bool {
 func mcpScopeAbsent(kind, field, value string) error {
 	if value != "" {
 		return fmt.Errorf("%s: %s must be absent for an MCP tool subject", kind, field)
+	}
+	return nil
+}
+
+func isSearchRecord(subjectKind, subject string) bool {
+	return subjectKind == subjectKindHost && subject == webSearchSubject
+}
+
+func searchRequestFields(kind, hostScope, pathScope string) error {
+	if hostScope != webSearchHost {
+		return fmt.Errorf("%s: host_scope must be %q for %s, got %q", kind, webSearchHost, webSearchSubject, hostScope)
+	}
+	if pathScope != "" {
+		return fmt.Errorf("%s: path_scope must be absent for %s", kind, webSearchSubject)
 	}
 	return nil
 }

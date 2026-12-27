@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"codemeld.dev/codemeld/internal/events"
+	"codemeld.dev/codemeld/internal/ids"
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
@@ -552,6 +556,18 @@ func TestSessionsSummaryHelp(t *testing.T) {
 				"so overlapping waits are counted once, not summed.",
 				"count of questions shown, since one question can cover several requests.",
 				"totals and have no separate failure count, so a wait that was not cancelled was",
+				"report a session's models, tokens and cost per agent",
+				"one\n   row per child agent it recorded, and a combined total.",
+				"http <status> when it ended on an HTTP failure",
+				"and status of its own session file; read that transcript with 'codemeld sessions\n   show <path>'.",
+				"A child agent recorded without a caller is shown as caller=root,",
+				"Each agent is counted once in combined, and a child agent's usage is never part\n   of its caller's row.",
+				"the model_response in its file, else the round trips in that file, or, only when\n   the file is missing or unreadable, its child_agent_end record in the main file.",
+				"An unknown cost or token count is unavailable, never zero.",
+				"part missing or partial is a lower bound, shown as ≥, and it is exact only when\n   every part is exact.",
+				"A child agent file with no child_agent_start record is noted\n   and left out of combined",
+				"Totals cover the main session file only, not child agents.",
+				"This is a read-only historical read of the session file and\n   the child agent files in the .children folder beside it",
 			} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("summary help missing %q:\n%s", want, out)
@@ -769,5 +785,791 @@ func TestSessionsSummary_KnownKindsWriteNothingToStderr(t *testing.T) {
 		if _, errOut := runSessionsCmd(t, append([]string{"summary", id}, extra...)...); errOut != "" {
 			t.Fatalf("summary %v stderr = %q, want empty", extra, errOut)
 		}
+	}
+}
+
+const (
+	childA = "01920000-0000-7000-8000-00000000000a"
+	childB = "01920000-0000-7000-8000-00000000000b"
+	turn1  = "01920000-0000-7000-8000-0000000000a1"
+	turn2  = "01920000-0000-7000-8000-0000000000a2"
+)
+
+func costUSD(v float64) *float64 { return &v }
+
+func childStart(id, caller string) sessions.Event {
+	return eventRecord(events.KindChildAgentStart, events.ChildAgentStart{
+		InvocationID: id, CallerInvocationID: caller, ProviderID: "openrouter", ModelID: "anthropic/claude-opus-5",
+		DeclaredPaths: []string{}, StepCap: 100, InstructionBytes: 4, InstructionDigest: strings.Repeat("a", 64),
+	})
+}
+
+func childEnd(id, reason string, steps int64, edit func(*events.ChildAgentEnd)) sessions.Event {
+	end := events.ChildAgentEnd{InvocationID: id, Reason: reason, Steps: steps, WrittenPaths: []string{}, RollbackOutcome: "not_needed"}
+	if edit != nil {
+		edit(&end)
+	}
+	return eventRecord(events.KindChildAgentEnd, end)
+}
+
+func usageRound(turnID string, input, output, cached *int64, cost *float64) sessions.Event {
+	return eventRecord(events.KindProviderRoundTrip, events.ProviderRoundTrip{
+		Provider: "openrouter", ModelID: "anthropic/claude-opus-5", DurationMs: 10, TurnID: turnID, RoundID: ids.NewV7(),
+		InputTokens: input, OutputTokens: output, CachedInputTokens: cached, CostUSD: cost,
+	})
+}
+
+func usageResponse(input, output int64, cached *int64, cost *float64) sessions.Event {
+	return eventRecord(events.KindModelResponse, events.ModelResponse{
+		Provider: "openrouter", ModelID: "anthropic/claude-opus-5", InputTokens: input, OutputTokens: output,
+		CachedInputTokens: cached, CostUSD: cost, Anomaly: []string{},
+	})
+}
+
+func childFilePath(rootPath, id string) string {
+	return filepath.Join(strings.TrimSuffix(rootPath, ".json")+".children", id+".json")
+}
+
+func writeChildFile(t *testing.T, rootPath, id string, records ...sessions.Record) string {
+	t.Helper()
+	path := childFilePath(rootPath, id)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixtureSession(t, path, &sessions.Session{
+		Metadata: sessions.Metadata{ID: ids.NewV7(), Folder: "/some/folder", StartedAt: fixtureTime, UpdatedAt: fixtureTime, SchemaVersion: 1},
+		Records:  records,
+	})
+	return path
+}
+
+type amountJSON struct {
+	Availability string      `json:"availability"`
+	Tokens       json.Number `json:"tokens"`
+	USD          json.Number `json:"usd"`
+}
+
+type usageJSON struct {
+	Input  amountJSON `json:"input_tokens"`
+	Output amountJSON `json:"output_tokens"`
+	Cached amountJSON `json:"cached_input_tokens"`
+	Cost   amountJSON `json:"cost_usd"`
+}
+
+func (u usageJSON) String() string {
+	parts := make([]string, 0, 4)
+	for _, a := range []amountJSON{u.Input, u.Output, u.Cached, u.Cost} {
+		parts = append(parts, strings.TrimSpace(a.Availability+" "+string(a.Tokens)+string(a.USD)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+type agentJSON struct {
+	InvocationID       string `json:"invocation_id"`
+	CallerInvocationID string `json:"caller_invocation_id"`
+	Provider           string `json:"provider"`
+	ModelID            string `json:"model_id"`
+	RequestsStarted    *int64 `json:"requests_started"`
+	RoundTrips         *int   `json:"round_trips"`
+	Outcome            string `json:"outcome"`
+	FailurePhase       string `json:"failure_phase"`
+	HTTPStatus         int64  `json:"http_status"`
+	UpstreamProvider   string `json:"upstream_provider"`
+	UsageSource        string `json:"usage_source"`
+	File               string `json:"file"`
+	FileStatus         string `json:"file_status"`
+	usageJSON
+}
+
+type agentsJSON struct {
+	Root         usageJSON   `json:"root"`
+	Agents       []agentJSON `json:"agents"`
+	Combined     usageJSON   `json:"combined"`
+	WithoutStart []string    `json:"child_files_without_start"`
+	DuplicateIDs []string    `json:"duplicate_invocation_ids"`
+}
+
+func agentsOf(t *testing.T, path string) agentsJSON {
+	t.Helper()
+	var report agentsJSON
+	if err := json.Unmarshal([]byte(runSummary(t, path, "--json")), &report); err != nil {
+		t.Fatalf("summary --json is not one JSON document: %v", err)
+	}
+	return report
+}
+
+func agentsSection(t *testing.T, out string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(out, "\nagents:\n")
+	section, _, end := strings.Cut(rest, "\nshell and vcs execution records")
+	if !ok || !end {
+		t.Fatalf("summary has no agents section before the execution tables:\n%s", out)
+	}
+	return section
+}
+
+func TestSessionsSummary_Agents_NestedTree(t *testing.T) {
+	direct := childStart(childA, "")
+	direct.Payload = json.RawMessage(strings.Replace(string(direct.Payload), `"declared_paths"`, `"effort":"high","model_chosen":true,"declared_paths"`, 1))
+	path := writeSession(t, "tree", []sessions.Record{
+		textMsg("user", "go"),
+		direct,
+		childStart(childB, childA),
+		childEnd(childB, "failed", 3, func(e *events.ChildAgentEnd) {
+			e.FailurePhase, e.HTTPStatus = "http", cachedTokens(402)
+		}),
+		childEnd(childA, "completed", 2, func(e *events.ChildAgentEnd) {
+			e.InputTokens, e.OutputTokens, e.CostUSD = cachedTokens(100), cachedTokens(20), costUSD(0.25)
+			e.UpstreamProvider = "Anthropic"
+		}),
+		usageResponse(1000, 200, cachedTokens(800), costUSD(0.5)),
+		usageRound(turn1, cachedTokens(1000), cachedTokens(200), cachedTokens(800), costUSD(0.5)),
+	})
+	fileA := writeChildFile(t, path, childA,
+		textMsg("user", "work"),
+		usageRound(turn1, cachedTokens(60), cachedTokens(10), cachedTokens(0), costUSD(0.125)),
+		usageResponse(100, 20, cachedTokens(0), costUSD(0.25)),
+		usageRound(turn1, cachedTokens(40), cachedTokens(10), cachedTokens(0), costUSD(0.125)),
+	)
+	fileB := writeChildFile(t, path, childB, textMsg("user", "work"), usageRound(turn1, nil, nil, nil, nil))
+
+	want := "  root  openrouter/anthropic/claude-opus-5  input=1000  output=200  cached=800  cost=$0.5\n" +
+		"    child " + childA + "  openrouter/anthropic/claude-opus-5  effort=high  model_chosen=true  caller=root  requests=2  round_trips=2  completed" +
+		"  upstream=Anthropic  input=100  output=20  cached=0  cost=$0.25  usage_source=\"file\"  file=" + fileA + " (ok)\n" +
+		"      child " + childB + "  openrouter/anthropic/claude-opus-5  caller=" + childA + "  requests=3  round_trips=1  failed  http 402" +
+		"  input=unavailable  output=unavailable  cached=unavailable  cost=unavailable  usage_source=\"none\"  file=" + fileB + " (ok)\n" +
+		"  combined  input=≥ 1100  output=≥ 220  cached=≥ 800  cost=≥ $0.75\n"
+	if got := agentsSection(t, runSummary(t, path)); got != want {
+		t.Fatalf("agents section =\n%s\nwant\n%s", got, want)
+	}
+
+	report := agentsOf(t, path)
+	if len(report.Agents) != 2 {
+		t.Fatalf("agents = %+v, want one row per child", report.Agents)
+	}
+	nested := report.Agents[1]
+	if nested.InvocationID != childB || nested.CallerInvocationID != childA || nested.Provider != "openrouter" ||
+		nested.ModelID != "anthropic/claude-opus-5" || *nested.RequestsStarted != 3 || *nested.RoundTrips != 1 ||
+		nested.Outcome != "failed" || nested.HTTPStatus != 402 || nested.File != fileB || nested.FileStatus != "ok" {
+		t.Fatalf("nested row = %+v", nested)
+	}
+	if got, want := report.Combined.String(), "lower_bound 1100, lower_bound 220, lower_bound 800, lower_bound 0.75"; got != want {
+		t.Fatalf("combined = %s, want %s", got, want)
+	}
+}
+
+func TestSessionsSummary_Agents_ParentCostUnknownAndChildRefusedForPayment(t *testing.T) {
+	path := writeSession(t, "incident", []sessions.Record{
+		textMsg("user", "go"),
+		usageRound(turn1, cachedTokens(500), cachedTokens(50), nil, nil),
+		childStart(childA, ""),
+		childEnd(childA, "failed", 71, func(e *events.ChildAgentEnd) {
+			e.FailurePhase, e.HTTPStatus = "http", cachedTokens(402)
+			e.CostUSD, e.CostUSDPartial = costUSD(9.5), true
+		}),
+		usageResponse(500, 50, nil, nil),
+	})
+	failed := eventRecord(events.KindModelResponse, events.ModelResponse{
+		Provider: "openrouter", ModelID: "anthropic/claude-opus-5", InputTokens: 7000, OutputTokens: 900,
+		CostUSD: costUSD(9.5), CostUSDPartial: true, Anomaly: []string{"usage_missing"},
+	})
+	file := writeChildFile(t, path, childA, textMsg("user", "work"),
+		usageRound(turn1, cachedTokens(7000), cachedTokens(900), nil, costUSD(9.5)),
+		usageRound(turn1, nil, nil, nil, nil), failed)
+
+	want := "  root  openrouter/anthropic/claude-opus-5  input=500  output=50  cached=unavailable  cost=unavailable\n" +
+		"    child " + childA + "  openrouter/anthropic/claude-opus-5  caller=root  requests=71  round_trips=2  failed  http 402" +
+		"  input=≥ 7000  output=≥ 900  cached=unavailable  cost=≥ $9.5  usage_source=\"file\"  file=" + file + " (ok)\n" +
+		"  combined  input=≥ 7500  output=≥ 950  cached=unavailable  cost=≥ $9.5\n"
+	if got := agentsSection(t, runSummary(t, path)); got != want {
+		t.Fatalf("agents section =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestSessionsSummary_Agents_ChildUsageComesFromOneSource(t *testing.T) {
+	const none = "unavailable, unavailable, unavailable, unavailable"
+	rollUp := func(e *events.ChildAgentEnd) {
+		e.InputTokens, e.OutputTokens, e.CachedInputTokens, e.CostUSD = cachedTokens(70), cachedTokens(7), cachedTokens(30), costUSD(0.75)
+	}
+	reported := usageRound(turn1, cachedTokens(10), cachedTokens(1), cachedTokens(5), costUSD(0.125))
+	reportedLater := usageRound(turn1, cachedTokens(20), cachedTokens(2), cachedTokens(5), costUSD(0.25))
+	response := usageResponse(30, 3, cachedTokens(10), costUSD(0.375))
+	tokenGap := childEnd(childA, "completed", 2, func(e *events.ChildAgentEnd) {
+		e.FillTotals([]sessions.Record{
+			usageRound(turn1, cachedTokens(10), nil, cachedTokens(5), costUSD(0.125)),
+			eventRecord(events.KindModelResponse, events.ModelResponse{
+				Provider: "openrouter", ModelID: "anthropic/claude-opus-5", InputTokens: 30, OutputTokens: 1,
+				CachedInputTokens: cachedTokens(10), CostUSD: costUSD(0.375), Anomaly: []string{"usage_missing"},
+			}),
+			usageRound(turn1, cachedTokens(20), cachedTokens(1), cachedTokens(5), costUSD(0.25)),
+		})
+	})
+	write := func(records ...sessions.Record) func(*testing.T, string) {
+		return func(t *testing.T, root string) { writeChildFile(t, root, childA, records...) }
+	}
+	raw := func(edit func([]byte) []byte, records ...sessions.Record) func(*testing.T, string) {
+		return func(t *testing.T, root string) {
+			path := writeChildFile(t, root, childA, records...)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, edit(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	tests := []struct {
+		name       string
+		end        *sessions.Event
+		file       func(*testing.T, string)
+		outcome    string
+		source     string
+		status     string
+		usage      string
+		combined   string
+		roundTrips int
+	}{
+		{
+			name: "a legacy child has only its start and end", end: eventPtr(childEnd(childA, "completed", 4, nil)),
+			outcome: "completed", source: "none", status: "missing", usage: none, roundTrips: -1,
+			combined: "lower_bound 1, lower_bound 1, lower_bound 1, lower_bound 1",
+		},
+		{
+			name: "a missing file falls back to the end record", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			outcome: "completed", source: "end record", status: "missing", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "a failed child's complete end record is exact", end: eventPtr(childEnd(childA, "failed", 4, rollUp)),
+			outcome: "failed", source: "end record", status: "missing", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "an end record's partial cost and cached count leave its token counts exact",
+			end: eventPtr(childEnd(childA, "completed", 4, func(e *events.ChildAgentEnd) {
+				rollUp(e)
+				e.CachedInputTokensPartial, e.CostUSDPartial = true, true
+			})),
+			outcome: "completed", source: "end record", status: "missing", roundTrips: -1,
+			usage:    "exact 70, exact 7, lower_bound 30, lower_bound 0.75",
+			combined: "exact 71, exact 8, lower_bound 31, lower_bound 1.75",
+		},
+		{
+			name: "a completed child's end record with a token gap is a lower bound when its file is missing", end: eventPtr(tokenGap),
+			outcome: "completed", source: "end record", status: "missing", roundTrips: -1,
+			usage:    "lower_bound 30, lower_bound 1, exact 10, exact 0.375",
+			combined: "lower_bound 31, lower_bound 2, exact 11, exact 1.375",
+		},
+		{
+			name: "a completed child's end record with a token gap is a lower bound when its file is unreadable", end: eventPtr(tokenGap),
+			file:    raw(func([]byte) []byte { return []byte("{not json}\n") }),
+			outcome: "completed", source: "end record", status: "unreadable: malformed", roundTrips: -1,
+			usage:    "lower_bound 30, lower_bound 1, exact 10, exact 0.375",
+			combined: "lower_bound 31, lower_bound 2, exact 11, exact 1.375",
+		},
+		{
+			name: "a readable file with no provider records never uses the end record", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file:    write(textMsg("user", "work")),
+			outcome: "completed", source: "none", status: "ok", usage: none,
+			combined: "lower_bound 1, lower_bound 1, lower_bound 1, lower_bound 1",
+		},
+		{
+			name: "a readable file whose rounds reported nothing never uses the end record", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file:    write(textMsg("user", "work"), usageRound(turn1, nil, nil, nil, nil)),
+			outcome: "completed", source: "none", status: "ok", usage: none, roundTrips: 1,
+			combined: "lower_bound 1, lower_bound 1, lower_bound 1, lower_bound 1",
+		},
+		{
+			name: "a malformed file is named and falls back to the end record", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file:    raw(func([]byte) []byte { return []byte("{not json}\n") }),
+			outcome: "completed", source: "end record", status: "unreadable: malformed", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "an invalid payload makes the file unreadable", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file:    write(usageRound(turn1, cachedTokens(-5), nil, nil, nil)),
+			outcome: "completed", source: "end record", status: "unreadable: malformed", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "a file from a newer schema is unreadable", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file: raw(func(b []byte) []byte {
+				return bytes.Replace(b, []byte(`"schema_version":1`), []byte(`"schema_version":99`), 1)
+			}),
+			outcome: "completed", source: "end record", status: "unreadable: schema_version_newer", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "an unopenable file reports its error category", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file: func(t *testing.T, root string) {
+				if err := os.MkdirAll(childFilePath(root, childA), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			outcome: "completed", source: "end record", status: "unreadable: io_error", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "a pipe with no writer is unreadable and does not block", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file: func(t *testing.T, root string) {
+				path := childFilePath(root, childA)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				failIfReadBlocks(t, path)
+			},
+			outcome: "completed", source: "end record", status: "unreadable: io_error", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "a pipe in place of the children folder does not block", end: eventPtr(childEnd(childA, "completed", 4, rollUp)),
+			file: func(t *testing.T, root string) {
+				dir := filepath.Dir(childFilePath(root, childA))
+				if err := syscall.Mkfifo(dir, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				failIfReadBlocks(t, dir)
+			},
+			outcome: "completed", source: "end record", status: "unreadable: io_error", roundTrips: -1,
+			usage: "exact 70, exact 7, exact 30, exact 0.75", combined: "exact 71, exact 8, exact 31, exact 1.75",
+		},
+		{
+			name: "a model_response replaces its rounds and the end record", end: eventPtr(childEnd(childA, "completed", 2, rollUp)),
+			file:    write(textMsg("user", "work"), reported, response, reportedLater),
+			outcome: "completed", source: "file", status: "ok", roundTrips: 2,
+			usage: "exact 30, exact 3, exact 10, exact 0.375", combined: "exact 31, exact 4, exact 11, exact 1.375",
+		},
+		{
+			name:    "a killed child sums its rounds as a lower bound",
+			file:    write(textMsg("user", "work"), reported, reportedLater),
+			outcome: "no end record", source: "rounds", status: "ok", roundTrips: 2,
+			usage:    "lower_bound 30, lower_bound 3, lower_bound 10, lower_bound 0.375",
+			combined: "lower_bound 31, lower_bound 4, lower_bound 11, lower_bound 1.375",
+		},
+		{
+			name:    "a torn file contributes its complete records",
+			file:    raw(func(b []byte) []byte { return b[:len(b)-20] }, textMsg("user", "work"), reported, reportedLater),
+			outcome: "no end record", source: "rounds", status: "ok", roundTrips: 1,
+			usage:    "lower_bound 10, lower_bound 1, lower_bound 5, lower_bound 0.125",
+			combined: "lower_bound 11, lower_bound 2, lower_bound 6, lower_bound 1.125",
+		},
+		{
+			name: "a count the provider never reported is not a zero", end: eventPtr(childEnd(childA, "completed", 1, nil)),
+			file: write(textMsg("user", "work"), eventRecord(events.KindModelResponse, events.ModelResponse{
+				Provider: "openrouter", ModelID: "anthropic/claude-opus-5", OutputTokens: 9, Anomaly: []string{"usage_missing"},
+			})),
+			outcome: "completed", source: "file", status: "ok",
+			usage:    "unavailable, lower_bound 9, unavailable, unavailable",
+			combined: "lower_bound 1, lower_bound 10, lower_bound 1, lower_bound 1",
+		},
+		{
+			name: "a reported zero stays known when the other count is missing", end: eventPtr(childEnd(childA, "completed", 1, nil)),
+			file: write(textMsg("user", "work"), eventRecord(events.KindModelResponse, events.ModelResponse{
+				Provider: "openrouter", ModelID: "anthropic/claude-opus-5", Anomaly: []string{"usage_missing"},
+			}), usageRound(turn1, cachedTokens(0), nil, nil, nil)),
+			outcome: "completed", source: "file", status: "ok", roundTrips: 1,
+			usage:    "lower_bound 0, unavailable, unavailable, unavailable",
+			combined: "lower_bound 1, lower_bound 1, lower_bound 1, lower_bound 1",
+		},
+		{
+			name: "a reported zero is exact", end: eventPtr(childEnd(childA, "completed", 1, nil)),
+			file:    write(textMsg("user", "work"), usageResponse(0, 0, cachedTokens(0), costUSD(0))),
+			outcome: "completed", source: "file", status: "ok",
+			usage: "exact 0, exact 0, exact 0, exact 0", combined: "exact 1, exact 1, exact 1, exact 1",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			records := []sessions.Record{textMsg("user", "go"), childStart(childA, "")}
+			if tt.end != nil {
+				records = append(records, *tt.end)
+			}
+			path := writeSession(t, "source", append(records, usageResponse(1, 1, cachedTokens(1), costUSD(1))))
+			if tt.file != nil {
+				tt.file(t, path)
+			}
+			report := agentsOf(t, path)
+			if len(report.Agents) != 1 {
+				t.Fatalf("agents = %+v, want one row", report.Agents)
+			}
+			row := report.Agents[0]
+			if row.Outcome != tt.outcome || row.UsageSource != tt.source || row.FileStatus != tt.status || row.File != childFilePath(path, childA) {
+				t.Fatalf("row = %+v, want outcome %q source %q status %q", row, tt.outcome, tt.source, tt.status)
+			}
+			if (row.RequestsStarted == nil) != (tt.end == nil) {
+				t.Fatalf("requests_started = %v, want it only with an end record", row.RequestsStarted)
+			}
+			roundTrips := -1
+			if row.RoundTrips != nil {
+				roundTrips = *row.RoundTrips
+			}
+			if roundTrips != tt.roundTrips {
+				t.Fatalf("round_trips = %d, want %d (-1 is absent)", roundTrips, tt.roundTrips)
+			}
+			if got := row.String(); got != tt.usage {
+				t.Fatalf("usage = %s, want %s", got, tt.usage)
+			}
+			if got := report.Combined.String(); got != tt.combined {
+				t.Fatalf("combined = %s, want %s", got, tt.combined)
+			}
+			if section := agentsSection(t, runSummary(t, path)); !strings.Contains(section, childFilePath(path, childA)+" ("+tt.status+")\n") {
+				t.Fatalf("the child row does not name its file and status %q:\n%s", tt.status, section)
+			}
+		})
+	}
+}
+
+func eventPtr(ev sessions.Event) *sessions.Event { return &ev }
+
+func failIfReadBlocks(t *testing.T, pipe string) {
+	t.Helper()
+	done, stopped := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(done); <-stopped })
+	go func() {
+		defer close(stopped)
+		select {
+		case <-done:
+			return
+		case <-time.After(2 * time.Second):
+			t.Errorf("reading %s blocked", pipe)
+		}
+		for {
+			if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = w.Close()
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+}
+
+func TestSessionsSummary_RootTurnsAreCountedOnce(t *testing.T) {
+	round := func(turnID string, input int64, cost float64) sessions.Record {
+		return usageRound(turnID, cachedTokens(input), cachedTokens(1), cachedTokens(2), costUSD(cost))
+	}
+	response := usageResponse(100, 10, cachedTokens(20), costUSD(1))
+
+	tests := []struct {
+		name    string
+		records []sessions.Record
+		root    string
+		totals  string
+	}{
+		{
+			name:    "a completed turn records its last round after the response",
+			records: []sessions.Record{textMsg("user", "a"), round(turn1, 40, 0.5), response, round(turn1, 60, 0.5), terminalEvent(turn1, ids.NewV7(), "completed", "", false)},
+			root:    "exact 100, exact 10, exact 20, exact 1", totals: "100 10 exact [1 0 0]",
+		},
+		{
+			name:    "a killed turn adds its rounds as a lower bound",
+			records: []sessions.Record{textMsg("user", "a"), round(turn1, 40, 0.5), round(turn1, 60, 0.25)},
+			root:    "lower_bound 100, lower_bound 2, lower_bound 4, lower_bound 0.75", totals: "100 2 lower_bound [0 2 0]",
+		},
+		{
+			name: "a killed turn before a completed one-round turn",
+			records: []sessions.Record{
+				textMsg("user", "a"), round(turn1, 40, 0.5), round(turn1, 60, 0.25),
+				textMsg("user", "b"), response, round(turn2, 100, 1), terminalEvent(turn2, ids.NewV7(), "completed", "", false),
+			},
+			root: "lower_bound 200, lower_bound 12, lower_bound 24, lower_bound 1.75", totals: "200 12 lower_bound [1 2 0]",
+		},
+		{
+			name: "a message sent mid-turn does not split the turn",
+			records: []sessions.Record{
+				textMsg("user", "a"), round(turn1, 40, 0.5), textMsg("user", "also"), response, round(turn1, 60, 0.5),
+			},
+			root: "exact 100, exact 10, exact 20, exact 1", totals: "100 10 exact [1 0 0]",
+		},
+		{
+			name: "a response after a mid-turn message with no round covers the round before it",
+			records: []sessions.Record{
+				textMsg("user", "a"), round(turn1, 40, 0.5), textMsg("user", "also"), response,
+			},
+			root: "exact 100, exact 10, exact 20, exact 1", totals: "100 10 exact [1 0 0]",
+		},
+		{
+			name: "a killed turn in a file without per-round usage leaves the totals as they were",
+			records: []sessions.Record{
+				textMsg("user", "a"), roundTripEvent(turn1, ids.NewV7()), textMsg("user", "b"), response, roundTripEvent(turn2, ids.NewV7()),
+			},
+			root: "lower_bound 100, lower_bound 10, lower_bound 20, lower_bound 1", totals: "100 10 exact [1 0 0]",
+		},
+		{
+			name: "a killed turn that reported nothing is a gap once rounds carry usage",
+			records: []sessions.Record{
+				textMsg("user", "a"), roundTripEvent(turn1, ids.NewV7()), textMsg("user", "b"), response, round(turn2, 100, 1),
+			},
+			root: "lower_bound 100, lower_bound 10, lower_bound 20, lower_bound 1", totals: "100 10 lower_bound [1 0 1]",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSession(t, "turns", tt.records)
+			report := agentsOf(t, path)
+			if got := report.Root.String(); got != tt.root {
+				t.Fatalf("root = %s, want %s", got, tt.root)
+			}
+			if got := report.Combined.String(); got != tt.root {
+				t.Fatalf("combined = %s, want the root alone %s", got, tt.root)
+			}
+			tot := summaryJSONOf(t, path).Totals
+			c := tot.CostUSD
+			got := fmt.Sprintf("%d %d %s [%d %d %d]", tot.InputTokens, tot.OutputTokens, c.Availability, c.ReportedResponses, c.PartialResponses, c.OmittedResponses)
+			if got != tt.totals {
+				t.Fatalf("totals = %s, want %s", got, tt.totals)
+			}
+		})
+	}
+}
+
+func TestSessionsSummary_Agents_RootOnly(t *testing.T) {
+	out := runSummary(t, summaryFixturePath)
+	want := "session: " + summaryFixturePath + "\nfolder: /proj\nExecution: not recorded\n\nagents:\n" +
+		"  root  anthropic/claude-opus-5, openai/gpt-5.1-legacy, openai/gpt-5.5  input=1750  output=350  cached=≥ 1100  cost=unavailable\n" +
+		"  combined  input=1750  output=350  cached=≥ 1100  cost=unavailable\n" +
+		"\nshell and vcs execution records (tool_exec_end): 4 subjects, 5 invocations\n"
+	if !strings.HasPrefix(out, want) {
+		t.Fatalf("summary starts\n%s\nwant\n%s", out[:min(len(out), len(want))], want)
+	}
+
+	var report map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(runSummary(t, summaryFixturePath, "--json")), &report); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"agents": `[]`, "child_files_without_start": `[]`, "duplicate_invocation_ids": `[]`,
+		"totals": `{"identified_turns":2,"identified_rounds":3,"terminated_rounds":2,"incomplete_rounds":1,` +
+			`"round_trips":4,"legacy_round_trips":1,"provider_wall_ms":2700,"provider_models":[` +
+			`{"provider":"anthropic","model_id":"claude-opus-5"},{"provider":"openai","model_id":"gpt-5.1-legacy"},` +
+			`{"provider":"openai","model_id":"gpt-5.5"}],"model_responses":3,"input_tokens":1750,"output_tokens":350,` +
+			`"cached_input_tokens":{"availability":"lower_bound","tokens":1100,"reported_responses":1,"partial_responses":1,"omitted_responses":1},` +
+			`"cost_usd":{"availability":"unavailable","reported_responses":0,"partial_responses":0,"omitted_responses":3},` +
+			`"approval_wait_ms":0,"approval_requests":0,"approval_waits_cancelled":0}`,
+	} {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, report[key]); err != nil {
+			t.Fatal(err)
+		}
+		if got := compact.String(); got != want {
+			t.Fatalf("%s = %s, want %s", key, got, want)
+		}
+	}
+}
+
+func TestSessionsSummary_Agents_CombinedCost(t *testing.T) {
+	interleaved := func(root *float64) []sessions.Record {
+		return []sessions.Record{
+			textMsg("user", "go"), childStart(childA, ""), childStart(childB, ""),
+			childEnd(childB, "completed", 1, nil), childEnd(childA, "completed", 1, nil),
+			usageResponse(1, 1, nil, root),
+		}
+	}
+	tests := []struct {
+		name        string
+		root, a, b  *float64
+		wantA, want string
+	}{
+		{"every part exact, one a reported zero", costUSD(0.5), costUSD(0.25), costUSD(0), "cost=$0.25", "cost=$0.75"},
+		{"decimal sums show no float noise", costUSD(0.1), costUSD(0.2), costUSD(0), "cost=$0.2", "cost=$0.3"},
+		{"an unknown root cost", nil, costUSD(0.25), costUSD(0.5), "cost=$0.25", "cost=≥ $0.75"},
+		{"nothing reported a cost", nil, nil, nil, "cost=unavailable", "cost=unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSession(t, "combined", interleaved(tt.root))
+			writeChildFile(t, path, childA, textMsg("user", "a"), usageResponse(1, 1, nil, tt.a))
+			writeChildFile(t, path, childB, textMsg("user", "b"), usageResponse(1, 1, nil, tt.b))
+			lines := strings.Split(agentsSection(t, runSummary(t, path)), "\n")
+			if len(lines) != 5 || !strings.Contains(lines[1], childA) || !strings.Contains(lines[1], tt.wantA+"  ") {
+				t.Fatalf("agents = %q, want child %s second with %s", lines, childA, tt.wantA)
+			}
+			if want := "  combined  input=3  output=3  cached=unavailable  " + tt.want; lines[3] != want {
+				t.Fatalf("combined line = %q, want %q", lines[3], want)
+			}
+		})
+	}
+}
+
+func TestSessionsSummary_Agents_TokenSumsBeyondInt64AreLowerBounds(t *testing.T) {
+	all := func(tokens int64) sessions.Record {
+		return usageResponse(tokens, tokens, cachedTokens(tokens), costUSD(0.25))
+	}
+	tests := []struct {
+		name         string
+		root         []sessions.Record
+		child        int64
+		wantRoot     string
+		wantCombined string
+	}{
+		{"a sum at the limit is exact", []sessions.Record{all(math.MaxInt64 - 1)}, 1, "9223372036854775806", "9223372036854775807"},
+		{"a child past the limit", []sessions.Record{all(math.MaxInt64)}, 1, "9223372036854775807", "≥ 9223372036854775807"},
+		{"a small root and a child at the limit", []sessions.Record{all(1)}, math.MaxInt64, "1", "≥ 9223372036854775807"},
+		{"one file past the limit", []sessions.Record{all(math.MaxInt64), all(1)}, 1, "≥ 9223372036854775807", "≥ 9223372036854775807"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSession(t, "limit", append([]sessions.Record{textMsg("user", "go"), childStart(childA, "")}, tt.root...))
+			writeChildFile(t, path, childA, textMsg("user", "work"), all(tt.child))
+			report := agentsOf(t, path)
+			section := agentsSection(t, runSummary(t, path))
+			for _, row := range []struct {
+				label, tokens string
+				usage         usageJSON
+			}{{"root  openrouter/anthropic/claude-opus-5", tt.wantRoot, report.Root}, {"combined", tt.wantCombined, report.Combined}} {
+				if want := fmt.Sprintf("  %s  input=%[2]s  output=%[2]s  cached=%[2]s  cost=$", row.label, row.tokens); !strings.Contains(section, want) {
+					t.Errorf("agents section missing %q:\n%s", want, section)
+				}
+				want := amountJSON{Availability: "exact", Tokens: json.Number(row.tokens)}
+				if tokens, ok := strings.CutPrefix(row.tokens, "≥ "); ok {
+					want = amountJSON{Availability: "lower_bound", Tokens: json.Number(tokens)}
+				}
+				if row.usage.Input != want || row.usage.Output != want || row.usage.Cached != want {
+					t.Errorf("%s = %s, want every token count %+v", row.label, row.usage, want)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionsSummary_Agents_UpstreamProviderComesFromEveryCompleteRecord(t *testing.T) {
+	response := func(upstream string) sessions.Record {
+		return eventRecord(events.KindModelResponse, events.ModelResponse{
+			Provider: "openrouter", ModelID: "anthropic/claude-opus-5", InputTokens: 1, OutputTokens: 1, Anomaly: []string{}, UpstreamProvider: upstream,
+		})
+	}
+	round := func(upstream string) sessions.Record {
+		return eventRecord(events.KindProviderRoundTrip, events.ProviderRoundTrip{
+			Provider: "openrouter", ModelID: "anthropic/claude-opus-5", DurationMs: 10, TurnID: turn1, RoundID: ids.NewV7(), UpstreamProvider: upstream,
+		})
+	}
+	tests := []struct {
+		name    string
+		records []sessions.Record
+		torn    bool
+		want    string
+	}{
+		{"a response before a torn final round", []sessions.Record{response("Anthropic"), round("Anthropic")}, true, "Anthropic"},
+		{"a response alone", []sessions.Record{response("Anthropic")}, false, "Anthropic"},
+		{"a later round without a provider", []sessions.Record{response("Anthropic"), round("")}, false, "Anthropic"},
+		{"a round before a response without a provider", []sessions.Record{round("Bedrock"), response("")}, false, "Bedrock"},
+		{"the latest named provider", []sessions.Record{round("Bedrock"), response("Anthropic")}, false, "Anthropic"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSession(t, "upstream", []sessions.Record{textMsg("user", "go"), childStart(childA, "")})
+			file := writeChildFile(t, path, childA, append([]sessions.Record{textMsg("user", "work")}, tt.records...)...)
+			if tt.torn {
+				info, err := os.Stat(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(file, info.Size()-20); err != nil {
+					t.Fatal(err)
+				}
+			}
+			row := agentsOf(t, path).Agents[0]
+			if row.UpstreamProvider != tt.want || row.FileStatus != "ok" {
+				t.Fatalf("row = %+v, want upstream provider %q from a readable file", row, tt.want)
+			}
+			if tt.torn && *row.RoundTrips != 0 {
+				t.Fatalf("round_trips = %d, want the torn round left out", *row.RoundTrips)
+			}
+			if section := agentsSection(t, runSummary(t, path)); !strings.Contains(section, "  upstream="+tt.want+"  ") {
+				t.Fatalf("agents section missing upstream %q:\n%s", tt.want, section)
+			}
+		})
+	}
+}
+
+func TestSessionsSummary_Agents_UnmatchedFileAndRepeatedStart(t *testing.T) {
+	path := writeSession(t, "odd", []sessions.Record{
+		textMsg("user", "go"), childStart(childA, ""), childStart(childA, ""), childStart(childA, ""),
+		childEnd(childA, "completed", 1, nil), usageResponse(1, 1, nil, costUSD(0.5)),
+	})
+	writeChildFile(t, path, childA, textMsg("user", "a"), usageResponse(1, 1, nil, costUSD(0.25)))
+	stray := writeChildFile(t, path, "stray\x1b[2J", textMsg("user", "b"), usageResponse(1, 1, nil, costUSD(8)))
+
+	report := agentsOf(t, path)
+	if len(report.Agents) != 1 || len(report.DuplicateIDs) != 1 || report.DuplicateIDs[0] != childA {
+		t.Fatalf("agents = %+v duplicates = %q, want one row and one repeated id", report.Agents, report.DuplicateIDs)
+	}
+	if len(report.WithoutStart) != 1 || report.WithoutStart[0] != stray {
+		t.Fatalf("files without a start = %q, want %q", report.WithoutStart, stray)
+	}
+	section := agentsSection(t, runSummary(t, path))
+	for _, want := range []string{
+		"  combined  input=≥ 2  output=≥ 2  cached=unavailable  cost=≥ $0.75\n",
+		"  note: child agent " + childA + " has more than one child_agent_start record; it is counted once.\n",
+		"  note: child agent file " + strings.ReplaceAll(stray, "\x1b", `\x1B`) + " has no child_agent_start record; its usage is not in combined.\n",
+	} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("agents section missing %q:\n%s", want, section)
+		}
+	}
+}
+
+func TestSessionsSummary_Agents_RecordedTextCannotWriteTerminalControls(t *testing.T) {
+	start := childStart(childA, "")
+	start.Payload = json.RawMessage(strings.NewReplacer(
+		`"openrouter"`, `"p\u001b[1m"`, `"anthropic/claude-opus-5"`, `"m\nroot"`, `"declared_paths"`, `"effort":"e\u001b","declared_paths"`,
+	).Replace(string(start.Payload)))
+	path := writeSession(t, "controls", []sessions.Record{
+		textMsg("user", "go"), start,
+		childEnd(childA, "completed", 1, func(e *events.ChildAgentEnd) { e.UpstreamProvider = "u\x1b" }),
+		eventRecord(events.KindModelResponse, events.ModelResponse{Provider: "r\x1b", ModelID: "x", Anomaly: []string{}}),
+	})
+	section := agentsSection(t, runSummary(t, path))
+	if strings.Contains(section, "\x1b") || strings.Count(section, "\n") != 3 {
+		t.Fatalf("recorded text reached the terminal unescaped: %q", section)
+	}
+	for _, want := range []string{`root  r\x1B/x`, `p\x1B[1m/m\x0Aroot  effort=e\x1B`, `upstream=u\x1B`} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("agents section missing %q: %q", want, section)
+		}
+	}
+}
+
+func TestSessionsSummary_Agents_CallersThatCannotBeParentsKeepTheirRows(t *testing.T) {
+	path := writeSession(t, "cycle", []sessions.Record{textMsg("user", "go"), childStart(childA, childB), childStart(childB, childA)})
+	section := agentsSection(t, runSummary(t, path))
+	for _, want := range []string{"\n    child " + childA + "  ", "\n      child " + childB + "  ", "caller=" + childB, "requests=unknown  round_trips=unknown  no end record"} {
+		if !strings.Contains(section, want) {
+			t.Fatalf("agents section missing %q:\n%s", want, section)
+		}
+	}
+}
+
+func TestSessionsSummary_Agents_FailureShownOnlyWhenTheChildEndedOnIt(t *testing.T) {
+	tests := []struct {
+		name, reason, phase string
+		status              *int64
+		want, wantPhase     string
+	}{
+		{"failed on an HTTP refusal", "failed", "http", cachedTokens(402), "failed  http 402  input", "http"},
+		{"failed before any status", "failed", "dial", nil, "failed  failure_phase=dial  input", "dial"},
+		{"completed after an HTTP failure", "completed", "http", cachedTokens(429), "completed  input", ""},
+		{"cancelled after an HTTP failure", "cancelled", "http", cachedTokens(429), "cancelled  input", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSession(t, "failure", []sessions.Record{
+				textMsg("user", "go"), childStart(childA, ""),
+				childEnd(childA, tt.reason, 1, func(e *events.ChildAgentEnd) { e.FailurePhase, e.HTTPStatus = tt.phase, tt.status }),
+			})
+			if section := agentsSection(t, runSummary(t, path)); !strings.Contains(section, tt.want) {
+				t.Fatalf("agents section missing %q:\n%s", tt.want, section)
+			}
+			if row := agentsOf(t, path).Agents[0]; row.FailurePhase != tt.wantPhase || (row.HTTPStatus != 0) != (tt.wantPhase == "http") {
+				t.Fatalf("row = %+v, want failure phase %q", row, tt.wantPhase)
+			}
+		})
 	}
 }

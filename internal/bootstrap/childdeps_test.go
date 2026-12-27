@@ -18,6 +18,7 @@ import (
 
 	"github.com/openai/openai-go/v3"
 
+	"codemeld.dev/codemeld/internal/agentinstr"
 	"codemeld.dev/codemeld/internal/enforce"
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/fserrors"
@@ -619,6 +620,115 @@ func TestChildLifecycle_CapabilityOrFinalizationFailureKeepsTheParentAndOldFolde
 	}
 }
 
+func clAgentEntries() ([]agentinstr.LoadEntry, []events.AgentInstructionsLoaded) {
+	entries := []agentinstr.LoadEntry{
+		{Path: "/home/u/.codemeld/global/AGENTS.md", Layer: agentinstr.LayerGlobal, LoadOrder: 1, Content: []byte("global")},
+		{Path: "/w/AGENTS.md", Layer: agentinstr.LayerWalked, LoadOrder: 2, Skipped: true, SkipReason: agentinstr.SkipSizeLimit},
+		{Path: "/w/p/AGENTS.md", Layer: agentinstr.LayerWalked, LoadOrder: 3, Skipped: true, SkipReason: agentinstr.SkipUnreadable, ErrorCategory: fserrors.PermissionDenied, ErrorDetail: "permission denied"},
+		{Path: "/w/p/q/AGENTS.md", Layer: agentinstr.LayerWalked, LoadOrder: 4, Content: []byte("nearest")},
+	}
+	want := []events.AgentInstructionsLoaded{
+		{Path: "/home/u/.codemeld/global/AGENTS.md", Layer: "global", LoadOrder: 1},
+		{Path: "/w/AGENTS.md", Layer: "walked", LoadOrder: 2, SkipReason: "size_limit"},
+		{Path: "/w/p/AGENTS.md", Layer: "walked", LoadOrder: 3, SkipReason: "unreadable", ErrorCategory: "permission_denied", ErrorDetail: "permission denied"},
+		{Path: "/w/p/q/AGENTS.md", Layer: "walked", LoadOrder: 4},
+	}
+	return entries, want
+}
+
+func TestChildLifecycle_AgentInstructionsAreDurableBeforeActivation(t *testing.T) {
+	home, folder := t.TempDir(), "/proj/child-agents"
+	parent := clParentStore(t, t.TempDir(), folder)
+	f := newCLFixture(t, home, parent)
+	entries, want := clAgentEntries()
+	f.lc.agents = entries
+
+	prepared, err := f.lc.Prepare(parent, "child title", clChildRecords(), nil, f.app)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	defer prepared.release()
+	if f.app.ActiveStore() != parent {
+		t.Fatal("Prepare activated the child")
+	}
+	disk := readSessionFile(t, prepared.store.Path())
+	wantKinds := []string{"launch_began", "agent_instructions_loaded", "agent_instructions_loaded", "agent_instructions_loaded", "agent_instructions_loaded", "execution_capability"}
+	if kinds := eventKinds(disk.Records); !slices.Equal(kinds, wantKinds) {
+		t.Fatalf("child events on disk before activation = %v, want %v", kinds, wantKinds)
+	}
+	if got := diskAgentInstr(t, disk); !slices.Equal(got, want) {
+		t.Fatalf("child agent_instructions_loaded = %+v, want %+v", got, want)
+	}
+}
+
+func TestChildLifecycle_AgentInstructionsFailureKeepsTheParentAndReleasesTheChild(t *testing.T) {
+	forced := errors.New("forced parent finalization failure")
+	for _, tc := range []struct {
+		name      string
+		wantErr   func(error) bool
+		wantKinds []string
+	}{
+		{"replay", func(err error) bool { return strings.Contains(err.Error(), "relative/AGENTS.md") }, []string{"launch_began"}},
+		{"write", func(err error) bool { return errors.Is(err, fs.ErrPermission) }, []string{"launch_began"}},
+		{"finalization", func(err error) bool { return errors.Is(err, forced) },
+			[]string{"launch_began", "agent_instructions_loaded", "agent_instructions_loaded", "agent_instructions_loaded", "agent_instructions_loaded", "execution_capability"}},
+	} {
+		for _, via := range []string{"fork", "compact"} {
+			t.Run(tc.name+" "+via, func(t *testing.T) {
+				conf := injectedTempDir(t)
+				old := conf.tmpDir
+				home, folder, parentDir := t.TempDir(), "/proj/child-agentsfail", t.TempDir()
+				parent := clParentStore(t, parentDir, folder)
+				f := newCLFixture(t, home, parent)
+				f.lc.conf = conf
+				f.lc.agents, _ = clAgentEntries()
+				switch tc.name {
+				case "replay":
+					f.lc.agents[2].Path = "relative/AGENTS.md"
+				case "write":
+					clSkipIfRoot(t)
+					clReadOnlyChildCapability(t, parent)
+				case "finalization":
+					defer fsutil.SetSyncDirForTest(func(fh *os.File) error {
+						if fh.Name() == parentDir {
+							return forced
+						}
+						return fh.Sync()
+					})()
+				}
+				f.app.AppendBanner("stale-transcript-line")
+				before := f.app.TranscriptText()
+
+				if _, _, err := clSwitch(t, f, parent, via); err == nil || !tc.wantErr(err) {
+					t.Fatalf("switch error = %v, want the %s failure", err, tc.name)
+				}
+				files := clChildFiles(t, home, folder)
+				if len(files) != 1 {
+					t.Fatalf("child files = %v, want one", files)
+				}
+				if resumeLockHeld(t, files[0]) {
+					t.Error("the abandoned child is still owned")
+				}
+				if kinds := eventKinds(readSessionFile(t, files[0]).Records); !slices.Equal(kinds, tc.wantKinds) {
+					t.Errorf("abandoned child events on disk = %v, want %v", kinds, tc.wantKinds)
+				}
+				if got := len(kindEvents(t, parent, events.KindSessionForked)); got != 0 {
+					t.Errorf("parent session_forked events = %d, want 0", got)
+				}
+				if tc.name == "write" {
+					before += "\n\nsession log unwritable"
+					if got := f.app.TranscriptText(); !strings.HasPrefix(got, before) {
+						t.Errorf("transcript = %q, want the write-failure notice after the parent's content", got)
+					}
+					before = f.app.TranscriptText()
+				}
+				assertTempDirKept(t, conf, old)
+				clAssertParentRetained(t, f, parent, before)
+			})
+		}
+	}
+}
+
 func TestChildLifecycle_ReplacementRemovalFailureIsJoinedAfterThePrimaryError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can remove a folder from a read-only parent")
@@ -780,9 +890,9 @@ func TestForkAndCompact_TurnActiveRefusalKeepsTheTempFolder(t *testing.T) {
 			parent := clParentStore(t, t.TempDir(), "/proj/child-refused")
 			app.SetActiveStore(parent)
 			ctx := context.Background()
-			fork := newForkDeps(ctx, app, t.TempDir(), &resumeLockHolder{}, &turnController{}, statusState{}, fixedRecorder(injectedResolution), conf)
+			fork := newForkDeps(ctx, app, t.TempDir(), nil, &resumeLockHolder{}, &turnController{}, statusState{}, fixedRecorder(injectedResolution), conf)
 			fork.TurnActive = func() bool { return true }
-			compact := newCompactDeps(ctx, app, nil, nil, t.TempDir(), &resumeLockHolder{}, &turnController{}, statusState{}, &compactLease{}, fixedRecorder(injectedResolution), conf)
+			compact := newCompactDeps(ctx, app, nil, nil, t.TempDir(), nil, &resumeLockHolder{}, &turnController{}, statusState{}, &compactLease{}, fixedRecorder(injectedResolution), conf)
 			compact.TurnActive = func() bool { return true }
 			reg := tui.BuildRegistry(map[string]tui.HandlerFunc{"fork": tui.NewForkHandler(fork), "compact": tui.NewCompactHandler(compact)})
 
@@ -804,7 +914,7 @@ func TestCompact_CleanupWarningStaysVisibleAfterCompletion(t *testing.T) {
 	parent := clParentStore(t, t.TempDir(), "/proj/child-compact-warning")
 	app.SetActiveStore(parent)
 	status := newStatusState(app, providerCache(t, t.TempDir()), selectedState(), &BootstrapResult{LaunchDir: "/launch"}, enforce.Resolution{})
-	deps := newCompactDeps(context.Background(), app, nil, nil, t.TempDir(), &resumeLockHolder{}, &turnController{}, status, &compactLease{}, fixedRecorder(injectedResolution), conf)
+	deps := newCompactDeps(context.Background(), app, nil, nil, t.TempDir(), nil, &resumeLockHolder{}, &turnController{}, status, &compactLease{}, fixedRecorder(injectedResolution), conf)
 	deps.TurnActive = func() bool { return false }
 	deps.SummaryRequest = func([]sessions.Record) (provider.Request, string, string, bool) {
 		return provider.Request{}, "openai", "gpt-5.5", true
@@ -881,7 +991,7 @@ func TestChildLifecycle_ActivationRecordsAChangeSincePreparation(t *testing.T) {
 					switch {
 					case via == "compact":
 						status := newStatusState(fx.app, providerCache(t, t.TempDir()), selectedState(), &BootstrapResult{LaunchDir: "/launch"}, enforce.Resolution{})
-						deps := newCompactDeps(context.Background(), fx.app, nil, nil, fx.lc.home, fx.holder, &turnController{}, status, &compactLease{}, recorder, nil)
+						deps := newCompactDeps(context.Background(), fx.app, nil, nil, fx.lc.home, nil, fx.holder, &turnController{}, status, &compactLease{}, recorder, nil)
 						activate, err := deps.PrepareChild(parent, "child title", clChildRecords(), nil)
 						if err != nil {
 							t.Fatalf("PrepareChild: %v", err)

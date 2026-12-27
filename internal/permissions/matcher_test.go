@@ -372,10 +372,20 @@ func TestMatch_ExactHost(t *testing.T) {
 			want:   true,
 		},
 		{
-			name:   "exact host and tool match for web_search",
-			req:    hostReq("web_search", host),
-			grants: []PermissionEntry{hostGrant("web_search", host)},
+			name:   "exact host and tool match for a session grant",
+			req:    hostReq("web_fetch", host),
+			grants: []PermissionEntry{{Kind: "tool", Subject: "web_fetch", HostScope: host, GrantKind: "session"}},
 			want:   true,
+		},
+		{
+			name:   "a global Exa search grant never authorizes web_fetch",
+			req:    hostReq("web_fetch", "mcp.exa.ai"),
+			grants: []PermissionEntry{exaGrant()},
+		},
+		{
+			name:   "a global Exa fetch grant never authorizes web_fetch",
+			req:    hostReq("web_fetch", "mcp.exa.ai"),
+			grants: []PermissionEntry{{Kind: "tool", Subject: "web_fetch", HostScope: "mcp.exa.ai", GrantKind: "global"}},
 		},
 		{
 			name:   "parent host does not match a child grant",
@@ -486,6 +496,51 @@ func TestMatch_ExactHost(t *testing.T) {
 				wantIdx = len(tt.grants) - 1
 			}
 			assertMatch(t, Match(tt.req, tt.grants), tt.grants, wantIdx)
+		})
+	}
+}
+
+func TestMatch_SearchNeedsTheGlobalExaGrant(t *testing.T) {
+	for _, layer := range []LayerKind{"", "global"} {
+		want := exaGrant()
+		want.Layer = layer
+		grants := append(legacySearchGrants(), want)
+		assertMatch(t, Match(searchReq(), grants), grants, 2)
+	}
+	for name, entry := range unusableSearchGrants() {
+		t.Run(name, func(t *testing.T) {
+			grants := []PermissionEntry{entry}
+			assertMatch(t, Match(searchReq(), grants), grants, -1)
+		})
+	}
+	for name, req := range map[string]MatchRequest{
+		"same other host":    {Kind: "host", Subject: "web_search", Host: "docs.example.com"},
+		"same empty host":    {Kind: "host", Subject: "web_search"},
+		"same wildcard host": {Kind: "host", Subject: "web_search", Host: "*"},
+		"path scope":         {Kind: "host", Subject: "web_search", Host: "mcp.exa.ai", PathScope: scopeProj},
+		"tool kind":          {Kind: "tool", Subject: "web_search", Host: "mcp.exa.ai"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			grants := []PermissionEntry{{Kind: "tool", Subject: "web_search", HostScope: req.Host, GrantKind: "global"}}
+			assertMatch(t, Match(req, grants), grants, -1)
+		})
+	}
+}
+
+func TestMatch_SearchToolRequestMatchesNoPathGrant(t *testing.T) {
+	for kind, scope := range map[string]string{"session": scopeProj, "folder": scopeProj, "global": "*"} {
+		t.Run(kind, func(t *testing.T) {
+			search := []PermissionEntry{toolGrant("web_search", scope, kind)}
+			assertMatch(t, Match(MatchRequest{Kind: "tool", Subject: "web_search", PathScope: scopeProj}, search), search, -1)
+
+			fetch := []PermissionEntry{toolGrant("web_fetch", scope, kind)}
+			assertMatch(t, Match(MatchRequest{Kind: "tool", Subject: "web_fetch", PathScope: scopeProj}, fetch), fetch, 0)
+
+			direct := []PermissionEntry{directGrant("web_search", scope, kind)}
+			assertMatch(t, Match(MatchRequest{Kind: "direct", Subject: "web_search", SubjectTokens: []string{"web_search"}, PathScope: scopeProj}, direct), direct, 0)
+
+			literal := []PermissionEntry{literalGrant("web_search", scope, kind)}
+			assertMatch(t, Match(MatchRequest{Kind: "literal", Subject: "web_search", PathScope: scopeProj}, literal), literal, 0)
 		})
 	}
 }

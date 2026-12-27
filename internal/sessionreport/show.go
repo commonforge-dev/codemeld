@@ -25,6 +25,8 @@ var showKinds = []string{
 	events.KindAgentInstructionsLoaded,
 	events.KindChildAgentEnd,
 	events.KindChildAgentStart,
+	events.KindChildAgentStartFailed,
+	events.KindChildToolRefused,
 	events.KindConnectDecision,
 	events.KindExecutionCapability,
 	events.KindInteractionMode,

@@ -8,10 +8,12 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/openai/openai-go/v3"
@@ -149,6 +151,7 @@ func baseRequest(client provider.Client, dispatcher turn.ToolDispatcher) Request
 		Tools:           []provider.ToolDefinition{{Name: "read", Description: "read a file"}},
 		Dispatcher:      dispatcher,
 		StepCap:         4,
+		Store:           sessions.NewMemoryOnly(),
 	}
 }
 
@@ -572,7 +575,7 @@ func TestRun_BoundsAnOversizedReply(t *testing.T) {
 	}
 }
 
-func TestRun_ChildRunWritesNoSessionFile(t *testing.T) {
+func TestRun_MemoryOnlyStoreWritesNoSessionFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
@@ -603,6 +606,7 @@ func TestRun_RejectsAnIncompleteRequestBeforeAnyProviderCall(t *testing.T) {
 		"dispatcher":       func(r *Request) { r.Dispatcher = nil },
 		"zero step cap":    func(r *Request) { r.StepCap = 0 },
 		"negative cap":     func(r *Request) { r.StepCap = -1 },
+		"store":            func(r *Request) { r.Store = nil },
 	}
 	for name, break_ := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1215,5 +1219,145 @@ func TestRefusalLine_CutsAtARuneBoundaryWithin512Bytes(t *testing.T) {
 	line := r.Line()
 	if len(line) > 512 || len(line) < 510 || !utf8.ValidString(line) {
 		t.Fatalf("line is %d bytes, valid UTF-8 %v; want a rune-safe cut at 512 bytes", len(line), utf8.ValidString(line))
+	}
+}
+
+func diskStore(t *testing.T) *sessions.Store {
+	t.Helper()
+	started := time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC)
+	root := sessions.New(filepath.Join(t.TempDir(), "root.json"), &sessions.Session{Metadata: sessions.Metadata{
+		ID: ids.NewV7(), Folder: "/repo", StartedAt: started, UpdatedAt: started, SchemaVersion: sessions.CurrentSchemaVersion,
+	}})
+	store, err := sessions.NewChildAgentStore(root, ids.NewV7())
+	if err != nil {
+		t.Fatalf("NewChildAgentStore: %v", err)
+	}
+	return store
+}
+
+func recordsOnDisk(t *testing.T, path string) []sessions.Record {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read child file: %v", err)
+	}
+	session, err := sessions.Unmarshal(data)
+	if err != nil {
+		t.Fatalf("parse child file: %v", err)
+	}
+	return session.Records
+}
+
+func eventCount(records []sessions.Record, kind string) int {
+	n := 0
+	for _, rec := range records {
+		if ev, ok := rec.(sessions.Event); ok && ev.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRun_InstructionIsOnDiskBeforeTheFirstRequestAndLatencyAfterTheLast(t *testing.T) {
+	store := diskStore(t)
+	var seen []sessions.Record
+	client := &scriptedClient{rounds: []func(context.Context) (provider.Response, error){
+		func(ctx context.Context) (provider.Response, error) {
+			seen = recordsOnDisk(t, store.Path())
+			return streamRound(contentChunk("done"), finishChunk())(ctx)
+		},
+	}}
+	req := baseRequest(client, &stubDispatcher{})
+	req.Store = store
+
+	if _, err := Run(t.Context(), req); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(seen) == 0 {
+		t.Fatal("the first request saw no records on disk")
+	}
+	msg, ok := seen[0].(sessions.Message)
+	if !ok || msg.Role != "user" || !strings.HasPrefix(msg.Content.Text(), childInstruction) {
+		t.Fatalf("first record on disk = %+v, want the instruction", seen[0])
+	}
+	if got := eventCount(recordsOnDisk(t, store.Path()), "turn_latency"); got != 1 {
+		t.Fatalf("turn_latency records = %d, want 1", got)
+	}
+}
+
+func TestRun_AnInstructionThatCannotBeWrittenStartsNoRequest(t *testing.T) {
+	f := newFixture(t)
+	journal := f.open(t, f.seed(t, "a.txt", "ORIGINAL a\n"))
+	store := diskStore(t)
+	if err := os.WriteFile(store.Path(), []byte("taken"), 0o600); err != nil {
+		t.Fatalf("occupy the child path: %v", err)
+	}
+	client := &scriptedClient{repeat: streamRound(contentChunk("hi"), finishChunk())}
+	req := baseRequest(client, &stubDispatcher{})
+	req.Store = store
+	req.Journal = journal
+
+	res, err := Run(t.Context(), req)
+	if !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "record the instruction") {
+		t.Fatalf("Run error = %v, want the instruction's write failure", err)
+	}
+	if res.Reason != ReasonFailed || res.ProviderRequests != 0 {
+		t.Fatalf("result = %+v, want a failure without a request", res)
+	}
+	if len(client.requests) != 0 {
+		t.Fatalf("the client saw %d requests, want none", len(client.requests))
+	}
+	assertGone(t, journal.Path())
+}
+
+func TestRun_AChildCancelledBeforeItStartsIsCancelledWithItsInstructionOnDisk(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := &scriptedClient{}
+	req := baseRequest(client, &stubDispatcher{})
+	req.Store = diskStore(t)
+
+	res, err := Run(ctx, req)
+	if err != nil || res.Reason != ReasonCancelled {
+		t.Fatalf("Run = %q, %v, want %q without an error", res.Reason, err, ReasonCancelled)
+	}
+	if len(client.requests) != 0 {
+		t.Fatalf("the client saw %d requests, want none", len(client.requests))
+	}
+	if records := recordsOnDisk(t, req.Store.Path()); len(records) == 0 {
+		t.Fatal("the instruction never reached disk")
+	}
+}
+
+func TestRun_ACancelledRunWhoseTerminalWriteFailsStaysCancelledAndKeepsTheRecord(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := diskStore(t)
+	moved := store.Path() + ".moved"
+	client := &scriptedClient{repeat: streamRound(toolCallChunk("call_1", "read"))}
+	req := baseRequest(client, &stubDispatcher{onCall: func(string) {
+		if err := os.Rename(store.Path(), moved); err != nil {
+			t.Errorf("move the child file away: %v", err)
+		}
+		cancel()
+	}})
+	req.Store = store
+
+	res, err := Run(ctx, req)
+	if err != nil || res.Reason != ReasonCancelled {
+		t.Fatalf("Run = %q, %v, want %q without an error", res.Reason, err, ReasonCancelled)
+	}
+	if got := eventCount(recordsOnDisk(t, moved), "turn_terminal"); got != 0 {
+		t.Fatalf("turn_terminal records on disk = %d while the file was away, want none", got)
+	}
+
+	if err := os.Rename(moved, store.Path()); err != nil {
+		t.Fatalf("restore the child file: %v", err)
+	}
+	if _, _, err := store.Flush(t.Context()); err != nil {
+		t.Fatalf("flush after the restore: %v", err)
+	}
+	if got := eventCount(recordsOnDisk(t, store.Path()), "turn_terminal"); got == 0 {
+		t.Fatal("the terminal record never reached disk")
 	}
 }

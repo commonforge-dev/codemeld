@@ -33,6 +33,7 @@ type queuedPrompt struct {
 	sending         bool
 	receipt         PendingReceipt
 	literal         bool
+	child           *ChildModel
 }
 
 type PendingReceipt interface {
@@ -59,6 +60,10 @@ func (a *App) holdPrompt(text string, parts []sessions.ContentPart, receipt Pend
 	if strings.TrimSpace(text) == "" && len(parts) == 0 {
 		return
 	}
+	var child *ChildModel
+	if choice, ok := a.ChildModelChoice(); ok {
+		child = &choice
+	}
 	a.queued = append(a.queued, queuedPrompt{
 		text:    text,
 		parts:   append([]sessions.ContentPart(nil), parts...),
@@ -67,6 +72,7 @@ func (a *App) holdPrompt(text string, parts []sessions.ContentPart, receipt Pend
 		sending: receipt != nil,
 		receipt: receipt,
 		literal: a.literalHold,
+		child:   child,
 	})
 	a.suppressNextEcho = true
 	a.renderQueue()
@@ -242,12 +248,7 @@ func (a *App) dispatchQueuedFront() {
 	front := a.queued[0]
 	held := len(a.queued)
 	a.suppressNextEcho = false
-	var accepted bool
-	if front.literal {
-		accepted = a.SubmitLiteral(front.text)
-	} else {
-		accepted = a.submit(front.text, front.parts...)
-	}
+	accepted := a.submitQueued(front)
 	suppress := a.suppressNextEcho
 	a.suppressNextEcho = false
 	if !accepted {
@@ -261,6 +262,15 @@ func (a *App) dispatchQueuedFront() {
 	if !suppress {
 		a.transcript.append(userBlockLines(front.text, front.parts))
 	}
+}
+
+func (a *App) submitQueued(p queuedPrompt) bool {
+	a.child.choice = p.child
+	defer func() { a.child.choice = nil }()
+	if p.literal {
+		return a.SubmitLiteral(p.text)
+	}
+	return a.submit(p.text, p.parts...)
 }
 
 func (a *App) discardQueued(reason string) {
@@ -330,16 +340,17 @@ func (a *App) renderQueue() {
 }
 
 func queuedPromptSummary(p queuedPrompt) string {
-	summary := strings.Join(strings.Fields(p.text), " ")
-	if len(p.parts) == 0 {
-		return summary
+	var fields []string
+	if text := strings.Join(strings.Fields(p.text), " "); text != "" {
+		fields = append(fields, text)
 	}
-	images := fmt.Sprintf("[%d images]", len(p.parts))
 	if len(p.parts) == 1 {
-		images = "[1 image]"
+		fields = append(fields, "[1 image]")
+	} else if len(p.parts) > 1 {
+		fields = append(fields, fmt.Sprintf("[%d images]", len(p.parts)))
 	}
-	if summary == "" {
-		return images
+	if p.child != nil {
+		fields = append(fields, fmt.Sprintf("[child agents: %s/%s at %s]", p.child.Provider, p.child.ID, p.child.Effort))
 	}
-	return summary + " " + images
+	return strings.Join(fields, " ")
 }

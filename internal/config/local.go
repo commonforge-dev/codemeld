@@ -22,6 +22,7 @@ const localGlobalGrantDetail = "grant_kind global is a machine-wide grant and mu
 
 var localAllowedKeys = map[string]bool{
 	"model":                    true,
+	"mode":                     true,
 	"permissions":              true,
 	blockedPathsKey:            true,
 	domainGrantsKey:            true,

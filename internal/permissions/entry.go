@@ -63,6 +63,8 @@ var validGrantKinds = map[string]bool{"folder": true, "global": true}
 
 const grantKindProject = "project"
 
+const globalHostScope = "mcp.exa.ai"
+
 var hostSubjects = map[string]bool{"web_search": true, "web_fetch": true}
 
 const mcpSubjectPrefix = "mcp__"
@@ -239,6 +241,12 @@ func parseHostEntry(raw map[string]any, loc, kind, subject, hostScope string, ha
 	grantKind, err := requiredString(raw, "grant_kind", loc)
 	if err != nil {
 		return PermissionEntry{}, err
+	}
+	if grantKind == grantKindGlobal && subject == "web_search" {
+		if hostScope != globalHostScope {
+			return PermissionEntry{}, fmt.Errorf("%s: host_scope %q is not valid for a global %s grant, which requires exactly %q", loc, hostScope, subject, globalHostScope)
+		}
+		return PermissionEntry{Kind: kind, Subject: subject, HostScope: hostScope, GrantKind: grantKind}, nil
 	}
 	if grantKind != grantKindProject {
 		return PermissionEntry{}, fmt.Errorf("%s: grant_kind %q is not valid for a host grant, which requires grant_kind %q", loc, grantKind, grantKindProject)

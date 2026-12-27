@@ -287,6 +287,7 @@ type parentTurnSnapshot struct {
 	modelSource  model.Source
 	mode         string
 	systemPrompt string
+	child        *model.Selection
 }
 
 type parentTurnHolder struct {
@@ -295,10 +296,14 @@ type parentTurnHolder struct {
 	snapshot  parentTurnSnapshot
 }
 
-func (h *parentTurnHolder) publish(sel model.Selection, source model.Source, modeName, systemPrompt string) {
+func (h *parentTurnHolder) publish(sel model.Selection, source model.Source, modeName, systemPrompt string, child *model.Selection) {
+	if child != nil {
+		copied := *child
+		child = &copied
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.snapshot = parentTurnSnapshot{model: sel, modelSource: source, mode: modeName, systemPrompt: systemPrompt}
+	h.snapshot = parentTurnSnapshot{model: sel, modelSource: source, mode: modeName, systemPrompt: systemPrompt, child: child}
 	h.published = true
 }
 
@@ -345,7 +350,13 @@ func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turn
 			if pinned, ok := vcs.ConfinementMode(ctx); ok {
 				modeName = pinned
 			}
-			sel := parent.model
+			sel, source := parent.model, parent.modelSource
+			if parent.child != nil {
+				sel, source = *parent.child, model.SourcePicker
+				if err := model.Validate(&sel, cache); err != nil {
+					return subagenttool.Snapshot{}, false
+				}
+			}
 			catalog := cache.SelectableCatalog()
 			entry, ok := catalog.Entry(sel.Provider)
 			if !ok {
@@ -358,7 +369,8 @@ func (b generalAgentBinding) deps(reg *tools.Registry, cache *config.Cache, turn
 			return subagenttool.Snapshot{
 				Mode:            modeName,
 				Model:           sel,
-				ModelSource:     parent.modelSource,
+				ModelSource:     source,
+				Chosen:          parent.child != nil,
 				SupportedEffort: catalog.SupportedEffort,
 				SystemPrompt:    parent.systemPrompt,
 				Client:          client,

@@ -28,10 +28,26 @@ var persist = config.Persist
 // The created report is derived from a stat taken before the write, outside config.Persist's
 // lock window, so two processes creating the file at once may both report it.
 func PersistGrantReportingCreate(store *sessions.Store, ui tui.NoticeRenderer, targetPath, requestPath string, entry permissions.PermissionEntry) (permissions.PermissionEntry, bool, error) {
+	if permissions.IsSearchGrant(entry) {
+		if err := checkSearchGrant(targetPath, entry); err != nil {
+			return permissions.PermissionEntry{}, false, err
+		}
+	}
 	_, statErr := os.Stat(targetPath)
 	absent := errors.Is(statErr, fs.ErrNotExist)
 	persisted, err := persistGrant(store, ui, targetPath, requestPath, entry)
 	return persisted, absent && err == nil, err
+}
+
+func checkSearchGrant(targetPath string, entry permissions.PermissionEntry) error {
+	want := permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: grantKindGlobal, Layer: entry.Layer}
+	if entry != want || (entry.Layer != "" && entry.Layer != permissions.LayerGlobal) {
+		return errors.New("permissionpersist: web_search approval can only be saved for all projects at mcp.exa.ai")
+	}
+	if targetPath == "" {
+		return errors.New("permissionpersist: no global settings file to save web_search approval in")
+	}
+	return nil
 }
 
 func persistGrant(store *sessions.Store, ui tui.NoticeRenderer, targetPath, requestPath string, entry permissions.PermissionEntry) (permissions.PermissionEntry, error) {
@@ -41,12 +57,15 @@ func persistGrant(store *sessions.Store, ui tui.NoticeRenderer, targetPath, requ
 	}
 
 	degraded := permissions.DegradeGrant(entry, requestPath)
+	search := permissions.IsSearchGrant(entry)
 
 	subjectKind, scope := entry.Kind, ""
-	switch entry.GrantKind {
-	case grantKindGlobal:
+	switch {
+	case search:
+		subjectKind, scope = subjectKindHost, entry.HostScope
+	case entry.GrantKind == grantKindGlobal:
 		scope = requestPath
-	case grantKindProject:
+	case entry.GrantKind == grantKindProject:
 		if entry.Kind != "tool" || !strings.HasPrefix(entry.Subject, "mcp__") {
 			subjectKind, scope = subjectKindHost, entry.HostScope
 		}
@@ -56,7 +75,9 @@ func persistGrant(store *sessions.Store, ui tui.NoticeRenderer, targetPath, requ
 		string(reason), string(errCat), persistErrorDetail(reason, err), scope); eerr != nil {
 		return degraded, eerr
 	}
-	ui.Notice(tui.RenderPersistFailureNotice(targetPath, string(reason), errCat))
+	if !search {
+		ui.Notice(tui.RenderPersistFailureNotice(targetPath, string(reason), errCat))
+	}
 	return degraded, err
 }
 

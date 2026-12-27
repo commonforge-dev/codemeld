@@ -1236,7 +1236,7 @@ func TestRunHeadless_WebSearchRunsThroughTheProductionBinding(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	driver := NewHeadlessDriver("research this", &stdout, &stderr)
-	driver.EnablePromptForApproval(strings.NewReader("1\n"))
+	driver.EnablePromptForApproval(strings.NewReader("Allow across all projects\n"))
 	result := headlessResult(t, t.TempDir(), mode.NewActiveState(mode.Build, mode.SourceDefault))
 	result.Config = composed
 

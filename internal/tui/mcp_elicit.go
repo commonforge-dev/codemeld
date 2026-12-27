@@ -110,6 +110,9 @@ type mcpElicitOverlay struct {
 
 func (o *mcpElicitOverlay) Draw(screen tcell.Screen) {
 	_, _, width, height := o.GetInnerRect()
+	avail := max(height-1, 0)
+	header := len(tview.WordWrap(o.f.header.GetText(false), width))
+	limit := avail - min(header, avail/2)
 	rows := o.f.form.GetFormItemCount() - len(o.f.texts)
 	for _, d := range o.f.texts {
 		h := max(len(tview.WordWrap(d.text, width-1)), 1)
@@ -117,13 +120,15 @@ func (o *mcpElicitOverlay) Draw(screen tcell.Screen) {
 		rows += h
 	}
 	for _, w := range o.f.widgets {
-		if m, ok := w.(*mcpElicitMulti); ok {
-			rows += m.GetFieldHeight() - 1
+		switch w := w.(type) {
+		case *mcpElicitMulti:
+			rows += w.GetFieldHeight() - 1
+		case *mcpElicitEditor:
+			w.layout(width-1, min(mcpElicitEditorRows, limit))
+			rows += w.GetFieldHeight() - 1
 		}
 	}
-	avail := max(height-1, 0)
-	header := len(tview.WordWrap(o.f.header.GetText(false), width))
-	o.ResizeItem(mcpAddClippedForm{o.f.form}, min(rows, avail-min(header, max(avail-rows, avail/2))), 0)
+	o.ResizeItem(mcpAddClippedForm{o.f.form}, min(rows, limit), 0)
 	o.Flex.Draw(screen)
 }
 
@@ -287,6 +292,8 @@ func (f *mcpElicitForm) widget(field MCPElicitField) tview.FormItem {
 		return newDropDown(f.app.app, "", titles, current, nil)
 	case "multiselect":
 		return newMCPElicitMulti(field)
+	case "string":
+		return newMCPElicitEditor(mcpElicitDefault(field))
 	default:
 		return tview.NewInputField().SetText(mcpElicitDefault(field))
 	}
@@ -321,7 +328,7 @@ func mcpElicitValue(field MCPElicitField, w tview.FormItem) (any, string) {
 		if values := w.values(); len(values) > 0 {
 			return mcpElicitItems(field, values)
 		}
-	case *tview.InputField:
+	case interface{ GetText() string }:
 		text = w.GetText()
 		chosen = text != ""
 	}
@@ -508,6 +515,9 @@ func (a *App) SetMCPElicitFieldForTest(name, value string) bool {
 						w.SetCurrentOption(j)
 					}
 				}
+			case *mcpElicitEditor:
+				w.Replace(0, w.GetTextLength(), value)
+				w.move(len(value), len(value), -1)
 			case *tview.InputField:
 				w.SetText(value)
 			}

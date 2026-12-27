@@ -90,6 +90,9 @@ func eventSubject(req MatchRequest) string {
 }
 
 func checkRequestIdentity(req MatchRequest) error {
+	if isSearchRequest(req) {
+		return checkSearchRequest(req)
+	}
 	if req.Kind != subjectKindDirect {
 		return nil
 	}
@@ -292,8 +295,12 @@ func isMCPRequest(req MatchRequest) bool {
 }
 
 func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps AuthorizeDeps) (Decision, bool, error) {
+	if isSearchRequest(req) {
+		exact := slices.DeleteFunc(slices.Clone(grantsFor(req, deps)), func(e PermissionEntry) bool { return !isSearchGrant(e) })
+		return matchGrant(req, exact, deps)
+	}
 	if isMCPRequest(req) {
-		if dec, matched, err := matchGrant(req, deps); matched {
+		if dec, matched, err := matchGrant(req, grantsFor(req, deps), deps); matched {
 			return dec, true, err
 		}
 		if outcome, hit := deps.Cache.Lookup(req); hit && outcome == outcomeDeny {
@@ -341,7 +348,7 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 		return Decision{}, false, nil
 	}
 
-	if dec, matched, err := matchGrant(req, deps); matched {
+	if dec, matched, err := matchGrant(req, grantsFor(req, deps), deps); matched {
 		return dec, true, err
 	}
 
@@ -353,8 +360,8 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 	return Decision{}, false, nil
 }
 
-func matchGrant(req MatchRequest, deps AuthorizeDeps) (Decision, bool, error) {
-	res := Match(req, grantsFor(req, deps))
+func matchGrant(req MatchRequest, grants []PermissionEntry, deps AuthorizeDeps) (Decision, bool, error) {
+	res := Match(req, grants)
 	if !res.Matched {
 		return Decision{}, false, nil
 	}
@@ -420,6 +427,11 @@ func AuthorizeBatch(ctx context.Context, reqs []BatchRequest, deps AuthorizeDeps
 	outcome, err := deps.PromptBatch(ctx, prompts)
 	if err := finishPromptCall(ctx, start, len(prompts), err, deps); err != nil {
 		return nil, err
+	}
+
+	if len(prompts) > 1 && outcome.Choice != PromptDeny &&
+		slices.ContainsFunc(prompts, func(p BatchPromptRequest) bool { return isSearchRequest(p.Req) }) {
+		return nil, errors.New("permissions: web_search cannot be approved together with other requests")
 	}
 
 	for _, p := range prompts {
@@ -643,6 +655,9 @@ func finishPromptCall(ctx context.Context, start time.Time, prompts int, promptE
 }
 
 func applyOutcome(req MatchRequest, outcome PromptOutcome, deps AuthorizeDeps) (Decision, error) {
+	if isSearchRequest(req) {
+		return applySearchOutcome(req, outcome, deps)
+	}
 	if req.FreshConfirmation && outcome.Choice != PromptAllowOnce && outcome.Choice != PromptDeny {
 		return Decision{}, fmt.Errorf("permissions: a fresh confirmation accepts only allow once or deny, not prompt choice %d", outcome.Choice)
 	}
@@ -664,12 +679,37 @@ func applyOutcome(req MatchRequest, outcome PromptOutcome, deps AuthorizeDeps) (
 	}
 }
 
+func applySearchOutcome(req MatchRequest, outcome PromptOutcome, deps AuthorizeDeps) (Decision, error) {
+	if outcome.Choice == PromptDeny {
+		return deny(req, outcome, deps)
+	}
+	if outcome.Choice != PromptAllowGlobal || outcome.StoredSubject != "" {
+		return Decision{}, fmt.Errorf("permissions: web_search accepts only allow across all projects or deny, not prompt choice %d with stored subject %q", outcome.Choice, outcome.StoredSubject)
+	}
+	if deps.PersistGrant == nil {
+		return Decision{}, errors.New("permissions: web_search approval cannot be saved")
+	}
+	saved, err := deps.PersistGrant(searchGrant())
+	if err != nil {
+		return Decision{}, fmt.Errorf("permissions: web_search approval was not saved: %w", err)
+	}
+	if !isSearchGrant(saved) {
+		return Decision{}, errors.New("permissions: web_search approval was not saved as a grant across all projects")
+	}
+	if err := deps.EmitDecisionGrant(req.Kind, eventSubject(req), eventScope(req),
+		saved.GrantKind, grantEventScope(saved), saved.Subject, directIdentityOf(req)); err != nil {
+		return Decision{}, err
+	}
+	deps.Grants.AppendPermission(saved)
+	return Decision{Outcome: outcomeGlobalGrant, Grant: &saved}, nil
+}
+
 func isConcreteTargetMutation(req MatchRequest) bool {
 	return req.Kind == subjectKindTool && (req.Subject == toolNameDelete || req.Subject == toolNameMove)
 }
 
 func IsCacheableOutcome(req MatchRequest) bool {
-	return !req.FreshConfirmation && !isConcreteTargetMutation(req)
+	return !req.FreshConfirmation && !isConcreteTargetMutation(req) && !isSearchRequest(req)
 }
 
 // allowOnceNotKept must stay in step with the cache bypasses in resolveWithoutPrompt.

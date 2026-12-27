@@ -905,3 +905,168 @@ func TestPersistGrantReportingCreate_FailedProjectGrantReportsItsSubjectKind(t *
 		})
 	}
 }
+
+func globalSearchEntry() permissions.PermissionEntry {
+	return permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"}
+}
+
+func TestPersistGrantReportingCreate_SearchSavesTheGlobalExaGrant(t *testing.T) {
+	for _, layer := range []permissions.LayerKind{"", "global"} {
+		t.Run("layer "+string(layer), func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "global", "settings.yaml")
+			ui := &recordingUI{}
+			entry := globalSearchEntry()
+			entry.Layer = layer
+
+			got, created, err := PersistGrantReportingCreate(newStore(), ui, target, "", entry)
+			if err != nil {
+				t.Fatalf("PersistGrantReportingCreate: %v", err)
+			}
+			if got != entry || !created {
+				t.Fatalf("got %+v, created %v; want the original %+v and a created file", got, created, entry)
+			}
+			want := "permissions:\n  - kind: tool\n    subject: web_search\n    host_scope: mcp.exa.ai\n    grant_kind: global\n"
+			if raw := readSettingsFile(t, target); raw != want {
+				t.Fatalf("settings file = %q, want %q", raw, want)
+			}
+			if len(ui.notices) != 0 {
+				t.Fatalf("notices = %q, want none", ui.notices)
+			}
+		})
+	}
+}
+
+func TestPersistGrantReportingCreate_SearchRefusesAnyOtherGrant(t *testing.T) {
+	cases := map[string]func(*permissions.PermissionEntry){
+		"project scope":      func(e *permissions.PermissionEntry) { e.GrantKind = "project" },
+		"folder scope":       func(e *permissions.PermissionEntry) { e.GrantKind = "folder" },
+		"session scope":      func(e *permissions.PermissionEntry) { e.GrantKind = "session" },
+		"unknown scope":      func(e *permissions.PermissionEntry) { e.GrantKind = "machine" },
+		"empty scope":        func(e *permissions.PermissionEntry) { e.GrantKind = "" },
+		"host kind":          func(e *permissions.PermissionEntry) { e.Kind = "host" },
+		"direct kind":        func(e *permissions.PermissionEntry) { e.Kind = "direct" },
+		"literal kind":       func(e *permissions.PermissionEntry) { e.Kind = "literal" },
+		"empty kind":         func(e *permissions.PermissionEntry) { e.Kind = "" },
+		"local layer":        func(e *permissions.PermissionEntry) { e.Layer = "local" },
+		"project layer":      func(e *permissions.PermissionEntry) { e.Layer = "project" },
+		"path scope":         func(e *permissions.PermissionEntry) { e.PathScope = scopeProj },
+		"all paths":          func(e *permissions.PermissionEntry) { e.PathScope = "*" },
+		"argument hash":      func(e *permissions.PermissionEntry) { e.ArgumentHash = "abc" },
+		"empty host":         func(e *permissions.PermissionEntry) { e.HostScope = "" },
+		"wildcard host":      func(e *permissions.PermissionEntry) { e.HostScope = "*" },
+		"wildcard subdomain": func(e *permissions.PermissionEntry) { e.HostScope = "*.exa.ai" },
+		"prefixed host":      func(e *permissions.PermissionEntry) { e.HostScope = "evil.mcp.exa.ai" },
+		"suffixed host":      func(e *permissions.PermissionEntry) { e.HostScope = "mcp.exa.ai.evil.test" },
+		"quoted host":        func(e *permissions.PermissionEntry) { e.HostScope = `"mcp.exa.ai"` },
+		"encoded host":       func(e *permissions.PermissionEntry) { e.HostScope = "mcp%2Eexa.ai" },
+		"uppercase host":     func(e *permissions.PermissionEntry) { e.HostScope = "MCP.exa.ai" },
+		"trailing dot":       func(e *permissions.PermissionEntry) { e.HostScope = "mcp.exa.ai." },
+		"host with port":     func(e *permissions.PermissionEntry) { e.HostScope = "mcp.exa.ai:443" },
+		"host as URL":        func(e *permissions.PermissionEntry) { e.HostScope = "https://mcp.exa.ai" },
+		"padded host":        func(e *permissions.PermissionEntry) { e.HostScope = " mcp.exa.ai" },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			entry := globalSearchEntry()
+			change(&entry)
+			requireSearchRefused(t, filepath.Join(t.TempDir(), "settings.yaml"), entry)
+		})
+	}
+	t.Run("missing target", func(t *testing.T) { requireSearchRefused(t, "", globalSearchEntry()) })
+}
+
+func requireSearchRefused(t *testing.T, target string, entry permissions.PermissionEntry) {
+	t.Helper()
+	writes := 0
+	setPersist(t, func(string, string, any) (config.PersistReason, fserrors.Category, error) {
+		writes++
+		return config.ReasonNone, "", nil
+	})
+	store := newStore()
+	ui := &recordingUI{}
+	got, created, err := PersistGrantReportingCreate(store, ui, target, scopeProj, entry)
+	if err == nil || got != (permissions.PermissionEntry{}) || created {
+		t.Fatalf("got %+v, created %v, err %v; want a zero entry, no creation and an error", got, created, err)
+	}
+	if writes != 0 {
+		t.Fatalf("settings writes = %d, want 0", writes)
+	}
+	if len(store.Records()) != 0 || len(ui.notices) != 0 {
+		t.Fatalf("records = %d, notices = %q; want neither for a refused grant", len(store.Records()), ui.notices)
+	}
+}
+
+func TestPersistGrantReportingCreate_FailedSearchSaveKeepsNoGrant(t *testing.T) {
+	const target = "/home/u/.codemeld/global/settings.yaml"
+	for _, tc := range []struct {
+		name, reason, category, detail string
+		err                            error
+	}{
+		{"write", "write_error", "no_space", "disk full", errors.New("disk full")},
+		{"lock", "lock_timeout", "", "lock acquisition timed out", errors.New("context deadline exceeded")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writes := 0
+			setPersist(t, func(string, string, any) (config.PersistReason, fserrors.Category, error) {
+				writes++
+				return config.PersistReason(tc.reason), fserrors.Category(tc.category), tc.err
+			})
+			sessionPath := filepath.Join(t.TempDir(), "session.json")
+			store := sessions.New(sessionPath, &sessions.Session{
+				Metadata: sessions.Metadata{ID: ids.NewV7(), Folder: scopeProj, SchemaVersion: sessions.CurrentSchemaVersion},
+			})
+			ui := &recordingUI{}
+
+			got, created, err := PersistGrantReportingCreate(store, ui, target, scopeProj, globalSearchEntry())
+			if !errors.Is(err, tc.err) || got != (permissions.PermissionEntry{}) || created {
+				t.Fatalf("got %+v, created %v, err %v; want a zero entry, no creation and %v", got, created, err, tc.err)
+			}
+			if writes != 1 {
+				t.Fatalf("settings writes = %d, want 1 with no narrower retry", writes)
+			}
+			if len(ui.notices) != 0 {
+				t.Fatalf("notices = %q, want no fallback notice", ui.notices)
+			}
+
+			if _, _, err := store.Flush(context.Background()); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			loaded, err := sessions.Unmarshal([]byte(readSettingsFile(t, sessionPath)))
+			if err != nil {
+				t.Fatalf("sessions.Unmarshal: %v", err)
+			}
+			if len(loaded.Records) != 1 {
+				t.Fatalf("records on disk = %d, want only the failure event", len(loaded.Records))
+			}
+			ev, ok := loaded.Records[0].(sessions.Event)
+			if !ok || ev.Kind != "permission_persist_failed" {
+				t.Fatalf("record on disk = %+v, want permission_persist_failed", loaded.Records[0])
+			}
+			want := events.PermissionPersistFailed{
+				TargetPath: target, GrantKind: "global", SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai",
+				Reason: tc.reason, ErrorCategory: tc.category, ErrorDetail: tc.detail,
+			}
+			if p := decodePersistFailed(t, ev); p != want {
+				t.Fatalf("event = %+v, want %+v", p, want)
+			}
+		})
+	}
+}
+
+func TestPersistGrantReportingCreate_UnrecordedSearchFailureKeepsNoGrant(t *testing.T) {
+	disk := errors.New("disk full")
+	failPersist(t, config.ReasonWriteError, fserrors.NoSpace, disk)
+	store := newStore()
+	ui := &recordingUI{}
+
+	got, created, err := PersistGrantReportingCreate(store, ui, "relative/settings.yaml", scopeProj, globalSearchEntry())
+	if err == nil || errors.Is(err, disk) {
+		t.Fatalf("err = %v, want the event error in place of the save error", err)
+	}
+	if got != (permissions.PermissionEntry{}) || created {
+		t.Fatalf("got %+v, created %v; want a zero entry and no creation", got, created)
+	}
+	if len(store.Records()) != 0 || len(ui.notices) != 0 {
+		t.Fatalf("records = %d, notices = %q; want neither", len(store.Records()), ui.notices)
+	}
+}

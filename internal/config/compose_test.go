@@ -892,3 +892,89 @@ func TestLayerPermissions_OmitsProjectMCPGrants(t *testing.T) {
 		t.Fatalf("local entries = %+v, want the MCP grants kept", local)
 	}
 }
+
+func TestCompose_OnlyTheGlobalExaGrantMatchesSearchInEveryProject(t *testing.T) {
+	const globalYAML = "permissions:\n  - kind: tool\n    subject: web_search\n    host_scope: mcp.exa.ai\n    grant_kind: global\n"
+	const legacyYAML = "permissions:\n  - kind: tool\n    subject: web_search\n    host_scope: mcp.exa.ai\n    grant_kind: project\n"
+	const fetchYAML = "permissions:\n  - kind: tool\n    subject: web_fetch\n    host_scope: docs.example.com\n    grant_kind: project\n"
+	exa := permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"}
+	legacy := permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "project"}
+	fetch := permissions.PermissionEntry{Kind: "tool", Subject: "web_fetch", HostScope: "docs.example.com", GrantKind: "project"}
+	search := permissions.MatchRequest{Kind: "host", Subject: "web_search", Host: "mcp.exa.ai"}
+	for _, tt := range []struct {
+		name, global, project string
+		want                  []permissions.PermissionEntry
+		wantMatch             bool
+	}{
+		{name: "global only", global: globalYAML, want: []permissions.PermissionEntry{exa}, wantMatch: true},
+		{name: "global with an unrelated project row", global: globalYAML, project: fetchYAML, want: []permissions.PermissionEntry{exa, fetch}, wantMatch: true},
+		{name: "global with a legacy project row", global: globalYAML, project: legacyYAML, want: []permissions.PermissionEntry{exa, legacy}, wantMatch: true},
+		{name: "legacy project row only", project: legacyYAML, want: []permissions.PermissionEntry{legacy}},
+		{name: "no consent", project: fetchYAML, want: []permissions.PermissionEntry{fetch}},
+	} {
+		for _, root := range []string{"/first", "/second"} {
+			t.Run(tt.name+root, func(t *testing.T) {
+				global, _, err := ValidateGlobalSettingsBytes([]byte(tt.global), "global.yaml")
+				if err != nil {
+					t.Fatalf("ValidateGlobalSettingsBytes: %v", err)
+				}
+				project, _, err := ValidateProjectSettingsBytes([]byte(tt.project), "project.yaml")
+				if err != nil {
+					t.Fatalf("ValidateProjectSettingsBytes: %v", err)
+				}
+				composed, err := Compose(global, project)
+				if err != nil {
+					t.Fatalf("Compose: %v", err)
+				}
+				c, err := NewCache(composed, root, nil)
+				if err != nil {
+					t.Fatalf("NewCache: %v", err)
+				}
+				if got := c.Permissions(); !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("Permissions() = %+v, want %+v", got, tt.want)
+				}
+				if m := permissions.Match(search, c.Permissions()); m.Matched != tt.wantMatch || (m.Matched && *m.Grant != exa) {
+					t.Fatalf("Match = %+v, want matched %v by the global row only", m, tt.wantMatch)
+				}
+
+				layered, err := LayerPermissions(global, permissions.LayerGlobal)
+				if err != nil {
+					t.Fatalf("LayerPermissions(global): %v", err)
+				}
+				projectLayer, err := LayerPermissions(project, permissions.LayerProject)
+				if err != nil {
+					t.Fatalf("LayerPermissions(project): %v", err)
+				}
+				c.SetLayeredPermissions(append(layered, projectLayer...))
+				if m := permissions.Match(search, c.Permissions()); m.Matched != tt.wantMatch || (m.Matched && m.Grant.Layer != "global") {
+					t.Fatalf("Match after layering = %+v, want matched %v by the global layer only", m, tt.wantMatch)
+				}
+			})
+		}
+	}
+}
+
+func TestCompose_LocalModeDefaultWins(t *testing.T) {
+	modeLayer := func(name string) map[string]any {
+		return map[string]any{"mode": map[string]any{"default": name}}
+	}
+	for name, tc := range map[string]struct {
+		global, project, local map[string]any
+		want                   string
+	}{
+		"over project and global":            {modeLayer("auto_edits"), modeLayer("build"), modeLayer("plan"), "plan"},
+		"over global alone":                  {modeLayer("auto_edits"), nil, modeLayer("plan"), "plan"},
+		"over project alone":                 {nil, modeLayer("build"), modeLayer("plan"), "plan"},
+		"project stands without a local one": {modeLayer("auto_edits"), modeLayer("build"), map[string]any{"mode": map[string]any{}}, "build"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := Compose(tc.global, tc.project, tc.local)
+			if err != nil {
+				t.Fatalf("Compose: %v", err)
+			}
+			if want := map[string]any{"default": tc.want}; !reflect.DeepEqual(got["mode"], want) {
+				t.Fatalf("mode = %#v, want %#v", got["mode"], want)
+			}
+		})
+	}
+}

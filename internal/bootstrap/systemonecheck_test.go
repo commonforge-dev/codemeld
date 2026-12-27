@@ -24,6 +24,7 @@ import (
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/skills"
 	"codemeld.dev/codemeld/internal/systemone"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/tui"
@@ -33,7 +34,6 @@ import (
 
 const (
 	jevName     = "openrouter:typesafe/jev-1.13"
-	liquidName  = "openrouter:liquid/d1"
 	jevSnapshot = "typesafe/jev-1.13-20260917"
 )
 
@@ -319,32 +319,30 @@ func TestSystemOneCheck_UnattendedHeadlessPlanAllowsAnUnclassifiedReadOnlyComman
 	}
 }
 
-func TestSystemOneCheck_EachEntryAppliesItsOwnThresholdsAndModel(t *testing.T) {
+func TestSystemOneCheck_EachEntrySendsItsOwnModel(t *testing.T) {
 	f := newS1Fixture(t, jevName)
 	f.server.setReply(func(string) s1Reply { return s1Reply{status: 200, body: s1Answer("snap", 0.85, 0.1, 0.05)} })
-	for _, tc := range []struct {
-		name, modelID, outcome string
-		ran                    bool
-	}{
-		{jevName, "typesafe/jev-1.13", "declined", false},
-		{liquidName, "liquid/d1", "allowed", true},
+	for _, tc := range []struct{ name, provider, modelID string }{
+		{jevName, "openrouter", "typesafe/jev-1.13"},
+		{"venice:jev-latest", "venice", "jev-latest"},
 	} {
-		f.use(t, s1Config(f.server.URL, tc.name, "or-key"))
+		cfg := s1Config(f.server.URL, tc.name, "or-key")
+		cfg["provider"].(map[string]any)["venice"] = map[string]any{"base_url": f.server.URL, "api_key": "v-key"}
+		f.use(t, cfg)
 		store := mkStore(t)
 		auth, _, prompts := f.production(t, mode.AutoEdits, store)
-		ran, _ := f.shell(t, auth, "s1probe a.txt")
-		if ran != tc.ran {
-			t.Fatalf("%s: ran = %v, want %v", tc.name, ran, tc.ran)
+		sent := len(f.server.requests())
+		if ran, _ := f.shell(t, auth, "s1probe a.txt"); ran {
+			t.Fatalf("%s: command ran at read_only 0.85, want a prompt", tc.name)
 		}
-		if got := prompts.shown(); tc.ran != (len(got) == 0) || (len(got) == 1 && got[0] != "") {
-			t.Fatalf("%s: prompts = %q", tc.name, got)
+		if got := prompts.shown(); len(got) != 1 || got[0] != "" {
+			t.Fatalf("%s: prompts = %q, want one with no note", tc.name, got)
 		}
-		reqs := f.server.requests()
-		if last := reqs[len(reqs)-1]; last.Model != tc.modelID {
-			t.Fatalf("%s: request model = %q, want %q", tc.name, last.Model, tc.modelID)
+		if reqs := f.server.requests()[sent:]; len(reqs) != 1 || reqs[0].Model != tc.modelID {
+			t.Fatalf("%s: requests = %+v, want one for model %q", tc.name, reqs, tc.modelID)
 		}
-		if recs := s1Records(t, store); len(recs) != 1 || recs[0].Outcome != tc.outcome || recs[0].ModelID != "snap" {
-			t.Fatalf("%s: records = %+v, want one %s", tc.name, recs, tc.outcome)
+		if recs := s1Records(t, store); len(recs) != 1 || recs[0].Outcome != "declined" || recs[0].Provider != tc.provider || recs[0].ModelID != "snap" {
+			t.Fatalf("%s: records = %+v, want one declined for %s", tc.name, recs, tc.provider)
 		}
 	}
 }
@@ -357,6 +355,7 @@ func TestSystemOneCheck_ExcludedRequestsSendNothing(t *testing.T) {
 		{"build mode", jevName, "s1probe a.txt", mode.Build},
 		{"setting off", "off", "s1probe a.txt", mode.AutoEdits},
 		{"unknown setting", "openrouter:other", "s1probe a.txt", mode.AutoEdits},
+		{"retired setting", "openrouter:liquid/d1", "s1probe a.txt", mode.AutoEdits},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newS1Fixture(t, tc.setting)
@@ -1061,6 +1060,7 @@ func TestSystemOneCheck_SchemaEnumMatchesTheValidatedList(t *testing.T) {
 	for _, m := range systemone.Models {
 		want = append(want, m.Name)
 	}
+	want = append(want, "openrouter:liquid/d1")
 	if got := doc.Properties["system_one"].Enum; !slices.Equal(got, want) {
 		t.Fatalf("system_one enum = %q, want %q", got, want)
 	}
@@ -1071,9 +1071,9 @@ func TestSystemOneCheck_TUILaunchSharesTheCheckWithTheStatusLine(t *testing.T) {
 	f.server.status(http.StatusPaymentRequired)
 	var auth *productionAuthorizer
 	prev := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 		auth = a
-		return prev(app, cache, active, a, writable)
+		return prev(app, cache, active, a, writable, loaded)
 	}
 	t.Cleanup(func() { newSettingsDeps = prev })
 

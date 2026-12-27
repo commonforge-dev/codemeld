@@ -1,5 +1,5 @@
-// Package subagent runs one bounded child agent conversation in a private,
-// memory-only session and reports its outcome as a bounded Result.
+// Package subagent runs one bounded child agent conversation in its own session
+// and reports its outcome as a bounded Result.
 package subagent
 
 import (
@@ -40,6 +40,7 @@ type Request struct {
 	Tools           []provider.ToolDefinition
 	Dispatcher      turn.ToolDispatcher
 	StepCap         int
+	Store           *sessions.Store
 	// Journal is opened before the request is built, because a run that dies mid-dispatch must
 	// already have its snapshot on disk.
 	Journal *Journal
@@ -66,6 +67,8 @@ func (r Request) validate() error {
 		return errors.New("subagent: tool dispatcher is required")
 	case r.StepCap <= 0:
 		return fmt.Errorf("subagent: step cap must be positive, got %d", r.StepCap)
+	case r.Store == nil:
+		return errors.New("subagent: session store is required")
 	}
 	return nil
 }
@@ -78,6 +81,7 @@ const DefaultStepCap = turn.RoundLimit
 // terminal user denial; only an unexpected loop failure returns the partial Result
 // together with its error.
 func Run(ctx context.Context, req Request) (Result, error) {
+	started := time.Now()
 	if err := req.validate(); err != nil {
 		result := Result{Reason: ReasonFailed}
 		applyJournal(&result, req.Journal)
@@ -88,13 +92,19 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		ctx = filetools.WithWriteJournal(ctx, req.Journal)
 	}
 
-	store := sessions.NewMemoryOnly()
+	store := req.Store
 	store.Append(sessions.Message{
 		ID:        ids.NewV7(),
 		Role:      "user",
 		Content:   sessions.TextContent(req.Instruction + InstructionSuffix),
 		Timestamp: time.Now().UTC(),
 	})
+	// An already cancelled child must reach the loop to be reported as cancelled, not as failed.
+	if _, _, err := store.Flush(context.WithoutCancel(ctx)); err != nil {
+		result := Result{Reason: ReasonFailed}
+		applyJournal(&result, req.Journal)
+		return result, fmt.Errorf("subagent: record the instruction: %w", err)
+	}
 
 	var reply strings.Builder
 	// Resetting the reply at each request keeps only the latest round, so a tool-call
@@ -116,6 +126,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		SupportedEffort: req.SupportedEffort,
 		Sink:            func(delta string) { reply.WriteString(delta) },
 		Flush:           func() error { _, _, err := store.Flush(ctx); return err },
+		SubmitStart:     started,
 	}
 	switch {
 	case req.Activity != nil:

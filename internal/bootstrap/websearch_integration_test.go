@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,14 +18,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
+
 	"codemeld.dev/codemeld/internal/config"
 	"codemeld.dev/codemeld/internal/dispatch"
+	"codemeld.dev/codemeld/internal/events"
+	"codemeld.dev/codemeld/internal/fsutil"
 	"codemeld.dev/codemeld/internal/mode"
+	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/tools"
+	"codemeld.dev/codemeld/internal/trust"
 	"codemeld.dev/codemeld/internal/tui"
 	"codemeld.dev/codemeld/internal/turn"
 	"codemeld.dev/codemeld/internal/webresearch"
@@ -108,27 +115,24 @@ func fixedSearchBackend(backend webresearch.SearchBackend) func(exa.Config) webr
 	return func(exa.Config) webresearch.SearchBackend { return backend }
 }
 
-func allowOnceEveryPrompt(tui.PromptRequest) tui.PromptDecision {
+func approveEveryPrompt(req tui.PromptRequest) tui.PromptDecision {
+	if req.HostTool == webSearchToolName {
+		return tui.PromptDecision{Option: tui.OptionAllowGlobal}
+	}
 	return tui.PromptDecision{Option: tui.OptionAllowOnce}
 }
 
-func allowOnceForHosts(hosts ...string) func(tui.PromptRequest) tui.PromptDecision {
-	return func(req tui.PromptRequest) tui.PromptDecision {
-		if slices.Contains(hosts, req.Host) {
-			return tui.PromptDecision{Option: tui.OptionAllowOnce}
-		}
-		return tui.PromptDecision{Option: tui.OptionDeny}
+func approveSearchOnly(req tui.PromptRequest) tui.PromptDecision {
+	if req.HostTool == webSearchToolName {
+		return tui.PromptDecision{Option: tui.OptionAllowGlobal}
 	}
+	return tui.PromptDecision{Option: tui.OptionDeny}
 }
 
 func webSearchHostRequest(subject, host string) (permissions.MatchRequest, dispatch.PromptDisplay, permissions.ModeContext) {
 	return permissions.MatchRequest{Kind: matchKindHost, Subject: subject, Host: host},
 		dispatch.PromptDisplay{HostRequest: "https://" + host + "/page"},
 		permissions.ModeContext{Class: permissions.ClassMutating, ToolName: subject, NetworkEgress: true}
-}
-
-func wantProjectSearchGrant(host string) permissions.PermissionEntry {
-	return permissions.PermissionEntry{Kind: "tool", Subject: webSearchToolName, HostScope: host, GrantKind: projectGrantKind}
 }
 
 // --- controlled Exa MCP transport -------------------------------------------
@@ -147,6 +151,7 @@ type exaMCPFixture struct {
 	resultText string
 	toolStatus int
 	toolBody   string
+	onRequest  func()
 
 	mu   sync.Mutex
 	seen []exaExchange
@@ -161,6 +166,9 @@ func (f *exaMCPFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil {
 		raw, _ := io.ReadAll(req.Body)
 		_ = json.Unmarshal(raw, &rpc)
+	}
+	if f.onRequest != nil {
+		f.onRequest()
 	}
 	f.mu.Lock()
 	f.seen = append(f.seen, exaExchange{
@@ -277,12 +285,12 @@ func realExaBackend(t *testing.T, f *exaMCPFixture, capture *exa.Config) func(ex
 
 // --- production turn wiring -------------------------------------------------
 
-func webSearchProjectGrant() []any {
+func webSearchGlobalGrant() []any {
 	return []any{map[string]any{
 		"kind":       "tool",
 		"subject":    webSearchToolName,
 		"host_scope": exaSearchHost,
-		"grant_kind": projectGrantKind,
+		"grant_kind": globalGrantKind,
 	}}
 }
 
@@ -308,7 +316,7 @@ func TestWebSearchIntegration_EnabledRegistrationDeliversASearchResultThroughThe
 
 			composed := headlessProviderConfig()
 			composed["web_research"] = tc.web
-			composed["permissions"] = webSearchProjectGrant()
+			composed["permissions"] = webSearchGlobalGrant()
 
 			var stdout, stderr bytes.Buffer
 			driver := NewHeadlessDriver("research this", &stdout, &stderr)
@@ -384,10 +392,10 @@ func TestWebSearchIntegration_DeniedSearchReachesNoBackendOrCandidateTransport(t
 		t.Fatalf("grant table holds %d entries after a denial, want 0", got)
 	}
 	mustNotExist(t, webFetchSettingsPath(project), "a denied web_search must write no project grant")
-	mustNotExist(t, SettingsPath(home), "a web_search approval never reaches the global settings file")
+	mustNotExist(t, SettingsPath(home), "a denied web_search must write no global grant")
 
 	granted := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins,
-		fixedSearchBackend(backend), allowOnceForHosts(exaSearchHost))
+		fixedSearchBackend(backend), approveSearchOnly)
 	ok := granted.search(t, webSearchQuery)
 	if ok.Denied {
 		t.Fatalf("granted web_search was denied; content=%q", ok.Content)
@@ -453,7 +461,7 @@ func TestWebSearchIntegration_NoModePostureResolvesASearchOrItsCandidateFetch(t 
 			mustNotExist(t, webFetchSettingsPath(project), "a refused web_fetch must write no project grant")
 
 			approved := newWebSearchHarnessInMode(t, project, home, webFetchCache(t, project, true), origins,
-				fixedSearchBackend(&stubSearchBackend{candidates: candidates}), allowOnceEveryPrompt, m)
+				fixedSearchBackend(&stubSearchBackend{candidates: candidates}), approveEveryPrompt, m)
 			ok := approved.search(t, webSearchQuery)
 			if ok.Denied {
 				t.Fatalf("an approved search was refused in %s; content=%q", key, ok.Content)
@@ -492,7 +500,7 @@ func TestWebSearchIntegration_AuthorizesOnlyExaThenTheSelectedCandidateSeparatel
 	second := origins.secure(t, "second.test")
 
 	backend := &stubSearchBackend{candidates: searchCandidates("https://first.test/page", "https://second.test/page")}
-	h := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins, fixedSearchBackend(backend), allowOnceEveryPrompt)
+	h := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins, fixedSearchBackend(backend), approveEveryPrompt)
 	backend.observe = h.prompts.hosts
 
 	res := h.search(t, webSearchQuery)
@@ -549,41 +557,33 @@ func TestWebSearchIntegration_AuthorizesOnlyExaThenTheSelectedCandidateSeparatel
 	}
 }
 
-func TestWebSearchIntegration_ProjectSearchGrantReloadsForItsToolAndHostOnly(t *testing.T) {
+func TestWebSearchIntegration_GlobalSearchGrantReloadsForItsToolAndHostOnly(t *testing.T) {
 	project := webFetchProject(t)
 	home := t.TempDir()
 	origins := newWebFetchOrigins(t)
 	origins.secure(t, "first.test")
 
 	backend := &stubSearchBackend{candidates: searchCandidates("https://first.test/page")}
-	approved := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins, fixedSearchBackend(backend), denyEveryPrompt)
-	approved.prompts.decide = func(req tui.PromptRequest) tui.PromptDecision {
-		if req.Host == exaSearchHost {
-			return tui.PromptDecision{Option: tui.OptionAllowProject}
-		}
-		return tui.PromptDecision{Option: tui.OptionAllowOnce}
-	}
+	approved := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins, fixedSearchBackend(backend), approveEveryPrompt)
 	if res := approved.search(t, webSearchQuery); res.Denied {
 		t.Fatalf("approved web_search was denied; content=%q", res.Content)
 	}
 
-	entries := readPersistedPermissions(t, webFetchSettingsPath(project), project)
-	if len(entries) != 1 {
-		t.Fatalf("persisted permission entries = %d (%+v), want exactly the search-host grant", len(entries), entries)
+	entries := readPersistedPermissions(t, SettingsPath(home), project)
+	if len(entries) != 1 || entries[0] != globalSearchGrant() {
+		t.Fatalf("global permission entries = %+v, want exactly %+v", entries, globalSearchGrant())
 	}
-	if want := wantProjectSearchGrant(exaSearchHost); entries[0] != want {
-		t.Fatalf("persisted entry = %+v, want %+v", entries[0], want)
-	}
-	if entries[0].PathScope != "" {
-		t.Fatalf("persisted host grant carries path scope %q, want none", entries[0].PathScope)
-	}
-	mustNotExist(t, SettingsPath(home), "an allow-in-this-project search approval must never reach the global settings file")
+	mustNotExist(t, webFetchSettingsPath(project), "a web_search approval must write no project grant")
+	mustNotExist(t, projectSettingsPath(project), "a web_search approval must write no project settings")
 
-	fresh := newWebSearchHarness(t, project, home, reloadedWebFetchCache(t, project), origins,
+	otherProject := webFetchProject(t)
+	cache := webFetchCache(t, otherProject, true)
+	cache.AppendPermission(findGrant(t, settingsCacheFromDisk(t, home, otherProject).Permissions(), "web_search"))
+	fresh := newWebSearchHarness(t, otherProject, home, cache, origins,
 		fixedSearchBackend(&stubSearchBackend{candidates: searchCandidates("https://first.test/page")}), denyEveryPrompt)
-	reloaded := fresh.search(t, webSearchQuery)
+	reloaded := fresh.search(t, "a different query")
 	if reloaded.Denied {
-		t.Fatalf("the reloaded project grant did not authorize the search; content=%q", reloaded.Content)
+		t.Fatalf("the reloaded global grant did not authorize the search; content=%q", reloaded.Content)
 	}
 	candidates, _ := decodeSearchResults(t, reloaded.Content, webFetchOutputCap)
 	if !slices.Equal(candidateURLs(candidates), []string{"https://first.test/page"}) {
@@ -605,23 +605,21 @@ func TestWebSearchIntegration_ProjectSearchGrantReloadsForItsToolAndHostOnly(t *
 	}
 	fresh.prompts.reset()
 
-	for _, tc := range []struct{ subject, host, why string }{
-		{webFetchToolName, exaSearchHost, "the search grant must not authorize web_fetch on the same host"},
-		{webSearchToolName, "other.exa.test", "the search grant must not authorize a sibling host"},
-	} {
-		req, disp, modeCtx := webSearchHostRequest(tc.subject, tc.host)
-		decision, err := fresh.auth.Authorize(context.Background(), req, disp, modeCtx)
-		if err != nil {
-			t.Fatalf("Authorize(%s %s) error = %v, want nil", tc.subject, tc.host, err)
-		}
-		if decision.DenyEnvelope == "" {
-			t.Fatalf("%s: %s on %s resolved without a fresh decision", tc.why, tc.subject, tc.host)
-		}
+	req, disp, modeCtx := webSearchHostRequest("web_fetch", "mcp.exa.ai")
+	if decision, err := fresh.auth.Authorize(context.Background(), req, disp, modeCtx); err != nil || decision.DenyEnvelope == "" {
+		t.Fatalf("web_fetch at the search host = %+v / %v, want its own prompt and the denial it was given", decision, err)
 	}
-	if got := len(fresh.prompts.requests()); got != 2 {
-		t.Fatalf("cross-tool and sibling-host prompts = %d, want 2 fresh prompts", got)
+	if got := fresh.promptTools(); !slices.Equal(got, []string{"web_fetch"}) {
+		t.Fatalf("prompted tools at the search host = %v, want one web_fetch prompt", got)
 	}
-	if got := readPersistedPermissions(t, webFetchSettingsPath(project), project); len(got) != 1 {
+	req, disp, modeCtx = webSearchHostRequest("web_search", "other.exa.test")
+	if decision, err := fresh.auth.Authorize(context.Background(), req, disp, modeCtx); err == nil || decision.Outcome != "" {
+		t.Fatalf("web_search at a sibling host = %+v / %v, want an error", decision, err)
+	}
+	if got := len(fresh.prompts.requests()); got != 1 {
+		t.Fatalf("prompts after the sibling host = %d, want no new one", got)
+	}
+	if got := readPersistedPermissions(t, SettingsPath(home), project); len(got) != 1 {
 		t.Fatalf("persisted entries after the reload probes = %+v, want only the original search grant", got)
 	}
 	if got := origins.escapes(); len(got) != 0 {
@@ -644,7 +642,7 @@ func TestWebSearchIntegration_AnOverlongExaResultIsOmittedNotShortened(t *testin
 	fixture := &exaMCPFixture{resultText: exaResultText(overLong, boundary)}
 	web := map[string]any{"enabled": true, "timeout_seconds": 5, "max_results": 3}
 	h := newWebSearchHarness(t, project, home, webFetchCacheWith(t, project, web), origins,
-		realExaBackend(t, fixture, nil), allowOnceEveryPrompt)
+		realExaBackend(t, fixture, nil), approveEveryPrompt)
 
 	res := h.search(t, webSearchQuery)
 	if res.Denied {
@@ -692,7 +690,7 @@ func TestWebSearchIntegration_KeylessAndKeyedSearchesDifferOnlyAtTheOutboundHead
 		}
 		var captured exa.Config
 		h := newWebSearchHarness(t, project, home, webFetchCacheWith(t, project, web), origins,
-			realExaBackend(t, fixture, &captured), allowOnceEveryPrompt)
+			realExaBackend(t, fixture, &captured), approveEveryPrompt)
 		res := h.search(t, webSearchQuery)
 		if res.Denied {
 			t.Fatalf("approved web_search was denied; content=%q", res.Content)
@@ -794,7 +792,7 @@ func TestWebSearchIntegration_SearchReturnsAtMostFiveCandidatesAndDialsNone(t *t
 	urls = append(urls, "http://plain.test/page", "https://sixth.test/page", "https://seventh.test/page")
 
 	backend := &stubSearchBackend{candidates: searchCandidates(urls...)}
-	h := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins, fixedSearchBackend(backend), allowOnceEveryPrompt)
+	h := newWebSearchHarness(t, project, home, webFetchCache(t, project, true), origins, fixedSearchBackend(backend), approveEveryPrompt)
 
 	res := h.search(t, webSearchQuery)
 	if res.Denied {
@@ -884,7 +882,7 @@ func TestWebSearchIntegration_WebSearchBatchStaysSerializedUnderConfiguredConcur
 
 			composed := headlessProviderConfig()
 			composed["web_research"] = map[string]any{"enabled": true, "timeout_seconds": 5}
-			composed["permissions"] = webSearchProjectGrant()
+			composed["permissions"] = webSearchGlobalGrant()
 			composed["agent"] = map[string]any{"max_concurrency": concurrency}
 
 			var stdout, stderr bytes.Buffer
@@ -928,7 +926,12 @@ func TestWebSearchIntegration_ConcurrentWebResearchPromptsSerialize(t *testing.T
 		app := tui.New(nil)
 		app.SetActiveStore(store)
 		return newProductionAuthorizer(app, emptyCache(t, project), permissions.NewTurnCache(),
-			newPromptGateBuilder(probe.show), home, project, mode.NewActiveState(mode.Build, mode.SourceDefault))
+			newPromptGateBuilder(func(req tui.PromptRequest) (tui.PromptDecision, error) {
+				if _, err := probe.show(req); err != nil {
+					return tui.PromptDecision{}, err
+				}
+				return approveEveryPrompt(req), nil
+			}), home, project, mode.NewActiveState(mode.Build, mode.SourceDefault))
 	}
 
 	// The per-identity in-flight lock keys on subject, not host, so two web_fetch hosts would
@@ -1057,7 +1060,7 @@ func TestWebSearchIntegration_FailedSearchContinuesToTheNextModelRound(t *testin
 			composed["web_research"] = map[string]any{
 				"enabled": true, "timeout_seconds": 5, "max_results": 3, "api_key": webSearchKeySentinel,
 			}
-			composed["permissions"] = webSearchProjectGrant()
+			composed["permissions"] = webSearchGlobalGrant()
 
 			var stdout, stderr bytes.Buffer
 			driver := NewHeadlessDriver("research this", &stdout, &stderr)
@@ -1134,7 +1137,7 @@ func TestWebSearchIntegration_RateLimitedSearchReturnsABoundedCredentialSafeOutc
 	cache := webFetchCacheWith(t, project, map[string]any{
 		"enabled": true, "timeout_seconds": 5, "max_results": 3, "api_key": webSearchKeySentinel,
 	})
-	h := newWebSearchHarness(t, project, home, cache, origins, realExaBackend(t, fixture, nil), allowOnceEveryPrompt)
+	h := newWebSearchHarness(t, project, home, cache, origins, realExaBackend(t, fixture, nil), approveEveryPrompt)
 
 	res := h.search(t, webSearchQuery)
 	if res.Denied {
@@ -1162,5 +1165,504 @@ func TestWebSearchIntegration_RateLimitedSearchReturnsABoundedCredentialSafeOutc
 	}
 	if got := origins.escapes(); len(got) != 0 {
 		t.Fatalf("dials outside the controlled origins = %v, want none", got)
+	}
+}
+
+type searchWorld struct {
+	home    string
+	exa     *exaMCPFixture
+	origins *webFetchOrigins
+}
+
+func newSearchWorld(t *testing.T) *searchWorld {
+	t.Helper()
+	w := &searchWorld{
+		home:    t.TempDir(),
+		exa:     &exaMCPFixture{resultText: exaResultText("https://source.test/page")},
+		origins: newWebFetchOrigins(t),
+	}
+	w.origins.secure(t, "source.test")
+	if err := os.MkdirAll(filepath.Dir(SettingsPath(w.home)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(SettingsPath(w.home), []byte("web_research:\n  enabled: true\n  timeout_seconds: 5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func (w *searchWorld) requests() int { return len(w.exa.exchanges()) + w.origins.total() }
+
+const (
+	searchInTUI              = "TUI"
+	searchInTerminal         = "headless with a terminal"
+	searchWithoutTerminal    = "headless without a terminal"
+	searchPersistNoticeStart = "session-only"
+)
+
+type searchSession struct {
+	world      *searchWorld
+	app        *tui.App
+	dispatcher *productionToolDispatcher
+	store      *sessions.Store
+	grants     **syncGrants
+	visible    func() string
+	awaitAsk   func()
+	allow      func()
+	deny       func()
+}
+
+func (w *searchWorld) open(t *testing.T, surface, project string) *searchSession {
+	t.Helper()
+	s := &searchSession{world: w}
+	var auth dispatch.Authorizer
+	if surface == searchInTUI {
+		app, screen := startLiveTUI(t)
+		onEventLoop(t, app, func() { screen.SetSize(100, 40) })
+		s.app, s.store = app, mkStore(t)
+		app.SetActiveStore(s.store)
+		authorizer := newInteractiveAuthorizer(app, settingsCacheFromDisk(t, w.home, project), &BootstrapResult{
+			Home: w.home, LaunchDir: project, ProjectRoot: project, TrustDecision: trust.Lookup(w.home, project),
+		}, mode.NewActiveState(mode.Build, mode.SourceDefault))
+		auth, s.grants = authorizer, &authorizer.grants
+		s.visible = func() (text string) {
+			onEventLoop(t, app, func() { text = simScreenText(screen) })
+			return text
+		}
+		s.awaitAsk = func() { waitScreen(t, app, screen, "permission required", true) }
+		s.allow = func() {
+			screen.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
+			screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+		}
+		s.deny = func() { screen.InjectKey(tcell.KeyRune, 'd', tcell.ModNone) }
+	} else {
+		var stdin io.Reader
+		var answers *io.PipeWriter
+		if surface == searchInTerminal {
+			stdin, answers = io.Pipe()
+			t.Cleanup(func() { _ = answers.Close() })
+		}
+		authorizer, store, stderr := headlessSearchAuthorizer(t, w.home, project, stdin)
+		auth, s.store, s.grants = authorizer, store, &authorizer.grants
+		s.visible = stderr.String
+		if stdin != nil {
+			answered := 0
+			s.awaitAsk = func() {
+				answered++
+				deadline := time.Now().Add(5 * time.Second)
+				for strings.Count(promptOutput(authorizer.terminal, stderr), "codemeld: approval required") < answered {
+					if time.Now().After(deadline) {
+						t.Fatalf("question %d never appeared:\n%s", answered, promptOutput(authorizer.terminal, stderr))
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			s.allow = func() { _, _ = io.WriteString(answers, "Allow across all projects\n") }
+			s.deny = func() { _, _ = io.WriteString(answers, "Deny\n") }
+		}
+	}
+
+	cache := settingsCacheFromDisk(t, w.home, project)
+	restore := swapSearchBackend(realExaBackend(t, w.exa, nil))
+	reg, err := (&toolRegistryFactory{active: nil}).realize(cache, func() *sessions.Store { return s.store }, w.home, project, securitystate.Policy{})
+	restore()
+	if err != nil {
+		t.Fatalf("realize production registry: %v", err)
+	}
+	s.dispatcher = newProductionToolDispatcher(reg, &fakeDispatchRunner{}, auth, w.home, project, func() *sessions.Store { return s.store }, webFetchOutputCap, securitystate.Policy{})
+	s.dispatcher.setWebFetch(cache.WebResearch())
+	s.dispatcher.fetchClient.Transport = w.origins.transport
+	return s
+}
+
+// A nil answer means no question may appear: an unanswered one leaves the call waiting until the
+// deadline.
+func (s *searchSession) call(t *testing.T, call turn.AssembledToolCall, answer func()) (turn.ToolResult, error) {
+	t.Helper()
+	type reply struct {
+		res turn.ToolResult
+		err error
+	}
+	before := s.world.requests()
+	done := make(chan reply, 1)
+	go func() {
+		res, err := s.dispatcher.Dispatch(context.Background(), call)
+		done <- reply{res, err}
+	}()
+	if answer != nil {
+		s.awaitAsk()
+		if got := s.world.requests(); got != before {
+			t.Fatalf("%d requests left before the question was answered, want none", got-before)
+		}
+		answer()
+	}
+	select {
+	case r := <-done:
+		return r.res, r.err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the call never finished; the user sees:\n%s", s.visible())
+		return turn.ToolResult{}, nil
+	}
+}
+
+func (s *searchSession) search(t *testing.T, query string, answer func()) (turn.ToolResult, error) {
+	t.Helper()
+	return s.call(t, webSearchCall(query), answer)
+}
+
+func (s *searchSession) requireSearched(t *testing.T, query string, answer func()) {
+	t.Helper()
+	before := s.world.exa.toolCalls()
+	res, err := s.search(t, query, answer)
+	if err != nil || res.Denied {
+		t.Fatalf("search = %+v / %v, want results", res, err)
+	}
+	candidates, _ := decodeSearchResults(t, res.Content, webFetchOutputCap)
+	if !slices.Equal(candidateURLs(candidates), []string{"https://source.test/page"}) {
+		t.Fatalf("candidates = %v, want the one Exa returned", candidateURLs(candidates))
+	}
+	if got := s.world.exa.toolCalls() - before; got != 1 {
+		t.Fatalf("Exa searches = %d, want 1", got)
+	}
+	exchanges := s.world.exa.rpcExchanges()
+	if last := exchanges[len(exchanges)-1]; !strings.Contains(last.params, query) {
+		t.Fatalf("Exa was asked %s, want the query %q", last.params, query)
+	}
+}
+
+func (s *searchSession) requireDenied(t *testing.T, call turn.AssembledToolCall, answer func()) {
+	t.Helper()
+	before := s.world.requests()
+	res, err := s.call(t, call, answer)
+	if err != nil || !res.Denied {
+		t.Fatalf("%s = %+v / %v, want a denial", call.Name, res, err)
+	}
+	if got := s.world.requests() - before; got != 0 {
+		t.Fatalf("a denied %s made %d requests, want none", call.Name, got)
+	}
+}
+
+func (s *searchSession) requireNoConsentInMemory(t *testing.T) {
+	t.Helper()
+	for _, e := range (*s.grants).Permissions() {
+		if e.Subject == "web_search" {
+			t.Fatalf("the session still holds %+v, want no search consent", e)
+		}
+	}
+}
+
+type searchEvents struct {
+	shown   []events.PermissionPromptShown
+	decided []events.PermissionDecision
+	matched []events.PermissionMatched
+	unsaved []events.PermissionPersistFailed
+}
+
+func readSearchEvents(t *testing.T, store *sessions.Store) searchEvents {
+	t.Helper()
+	stored := reloadStore(t, store)
+	return searchEvents{
+		shown:   decodeStoreEvents[events.PermissionPromptShown](t, stored, "permission_prompt_shown"),
+		decided: decodeStoreEvents[events.PermissionDecision](t, stored, "permission_decision"),
+		matched: decodeStoreEvents[events.PermissionMatched](t, stored, "permission_matched"),
+		unsaved: decodeStoreEvents[events.PermissionPersistFailed](t, stored, "permission_persist_failed"),
+	}
+}
+
+func (s *searchSession) requireEvents(t *testing.T, want searchEvents) {
+	t.Helper()
+	if got := readSearchEvents(t, s.store); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored permission events =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+var (
+	searchShown   = events.PermissionPromptShown{SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai"}
+	searchGranted = events.PermissionDecision{SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai",
+		Outcome: "granted", GrantKind: "global", GrantHostScope: "mcp.exa.ai", GrantSubject: "web_search"}
+	searchDenied  = events.PermissionDecision{SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai", Outcome: "denied"}
+	searchMatched = events.PermissionMatched{SubjectKind: "host", Subject: "web_search", HostScope: "mcp.exa.ai",
+		GrantKind: "global", GrantHostScope: "mcp.exa.ai", Outcome: "global_grant", OutcomeSource: "grant"}
+)
+
+func TestWebSearchIntegration_ApprovalIsSavedBeforeTheSearchAndReloadsInAnotherProject(t *testing.T) {
+	for _, surface := range []string{searchInTUI, searchInTerminal} {
+		t.Run(surface, func(t *testing.T) {
+			w := newSearchWorld(t)
+			project := mustCanonical(t, trustProject(t, legacySearchSettings))
+			local := writeLocalSettings(t, project, legacySearchSettings)
+			approveRoot(t, w.home, project)
+			s := w.open(t, surface, project)
+
+			type moment struct {
+				saved   bool
+				granted int
+			}
+			look := func() moment {
+				data, _ := os.ReadFile(SettingsPath(w.home))
+				return moment{bytes.Contains(data, []byte("subject: web_search")), countPermissionEvents(s.store, "permission_decision")}
+			}
+			var atSave, atRequest []moment
+			t.Cleanup(fsutil.SetSyncDirForTest(func(f *os.File) error {
+				if f.Name() == filepath.Dir(SettingsPath(w.home)) {
+					atSave = append(atSave, look())
+				}
+				return f.Sync()
+			}))
+			w.exa.onRequest = func() { atRequest = append(atRequest, look()) }
+
+			s.requireSearched(t, webSearchQuery, s.allow)
+			if !slices.Equal(atSave, []moment{{true, 0}}) {
+				t.Fatalf("at the settings write = %+v, want one write before any decision event", atSave)
+			}
+			if len(atRequest) == 0 || atRequest[0] != (moment{true, 1}) {
+				t.Fatalf("at the first Exa request = %+v, want the saved grant and its decision event", atRequest)
+			}
+			if entries := readPersistedPermissions(t, SettingsPath(w.home), project); len(entries) != 1 || entries[0] != globalSearchGrant() {
+				t.Fatalf("global permissions = %+v, want exactly %+v", entries, globalSearchGrant())
+			}
+			requireFileBytes(t, projectSettingsPath(project), legacySearchSettings)
+			requireFileBytes(t, local, legacySearchSettings)
+			s.requireEvents(t, searchEvents{shown: []events.PermissionPromptShown{searchShown}, decided: []events.PermissionDecision{searchGranted}})
+
+			next := w.open(t, surface, recordedProject(t, w.home))
+			next.requireSearched(t, "an unrelated question", nil)
+			next.requireEvents(t, searchEvents{matched: []events.PermissionMatched{searchMatched}})
+			next.requireDenied(t, webFetchCall("https://source.test/page"), next.deny)
+			if got := readSearchEvents(t, next.store).shown; len(got) != 1 || got[0].Subject != "web_fetch" || got[0].HostScope != "source.test" {
+				t.Fatalf("questions in the new session = %+v, want only the web_fetch one", got)
+			}
+			if got := w.origins.escapes(); len(got) != 0 {
+				t.Fatalf("dials outside the controlled origins = %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestWebSearchIntegration_DenialIsForThatRequestOnly(t *testing.T) {
+	for _, surface := range []string{searchInTUI, searchInTerminal} {
+		t.Run(surface, func(t *testing.T) {
+			w := newSearchWorld(t)
+			project := recordedProject(t, w.home)
+			s := w.open(t, surface, project)
+
+			for range 2 {
+				s.requireDenied(t, webSearchCall(webSearchQuery), s.deny)
+			}
+			requireSearchGrantsOnDisk(t, w.home, project)
+			s.requireNoConsentInMemory(t)
+			s.requireEvents(t, searchEvents{
+				shown:   []events.PermissionPromptShown{searchShown, searchShown},
+				decided: []events.PermissionDecision{searchDenied, searchDenied},
+			})
+		})
+	}
+}
+
+func TestWebSearchIntegration_ApprovalThatCannotBeSavedSearchesNothing(t *testing.T) {
+	for _, surface := range []string{searchInTUI, searchInTerminal} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/settings file replaced=%v", surface, replaced), func(t *testing.T) {
+				w := newSearchWorld(t)
+				project := recordedProject(t, w.home)
+				s := w.open(t, surface, project)
+				unblock := func() { t.Cleanup(fsutil.SetSyncDirForTest(func(f *os.File) error { return f.Sync() })) }
+				if replaced {
+					_ = failGlobalSettingsDirSync(t, w.home)
+				} else {
+					unblock = blockGlobalSettings(t, w.home)
+				}
+
+				res, err := s.search(t, webSearchQuery, s.allow)
+				if err == nil || !strings.Contains(err.Error(), "web_search approval was not saved") || res.Content != "" {
+					t.Fatalf("search = %+v / %v, want only an error saying the approval was not saved", res, err)
+				}
+				if got := w.requests(); got != 0 {
+					t.Fatalf("requests after the failed save = %d, want none", got)
+				}
+				if text := s.visible(); strings.Contains(text, searchPersistNoticeStart) {
+					t.Fatalf("a fallback notice was shown:\n%s", text)
+				}
+				s.requireNoConsentInMemory(t)
+				got := readSearchEvents(t, s.store)
+				if len(got.shown) != 1 || len(got.decided) != 0 || len(got.matched) != 0 || len(got.unsaved) != 1 {
+					t.Fatalf("stored permission events = %+v, want one question and one failed save", got)
+				}
+				if f := got.unsaved[0]; f.TargetPath != SettingsPath(w.home) || f.GrantKind != "global" || f.Subject != "web_search" || f.HostScope != "mcp.exa.ai" || f.DegradedToPathScope != "" {
+					t.Fatalf("failed save event = %+v, want the global settings file and no narrower scope", f)
+				}
+
+				s.requireDenied(t, webSearchCall(webSearchQuery), s.deny)
+				if got := readSearchEvents(t, s.store); len(got.shown) != 2 || len(got.unsaved) != 1 {
+					t.Fatalf("events after the retry = %+v, want a second question", got)
+				}
+
+				unblock()
+				other := recordedProject(t, w.home)
+				if !replaced {
+					requireSearchGrantsOnDisk(t, w.home, project)
+					requireSearchGrantsOnDisk(t, w.home, other)
+					return
+				}
+				requireSearchGrantsOnDisk(t, w.home, other, globalSearchGrant())
+				w.open(t, surface, other).requireSearched(t, webSearchQuery, nil)
+			})
+		}
+	}
+}
+
+func TestWebSearchIntegration_UntrustedProjectNeverAsksLooksUpOrSearches(t *testing.T) {
+	for _, surface := range []string{searchInTUI, searchInTerminal, searchWithoutTerminal} {
+		for _, saved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/saved=%v", surface, saved), func(t *testing.T) {
+				w := newSearchWorld(t)
+				if saved {
+					trusted := w.open(t, searchInTUI, recordedProject(t, w.home))
+					trusted.requireSearched(t, webSearchQuery, trusted.allow)
+				}
+				s := w.open(t, surface, mustCanonical(t, trustProject(t, legacySearchSettings)))
+				*s.grants = nil
+				settings, err := os.ReadFile(SettingsPath(w.home))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Contains(settings, []byte("web_search")) != saved {
+					t.Fatalf("global settings = %s, want saved consent %v", settings, saved)
+				}
+
+				s.requireDenied(t, webSearchCall(webSearchQuery), nil)
+				s.requireEvents(t, searchEvents{})
+				requireFileBytes(t, SettingsPath(w.home), string(settings))
+			})
+		}
+	}
+}
+
+func TestWebSearchIntegration_WithoutATerminalOnlySavedConsentSearches(t *testing.T) {
+	w := newSearchWorld(t)
+	project := recordedProject(t, w.home)
+	s := w.open(t, searchWithoutTerminal, project)
+	s.requireDenied(t, webSearchCall(webSearchQuery), nil)
+	requireSearchGrantsOnDisk(t, w.home, project)
+	if got := readSearchEvents(t, s.store); len(got.matched) != 0 || slices.ContainsFunc(got.decided, func(d events.PermissionDecision) bool { return d.Outcome != "denied" }) {
+		t.Fatalf("events without consent = %+v, want no match and no grant", got)
+	}
+
+	terminal := w.open(t, searchInTerminal, project)
+	terminal.requireSearched(t, webSearchQuery, terminal.allow)
+	next := w.open(t, searchWithoutTerminal, project)
+	next.requireSearched(t, "an unrelated question", nil)
+	next.requireEvents(t, searchEvents{matched: []events.PermissionMatched{searchMatched}})
+}
+
+type committedErrorsApp struct {
+	*tui.App
+	mu     sync.Mutex
+	errors []string
+}
+
+func (a *committedErrorsApp) CommitProviderError(text string) {
+	a.mu.Lock()
+	a.errors = append(a.errors, text)
+	a.mu.Unlock()
+	a.App.CommitProviderError(text)
+}
+
+func TestWebSearchIntegration_UnsavedApprovalEndsTheTUITurnWithOneError(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("settings file replaced=%v", replaced), func(t *testing.T) {
+			client := toolThenContentClient(nil, "web_search", `{"query":"codemeld release notes"}`, "ok")
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			var turns sync.WaitGroup
+			defer swapGoTurn(waitableGoTurn(&turns))()
+
+			w := newSearchWorld(t)
+			project := recordedProject(t, w.home)
+			s := w.open(t, searchInTUI, project)
+			s.store.Append(sessions.Message{Role: "user", Content: sessions.TextContent("research this"), Timestamp: testStart})
+			surface := &committedErrorsApp{App: s.app}
+			ctl := newTurnController(context.Background(), surface, providerCache(t, project),
+				turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, s.dispatcher.authorizer)
+			ctl.setToolDispatcher(s.dispatcher)
+			if replaced {
+				_ = failGlobalSettingsDirSync(t, w.home)
+			} else {
+				t.Cleanup(blockGlobalSettings(t, w.home))
+			}
+
+			var err error
+			onEventLoop(t, s.app, func() { err = ctl.dispatch(s.store, time.Time{}) })
+			if err != nil {
+				t.Fatalf("dispatch: %v", err)
+			}
+			s.awaitAsk()
+			s.allow()
+			turns.Wait()
+
+			if len(surface.errors) != 1 || !strings.Contains(surface.errors[0], "web_search") {
+				t.Fatalf("errors shown = %q, want exactly one naming web_search", surface.errors)
+			}
+			text := s.visible()
+			if !strings.Contains(text, "could not complete the web_search tool call") || strings.Contains(text, searchPersistNoticeStart) {
+				t.Fatalf("screen = %s\nwant the one error and no fallback notice", text)
+			}
+			if got := w.requests(); got != 0 {
+				t.Fatalf("requests = %d, want none", got)
+			}
+			if got := client.callCount(); got != 1 {
+				t.Fatalf("provider rounds = %d, want the turn to end at the failed call", got)
+			}
+		})
+	}
+}
+
+func TestWebSearchIntegration_UnsavedApprovalEndsTheHeadlessRunWithOneError(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("settings file replaced=%v", replaced), func(t *testing.T) {
+			client := toolThenContentClient(nil, "web_search", `{"query":"codemeld release notes"}`, "ok")
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+			fixture := &exaMCPFixture{resultText: exaResultText("https://source.test/page")}
+			defer swapSearchBackend(realExaBackend(t, fixture, nil))()
+
+			result := headlessResult(t, t.TempDir(), mode.NewActiveState(mode.Build, mode.SourceDefault))
+			result.Config["web_research"] = map[string]any{"enabled": true, "timeout_seconds": 5}
+			stdin, answers := io.Pipe()
+			t.Cleanup(func() { _ = answers.Close() })
+			stderr := &lockedBuffer{}
+			driver := NewHeadlessDriver("research this", io.Discard, stderr)
+			driver.EnablePromptForApproval(stdin)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- driver.Run(ctx, result) }()
+			for !strings.Contains(stderr.String(), "or Deny: ") {
+				if ctx.Err() != nil {
+					t.Fatalf("the search question never appeared:\n%s", stderr)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if replaced {
+				_ = failGlobalSettingsDirSync(t, result.Home)
+			} else {
+				t.Cleanup(blockGlobalSettings(t, result.Home))
+			}
+			_, _ = io.WriteString(answers, "Allow across all projects\n")
+			err := <-done
+
+			var failure *turn.DispatchFailure
+			if !errors.As(err, &failure) || failure.Tool != "web_search" || !strings.Contains(err.Error(), "web_search") {
+				t.Fatalf("Run = %v, want a dispatch failure naming web_search", err)
+			}
+			if text := stderr.String(); strings.Contains(text, "could not complete") || strings.Contains(text, searchPersistNoticeStart) {
+				t.Fatalf("stderr = %s\nwant neither the returned error nor a fallback notice", text)
+			}
+			if got := len(fixture.exchanges()); got != 0 {
+				t.Fatalf("Exa requests = %d, want none", got)
+			}
+			if got := client.callCount(); got != 1 {
+				t.Fatalf("provider rounds = %d, want the run to end at the failed call", got)
+			}
+		})
 	}
 }

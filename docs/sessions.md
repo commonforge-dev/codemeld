@@ -1,7 +1,8 @@
 # Sessions — format, inspection, and troubleshooting
 
-A codemeld session is one JSONL file: the whole audit trail of a run. This guide tells you
-**where the files live**, **which diagnostic to run when something looks wrong**, and **how to
+A codemeld session is one JSONL file, plus one more for each child agent the run started: the whole
+audit trail of a run. This guide tells you **where the files live**, **which diagnostic to run when
+something looks wrong**, and **how to
 read the current schema off the code and a real session** — it deliberately does **not** copy
 out the event kinds and payload fields, because that list changes as the schema evolves and a
 pasted snapshot would go stale silently. Read the source of truth and inspect a live session
@@ -37,20 +38,22 @@ recorded in.
 
 1. `codemeld sessions doctor <session-id|path>` — start here. It reports the recorded errors,
    failures, and anomalies, and the turns that never finished, so you learn *whether* something
-   went wrong and which turn to look at.
+   went wrong and which turn to look at. It covers the session's child agents too, and opens with
+   the agents that failed, those with an HTTP failure first.
 2. `codemeld sessions show <session-id|path>` — read the message, event, and compaction records
    in order, with tool-call arguments unescaped, to see the context around a finding. Point it at
    the turn `doctor` named with `--turn <turn-id>`, or narrow it with `--kind` and `--last`,
    rather than reading a whole session; `--json` emits the same selection machine-readably.
 3. `codemeld sessions permissions <session-id|path>` — for anything about authorization: the
    requests that reached the approval step (which does not prove a prompt was displayed; see
-   `permission_prompt_shown` below), each with its decision, the authorizations that never
-   prompted, and the explicit revocation requests.
+   `permission_prompt_shown` below), each with its decision or `pending`, the authorizations that never
+   prompted, the explicit revocation requests, and one group per child agent.
 4. `codemeld sessions research <session-id|path>` — for a run that used the web: the searches,
    the sources fetched, and which of those addresses a later answer cited.
-5. `codemeld sessions summary <session-id|path>` — for the shape of the whole run: the durable
-   execution records, the permission path scopes they ran under, the turn, round, and token
-   totals, and the provider-reported cost. Read its limits below before quoting a number from it.
+5. `codemeld sessions summary <session-id|path>` — for the shape of the whole run: the models,
+   tokens, and cost of the main agent and each child agent, the durable execution records, the
+   permission path scopes they ran under, the turn, round, and token totals, and the
+   provider-reported cost. Read its limits below before quoting a number from it.
 
 All six `sessions` commands are strictly read-only: they never write, lock, prune, fork, or
 refresh a session, so running them is always safe. They do print stored session content verbatim,
@@ -70,6 +73,14 @@ sessions. An entry that covers the sessions store (`~/.codemeld/sessions` or a f
 as `~`) refuses every report, `list` included. While the blocked-path list is broken, only the
 current folder's sessions are reported (`sessionBlock` in `internal/sessionstool/tool.go`).
 
+Through the tool, `summary`, `doctor` and `permissions` also read the session's child agent files
+([below](#child-agents-their-own-files-and-their-records)), so each of the three refuses the whole
+report when the `.children` folder, a child agent's file it would read, or the project folder
+recorded in such a file is under one of your `blocked_paths` entries. A child file that records
+another folder is also refused while the blocked-path list is broken. `show` and `research` read
+only the session itself. The `codemeld sessions` commands you run yourself do not check
+`blocked_paths` (`Invoke` in `internal/sessionstool/tool.go`).
+
 ## Source of truth
 
 `internal/events/payloads.go` is authoritative and always current. Start with `payloads.go`'s kind
@@ -83,15 +94,24 @@ One combination is easy to misread, so it is worth naming here: a `permission_de
 `outcome: "granted"` and **no** grant fields — no `grant_kind`, and no `grant_path_scope` (or
 `grant_host_scope` on a host prompt) — is an **allow this once** approval: the user approved that
 one call. No durable or session grant was stored; a cacheable allow-once decision still covers the
-same tool or command in the same folder, or the same tool and host for a web request, for the
-rest of the turn. For a path or host subject, a granted decision that carries both grant fields
-records the requested grant: session, folder, or global for a path subject, and session or project
-for a host subject. An MCP tool grant records its `grant_kind` (session or project) without
+same tool or command in the same folder, or the same host for `web_fetch`, for the rest of the
+turn. `web_search` has no allow-once: its prompt offers only *Allow across all projects* or *Deny*.
+For a path or host subject, a granted decision that carries both grant fields
+records the requested grant: session, folder, or global for a path subject, session or project for
+`web_fetch`, and always `global`, with `grant_host_scope` `mcp.exa.ai`, for `web_search`. Sessions
+recorded before search approvals covered all projects can hold older `web_search` decisions with no
+grant, or with a session or project grant. An MCP tool grant records its `grant_kind` (session or project) without
 `grant_path_scope` (`PermissionDecision.validate` in `internal/events/payloads.go`). Grant fields record the requested grant. Check later `permission_persist_failed`
 records before treating folder/global/project persistence as successful. For a path or host grant, a
-partial pair (one field without the other) is invalid and never written. Every answered prompt
-therefore has exactly one `permission_decision`, so `permission_prompt_shown` and `permission_decision` counts match for a
-session in which the user answered every prompt.
+partial pair (one field without the other) is invalid and never written.
+
+Every answered prompt has exactly one `permission_decision`, with one exception: when a `web_search`
+approval cannot be saved, the search is refused and no `permission_decision` is written
+(`applySearchOutcome` in `internal/permissions/orchestrate.go`). So in a session in which the user
+answered every prompt, the `permission_prompt_shown` and `permission_decision` counts match, except
+for one extra `permission_prompt_shown` for each search approval that was not saved. When the cause
+was a failed write to the settings file, a `permission_persist_failed` record says why
+(`persistGrant` in `internal/permissionpersist/persist.go`).
 
 A decision that stored a grant also carries `grant_subject`: the subject actually written to the
 grant table, which can be **wider** than the request's own `subject` — approving `git commit -m wip`
@@ -159,8 +179,9 @@ returned does not change an already appended `answered`, though the request is s
 `prompts` counts the **requests** submitted to the call, not the questions shown and not records
 in the file: a pipeline asks one question for all its stages, and an independent group asks one
 question per distinct decision but submits every member. The rule that `permission_prompt_shown`
-and `permission_decision` counts match does not extend to this event: a cancelled or failed call
-has a wait and shown events but no decision.
+and `permission_decision` counts match, apart from search approvals that were not saved, does not
+extend to this event: a cancelled or failed call has a wait and shown events but no decision. A
+search approval that was not saved also has no decision, but its wait says `answered`.
 
 The record's `timestamp` is when it was appended, an approximation of the moment the wait ended,
 so the wait covered roughly `timestamp − waited_ms` to `timestamp`, at millisecond precision.
@@ -235,10 +256,12 @@ type that does not implement `isRecord()` cannot be a record.
 
 ```
 ~/.codemeld/sessions/<folder-dir>/<session-id>.json
+~/.codemeld/sessions/<folder-dir>/<session-id>.children/<invocation-id>.json
 ```
 
-One folder-dir per launch directory (`<sha256-prefix>-<sanitized-basename>`). Each file is
-JSONL — **one JSON object per line**:
+One folder-dir per launch directory (`<sha256-prefix>-<sanitized-basename>`). The second line is a
+child agent's file ([below](#child-agents-their-own-files-and-their-records)); a session that
+started no child agent has no `.children` folder. Each file is JSONL — **one JSON object per line**:
 
 - **Line 1** is the metadata record: `{"type":"metadata","metadata":{…}}`. It is **not** a
   `Record` — `Session.Records[0]` is the first *later* line, not the metadata.
@@ -283,6 +306,60 @@ A failed compaction writes a `slash_command` record with `outcome: "error"` and 
 onto the still-open parent, and **no** `session_forked`. The parent stays active and appendable. A
 failure after the child was already published leaves that child on disk as a complete, unlocked,
 resumable session; nothing scans for or activates it.
+
+## Child agents: their own files and their records
+
+A child agent is a `general_agent` call: the model hands part of the work to a second agent loop,
+which can start child agents of its own. In this section the **main file** is the session file, and
+a **child file** is the file one child agent writes.
+
+**One file per child agent.** Each child agent writes
+`<session-id>.children/<invocation-id>.json` beside the main file. A child agent started by another
+child agent writes to the same folder, not to a folder of its own. The invocation id in the name is
+also the `id` in the file's metadata and the `invocation_id` on the child's records in the main file.
+
+A child file is an ordinary session file, so `codemeld sessions show <path>` reads it. It is not a
+session you can resume, and `codemeld sessions list` never lists it. `/fork` and `/compact` do not
+copy child files; they stay beside the session that started them.
+
+**Deleting.** Deleting a session, or its removal when it gets too old, also removes its `.children`
+folder, under the same lock as the main file. The folder goes first: if it cannot be removed, the
+main file stays, so a later delete finds both again. If the folder is a symbolic link, only the link
+is removed, never what it points at (`deleteSessionUnderLock` in
+`internal/sessions/deletesession.go`).
+
+**What a child file stores.** The child's full transcript: the instruction it was given, its
+reasoning, its tool calls with their arguments, the results (including the contents of files it
+read), its replies, and its turn records. It is as sensitive as the main file and has the same
+protection: only your user account can read or write it. The instruction is on disk before the
+child's first request to the provider.
+
+An API key that codemeld's OpenAI-compatible client sent is replaced with `[REDACTED]` in the
+provider error text it records, in main and child files alike. Session files written before codemeld
+did this keep the text they recorded.
+
+**What stays in the main file.** The child's permission, command, read, and skill-load records are in
+the main file, marked with the child's `child_invocation_id`. The main file also has these four
+records about child agents, defined in `internal/events/subagent.go`:
+
+- **`child_agent_start`** is saved to disk before the child's first request. It names the model, the
+  paths the child may change, and the instruction's length and digest, not its text. A child agent
+  started by another child agent also carries `caller_invocation_id`, the invocation id of the agent
+  that started it.
+- **`child_agent_end`** is saved to disk when the child ends, also when it was cancelled. It says how
+  the child ended and what it changed, and adds up what the child used: `input_tokens`,
+  `output_tokens`, `cached_input_tokens`, and `cost_usd`. A missing value means the
+  provider did not report it; `0` is a reported zero. The matching `_partial` flag (such as
+  `cost_usd_partial`) marks a value that is only a lower bound. The record also carries the
+  `upstream_provider`, and after a failed provider request the `failure_phase` and `http_status`. If codemeld itself is killed while the child runs, there is no end record.
+- **`child_tool_refused`** records a tool call codemeld refused because of what a child agent may
+  use: `not_available` (child agents do not get that tool) or `read_only_child` (this child may not
+  change files). It holds the tool's name and the call's id, never its arguments.
+- **`child_agent_start_failed`** records a child agent that another child agent tried to start and
+  that never started. It holds the caller's invocation id, the call's id, and a `reason` code
+  (`childStartFailureReasons` in the same file), never the instruction or the error text. When the
+  main agent's own call fails to start a child, there is no such record: the main file already has
+  that call and its result.
 
 ## Tracing a stuck child process back to its session
 
@@ -389,9 +466,9 @@ A `turn_terminal` with no `provider_round_trip` beside it is normal: some rounds
 there is anything to time (a refused credential, a cancel before dispatch). The reverse is the
 signal worth chasing — a round that recorded its timing and then never recorded how it ended.
 
-`codemeld sessions doctor <id|path>` derives both from the file for you. It reports a
-non-`completed`, non-`cancelled` `turn_terminal` as an error, and reports a correlated
-`provider_round_trip` that no `turn_terminal` ever closed as an error with
+`codemeld sessions doctor <id|path>` derives both for you, from the main file and every child
+agent's file. It reports a non-`completed`, non-`cancelled` `turn_terminal` as an error, and
+reports a correlated `provider_round_trip` that no `turn_terminal` ever closed as an error with
 `reason=incomplete_round`. Each finding carries its `turn_id`, `round_id`, `outcome`, and — where
 the outcome has one — its `failure_phase`, so you can find the round in the file. It never
 carries response text or tool arguments; use `sessions show` when you need the content.
@@ -409,7 +486,28 @@ Two absences are deliberately **not** findings. A `provider_round_trip` with no 
 `round_id` at all was written before those fields existed: it says nothing either way about
 completion, so it is left alone. And a request that is still running has not written its round
 trip yet, so a live session in the middle of a turn reports clean rather than accusing the turn
-the user is still waiting on.
+the user is still waiting on. A child agent that is still running is the exception (below).
+
+**Which agent failed.** `doctor` labels every finding `root` (the main agent) or `child` with the
+child's invocation id, provider, and model. The report opens with `agents with failures`, one line
+for each agent with an error or an HTTP failure. Agents with an HTTP failure come first and show its
+status, such as `HTTP 402`. Child agents add these findings:
+
+- **Error:** a child with no `child_agent_end` (`no_end_record`): it never finished, its end was
+  lost, or it is still running. Also a child whose changes could not be undone
+  (`rollback_unrecovered`).
+- **Warning:** a `child_agent_start_failed` record, and a child file that is missing or unreadable.
+  Sessions recorded before child agents had files get the missing-file warning for each child.
+- **Info:** a child file with no `child_agent_start`, and a repeated invocation id.
+
+Tools refused to a child agent are not findings; `sessions permissions` counts them.
+
+When a tool call fails inside a child agent in a way that stops its turn, the error message names
+the main session and then the child, because `doctor` takes the main session's id:
+
+```text
+run `codemeld sessions doctor <session-id>` to see what was recorded (child agent <invocation-id>)
+```
 
 **When codemeld refuses to send a request: phase `request`.** A round whose request codemeld
 refused to build or send (for example a tool name the provider would reject, or a request that
@@ -442,6 +540,14 @@ not count `reasoning_details`.
 The OpenAI ChatGPT adapter drops reasoning events before they reach the round, so even `chunks` 0
 and `reasoning_chars` 0 do not prove the provider sent nothing. Both are left out of the record
 when 0, and older records never have them, so a missing counter means 0 or not measured.
+
+**What each request used.** A `provider_round_trip` also carries that one request's `input_tokens`,
+`output_tokens`, `cached_input_tokens`, and `cost_usd`, each only when the provider reported it. When
+the model asked for tools, the record is on disk before those tools run, so a run killed during a
+long command keeps the usage of the requests before it. The turn's `model_response` adds up the same
+requests, so never add the two together: the reports take a turn's usage from its round trips only
+when its `model_response` is missing. One gap remains: a request still in flight when the process is
+killed leaves no record, and the provider can still charge for it.
 
 **Nothing here is replayed.** The lifecycle records exist to make an interrupted turn *visible*,
 not to resume it. `doctor` is read-only — it never writes, repairs, re-sends, or re-runs anything
@@ -573,7 +679,7 @@ codemeld sessions show <session-id|path> --kind model_response --last 1 --json
 
 `codemeld sessions doctor <id|path>` reports anomalies and incomplete turns (above),
 `codemeld sessions permissions <id|path>` lists requests that reached the approval step,
-including requests cancelled before a prompt was displayed — in record order, each with its decision or `pending` — followed by a count of the
+including requests cancelled before a prompt was displayed and search approvals that could not be saved — in record order, each with its decision or `pending` — followed by a count of the
 authorizations that never prompted (`permission_matched`) grouped by `outcome_source`, then a
 separate block of [System One checks](system-one.md) (`permission_system_one_check`), and then the
 explicit revocation requests (`permission_revoke_requested`), and
@@ -588,12 +694,16 @@ same facts as one machine-readable document:
 
 - **What the approval requested.** A granted row says `grant=allow_once` when the decision carried
   no grant fields, and otherwise names the requested grant kind (`session` / `folder` / `global` for
-  a path subject, `session` / `project` for a host subject), the folder or host, and the grant
+  a path subject, `session` / `project` for `web_fetch`, `global` for `web_search`), the folder or
+  host, and the grant
   subject — which may be wider than the requested one. Grant fields record the requested grant;
   check later `permission_persist_failed` records before treating folder/global/project persistence
-  as successful. A global grant is named by its
-  kind alone: its recorded scope is the all-paths sentinel, not a folder, and is never printed as a
-  path.
+  as successful. A global grant for a path subject is printed without a folder: its recorded scope is
+  the all-paths sentinel, not a folder, and is never printed as a path. A global `web_search` grant
+  has a host and no path, so its row says
+  `grant=global grant_host=mcp.exa.ai grant_subject="web_search"`. A search approval that could not
+  be saved has no decision, so it leaves one search row `pending`. That can be a later search's row:
+  the report gives a decision to the earliest unanswered prompt for the same subject and host.
 - **Whether the prompt broadened an earlier approval.** A prompt is flagged as a scope escalation
   when its own `path_scope` strictly contains a folder an earlier decision in the same session
   already granted *and* that decision's `grant_subject` covers this request under the same rule live
@@ -613,14 +723,20 @@ same facts as one machine-readable document:
   margin can be reviewed (`renderPermissions`, `internal/cli/sessions.go`). The event's fields,
   validation rules and reason values are in `PermissionSystemOneCheck` and `systemOneReasons` in
   `internal/events/payloads.go`.
-- **Which grants a human explicitly revoked.** The report ends with the `permission_revoke_requested`
-  records, in record order, each naming the removed grant's own kind, subject, scope, and grant kind
-  (and a literal grant's `argument_hash`). It counts them even when there are none, and it reads
+- **Which grants a human explicitly revoked.** The main agent's part ends with the
+  `permission_revoke_requested` records, in record order, each naming the removed grant's own kind,
+  subject, scope, and grant kind (and a literal grant's `argument_hash`). It counts them even when there are none, and it reads
   them only from those records: a grant missing from a settings file with no such record produces no
   row, and a session written before the event existed reports zero rather than being back-filled.
+- **What each child agent was allowed and refused.** Everything above covers the main agent only. A
+  child agent never asks anyone, so none of its records is listed as a prompt. The report ends with
+  one group per child agent, named by invocation id, provider, and model: its non-prompted decisions
+  by source, the requests refused before approval, the requests denied because a child agent cannot
+  ask, the tools it was refused (`child_tool_refused`) by tool and reason, and the child agents it
+  failed to start (`child_agent_start_failed`) by reason.
 
-The marker is a historical read of one file. It is never a live authorization decision and changes
-nothing about what is allowed.
+The scope-escalation flag is a historical read of the recorded session. It is never a live
+authorization decision and changes nothing about what is allowed.
 
 ## Web research: what the file can and cannot tell you
 
@@ -719,8 +835,35 @@ carrying session content.
 
 `codemeld sessions summary <id|path>` aggregates records the session already stores — it adds no
 new event and derives no number the file does not support. `--json` emits the same facts as one
-machine-readable document, with the resolved path under `session`. Six limits decide how to read
+machine-readable document, with the resolved path under `session`. Seven points decide how to read
 it.
+
+**The agents section counts each agent once.** It has a `root` row for the main agent's own model
+calls, one row per child agent, and a `combined` total. A child started by another child is listed
+under it, and its usage is never part of its caller's row. A child row shows its caller, provider and
+model, the requests it started, how it ended (with `http <status>` when it ended on an HTTP failure),
+its tokens and cost, and the path and status of its file. To read what that child did, pass the path
+to `codemeld sessions show`.
+
+A child's usage comes from one source, named in `usage_source`, and the first that exists wins:
+
+1. `file`: the `model_response` in the child's file, plus the round trips of any turn that has none.
+2. `rounds`: the `provider_round_trip` records in that file.
+3. `end record`: the `child_agent_end` totals in the main file, used only when the child's file is
+   missing or unreadable.
+
+`none` means no source had usage. The end record repeats what the child's file holds, so never add
+the two together.
+
+In this section an unknown cost or token count is `unavailable`, never zero. A known one with any
+part missing or partial is a lower bound, shown as `≥ $x` for cost, and a value is exact only when
+every part of it is. So one child with an unknown cost makes the `combined` cost a lower bound at
+best. A child file with no `child_agent_start` in the main file is named in a note and left out of
+`combined`, which is then a lower bound too.
+
+For sessions recorded before child agents had files, a child row shows only the model, the requests
+it started, and how it ended; its usage is `unavailable`. With `--json` the section is `root`,
+`agents`, and `combined`. The `totals` described below cover the main file only.
 
 **It is an execution-record summary, not a table of every tool call.** The file keeps two distinct
 durable lifecycles, and the report keeps them apart:
@@ -763,9 +906,11 @@ Provider/model pairs are the de-duplicated union of `provider_round_trip` and `m
 session recorded before round trips existed still shows what it ran on.
 
 **Cached tokens and cost are reported as availability, not as bare numbers.** Input and output tokens are
-plain sums of `model_response`. Cached input tokens are not: an absent `cached_input_tokens` means
-the provider did not report the value, and `cached_input_tokens_partial` marks a present value as a
-known lower bound. So the report shows an **exact** total only when every contributing response
+plain sums of `model_response`, plus the round trips of a turn that ended without one, such as a
+killed turn; for cached tokens and cost, each of those round trips counts as a partial response, or
+as one that did not report the value. Cached input tokens are not plain sums: an absent
+`cached_input_tokens` means the provider did not report the value, and
+`cached_input_tokens_partial` marks a present value as a known lower bound. So the report shows an **exact** total only when every contributing response
 reported a non-partial value (a reported zero counts as reported), a **lower bound** (`>= n`) as
 soon as any response omitted it or marked it partial, and **unavailable** when no response reported
 it at all. This is the same accounting `/context` uses live.
@@ -778,10 +923,10 @@ one of them carried no cost, so its value is a lower bound. The cost is assumed 
 OpenRouter's convention: a custom provider's `usage.cost` is recorded and summed the same way, and
 its currency is neither checked nor converted. **Exact** means every recorded `model_response`
 reported a complete, non-partial cost — not that the total matches the provider's bill. A request
-that recorded no cost can still be charged: an interrupted or failed attempt with no final usage,
-or a child agent's turns, which run on an in-memory session and are never recorded in this file. A
-failed tool turn can still record the cost of its completed rounds, so a failed turn does not
-always lack cost. Costs are stored and summed as float64, so the total carries ordinary
+that recorded no cost can still be charged, such as an interrupted or failed attempt with no final
+usage. A child agent's cost is not in `totals`; it is in the agents section above. A failed tool turn can
+still record the cost of its completed rounds, so a failed turn does not always lack cost.
+Costs are stored and summed as float64, so the total carries ordinary
 floating-point rounding and is not exact to the credit; the text report prints the shortest
 decimal that round-trips the stored value.
 

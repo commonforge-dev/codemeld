@@ -102,6 +102,15 @@ var hostFreshOptionsInOrder = []promptOptionRow{
 	{OptionDeny, "deny"},
 }
 
+const SearchAllowLabel = "Allow across all projects"
+
+const SearchApprovalNotice = SearchAllowLabel + " is saved permanently in your global settings and covers web_search in every trusted project. Deny refuses only this request."
+
+var searchOptionsInOrder = []promptOptionRow{
+	{OptionDeny, "Deny"},
+	{OptionAllowGlobal, SearchAllowLabel},
+}
+
 var promptMnemonics = map[PromptOption]rune{
 	OptionAllowOnce:     'o',
 	OptionDeny:          'd',
@@ -261,6 +270,12 @@ type PromptRequest struct {
 
 func (r PromptRequest) isHost() bool { return r.Kind == SubjectHost }
 
+func (r PromptRequest) isSearch() bool { return r.isHost() && r.HostTool == "web_search" }
+
+func (r PromptRequest) searchApprovable() bool {
+	return r.Host == exaSearchHost && !r.FreshConfirmation && !r.ProjectUntrusted
+}
+
 // IsDirectCommand reports whether the subject is a direct command. The
 // subject-scope sub-choice attaches to a grant-creating selection when this is
 // true (literal-command and structured-tool subjects are fixed and offer no
@@ -398,6 +413,12 @@ func mcpFactLines(req PromptRequest) []string {
 }
 
 func promptOptionsFor(req PromptRequest) []promptOptionRow {
+	if req.isSearch() {
+		if !req.searchApprovable() {
+			return searchOptionsInOrder[:1:1]
+		}
+		return searchOptionsInOrder
+	}
 	if req.MCPServer != "" {
 		return mcpPromptOptions(req)
 	}
@@ -473,6 +494,12 @@ func renderHostPreview(req PromptRequest) string {
 
 func hostFactLines(req PromptRequest) []string {
 	lines := []string{"", "Host: " + permissions.PromptHostFact(req.Host)}
+	if req.isSearch() {
+		if !req.searchApprovable() {
+			return append(lines, "", "This web_search request cannot be approved.")
+		}
+		return append(lines, "", SearchApprovalNotice)
+	}
 	if req.DirectHTTPFallback {
 		lines = append(lines, hostDirectHTTPDisclosure)
 	}
@@ -864,6 +891,10 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 			a.completePrompt(decisionCh, PromptDecision{Option: opt})
 			return
 		}
+		if req.isSearch() {
+			a.completePrompt(decisionCh, PromptDecision{Option: opt})
+			return
+		}
 		if req.IsDirectCommand() && (opt.createsGrant() || opt == OptionAlwaysOutside) {
 			a.showScopeChooser(req, opt, decisionCh)
 			return
@@ -918,6 +949,12 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 			preview.ScrollTo(row, col)
 			return nil
 		case tcell.KeyRune:
+			if req.isSearch() {
+				if unicode.ToLower(ev.Rune()) == promptMnemonics[OptionDeny] {
+					selectOption(0)
+				}
+				return nil
+			}
 			if index, ok := promptMnemonicIndex(opts, ev.Rune()); ok {
 				if requestShown || opts[index].Option == OptionDeny {
 					list.SetCurrentItem(index)
@@ -1010,10 +1047,13 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 		}
 		return x + 1, y + 1, max(0, width-2), max(0, height-2)
 	})
+	pressedRow, clicked := -1, false
 	body.SetMouseCapture(func(action tview.MouseAction, event *tcell.EventMouse) (tview.MouseAction, *tcell.EventMouse) {
 		if event == nil || !body.InRect(event.Position()) {
 			return action, event
 		}
+		inherited := action == tview.MouseLeftDoubleClick && !clicked
+		clicked = clicked || action == tview.MouseLeftClick
 		if event.Modifiers()&tcell.ModShift != 0 {
 			return action, nil
 		}
@@ -1034,10 +1074,18 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 			return tview.MouseConsumed, nil
 		case tview.MouseLeftDown:
 			a.app.SetFocus(list)
+			pressedRow = promptRowAt(list, event)
 			return tview.MouseConsumed, nil
-		case tview.MouseLeftClick:
+		// tview reports the second of two quick clicks as a double-click, wherever each one landed.
+		case tview.MouseLeftClick, tview.MouseLeftDoubleClick:
 			if !list.InRect(event.Position()) {
 				a.app.SetFocus(list)
+				return tview.MouseConsumed, nil
+			}
+			// A press or double-click that began before this prompt opened must not choose for the user.
+			if row := promptRowAt(list, event); req.isSearch() && row >= 0 && row == pressedRow && !inherited {
+				list.SetCurrentItem(row)
+				selectOption(row)
 				return tview.MouseConsumed, nil
 			}
 		}
@@ -1053,6 +1101,22 @@ func (a *App) buildPromptOverlay(req PromptRequest, decisionCh chan<- PromptDeci
 	}
 	body.SetTitle(title)
 	return body, list
+}
+
+func promptRowAt(list *wrapList, event *tcell.EventMouse) int {
+	x, y := event.Position()
+	left, top, width, height := list.GetInnerRect()
+	if x < left || x >= left+width || y < top || y >= top+height {
+		return -1
+	}
+	line := y - top + list.offset
+	for i, rows := range list.wrapped(width) {
+		if line < len(rows) {
+			return i
+		}
+		line -= len(rows)
+	}
+	return -1
 }
 
 // PromptUser presents the permission prompt as a modal overlay on the running

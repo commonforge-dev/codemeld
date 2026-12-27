@@ -449,6 +449,8 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 		conf.connectAsker = terminal.askConnect
 	}
 	authorizer := newHeadlessAuthorizer(cache, storeAccessor, modeActive, terminal, stderrNoticeRenderer{w: stderr})
+	authorizer.globalSettingsPath = SettingsPath(result.Home)
+	authorizer.projectTrusted = result.TrustDecision.Trusted
 	authorizer.declaredWrite = declaredWrite
 	authorizer.declaredDelete = declaredDelete
 	authorizer.executionConstrained = execution.SelfTestPassed
@@ -590,7 +592,7 @@ func runHeadlessTurn(ctx context.Context, session *sessions.Store, cache *config
 	// Publish the very values this turn's Deps carry, before the loop can dispatch a general_agent
 	// call, so the child's inherited parent cannot drift from the turn that emitted the call.
 	if len(generalAgentParent) > 0 {
-		generalAgentParent[0].publish(sel, source, modeName, systemPrompt)
+		generalAgentParent[0].publish(sel, source, modeName, systemPrompt, nil)
 	}
 
 	flush := headlessFlushHook(ctx, session, surface)
@@ -881,6 +883,8 @@ type headlessAuthorizer struct {
 	terminal           *terminalPrompter
 	folderSettingsPath string
 	localSettingsPath  string
+	globalSettingsPath string
+	projectTrusted     bool
 	notices            tui.NoticeRenderer
 	declaredCommands   []permissions.DeclaredCommand
 	declaredWrite      map[string]bool
@@ -952,12 +956,14 @@ func newHeadlessAuthorizer(cache *config.Cache, activeStore func() *sessions.Sto
 // excluded: a grant would not have changed them, so the no-approval summary must not claim them
 // or suggest a grant that Plan would still ignore.
 func (a *headlessAuthorizer) Authorize(ctx context.Context, req permissions.MatchRequest, disp dispatch.PromptDisplay, modeCtx permissions.ModeContext) (permissions.Decision, error) {
+	if !a.projectTrusted && isWebSearchRequest(req) {
+		return a.capRefusals(untrustedSearchDenial(), req, disp), nil
+	}
 	release, err := a.inflight.acquire(ctx, inflightKeyOf(req))
 	if err != nil {
 		return permissions.Decision{}, err
 	}
 	defer release()
-	identity := permissions.CacheIdentity(req)
 
 	if m, ok := callMode(ctx, a.modeActive); ok {
 		modeCtx.Mode = m
@@ -1057,13 +1063,17 @@ func (a *headlessAuthorizer) Authorize(ctx context.Context, req permissions.Matc
 		}
 	}
 	dec.DenyEnvelope = permissions.BuildUnattendedDenyEnvelope(reason)
-	refusals := a.countRefusal(identity)
+	return a.capRefusals(dec, req, disp), nil
+}
+
+func (a *headlessAuthorizer) capRefusals(dec permissions.Decision, req permissions.MatchRequest, disp dispatch.PromptDisplay) permissions.Decision {
+	refusals := a.countRefusal(permissions.CacheIdentity(req))
 	dec.WrapUp = refusals >= maxRefusalsPerCall
 	if refusals == maxRefusalsPerCall {
 		a.notices.Notice(fmt.Sprintf("codemeld: %s was refused %d times; the run ended with a final answer and no further tool use",
 			refusedCallLabel(disp, req), maxRefusalsPerCall))
 	}
-	return dec, nil
+	return dec
 }
 
 // countRefusal counts per turn-cache identity because an identical repeat is answered from that
@@ -1136,13 +1146,17 @@ func (a *headlessAuthorizer) promptShownEmitter(ctx context.Context, store *sess
 
 func (a *headlessAuthorizer) persistGrant(store *sessions.Store, requestPath string) func(permissions.PermissionEntry) (permissions.PermissionEntry, error) {
 	return func(entry permissions.PermissionEntry) (permissions.PermissionEntry, error) {
-		if entry.GrantKind != folderGrantKind && entry.GrantKind != projectGrantKind {
+		target := a.localSettingsPath
+		exaSearch := permissions.PermissionEntry{Kind: matchKindTool, Subject: webSearchToolName, HostScope: exaSearchHost, GrantKind: globalGrantKind, Layer: entry.Layer}
+		if entry == exaSearch {
+			target = a.globalSettingsPath
+		} else if entry.GrantKind != folderGrantKind && entry.GrantKind != projectGrantKind {
 			return permissions.DegradeGrant(entry, requestPath),
 				fmt.Errorf("bootstrap: a headless run cannot persist a %s grant", entry.GrantKind)
 		}
 		persisted, created, err := permissionpersist.PersistGrantReportingCreate(
-			store, a.notices, a.localSettingsPath, requestPath, entry)
-		if created {
+			store, a.notices, target, requestPath, entry)
+		if created && target == a.localSettingsPath {
 			a.announceLocalSettings()
 		}
 		return persisted, err

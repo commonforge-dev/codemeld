@@ -2686,26 +2686,35 @@ func TestTurnController_ResetsPermissionTurnCachePerSubmittedToolTurn(t *testing
 	app := tui.New(nil)
 	app.SetActiveStore(store)
 	cache := providerCache(t, cwd)
-	var prompts int
+	run := &fakeDispatchRunner{}
+	var prompts, completedTurns int
 	authorizer := newProductionAuthorizer(app, cache, permissions.NewTurnCache(), newPromptGateBuilder(func(tui.PromptRequest) (tui.PromptDecision, error) {
 		prompts++
+		if got := run.callCount(); got != completedTurns {
+			t.Errorf("runner executions at approval %d = %d, want %d (approval must precede execution)", prompts, got, completedTurns)
+		}
 		return tui.PromptDecision{Option: tui.OptionAllowOnce}, nil
 	}), home, cwd, mode.NewActiveState(mode.Build, mode.SourceDefault))
 
 	ctl := newTurnController(context.Background(), &recordingSurface{}, cache,
 		turnSelection("openai", "gpt-5.5", model.EffortDefault), nil, authorizer)
-	ctl.setToolDispatcher(newProductionToolDispatcher(tools.NewRegistry(), &fakeDispatchRunner{}, authorizer, home, cwd, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{}))
+	ctl.setToolDispatcher(newProductionToolDispatcher(tools.NewRegistry(), run, authorizer, home, cwd, func() *sessions.Store { return store }, cache.MaxToolOutputBytes(), securitystate.Policy{}))
 
 	for i := 0; i < 2; i++ {
 		if err := ctl.dispatch(store, time.Time{}); err != nil {
 			t.Fatalf("dispatch %d error = %v", i+1, err)
 		}
 		turns.Wait()
+		completedTurns++
+
+		if prompts != completedTurns {
+			t.Fatalf("prompts after turn %d = %d, want %d (allow-once must be reset between submitted turns)", completedTurns, prompts, completedTurns)
+		}
+		if got := run.callCount(); got != completedTurns {
+			t.Fatalf("runner executions after turn %d = %d, want %d", completedTurns, got, completedTurns)
+		}
 	}
 
-	if prompts != 2 {
-		t.Fatalf("prompts = %d, want 2 (allow-once must be reset between submitted turns)", prompts)
-	}
 	if providerCalls != 4 {
 		t.Fatalf("provider calls = %d, want 4 (two tool-call rounds plus two final answers)", providerCalls)
 	}
@@ -6357,7 +6366,7 @@ func discoveredWithEfforts(id string, efforts ...string) config.DiscoveredModel 
 func publishParentTurn(h *parentTurnHolder, active *model.ActiveState, modeActive *mode.ActiveState) {
 	sel, source, _ := active.Current()
 	m, _ := modeActive.Current()
-	h.publish(sel, source, string(m), "prompt for "+string(m)+"/"+sel.ID)
+	h.publish(sel, source, string(m), "prompt for "+string(m)+"/"+sel.ID, nil)
 }
 
 // generalAgentTestBinding binds a holder that has already published the states as they read now,
@@ -9168,7 +9177,9 @@ type childModeHarness struct {
 	cache      *config.Cache
 	home       string
 	store      *sessions.Store
+	parent     *parentTurnHolder
 	script     []childModeRound
+	requests   []provider.Request
 	advertised [][]string
 	ran        []string
 }
@@ -9186,6 +9197,7 @@ func newChildModeHarness(t *testing.T, published mode.Mode, wiring string) *chil
 	newVCSActionRunner = func() cmdrunner.Runner { return inner }
 	t.Cleanup(func() { newVCSActionRunner = prevVCS })
 	client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+		h.requests = append(h.requests, req)
 		h.advertised = append(h.advertised, toolNames(req.Tools))
 		next := childModeRound{chunks: [][]byte{contentChunk("done"), finishChunk("stop")}}
 		if len(h.script) > 0 {
@@ -9217,6 +9229,7 @@ func newChildModeHarness(t *testing.T, published mode.Mode, wiring string) *chil
 	}
 	parent := &parentTurnHolder{}
 	publishParentTurn(parent, active, h.modeActive)
+	h.parent = parent
 	guard := mustProtectedStatePolicy(t, home, cache.ProjectRoot(), nil)
 	factory := &toolRegistryFactory{active: &ActiveVCS{Template: productVettedGitTemplate(t), RepoRoot: project}}
 	reg, err := realizeToolRegistry(factory, cache, turnStore, home, project, guard, generalAgentBinding{parent: parent, notices: &recordingNotices{}, confinement: bound})
@@ -9443,6 +9456,121 @@ func TestGeneralAgentBinding_NestedChildrenRunOnlyOnTheMainTurnsModel(t *testing
 		if start.ProviderID != "openai" || start.ModelID != "gpt-5.5" || start.Effort != "high" {
 			t.Fatalf("start %d = %s/%s/%s, want the main turn's openai/gpt-5.5/high", i, start.ProviderID, start.ModelID, start.Effort)
 		}
+	}
+}
+
+func (h *childModeHarness) publishChildSelection(child *model.Selection) {
+	h.parent.publish(model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: "high"}, model.SourceProject, "build", "main prompt", child)
+}
+
+func (h *childModeHarness) assertChildrenRanOn(t *testing.T, starts, requests int, modelID, effort string, chosen bool) {
+	t.Helper()
+	got := decodeStoreEvents[events.ChildAgentStart](t, h.store, events.KindChildAgentStart)
+	if len(got) != starts {
+		t.Fatalf("children started = %d, want %d", len(got), starts)
+	}
+	for i, start := range got {
+		if start.ProviderID != "openai" || start.ModelID != modelID || start.Effort != effort || start.ModelChosen != chosen {
+			t.Fatalf("start %d = %s/%s/%s chosen=%v, want openai/%s/%s chosen=%v", i, start.ProviderID, start.ModelID, start.Effort, start.ModelChosen, modelID, effort, chosen)
+		}
+	}
+	if len(h.requests) != requests {
+		t.Fatalf("provider requests = %d, want %d", len(h.requests), requests)
+	}
+	for i, req := range h.requests {
+		if req.Model != modelID || req.Effort != effort {
+			t.Fatalf("request %d = %s/%s, want %s/%s", i, req.Model, req.Effort, modelID, effort)
+		}
+	}
+}
+
+func (h *childModeHarness) assertRefusedWithoutAChild(t *testing.T, res turn.ToolResult, want string) {
+	t.Helper()
+	if !strings.HasPrefix(res.Content, want+"\n") {
+		t.Fatalf("general_agent result = %q, want the refusal %q", res.Content, want)
+	}
+	if h.childStarts(t) != 0 || len(h.requests) != 0 {
+		t.Fatalf("children started = %d, provider requests = %d; want none", h.childStarts(t), len(h.requests))
+	}
+}
+
+func modelGeneralAgentCall(modelID, effort string) turn.AssembledToolCall {
+	return structuredCall("g1", subagenttool.ToolName, map[string]any{"instructions": "look", "model": modelID, "effort": effort})
+}
+
+func TestGeneralAgentBinding_AChildRunsOnTheTurnsChildSelection(t *testing.T) {
+	for name, call := range map[string]turn.AssembledToolCall{
+		"omitted":    readOnlyGeneralAgentCall("g1"),
+		"exact pair": modelGeneralAgentCall("openai/gpt-6", "xhigh"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newChildModeHarness(t, mode.Build, "shared")
+			h.publishChildSelection(&model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"})
+
+			h.call(t, false, call, mode.Build, mode.Build)
+			h.assertChildrenRanOn(t, 1, 1, "gpt-6", "xhigh", true)
+		})
+	}
+}
+
+func TestGeneralAgentBinding_TheMainPairIsRefusedUnderAChildSelection(t *testing.T) {
+	h := newChildModeHarness(t, mode.Build, "shared")
+	h.publishChildSelection(&model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"})
+
+	res := h.call(t, false, modelGeneralAgentCall("openai/gpt-5.5", "high"), mode.Build, mode.Build)
+	h.assertRefusedWithoutAChild(t, res, "general_agent: a child agent runs on the main agent's model and effort; leave out model and effort")
+}
+
+func TestGeneralAgentBinding_AChildSelectionEndsWithTheNextPublishedTurn(t *testing.T) {
+	h := newChildModeHarness(t, mode.Build, "shared")
+	h.publishChildSelection(&model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"})
+	h.publishChildSelection(nil)
+
+	h.call(t, false, readOnlyGeneralAgentCall("g1"), mode.Build, mode.Build)
+	h.assertChildrenRanOn(t, 1, 1, "gpt-5.5", "high", false)
+	for _, rec := range h.store.Records() {
+		if ev, ok := rec.(sessions.Event); ok && ev.Kind == "child_agent_start" && strings.Contains(string(ev.Payload), "model_chosen") {
+			t.Fatalf("child_agent_start = %s, want no model_chosen key", ev.Payload)
+		}
+	}
+}
+
+func TestGeneralAgentBinding_AnInvalidChildSelectionStartsNoChild(t *testing.T) {
+	for name, child := range map[string]model.Selection{
+		"undiscovered model":  {Provider: "openai", ID: "gpt-9", Effort: "xhigh"},
+		"unadvertised effort": {Provider: "openai", ID: "gpt-6", Effort: "high"},
+		"unknown provider":    {Provider: "absent", ID: "gpt-6", Effort: "xhigh"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newChildModeHarness(t, mode.Build, "shared")
+			h.publishChildSelection(&child)
+
+			res := h.call(t, false, readOnlyGeneralAgentCall("g1"), mode.Build, mode.Build)
+			h.assertRefusedWithoutAChild(t, res, "general_agent: no model is resolvable, so no child agent can start")
+		})
+	}
+}
+
+func TestGeneralAgentBinding_AGrandchildRunsOnTheTurnsChildSelection(t *testing.T) {
+	h := newChildModeHarness(t, mode.Build, "shared")
+	h.publishChildSelection(&model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"})
+	h.script = []childModeRound{nestedReaderRound(nil)}
+
+	h.call(t, false, readOnlyGeneralAgentCall("g1"), mode.Build, mode.Build)
+	h.assertChildrenRanOn(t, 2, 3, "gpt-6", "xhigh", true)
+}
+
+func TestGeneralAgentBinding_AChildSelectionSnapshotIsUserChosen(t *testing.T) {
+	cache, home, project, active, modeActive := generalAgentFixture(t)
+	store := mkStore(t)
+	binding := generalAgentTestBinding(active, modeActive)
+	binding.parent.publish(model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: "high"}, model.SourceProject, "build", "main prompt",
+		&model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"})
+	deps := binding.deps(generalAgentRegistry(t, cache, home, project, active, modeActive), cache, func() *sessions.Store { return store }, home, project, mustProtectedStatePolicy(t, home, cache.ProjectRoot(), nil))
+
+	snap, ok := deps.Snapshot(t.Context())
+	if !ok || !snap.Chosen || snap.ModelSource != "picker" {
+		t.Fatalf("snapshot ok=%v chosen=%v source=%q, want a chosen picker selection", ok, snap.Chosen, snap.ModelSource)
 	}
 }
 

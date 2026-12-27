@@ -571,3 +571,114 @@ func TestSkillCommand_LoadRecordFollowsActiveStoreSwap(t *testing.T) {
 		t.Fatalf("new store skill_loaded events = %d, want 1", len(got))
 	}
 }
+
+type childSkillRun struct {
+	ctx       *childSkillContext
+	submitted []string
+	children  []childSubmit
+	lookups   [][2]string
+}
+
+type childSubmit struct {
+	text  string
+	child ChildModel
+}
+
+type childSkillContext struct {
+	fakeHost
+	retained bool
+}
+
+func (c *childSkillContext) RetainInput()                             { c.retained = true }
+func (c *childSkillContext) Registry() *Registry                      { return nil }
+func (c *childSkillContext) AppendSlashCommand(Outcome, string) error { return nil }
+
+func runChildSkill(t *testing.T, layer skills.Layer, found, accept bool, edit func(*SkillDeps)) *childSkillRun {
+	t.Helper()
+	r := &childSkillRun{ctx: &childSkillContext{fakeHost: *newFakeHost()}}
+	deps := SkillDeps{
+		Submit:      func(text string) bool { r.submitted = append(r.submitted, text); return accept },
+		ReplaceEcho: func(string) {},
+		ChildModel: func(skill, sha256 string) (ChildModel, bool) {
+			r.lookups = append(r.lookups, [2]string{skill, sha256})
+			return ChildModel{"openai", "gpt-6", "xhigh"}, found
+		},
+		SubmitChild: func(text string, child ChildModel) bool {
+			r.children = append(r.children, childSubmit{text, child})
+			return accept
+		},
+	}
+	if edit != nil {
+		edit(&deps)
+	}
+	s := skill("my-skill", "Do $ARGUMENTS")
+	s.Layer = layer
+	cmds, _ := SkillCommands([]skills.Skill{s}, deps)
+	if err := cmds[0].Handler(r.ctx, []string{"it"}); err != nil {
+		t.Fatalf("handler error = %v", err)
+	}
+	return r
+}
+
+func TestSkillCommand_GlobalSkillSettingSubmitsWithItsChildModel(t *testing.T) {
+	r := runChildSkill(t, skills.Global, true, true, nil)
+
+	if want := [][2]string{{"my-skill", "d93a95a0946d6233fedec409b0d26fa2608c9719858d84790fedc0e7be174a7a"}}; !slices.Equal(r.lookups, want) {
+		t.Errorf("setting lookups = %q, want %q", r.lookups, want)
+	}
+	if want := []childSubmit{{"Do it", ChildModel{"openai", "gpt-6", "xhigh"}}}; !slices.Equal(r.children, want) {
+		t.Errorf("child submits = %+v, want %+v", r.children, want)
+	}
+	if len(r.submitted) != 0 {
+		t.Errorf("plain submits = %q, want none", r.submitted)
+	}
+	if want := []string{"/my-skill: child agents this turn run on openai/gpt-6 at xhigh (skill setting)"}; !slices.Equal(r.ctx.notices, want) {
+		t.Errorf("notices = %q, want %q", r.ctx.notices, want)
+	}
+	if r.ctx.retained {
+		t.Error("input kept after an accepted skill")
+	}
+}
+
+func TestSkillCommand_WithoutChildSettingSubmitsPlainly(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		layer   skills.Layer
+		found   bool
+		edit    func(*SkillDeps)
+		lookups int
+	}{
+		{"no matching setting", skills.Global, false, nil, 1},
+		{"project skill", skills.Project, true, nil, 0},
+		{"no lookup", skills.Global, true, func(d *SkillDeps) { d.ChildModel = nil }, 0},
+		{"no child submit", skills.Global, true, func(d *SkillDeps) { d.SubmitChild = nil }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runChildSkill(t, tc.layer, tc.found, true, tc.edit)
+
+			if len(r.lookups) != tc.lookups {
+				t.Errorf("setting lookups = %q, want %d", r.lookups, tc.lookups)
+			}
+			if !slices.Equal(r.submitted, []string{"Do it"}) || len(r.children) != 0 {
+				t.Errorf("plain submits = %q, child submits = %+v; want one plain submit", r.submitted, r.children)
+			}
+			if len(r.ctx.notices) != 0 || r.ctx.retained {
+				t.Errorf("notices = %q, retained = %v; want neither", r.ctx.notices, r.ctx.retained)
+			}
+		})
+	}
+}
+
+func TestSkillCommand_RefusedChildSubmitKeepsInput(t *testing.T) {
+	r := runChildSkill(t, skills.Global, true, false, nil)
+
+	if len(r.children) != 1 || len(r.submitted) != 0 {
+		t.Errorf("child submits = %+v, plain submits = %q; want one refused child submit", r.children, r.submitted)
+	}
+	if !r.ctx.retained {
+		t.Error("input was not kept after a refused submit")
+	}
+	if want := []string{"/my-skill was not sent; your input was kept"}; !slices.Equal(r.ctx.notices, want) {
+		t.Errorf("notices = %q, want %q", r.ctx.notices, want)
+	}
+}

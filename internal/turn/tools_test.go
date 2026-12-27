@@ -3387,6 +3387,40 @@ func TestToolLoop_SharedDispatchErrorNamesNoTool(t *testing.T) {
 	}
 }
 
+func TestToolLoop_DispatchFailureHintNamesASessionTheDoctorCanOpen(t *testing.T) {
+	const invocation = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a02"
+	for _, tc := range []struct{ name, folder, rootID string }{
+		{name: "short root id", folder: "project", rootID: "06h8r66qvep8"},
+		{name: "uuid root id", folder: "project", rootID: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a01"},
+		{name: "project folder named like a child folder", folder: "0a1b-app.children", rootID: "06h8r66qvep8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hint := func(store *sessions.Store) string {
+				t.Helper()
+				loop := NewToolLoop(Deps{Store: store}, nil, 1)
+				err := loop.classifyDispatch(errors.New("boom"), nil, nil)
+				var failure *DispatchFailure
+				if !errors.As(err, &failure) {
+					t.Fatalf("classifyDispatch() = %v, want a *DispatchFailure", err)
+				}
+				return failure.Error()
+			}
+			root := sessions.New(filepath.Join(t.TempDir(), tc.folder, tc.rootID+".json"), &sessions.Session{Metadata: sessions.Metadata{ID: tc.rootID}})
+			child, err := sessions.NewChildAgentStore(root, invocation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "codemeld could not complete a tool call (post_plan_failed); run `codemeld sessions doctor " + tc.rootID + "` to see what was recorded"
+			if got := hint(root); got != want {
+				t.Errorf("parent hint = %q, want %q", got, want)
+			}
+			if got, want := hint(child), want+" (child agent "+invocation+")"; got != want {
+				t.Errorf("child hint = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestToolLoop_CancelledDispatchIsNotReclassified(t *testing.T) {
 	store := storeAt(filepath.Join(t.TempDir(), "session.json"))
 	disp := &fakeDispatcher{resultFn: func(AssembledToolCall) (ToolResult, error) {
@@ -5670,4 +5704,37 @@ func TestToolLoop_CallsCarryTheTextWrittenSinceTheUsersLastMessage(t *testing.T)
 			}
 		}
 	}
+}
+
+func TestToolLoop_ARoundsUsageIsOnDiskBeforeItsToolsRun(t *testing.T) {
+	store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+	client := &scriptedClient{rounds: [][][]byte{
+		{toolCallChunk(), cachedUsageChunk(100, 20, 80)},
+		{contentChunk("all done"), finishChunk("stop")},
+	}}
+	var atDispatch []events.ProviderRoundTrip
+	disp := &fakeDispatcher{resultFn: func(AssembledToolCall) (ToolResult, error) {
+		atDispatch = providerRoundTripEvents(t, diskRecords(t, store))
+		return ToolResult{Content: "ok"}, nil
+	}}
+	loop := NewToolLoop(Deps{
+		Active: selectedState("openai", "gpt-x", model.EffortDefault),
+		Store:  store,
+		Client: client,
+		Flush:  storeFlush(store),
+	}, disp, 1)
+	if err := loop.Run(context.Background()); err != nil {
+		t.Fatalf("loop.Run() error = %v", err)
+	}
+
+	if len(atDispatch) != 1 {
+		t.Fatalf("round trips on disk when the first tool ran = %d, want 1", len(atDispatch))
+	}
+	wantRoundUsage(t, atDispatch[0], `{"input_tokens":100,"output_tokens":20,"cached_input_tokens":80}`)
+	rounds := providerRoundTripEvents(t, diskRecords(t, store))
+	if len(rounds) != 2 {
+		t.Fatalf("round trips = %d, want 2", len(rounds))
+	}
+	wantRoundUsage(t, rounds[0], `{"input_tokens":100,"output_tokens":20,"cached_input_tokens":80}`)
+	wantRoundUsage(t, rounds[1], `{}`)
 }

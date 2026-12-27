@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
+	"github.com/rivo/uniseg"
 )
 
 func elicitRequest() MCPElicitRequest {
@@ -899,5 +901,653 @@ func TestMCPElicit_MultiSelectStaysInsideTheScrolledForm(t *testing.T) {
 	click(formTop)
 	if row := formTop - itemTop; instruments.ticked[row] == before[row] {
 		t.Fatalf("a click on the first visible row did not toggle option %d", row)
+	}
+}
+
+type elicitTyping struct {
+	t   *testing.T
+	a   *App
+	f   *mcpElicitForm
+	s   tcell.SimulationScreen
+	got []MCPElicitAnswer
+}
+
+func openElicitTyping(t *testing.T, width, height int, fields ...MCPElicitField) *elicitTyping {
+	t.Helper()
+	d := &elicitTyping{t: t, a: New(nil)}
+	d.f = d.a.openMCPElicitForm(MCPElicitRequest{Server: "docs", Message: "Say more.", Fields: fields}, func(ans MCPElicitAnswer) { d.got = append(d.got, ans) })
+	d.s = drawPrimitive(t, d.a.pages, width, height)
+	d.checkCursor()
+	return d
+}
+
+func textFields(defaults ...string) []MCPElicitField {
+	fields := make([]MCPElicitField, len(defaults))
+	for i, def := range defaults {
+		fields[i] = MCPElicitField{Name: fmt.Sprintf("f%d", i), Title: fmt.Sprintf("Label%d", i), Description: fmt.Sprintf("About%d", i), Kind: "string", Default: def}
+	}
+	return fields
+}
+
+func (d *elicitTyping) draw() {
+	d.t.Helper()
+	d.a.pages.Draw(d.s)
+	d.s.Show()
+	d.checkCursor()
+}
+
+func (d *elicitTyping) press(k tcell.Key, mods ...tcell.ModMask) {
+	d.t.Helper()
+	mod := tcell.ModNone
+	for _, m := range mods {
+		mod |= m
+	}
+	d.a.pages.InputHandler()(tcell.NewEventKey(k, 0, mod), func(p tview.Primitive) { d.a.app.SetFocus(p) })
+	d.draw()
+}
+
+func (d *elicitTyping) times(n int, k tcell.Key, mods ...tcell.ModMask) {
+	d.t.Helper()
+	for range n {
+		d.press(k, mods...)
+	}
+}
+
+func (d *elicitTyping) typeText(text string) {
+	d.t.Helper()
+	for _, r := range text {
+		d.a.pages.InputHandler()(tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone), func(p tview.Primitive) { d.a.app.SetFocus(p) })
+		d.draw()
+	}
+}
+
+func (d *elicitTyping) resize(width, height int) {
+	d.t.Helper()
+	d.s.SetSize(width, height)
+	d.a.pages.SetRect(0, 0, width, height)
+	d.draw()
+}
+
+func (d *elicitTyping) focused() int {
+	for i, w := range d.f.widgets {
+		if w.HasFocus() {
+			return i
+		}
+	}
+	return -1
+}
+
+func (d *elicitTyping) checkCursor() {
+	d.t.Helper()
+	i := d.focused()
+	if i < 0 {
+		return
+	}
+	if _, ok := d.f.widgets[i].(*mcpElicitEditor); !ok {
+		return
+	}
+	cx, cy, visible := d.s.GetCursor()
+	within := func(p tview.Primitive) bool {
+		x, y, w, h := p.GetRect()
+		return cx >= x && cx < x+w && cy >= y && cy < y+h
+	}
+	if !visible || !within(d.f.widgets[i]) || !within(d.f.form) {
+		d.t.Fatalf("field %d: cursor (%d,%d) visible=%v is not inside both the editor and the form:\n%s", i, cx, cy, visible, strings.Join(mcpRows(d.s), "\n"))
+	}
+	if _, _, _, h := d.f.widgets[i].GetRect(); h > 5 {
+		d.t.Fatalf("field %d is %d rows tall, want at most 5", i, h)
+	}
+}
+
+func (d *elicitTyping) cursor() [2]int {
+	x, y, _, _ := d.f.widgets[d.focused()].GetRect()
+	cx, cy, _ := d.s.GetCursor()
+	return [2]int{cy - y, cx - x - 1}
+}
+
+func (d *elicitTyping) rows(i int) []string {
+	cells, width, _ := d.s.GetContents()
+	x, y, w, h := d.f.widgets[i].GetRect()
+	rows := make([]string, h)
+	for r := range rows {
+		for c := x + 1; c < x+w; {
+			cell := string(cells[(y+r)*width+c].Runes)
+			rows[r] += cell
+			c += max(uniseg.StringWidth(cell), 1)
+		}
+		rows[r] = strings.TrimRight(rows[r], " ")
+	}
+	return rows
+}
+
+func (d *elicitTyping) want(what string, rows []string, cursor [2]int) {
+	d.t.Helper()
+	if got := d.rows(d.focused()); !slices.Equal(got, rows) || d.cursor() != cursor {
+		d.t.Fatalf("%s: rows %q with the cursor at %v, want %q at %v", what, got, d.cursor(), rows, cursor)
+	}
+}
+
+func (d *elicitTyping) value(i int) string {
+	return d.f.widgets[i].(interface{ GetText() string }).GetText()
+}
+
+func TestMCPElicit_LongAnswersWrapWithoutHorizontalScrolling(t *testing.T) {
+	for _, c := range []struct {
+		name, text string
+		rows       []string
+		cursor     [2]int
+	}{
+		{"words", "alpha bet gamma delta", []string{"alpha bet", "gamma", "delta"}, [2]int{2, 5}},
+		{"long token", "see abcdefghijklmnopqrstuvwxyz", []string{"see", "abcdefghij", "klmnopqrst", "uvwxyz"}, [2]int{3, 6}},
+		{"wide", "a日本語日本語", []string{"a日本語日", "本語"}, [2]int{1, 4}},
+		{"combining", strings.Repeat("e\u0301", 12), []string{strings.Repeat("e\u0301", 10), "e\u0301e\u0301"}, [2]int{1, 2}},
+		{"hyphenated word that fits a row", "aaaa abc-def", []string{"aaaa", "abc-def"}, [2]int{1, 7}},
+		{"URL that fits a row", "go to x.io/a/b", []string{"go to", "x.io/a/b"}, [2]int{1, 8}},
+		{"URL too long for a row", "at x.io/a/b/c/d", []string{"at", "x.io/a/b/c", "/d"}, [2]int{2, 2}},
+		{"wide text that fits a row", "abcd 日本語日", []string{"abcd", "日本語日"}, [2]int{1, 8}},
+		{"wide character at the row end", " abcdefghi日", []string{"", "abcdefghi", "日"}, [2]int{2, 2}},
+		{"no-break space", "aaaa 100\u00a0km", []string{"aaaa", "100\u00a0km"}, [2]int{1, 6}},
+		{"joined emoji", "abcdefghi👩\u200d👩\u200d👧z", []string{"abcdefghi", "👩\u200d👩\u200d👧z"}, [2]int{1, 3}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := openElicitTyping(t, 13, 24, textFields("")...)
+			d.typeText(c.text)
+			d.want("typed", c.rows, c.cursor)
+			if got := d.value(0); got != c.text {
+				t.Errorf("value = %q, want %q", got, c.text)
+			}
+		})
+	}
+}
+
+func TestMCPElicit_LongAnswerGrowsToFiveRowsThenScrolls(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("")...)
+	_, _, _, before := d.f.form.GetRect()
+	lines := []string{"row1xxxxx", "row2xxxxx", "row3xxxxx", "row4xxxxx", "row5xxxxx", "row6xxxxx", "row7xxxxx"}
+	for i, line := range lines {
+		d.typeText(line)
+		top := max(0, i-4)
+		d.want(line, lines[top:i+1], [2]int{i - top, 9})
+		if _, _, _, h := d.f.form.GetRect(); h-before != min(i, 4) {
+			t.Fatalf("the form grew by %d rows after %d lines, want %d", h-before, i+1, min(i, 4))
+		}
+		if i < len(lines)-1 {
+			d.typeText(" ")
+		}
+	}
+	d.times(6, tcell.KeyUp)
+	d.want("Up to the first row", lines[:5], [2]int{0, 9})
+	d.times(5, tcell.KeyDown)
+	d.want("Down past the last shown row", lines[1:6], [2]int{4, 9})
+	d.times(5*10+9, tcell.KeyLeft)
+	d.want("Left to the first row", lines[:5], [2]int{0, 0})
+	d.times(6, tcell.KeyRight, tcell.ModCtrl)
+	d.want("words right", lines[1:6], [2]int{4, 8})
+	d.times(6, tcell.KeyLeft, tcell.ModCtrl)
+	d.want("words left", lines[:5], [2]int{0, 0})
+}
+
+func TestMCPElicit_FullLastRowPutsTheCursorOnTheNextRow(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("")...)
+	d.typeText("abcdefghij")
+	d.want("one full row", []string{"abcdefghij", ""}, [2]int{1, 0})
+	d.typeText("klmnopqrst")
+	d.want("two full rows", []string{"abcdefghij", "klmnopqrst", ""}, [2]int{2, 0})
+	d.press(tcell.KeyUp)
+	d.want("Up", []string{"abcdefghij", "klmnopqrst", ""}, [2]int{1, 0})
+	d.press(tcell.KeyDown)
+	d.want("Down", []string{"abcdefghij", "klmnopqrst", ""}, [2]int{2, 0})
+	d.press(tcell.KeyLeft)
+	d.want("Left", []string{"abcdefghij", "klmnopqrst", ""}, [2]int{1, 9})
+	d.press(tcell.KeyRight)
+	d.typeText(strings.Repeat("0123456789", 3))
+	d.want("five full rows", []string{"klmnopqrst", "0123456789", "0123456789", "0123456789", ""}, [2]int{4, 0})
+}
+
+func TestMCPElicit_InteriorEditsRewrapAroundTheCursor(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("aaaa bbbbbbbb cc")...)
+	apart := []string{"aaaa", "bbbbbbbb", "cc"}
+	d.want("default", apart, [2]int{2, 2})
+	d.press(tcell.KeyUp)
+	d.times(2, tcell.KeyLeft)
+	d.times(4, tcell.KeyDelete)
+	d.want("Delete joins the first two rows", []string{"aaaa bbbb", "cc"}, [2]int{0, 5})
+	d.typeText("BBBB")
+	d.want("typing splits them again", []string{"aaaa", "BBBBbbbb", "cc"}, [2]int{1, 4})
+	d.times(3, tcell.KeyLeft, tcell.ModShift)
+	d.press(tcell.KeyBackspace2)
+	d.want("deleting a selection joins them", []string{"aaaa", "Bbbbb cc"}, [2]int{1, 1})
+	d.times(2, tcell.KeyRight, tcell.ModShift)
+	d.typeText("Z")
+	d.want("replacing a selection keeps the cursor behind it", []string{"aaaa BZbb", "cc"}, [2]int{0, 7})
+	if got := d.value(0); got != "aaaa BZbb cc" {
+		t.Errorf("value = %q", got)
+	}
+	d.press(tcell.KeyDown)
+	d.press(tcell.KeyCtrlZ)
+	d.want("undo", []string{"aaaa", "Bbbbb cc"}, [2]int{1, 3})
+}
+
+func TestMCPElicit_ForwardDeleteLeavesTheCursorInPlace(t *testing.T) {
+	for _, key := range []tcell.Key{tcell.KeyCtrlD, tcell.KeyDelete} {
+		t.Run(tcell.KeyNames[key], func(t *testing.T) {
+			d := openElicitTyping(t, 13, 24, textFields("abcdef")...)
+			d.times(4, tcell.KeyLeft)
+			d.press(key)
+			d.want("after the delete", []string{"abdef"}, [2]int{0, 2})
+			d.typeText("X")
+			d.want("after typing", []string{"abXdef"}, [2]int{0, 3})
+			d.times(2, tcell.KeyCtrlZ)
+			d.want("after undo", []string{"abcdef"}, [2]int{0, 2})
+			d.press(tcell.KeyCtrlY)
+			d.want("after redo", []string{"abdef"}, [2]int{0, 2})
+		})
+	}
+}
+
+func TestMCPElicit_EditsAfterAForwardDeleteInAPastedAnswer(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("one\ntwo\nthree")...)
+	d.press(tcell.KeyHome)
+	d.press(tcell.KeyCtrlD)
+	d.want("Ctrl+D", []string{"one", "two", "hree"}, [2]int{2, 0})
+	d.press(tcell.KeyLeft)
+	d.want("Left", []string{"one", "two", "hree"}, [2]int{1, 3})
+	d.press(tcell.KeyRight)
+	d.press(tcell.KeyCtrlD)
+	d.press(tcell.KeyBackspace2)
+	d.want("Backspace", []string{"one", "tworee"}, [2]int{1, 3})
+}
+
+func TestMCPElicit_SelectionsAcrossRows(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("aaaa abc-def gg")...)
+	rows := []string{"aaaa", "abc-def gg"}
+	d.press(tcell.KeyLeft)
+	d.want("Left", append(slices.Clone(rows), ""), [2]int{1, 9})
+	d.press(tcell.KeyUp, tcell.ModShift)
+	d.press(tcell.KeyLeft, tcell.ModShift)
+	d.want("Shift+Up then Shift+Left", append(slices.Clone(rows), ""), [2]int{0, 3})
+	d.typeText("Z")
+	d.want("replacing it", []string{"aaaZg"}, [2]int{0, 4})
+
+	d = openElicitTyping(t, 13, 24, textFields("aaaa abc-def g")...)
+	x, y, _, _ := d.f.widgets[0].GetRect()
+	mouse := func(action tview.MouseAction, col, row int) {
+		d.a.pages.MouseHandler()(action, tcell.NewEventMouse(x+1+col, y+row, tcell.Button1, 0), func(p tview.Primitive) { d.a.app.SetFocus(p) })
+	}
+	mouse(tview.MouseLeftDown, 4, 1)
+	d.draw()
+	d.want("click", []string{"aaaa", "abc-def g"}, [2]int{1, 4})
+	mouse(tview.MouseMove, 2, 0)
+	mouse(tview.MouseLeftUp, 2, 0)
+	d.draw()
+	d.want("drag up", []string{"aaaa", "abc-def g"}, [2]int{0, 2})
+	d.press(tcell.KeyDelete)
+	d.want("deleting the dragged text", []string{"aadef g"}, [2]int{0, 2})
+}
+
+func (d *elicitTyping) selected() string {
+	cells, width, _ := d.s.GetContents()
+	x, y, w, h := d.f.widgets[d.focused()].GetRect()
+	var got strings.Builder
+	for r := range h {
+		if r > 0 {
+			got.WriteByte('|')
+		}
+		for c := x + 1; c < x+w; {
+			cell := cells[(y+r)*width+c]
+			if _, _, attrs := cell.Style.Decompose(); attrs&tcell.AttrReverse != 0 {
+				got.WriteString(string(cell.Runes))
+			}
+			c += max(uniseg.StringWidth(string(cell.Runes)), 1)
+		}
+	}
+	return got.String()
+}
+
+func (d *elicitTyping) wantSelected(what, want string) {
+	d.t.Helper()
+	if got := d.selected(); got != want {
+		d.t.Fatalf("%s: %q is drawn as selected, want %q", what, got, want)
+	}
+}
+
+func TestMCPElicit_SelectedTextIsDrawnApart(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("aaaa 日本語e\u0301 g")...)
+	d.wantSelected("no selection", "|")
+	d.times(4, tcell.KeyLeft, tcell.ModShift)
+	d.wantSelected("Shift+Left", "|語e\u0301 g")
+	d.press(tcell.KeyHome, tcell.ModShift)
+	d.wantSelected("Shift+Home", "aaaa |日本語e\u0301 g")
+	d.press(tcell.KeyLeft)
+	d.wantSelected("Left", "|")
+	d.press(tcell.KeyEnd)
+	d.times(3, tcell.KeyLeft, tcell.ModShift)
+	d.typeText("Z")
+	d.wantSelected("replacing it", "|")
+	if got := d.value(0); got != "aaaa 日本語Z" {
+		t.Errorf("value = %q", got)
+	}
+
+	d = openElicitTyping(t, 13, 24, textFields("a\tb\ncc")...)
+	d.press(tcell.KeyUp, tcell.ModShift)
+	d.press(tcell.KeyHome, tcell.ModShift)
+	d.wantSelected("tab and line break", "a    b|cc")
+
+	d = openElicitTyping(t, 13, 24, textFields("aaaa abc-def g")...)
+	x, y, _, _ := d.f.widgets[0].GetRect()
+	mouse := func(action tview.MouseAction, col, row int) {
+		d.a.pages.MouseHandler()(action, tcell.NewEventMouse(x+1+col, y+row, tcell.Button1, 0), func(p tview.Primitive) { d.a.app.SetFocus(p) })
+		d.draw()
+	}
+	mouse(tview.MouseLeftDown, 2, 0)
+	mouse(tview.MouseMove, 4, 1)
+	d.wantSelected("drag down", "aa |abc-")
+	mouse(tview.MouseMove, 1, 0)
+	mouse(tview.MouseLeftUp, 1, 0)
+	d.wantSelected("drag back up", "a|")
+	d.typeText("Z")
+	d.wantSelected("replacing the dragged text", "|")
+	if got := d.value(0); got != "aZaa abc-def g" {
+		t.Errorf("value = %q", got)
+	}
+}
+
+func TestMCPElicit_HomeAndEndMoveWithinTheTextLine(t *testing.T) {
+	for _, keys := range [][2]tcell.Key{{tcell.KeyHome, tcell.KeyEnd}, {tcell.KeyCtrlA, tcell.KeyCtrlE}} {
+		home, end := keys[0], keys[1]
+		t.Run(tcell.KeyNames[home], func(t *testing.T) {
+			d := openElicitTyping(t, 13, 24, textFields("alpha bet gamma delta")...)
+			d.press(home)
+			d.want("start", []string{"alpha bet", "gamma", "delta"}, [2]int{0, 0})
+			d.typeText("X")
+			d.press(end)
+			d.want("end", []string{"Xalpha", "bet gamma", "delta"}, [2]int{2, 5})
+			d.typeText("Y")
+			if got := d.value(0); got != "Xalpha bet gamma deltaY" {
+				t.Errorf("value = %q", got)
+			}
+
+			d = openElicitTyping(t, 13, 24, textFields("")...)
+			d.a.pages.PasteHandler()("one\nalpha bet gamma\nend", func(p tview.Primitive) { d.a.app.SetFocus(p) })
+			d.draw()
+			rows := []string{"one", "alpha bet", "gamma", "end"}
+			d.press(tcell.KeyUp)
+			d.press(home)
+			d.want("start of the middle line", rows, [2]int{1, 0})
+			d.press(home)
+			d.want("start again", rows, [2]int{1, 0})
+			d.press(end)
+			d.want("end of the middle line", rows, [2]int{2, 5})
+			d.press(end)
+			d.want("end again", rows, [2]int{2, 5})
+			d.press(home, tcell.ModShift)
+			d.want("Shift to the start", rows, [2]int{1, 0})
+			d.wantSelected("Shift to the start", "|alpha bet |gamma|")
+			d.press(end, tcell.ModShift)
+			d.wantSelected("Shift back to the end", "|||")
+			d.press(home)
+			d.press(end, tcell.ModShift)
+			d.wantSelected("Shift to the end", "|alpha bet |gamma|")
+			d.typeText("Z")
+			if got := d.value(0); got != "one\nZ\nend" {
+				t.Errorf("value = %q", got)
+			}
+		})
+	}
+}
+
+func TestMCPElicit_DeletingToTheLineEndKeepsTheCursorInItsLine(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		extend tcell.Key
+		row    string
+		cursor [2]int
+	}{
+		{"no selection", 0, "aaaa bb", [2]int{0, 7}},
+		{"selected backward", tcell.KeyLeft, "aaaa b", [2]int{0, 6}},
+		{"selected forward", tcell.KeyRight, "aaaa bbb", [2]int{0, 8}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := openElicitTyping(t, 13, 24, textFields("aaaa bbbbbbbb\ncc")...)
+			d.press(tcell.KeyUp)
+			d.want("Up", []string{"aaaa", "bbbbbbbb", "cc"}, [2]int{1, 2})
+			if c.extend != 0 {
+				d.press(c.extend, tcell.ModShift)
+			}
+			d.press(tcell.KeyCtrlK)
+			d.want("Ctrl+K", []string{c.row, "cc"}, c.cursor)
+		})
+	}
+}
+
+func TestMCPElicit_AnswerShrinksAsTextIsDeleted(t *testing.T) {
+	lines := []string{"row1xxxxx", "row2xxxxx", "row3xxxxx", "row4xxxxx", "row5xxxxx", "row6xxxxx", "row7xxxxx"}
+	d := openElicitTyping(t, 13, 24, textFields(strings.Join(lines, " "))...)
+	for left := len(lines); left > 1; left-- {
+		d.want(fmt.Sprintf("%d rows", left), lines[max(0, left-5):left], [2]int{min(left, 5) - 1, 9})
+		d.times(10, tcell.KeyBackspace2)
+	}
+	d.want("one row", lines[:1], [2]int{0, 9})
+	d.press(tcell.KeyCtrlU)
+	d.want("empty", []string{""}, [2]int{0, 0})
+}
+
+func numberedWords(n int) string {
+	words := make([]string, n)
+	for i := range words {
+		words[i] = fmt.Sprintf("word%02d", i)
+	}
+	return strings.Join(words, " ")
+}
+
+func (d *elicitTyping) underCursor(n int) string {
+	pos := d.cursor()
+	return string([]rune(d.rows(d.focused())[pos[0]])[pos[1]:][:n])
+}
+
+func TestMCPElicit_ResizeRewrapsAndKeepsTheCursorOnItsWord(t *testing.T) {
+	d := openElicitTyping(t, 40, 24, textFields(numberedWords(20))...)
+	d.times(6*7-1, tcell.KeyLeft)
+	for _, c := range []struct{ width, height, rows int }{
+		{40, 24, 4}, {17, 24, 5}, {11, 24, 5}, {60, 24, 3}, {60, 8, 3}, {13, 8, 3}, {13, 7, 2}, {13, 5, 1}, {13, 24, 5}, {200, 24, 1}, {11, 6, 2}, {60, 24, 3},
+	} {
+		d.resize(c.width, c.height)
+		if got := d.underCursor(6); got != "word14" {
+			t.Errorf("%dx%d: the cursor is on %q, want word14:\n%s", c.width, c.height, got, strings.Join(mcpRows(d.s), "\n"))
+		}
+		if rows := d.rows(0); len(rows) != c.rows {
+			t.Errorf("%dx%d: %d rows, want %d: %q", c.width, c.height, len(rows), c.rows, rows)
+		}
+	}
+}
+
+func TestMCPElicit_ReturningToAScrolledAnswerShowsItsCursor(t *testing.T) {
+	d := openElicitTyping(t, 13, 40, textFields(numberedWords(9), numberedWords(9))...)
+	d.times(8, tcell.KeyUp)
+	shown := []string{"word00", "word01", "word02", "word03", "word04"}
+	d.want("Up to the start", shown, [2]int{0, 6})
+	d.press(tcell.KeyTab)
+	if d.focused() != 1 {
+		t.Fatalf("Tab focused field %d", d.focused())
+	}
+	d.want("second answer", []string{"word04", "word05", "word06", "word07", "word08"}, [2]int{4, 6})
+	x, y, _, _ := d.f.widgets[0].GetRect()
+	for range 4 {
+		d.a.pages.MouseHandler()(tview.MouseScrollDown, tcell.NewEventMouse(x+2, y, tcell.WheelDown, 0), func(p tview.Primitive) { d.a.app.SetFocus(p) })
+	}
+	d.draw()
+	if rows := d.rows(0); rows[0] != "word04" {
+		t.Fatalf("setup: the wheel left %q shown", rows)
+	}
+	d.press(tcell.KeyBacktab)
+	if d.focused() != 0 {
+		t.Fatalf("Shift+Tab focused field %d", d.focused())
+	}
+	d.want("back on the first answer", shown, [2]int{0, 6})
+}
+
+func TestMCPElicit_LongAnswersShareAShortForm(t *testing.T) {
+	one := 1.0
+	fields := append(textFields(numberedWords(9), numberedWords(9)),
+		MCPElicitField{Name: "count", Title: "Count", Kind: "integer", Min: &one},
+		MCPElicitField{Name: "sure", Title: "Sure", Kind: "boolean"},
+		MCPElicitField{Name: "pick", Title: "Pick", Kind: "enum", Options: []MCPElicitOption{{Value: "a"}, {Value: "b"}}})
+	for _, c := range []struct{ height, rows int }{{14, 5}, {9, 3}, {5, 1}} {
+		t.Run(fmt.Sprint(c.height), func(t *testing.T) {
+			d := openElicitTyping(t, 13, c.height, fields...)
+			var stops []tview.Primitive
+			for _, w := range d.f.widgets {
+				stops = append(stops, w)
+			}
+			for _, b := range d.f.buttons {
+				stops = append(stops, b)
+			}
+			visible := func(p tview.Primitive) {
+				t.Helper()
+				_, y, _, h := p.GetRect()
+				_, top, _, room := d.f.form.GetRect()
+				if !p.HasFocus() || y < top || y+h > top+room {
+					t.Fatalf("rows %d-%d are not focused inside form rows %d-%d:\n%s", y, y+h-1, top, top+room-1, strings.Join(mcpRows(d.s), "\n"))
+				}
+			}
+			for i, p := range stops {
+				visible(p)
+				if i < 2 {
+					if got := d.rows(i); len(got) != c.rows || got[c.rows-1] != "word08" {
+						t.Fatalf("answer %d shows %q, want %d rows ending in word08", i, got, c.rows)
+					}
+					d.typeText(" and more")
+					d.times(9, tcell.KeyBackspace2)
+				}
+				d.press(tcell.KeyTab)
+			}
+			visible(stops[0])
+			for _, p := range slices.Backward(stops) {
+				d.press(tcell.KeyBacktab)
+				visible(p)
+			}
+		})
+	}
+}
+
+func TestMCPElicit_EnterLeavesTheAnswerAndArrowsStayInIt(t *testing.T) {
+	d := openElicitTyping(t, 13, 24, textFields("first second third", "")...)
+	d.times(4, tcell.KeyUp)
+	d.want("Up at the top", []string{"first", "second", "third"}, [2]int{0, 0})
+	d.times(6, tcell.KeyDown)
+	d.want("Down at the bottom", []string{"first", "second", "third"}, [2]int{2, 5})
+	d.press(tcell.KeyEnter)
+	if d.focused() != 1 || len(d.got) != 0 {
+		t.Fatalf("Enter focused field %d and answered %v", d.focused(), d.got)
+	}
+	d.press(tcell.KeyDown)
+	d.press(tcell.KeyUp)
+	if d.focused() != 1 {
+		t.Fatalf("arrows in an empty answer focused field %d", d.focused())
+	}
+	d.press(tcell.KeyEnter)
+	if !d.f.buttons[0].HasFocus() || len(d.got) != 0 {
+		t.Fatalf("Enter in the last field answered %v, or did not focus Accept", d.got)
+	}
+	if got := []string{d.value(0), d.value(1)}; !slices.Equal(got, []string{"first second third", ""}) {
+		t.Errorf("values = %q", got)
+	}
+}
+
+func TestMCPElicit_LongAnswersReturnExactStrings(t *testing.T) {
+	ten, forty := 10, 40
+	typed := "  two  spaces, then a word that wraps   and trails  "
+	def := " kept   exactly as the server sent it, over several rows  "
+	req := MCPElicitRequest{Server: "docs", Message: "Say more.", Fields: []MCPElicitField{
+		{Name: "typed", Title: "Typed", Kind: "string", Required: true, MinLength: &ten},
+		{Name: "default", Title: "Default", Kind: "string", Default: def},
+		{Name: "limited", Title: "Limited", Kind: "string", MaxLength: &forty},
+		{Name: "blank", Title: "Blank", Kind: "string"},
+	}}
+	h, out := askElicitLive(t, context.Background(), req)
+	defer h.stop()
+	h.screen.SetSize(23, 30)
+	keys := func(text string) {
+		for _, r := range text {
+			h.screen.InjectKey(tcell.KeyRune, r, tcell.ModNone)
+		}
+	}
+	accept := func(want string) {
+		t.Helper()
+		h.a.PressMCPElicitButtonForTest("Accept")
+		if got := h.a.MCPElicitTextForTest(); !strings.HasSuffix(got, "\n"+want) {
+			t.Fatalf("Accept showed %q, want %q", got, want)
+		}
+	}
+	filled := func(i int, want string) {
+		t.Helper()
+		waitOnLoop(t, h.a, "typing in field "+fmt.Sprint(i), func() bool {
+			return h.a.mcpElicit.widgets[i].(interface{ GetText() string }).GetText() == want
+		})
+	}
+	accept("Typed is required")
+	keys(typed[:5])
+	filled(0, typed[:5])
+	accept("Typed must be at least 10 characters")
+	keys(typed[5:])
+	filled(0, typed)
+	liveKeys(h, tcell.KeyEnter, tcell.KeyEnter)
+	keys(strings.Repeat("a b ", 11))
+	filled(2, strings.Repeat("a b ", 11))
+	accept("Limited must be at most 40 characters")
+	liveKeys(h, tcell.KeyBackspace2, tcell.KeyBackspace2, tcell.KeyBackspace2, tcell.KeyBackspace2)
+	filled(2, strings.Repeat("a b ", 10))
+	liveKeys(h, tcell.KeyEnter, tcell.KeyEnter, tcell.KeyEnter)
+	got := elicitResult(t, h.a, out)
+	want := map[string]any{"typed": typed, "default": def, "limited": strings.Repeat("a b ", 10)}
+	if got.err != nil || got.ans.Action != "accept" || !reflect.DeepEqual(got.ans.Values, want) {
+		t.Errorf("answer = %+v, %v; want accept %q", got.ans, got.err, want)
+	}
+}
+
+func TestMCPElicit_LongAnswerEditsLikeASingleRowField(t *testing.T) {
+	type edit struct {
+		key  tcell.Key
+		r    rune
+		mods tcell.ModMask
+	}
+	edits := []edit{
+		{tcell.KeyRune, 'a', 0}, {tcell.KeyRune, 'b', 0}, {tcell.KeyRune, ' ', 0}, {tcell.KeyRune, '-', 0}, {tcell.KeyRune, '語', 0},
+		{tcell.KeyLeft, 0, 0}, {tcell.KeyRight, 0, 0}, {tcell.KeyLeft, 0, tcell.ModCtrl}, {tcell.KeyRight, 0, tcell.ModCtrl},
+		{tcell.KeyLeft, 0, tcell.ModShift}, {tcell.KeyRight, 0, tcell.ModShift}, {tcell.KeyLeft, 0, tcell.ModShift | tcell.ModCtrl},
+		{tcell.KeyBackspace2, 0, 0}, {tcell.KeyBackspace2, 0, tcell.ModAlt}, {tcell.KeyDelete, 0, 0},
+		{tcell.KeyCtrlW, 0, 0}, {tcell.KeyCtrlK, 0, 0}, {tcell.KeyCtrlU, 0, 0}, {tcell.KeyCtrlX, 0, 0},
+		{tcell.KeyCtrlD, 0, 0}, {tcell.KeyCtrlZ, 0, 0}, {tcell.KeyCtrlY, 0, 0},
+		{tcell.KeyHome, 0, 0}, {tcell.KeyEnd, 0, 0}, {tcell.KeyCtrlA, 0, 0}, {tcell.KeyCtrlE, 0, 0},
+		{tcell.KeyHome, 0, tcell.ModShift}, {tcell.KeyEnd, 0, tcell.ModShift},
+	}
+	pastes := []string{"some pasted words of text ", "averyveryverylongtoken", "x", "one\ntwo words here\n"}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for run := range 24 {
+		d := openElicitTyping(t, 13+run%9, 24, textFields(numberedWords(run%8))...)
+		single := tview.NewInputField().SetText(numberedWords(run % 8))
+		screen := drawPrimitive(t, single, 80, 1)
+		single.Focus(func(tview.Primitive) {})
+		ignore := func(tview.Primitive) {}
+		var history []string
+		for range 80 {
+			if n := rng.IntN(len(edits) + 4); n < len(edits) {
+				e := edits[n]
+				ev := tcell.NewEventKey(e.key, e.r, e.mods)
+				history = append(history, ev.Name())
+				d.a.pages.InputHandler()(ev, ignore)
+				single.InputHandler()(ev, ignore)
+			} else {
+				text := pastes[rng.IntN(len(pastes))]
+				history = append(history, "paste "+text)
+				d.a.pages.PasteHandler()(text, ignore)
+				single.PasteHandler()(text, ignore)
+			}
+			d.draw()
+			single.Draw(screen)
+			if got, want := d.value(0), single.GetText(); got != want {
+				t.Fatalf("run %d: after %q the answer is %q, want %q as in a single-row field", run, history, got, want)
+			}
+		}
 	}
 }

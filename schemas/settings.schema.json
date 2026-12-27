@@ -54,13 +54,30 @@
     },
     "system_one": {
       "enum": ["off", "openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1"],
-      "description": "Which validated System One model checks otherwise-prompted shell commands for read-only use, written <provider>:<model id>, or off. Defaults to off when omitted and is global-only (a per-project settings file carrying it fails to load). The /systemone command shows and changes it."
+      "description": "Which validated System One model checks otherwise-prompted shell commands for read-only use, written <provider>:<model id>, or off. Defaults to off when omitted and is global-only (a per-project settings file carrying it fails to load). The value openrouter:liquid/d1 is accepted only so that older settings files still load; no check runs with it. The /systemone command shows and changes it."
+    },
+    "skill_child_models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["skill", "sha256", "provider", "id", "effort"],
+        "properties": {
+          "skill": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "provider": { "type": "string", "minLength": 1 },
+          "id": { "type": "string", "minLength": 1 },
+          "effort": { "type": "string", "minLength": 1 }
+        }
+      },
+      "description": "Global-only (a per-project settings file carrying it fails to load). Each entry sets the model and effort that a global skill's child agents run on when the user types the skill's slash command. An entry applies only while the skill's body matches sha256. The /settings overlay changes it."
     },
     "mode": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "default": { "enum": ["plan", "build", "auto_edits"] }
+        "default": { "enum": ["plan", "build", "auto_edits"] },
+        "locked": { "type": "boolean" }
       }
     },
     "model": {
@@ -349,7 +366,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["kind", "subject", "grant_kind"],
-      "description": "One persisted grant, in exactly one of three disjoint shapes. A command/filesystem grant carries path_scope with grant_kind folder or global. A network grant carries host_scope instead: kind tool, subject web_search or web_fetch, one exact non-wildcard host, and grant_kind project, which is valid only in a project's .codemeld/settings.yaml. An MCP tool grant carries neither: kind tool, subject mcp__<server>__<tool> or mcp__<server>__* (every tool of that server), and grant_kind project; it is honored only from the project's .codemeld/settings.local.yaml.",
+      "description": "One persisted grant, in exactly one of three disjoint shapes. A command/filesystem grant carries path_scope with grant_kind folder or global. A network grant carries host_scope instead: kind tool, subject web_search or web_fetch, one exact non-wildcard host, and grant_kind project, which is valid only in a project's .codemeld/settings.yaml. The one exception is subject web_search with host_scope exactly mcp.exa.ai and grant_kind global, which is valid only in ~/.codemeld/global/settings.yaml. An MCP tool grant carries neither: kind tool, subject mcp__<server>__<tool> or mcp__<server>__* (every tool of that server), and grant_kind project; it is honored only from the project's .codemeld/settings.local.yaml.",
       "properties": {
         "kind": { "enum": ["direct", "literal", "tool"] },
         "subject": { "type": "string" },
@@ -365,10 +382,24 @@
             "properties": {
               "kind": { "const": "tool" },
               "subject": { "enum": ["web_search", "web_fetch"] },
-              "host_scope": { "type": "string", "minLength": 1, "not": { "const": "*" } },
-              "grant_kind": { "const": "project" },
               "path_scope": false,
               "argument_hash": false
+            },
+            "if": {
+              "required": ["grant_kind"],
+              "properties": { "grant_kind": { "const": "global" } }
+            },
+            "then": {
+              "properties": {
+                "subject": { "const": "web_search" },
+                "host_scope": { "const": "mcp.exa.ai" }
+              }
+            },
+            "else": {
+              "properties": {
+                "host_scope": { "type": "string", "minLength": 1, "not": { "const": "*" } },
+                "grant_kind": { "const": "project" }
+              }
             }
           },
           "else": {

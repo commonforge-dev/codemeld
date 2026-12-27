@@ -36,7 +36,8 @@ type terminalDisclosure struct {
 // model-only; gate guarantees only one prompt is ever rendered/read at a time even when the
 // agent dispatches tool calls concurrently.
 type terminalPrompter struct {
-	in *bufio.Reader
+	source *lastErrorReader
+	in     *bufio.Reader
 	// outMu serializes every write to out, which is an arbitrary io.Writer with no
 	// synchronization of its own: the notifier writes from its timer goroutine while the
 	// prompt goroutine is rendering. render, renderScopeChoices, renderProgramConfirm and
@@ -61,17 +62,32 @@ type terminalPrompter struct {
 	readErr error
 }
 
+// bufio.Reader withholds an error that arrives with a complete line, so sourceErr carries it.
 type lineRead struct {
-	line string
-	err  error
+	line      string
+	err       error
+	sourceErr error
+}
+
+type lastErrorReader struct {
+	r   io.Reader
+	err error
+}
+
+func (l *lastErrorReader) Read(b []byte) (int, error) {
+	n, err := l.r.Read(b)
+	l.err = err
+	return n, err
 }
 
 // newTerminalPrompter builds the terminal prompt over the injected stdin and the run's stderr.
 // The single-slot gate is created here, once per run, so every per-request closure Build returns
 // serializes on the same permit.
 func newTerminalPrompter(stdin io.Reader, stderr io.Writer) *terminalPrompter {
+	source := &lastErrorReader{r: stdin}
 	p := &terminalPrompter{
-		in:        bufio.NewReader(stdin),
+		source:    source,
+		in:        bufio.NewReader(source),
 		out:       stderr,
 		notifyTTY: tui.PromptNotifyTTY(stderr),
 		after:     time.After,
@@ -121,6 +137,9 @@ func (p *terminalPrompter) buildWithReasons(req permissions.MatchRequest, disp d
 		defer notifier.Stop()
 		if req.Kind == matchKindTool && permissions.IsMCPSubject(req.Subject) {
 			return p.promptMCP(ctx, readCtx, req, disp)
+		}
+		if isWebSearchRequest(req) {
+			return p.promptSearch(ctx, readCtx, req, disp)
 		}
 		p.render(req, disp, esc, reasons)
 		host := req.Kind == matchKindHost
@@ -308,7 +327,7 @@ func (p *terminalPrompter) readLine(ctx context.Context) (lineRead, error) {
 	result := make(chan lineRead, 1)
 	go func() {
 		line, err := p.in.ReadString('\n')
-		result <- lineRead{line: line, err: err}
+		result <- lineRead{line: line, err: err, sourceErr: p.source.err}
 	}()
 	select {
 	case r := <-result:
@@ -509,6 +528,50 @@ func (p *terminalPrompter) renderHost(req permissions.MatchRequest, disp dispatc
 	}
 	_, _ = fmt.Fprintln(p.out, "  [4] allow in this project — saved in this project so it survives restart; applies to this exact host only")
 	_, _ = fmt.Fprint(p.out, "codemeld: choose 1-4: ")
+}
+
+func (p *terminalPrompter) promptSearch(ctx, readCtx context.Context, req permissions.MatchRequest, disp dispatch.PromptDisplay) (permissions.PromptOutcome, error) {
+	if req.Kind != matchKindHost || req.Host != exaSearchHost || req.FreshConfirmation || p.projectUntrusted {
+		return denyOutcome(), nil
+	}
+	if err := p.renderSearch(req, disp); err != nil {
+		return permissions.PromptOutcome{}, fmt.Errorf("bootstrap: the web_search approval prompt could not be shown: %w", err)
+	}
+	read, err := p.readLine(readCtx)
+	if err != nil {
+		return permissions.PromptOutcome{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return permissions.PromptOutcome{}, err
+	}
+	if read.err == nil && read.sourceErr == nil && (read.line == tui.SearchAllowLabel+"\n" || read.line == tui.SearchAllowLabel+"\r\n") {
+		return permissions.PromptOutcome{Choice: permissions.PromptAllowGlobal}, nil
+	}
+	return denyOutcome(), nil
+}
+
+func (p *terminalPrompter) renderSearch(req permissions.MatchRequest, disp dispatch.PromptDisplay) error {
+	var b strings.Builder
+	b.WriteString("\ncodemeld: approval required for a tool call (nothing pre-authorized it)\n")
+	fmt.Fprintf(&b, "  tool: %s\n", fact(req.Subject))
+	if disp.HostRequest != "" {
+		fmt.Fprintf(&b, "  request: %s\n", visible(disp.HostRequest))
+	}
+	fmt.Fprintf(&b, "  host: %s\n", permissions.PromptHostFact(req.Host))
+	for _, row := range promptSummaryRows(req, disp) {
+		fmt.Fprintf(&b, "  %s\n", row)
+	}
+	fmt.Fprintf(&b, "  %s\n", tui.SearchApprovalNotice)
+	fmt.Fprintf(&b, "Deny\n%s\n", tui.SearchAllowLabel)
+	fmt.Fprintf(&b, "codemeld: type %s or Deny: ", tui.SearchAllowLabel)
+
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	n, err := io.WriteString(p.out, b.String())
+	if err == nil && n < b.Len() {
+		err = io.ErrShortWrite
+	}
+	return err
 }
 
 func (p *terminalPrompter) readChoice(ctx context.Context, host, fresh bool) (permissions.PromptOutcome, error) {

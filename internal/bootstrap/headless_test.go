@@ -45,6 +45,7 @@ import (
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/runner"
 	"codemeld.dev/codemeld/internal/securitystate"
+	"codemeld.dev/codemeld/internal/sessionreport"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/subagent"
 	"codemeld.dev/codemeld/internal/tools"
@@ -640,6 +641,47 @@ func TestHeadlessFreshSteps_ModeOverrideRecordsInteractionMode(t *testing.T) {
 	im := decodeInteractionMode(t, reloadStore(t, store))
 	if len(im) != 1 || im[0].Mode != "plan" || im[0].Trigger != "launch" || im[0].Source != "user_command" {
 		t.Fatalf("interaction_mode = %+v, want one {plan, user_command, launch}", im)
+	}
+}
+
+func TestRunHeadless_ModeFlagOverridesALockedProjectMode(t *testing.T) {
+	for _, tc := range []struct {
+		flag, wantMode, wantSource, wantPrompt string
+	}{
+		{"plan", "plan", "user_command", "## Plan mode"},
+		{"", "build", "config", "## Build mode"},
+	} {
+		t.Run("flag="+tc.flag, func(t *testing.T) {
+			dir := t.TempDir()
+			store := storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000cd", dir)
+			steps := titledHeadlessSteps(t, dir, store)
+			steps.ComposeConfig = func(map[string]any, string) (ConfigComposition, error) {
+				composed := headlessProviderConfig()
+				composed["mode"] = map[string]any{"default": "build", "locked": true}
+				return ConfigComposition{Config: composed}, nil
+			}
+			steps.InitMode = HeadlessFreshSteps(&bytes.Buffer{}, nil, tc.flag).InitMode
+
+			var system string
+			client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+				if !isTitleRequest(req) {
+					system = req.Messages[0].Content
+				}
+				return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+			}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+			if _, err := RunHeadless(context.Background(), dir, steps, NewHeadlessDriver("look", &bytes.Buffer{}, &bytes.Buffer{})); err != nil {
+				t.Fatalf("RunHeadless: %v", err)
+			}
+			im := diskInteractionMode(t, readSessionFile(t, store.Path()))
+			if len(im) != 1 || im[0].Mode != tc.wantMode || im[0].Source != tc.wantSource || im[0].Trigger != "launch" {
+				t.Fatalf("interaction_mode = %+v, want one {%s, %s, launch}", im, tc.wantMode, tc.wantSource)
+			}
+			if !strings.Contains(system, tc.wantPrompt) {
+				t.Fatalf("system message lacks %q", tc.wantPrompt)
+			}
+		})
 	}
 }
 
@@ -1844,14 +1886,19 @@ func TestHeadlessAuthorizer_PersistGrantRefusesUnsupportedKinds(t *testing.T) {
 	}{
 		{"global", permissions.PermissionEntry{Kind: "shell", Subject: "rm", PathScope: "*", GrantKind: "global"}},
 		{"unknown", permissions.PermissionEntry{Kind: "shell", Subject: "rm", PathScope: "/tmp", GrantKind: "machine"}},
+		{"global tool", permissions.PermissionEntry{Kind: "tool", Subject: "read_file", PathScope: "*", GrantKind: "global"}},
+		{"global fetch", permissions.PermissionEntry{Kind: "tool", Subject: "web_fetch", HostScope: "mcp.exa.ai", GrantKind: "global"}},
+		{"global shell command named web_search", permissions.PermissionEntry{Kind: "direct", Subject: "web_search", PathScope: "*", GrantKind: "global"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			store := mkStore(t)
 			auth, notices := headlessPersistAuthorizer(t, dir, store)
+			auth.globalSettingsPath = filepath.Join(t.TempDir(), "settings.yaml")
 
 			got, err := auth.persistGrant(store, dir)(tc.entry)
+			mustNotExist(t, auth.globalSettingsPath, "a refused grant kind must be rejected before any global write")
 			if err == nil {
 				t.Fatalf("a %s grant persisted from a headless run — it must be refused", tc.entry.GrantKind)
 			}
@@ -1914,12 +1961,12 @@ func TestHeadlessAuthorizer_PersistGrantProjectHostFailureDegrades(t *testing.T)
 	}
 	auth, notices := headlessPersistAuthorizer(t, dir, store)
 
-	entry := projectHostGrant("web_search", "mcp.exa.ai")
+	entry := projectHostGrant("web_fetch", "docs.example.com")
 	got, err := auth.persistGrant(store, "")(entry)
 	if err == nil {
 		t.Fatal("persistGrant error = nil, want the surfaced project host persist failure")
 	}
-	want := permissions.PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "session"}
+	want := permissions.PermissionEntry{Kind: "tool", Subject: "web_fetch", HostScope: "docs.example.com", GrantKind: "session"}
 	if got != want {
 		t.Fatalf("degraded entry = %+v, want %+v (same tool and host, session lifetime)", got, want)
 	}
@@ -1931,8 +1978,8 @@ func TestHeadlessAuthorizer_PersistGrantProjectHostFailureDegrades(t *testing.T)
 	if err := json.Unmarshal(firstEvent(t, store, events.KindPermissionPersistFailed).Payload, &p); err != nil {
 		t.Fatalf("unmarshal permission_persist_failed: %v", err)
 	}
-	if p.SubjectKind != "host" || p.GrantKind != "project" || p.HostScope != "mcp.exa.ai" || p.TargetPath != projectTarget {
-		t.Fatalf("event subject_kind/grant_kind/host_scope/target_path = %q/%q/%q/%q, want host/project/mcp.exa.ai/%s",
+	if p.SubjectKind != "host" || p.GrantKind != "project" || p.HostScope != "docs.example.com" || p.TargetPath != projectTarget {
+		t.Fatalf("event subject_kind/grant_kind/host_scope/target_path = %q/%q/%q/%q, want host/project/docs.example.com/%s",
 			p.SubjectKind, p.GrantKind, p.HostScope, p.TargetPath, projectTarget)
 	}
 	if n := countPermissionEvents(store, events.KindPermissionPersistFailed); n != 1 {
@@ -1940,6 +1987,290 @@ func TestHeadlessAuthorizer_PersistGrantProjectHostFailureDegrades(t *testing.T)
 	}
 	if len(notices.texts) != 1 {
 		t.Fatalf("notices = %v, want exactly one persist-failure notice", notices.texts)
+	}
+}
+
+func headlessSearchAuthorizer(t *testing.T, home, project string, stdin io.Reader) (*headlessAuthorizer, *sessions.Store, *bytes.Buffer) {
+	t.Helper()
+	client := &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+		return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	result := headlessResult(t, project, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	seedOpenAIDiscovered(t, SettingsPath(home), "gpt-5.5")
+	result.Home = home
+	result.ConfigLayerPaths = []string{SettingsPath(home)}
+	result.TrustDecision = HeadlessFreshSteps(io.Discard, nil, "").GateTrust(home, project, project)
+	composeRoot := project
+	if !vcsTemplatesApproved(result.TrustDecision) {
+		composeRoot = ""
+	}
+	result.Config = composedSettingsFromDisk(t, home, composeRoot)
+	result.Config["provider"] = headlessProviderConfig()["provider"]
+	stderr := &bytes.Buffer{}
+	driver := NewHeadlessDriver("hello", io.Discard, stderr)
+	if stdin != nil {
+		driver.EnablePromptForApproval(stdin)
+	}
+	if err := driver.Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+	stderr.Reset()
+
+	auth := driver.authorizer
+	store := mkStore(t)
+	auth.activeStore = func() *sessions.Store { return store }
+	return auth, store, stderr
+}
+
+func TestHeadlessAuthorizer_UntrustedProjectBlocksSearchBeforeAnyCollaborator(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("saved=%v/terminal=%v", saved, terminal), func(t *testing.T) {
+				home := t.TempDir()
+				project := mustCanonical(t, trustProject(t, "model: {}\n"))
+				if saved {
+					seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+				}
+				var stdin io.Reader
+				if terminal {
+					stdin = strings.NewReader("Allow across all projects\n1\n")
+				}
+				auth, store, stderr := headlessSearchAuthorizer(t, home, project, stdin)
+				if (auth.terminal != nil) != terminal {
+					t.Fatalf("terminal bound = %v, want %v", auth.terminal != nil, terminal)
+				}
+
+				requireUntrustedSearchBlocked(t, auth, store)
+				if stderr.Len() != 0 {
+					t.Fatalf("stderr = %q, want no prompt", stderr.String())
+				}
+				if saved {
+					requireSearchGrantsOnDisk(t, home, project, globalSearchGrant())
+				} else {
+					requireSearchGrantsOnDisk(t, home, project)
+				}
+
+				auth.grants, auth.inflight, auth.activeStore = nil, nil, nil
+				req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+				if dec, err := auth.Authorize(context.Background(), req, disp, modeCtx); err != nil || dec.DenyEnvelope == "" {
+					t.Fatalf("Authorize without a grant table = %+v, %v; want a refusal", dec, err)
+				}
+			})
+		}
+	}
+}
+
+func TestHeadlessAuthorizer_TrustedProjectSendsSearchToPermissions(t *testing.T) {
+	for _, saved := range []bool{false, true} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("saved=%v/terminal=%v", saved, terminal), func(t *testing.T) {
+				home := t.TempDir()
+				project := recordedProject(t, home)
+				if saved {
+					seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+				}
+				var stdin io.Reader
+				if terminal {
+					stdin = strings.NewReader("Deny\n")
+				}
+				auth, store, _ := headlessSearchAuthorizer(t, home, project, stdin)
+
+				req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+				_, _ = auth.Authorize(context.Background(), req, disp, modeCtx)
+				if len(permissionEventKinds(store)) == 0 {
+					t.Fatal("no permission event recorded, want the trusted search to reach permissions.Authorize")
+				}
+			})
+		}
+	}
+}
+
+func TestHeadlessAuthorizer_SavedConsentAuthorizesSearchWithoutAsking(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("terminal=%v", terminal), func(t *testing.T) {
+			home := t.TempDir()
+			project := recordedProject(t, home)
+			seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+			var stdin io.Reader
+			if terminal {
+				stdin = strings.NewReader("Deny\n")
+			}
+			auth, store, stderr := headlessSearchAuthorizer(t, home, project, stdin)
+
+			req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+			dec, err := auth.Authorize(context.Background(), req, disp, modeCtx)
+			if err != nil || dec.Outcome != "global_grant" || dec.DenyEnvelope != "" {
+				t.Fatalf("Authorize = %+v, %v; want the saved global grant", dec, err)
+			}
+			if kinds := permissionEventKinds(store); !slices.Equal(kinds, []string{"permission_matched"}) {
+				t.Fatalf("events = %v, want only the match", kinds)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("stderr = %q, want no prompt", stderr)
+			}
+		})
+	}
+}
+
+func TestHeadlessAuthorizer_SearchWithoutConsentAsksOnTheTerminal(t *testing.T) {
+	home := t.TempDir()
+	project := recordedProject(t, home)
+	auth, _, stderr := headlessSearchAuthorizer(t, home, project, strings.NewReader("Deny\nAllow across all projects\n"))
+	req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+
+	for i, want := range []struct {
+		outcome string
+		prompts int
+		saved   []permissions.PermissionEntry
+	}{
+		{"deny", 1, nil},
+		{"global_grant", 2, []permissions.PermissionEntry{globalSearchGrant()}},
+		{"global_grant", 2, []permissions.PermissionEntry{globalSearchGrant()}},
+	} {
+		dec, err := auth.Authorize(context.Background(), req, disp, modeCtx)
+		if err != nil || dec.Outcome != want.outcome {
+			t.Fatalf("request %d = %+v, %v; want %s", i+1, dec, err, want.outcome)
+		}
+		if got := strings.Count(stderr.String(), "codemeld: type Allow across all projects or Deny: "); got != want.prompts {
+			t.Fatalf("prompts after request %d = %d, want %d:\n%s", i+1, got, want.prompts, stderr)
+		}
+		requireSearchGrantsOnDisk(t, home, project, want.saved...)
+	}
+}
+
+func TestHeadlessAuthorizer_SearchWithoutConsentOrTerminalIsRefusedUpToTheCap(t *testing.T) {
+	home := t.TempDir()
+	project := recordedProject(t, home)
+	auth, store, _ := headlessSearchAuthorizer(t, home, project, nil)
+	notices := &recordingNotices{}
+	auth.notices = notices
+	req, disp, modeCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+
+	for i := 1; i <= 5; i++ {
+		dec, err := auth.Authorize(context.Background(), req, disp, modeCtx)
+		if err != nil || dec.Outcome != "deny" || dec.Grant != nil {
+			t.Fatalf("refusal %d = %+v, %v; want a refusal", i, dec, err)
+		}
+		_ = envelopeReason(t, dec.DenyEnvelope)
+		if dec.WrapUp != (i == 5) {
+			t.Fatalf("refusal %d carries WrapUp = %v, want it only on the fifth", i, dec.WrapUp)
+		}
+	}
+	want := "codemeld: web_search (host mcp.exa.ai) was refused 5 times; the run ended with a final answer and no further tool use"
+	if !slices.Equal(notices.texts, []string{want}) {
+		t.Fatalf("notices = %q, want exactly %q", notices.texts, want)
+	}
+	if n := countPermissionEvents(store, "permission_matched"); n != 0 {
+		t.Fatalf("permission_matched events = %d, want none", n)
+	}
+	requireSearchGrantsOnDisk(t, home, project)
+}
+
+func TestHeadlessAuthorizer_ToolSearchRequestIsAnError(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("terminal=%v", terminal), func(t *testing.T) {
+			home := t.TempDir()
+			project := recordedProject(t, home)
+			seedGrantFile(t, SettingsPath(home), globalSearchGrant())
+			var stdin io.Reader
+			if terminal {
+				stdin = strings.NewReader("Allow across all projects\n1\n")
+			}
+			auth, store, stderr := headlessSearchAuthorizer(t, home, project, stdin)
+			requireToolSearchRefused(t, auth, store, home, project, false)
+			if stderr.Len() != 0 {
+				t.Fatalf("stderr = %q, want no prompt", stderr)
+			}
+		})
+	}
+}
+
+func TestHeadlessAuthorizer_GlobalSearchGrantReloadsInOtherTrustedProjects(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	auth, store, _ := headlessSearchAuthorizer(t, home, project, nil)
+	notices := &recordingNotices{}
+	auth.notices = notices
+	requireSearchGrantSavedForAllProjects(t, home, project, store, notices, auth.persistGrant(store, ""))
+}
+
+func TestHeadlessAuthorizer_GlobalSearchGrantFailureKeepsNoConsent(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	auth, store, _ := headlessSearchAuthorizer(t, home, project, nil)
+	notices := &recordingNotices{}
+	auth.notices = notices
+	unblock := blockGlobalSettings(t, home)
+
+	_ = requireFailedSearchSave(t, home, project, store, notices, auth.persistGrant(store, ""))
+
+	unblock()
+	requireSearchGrantsOnDisk(t, home, project)
+	requireSearchGrantsOnDisk(t, home, t.TempDir())
+}
+
+func TestHeadlessAuthorizer_GlobalSearchGrantSyncFailureReportsErrorAndKeepsTheFile(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	auth, store, _ := headlessSearchAuthorizer(t, home, project, nil)
+	notices := &recordingNotices{}
+	auth.notices = notices
+	forced := failGlobalSettingsDirSync(t, home)
+
+	if err := requireFailedSearchSave(t, home, project, store, notices, auth.persistGrant(store, "")); !errors.Is(err, forced) {
+		t.Fatalf("persistGrant error = %v, want %v", err, forced)
+	}
+	requireSearchGrantsOnDisk(t, home, t.TempDir(), globalSearchGrant())
+}
+
+func TestHeadlessAuthorizer_PersistGrantRefusesOtherSearchGrants(t *testing.T) {
+	cases := map[string]func(*permissions.PermissionEntry){
+		"project scope": func(e *permissions.PermissionEntry) { e.GrantKind = "project" },
+		"folder scope":  func(e *permissions.PermissionEntry) { e.GrantKind = "folder" },
+		"session scope": func(e *permissions.PermissionEntry) { e.GrantKind = "session" },
+		"unknown scope": func(e *permissions.PermissionEntry) { e.GrantKind = "machine" },
+		"empty scope":   func(e *permissions.PermissionEntry) { e.GrantKind = "" },
+		"wrong kind":    func(e *permissions.PermissionEntry) { e.Kind = "host" },
+		"shell kind":    func(e *permissions.PermissionEntry) { e.Kind = "direct" },
+		"local layer":   func(e *permissions.PermissionEntry) { e.Layer = "local" },
+		"project layer": func(e *permissions.PermissionEntry) { e.Layer = "project" },
+		"path scope":    func(e *permissions.PermissionEntry) { e.PathScope = "*" },
+		"argument hash": func(e *permissions.PermissionEntry) { e.ArgumentHash = "abc" },
+		"empty host":    func(e *permissions.PermissionEntry) { e.HostScope = "" },
+		"wildcard host": func(e *permissions.PermissionEntry) { e.HostScope = "*" },
+		"prefixed host": func(e *permissions.PermissionEntry) { e.HostScope = "evil.mcp.exa.ai" },
+		"suffixed host": func(e *permissions.PermissionEntry) { e.HostScope = "mcp.exa.ai.evil.test" },
+		"quoted host":   func(e *permissions.PermissionEntry) { e.HostScope = `"mcp.exa.ai"` },
+		"encoded host":  func(e *permissions.PermissionEntry) { e.HostScope = "mcp%2Eexa.ai" },
+		"uppercase":     func(e *permissions.PermissionEntry) { e.HostScope = "MCP.EXA.AI" },
+		"trailing dot":  func(e *permissions.PermissionEntry) { e.HostScope = "mcp.exa.ai." },
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			entry := globalSearchGrant()
+			change(&entry)
+			requireHeadlessSearchRefused(t, SettingsPath(t.TempDir()), entry)
+		})
+	}
+	t.Run("missing target", func(t *testing.T) { requireHeadlessSearchRefused(t, "", globalSearchGrant()) })
+}
+
+func requireHeadlessSearchRefused(t *testing.T, globalPath string, entry permissions.PermissionEntry) {
+	t.Helper()
+	project := t.TempDir()
+	store := mkStore(t)
+	auth, notices := headlessPersistAuthorizer(t, project, store)
+	auth.globalSettingsPath = globalPath
+
+	got, err := auth.persistGrant(store, project)(entry)
+	if err == nil || got != (permissions.PermissionEntry{}) {
+		t.Fatalf("persistGrant = %+v, %v; want a zero entry and an error", got, err)
+	}
+	if globalPath != "" {
+		mustNotExist(t, globalPath, "a refused search grant must not be written")
+	}
+	mustNotExist(t, filepath.Join(project, ".codemeld"), "a refused search grant must not reach the project")
+	if len(notices.texts) != 0 || len(permissionEventKinds(store)) != 0 {
+		t.Fatalf("notices = %q, events = %v; want neither", notices.texts, permissionEventKinds(store))
 	}
 }
 
@@ -5247,11 +5578,332 @@ func TestRunHeadless_GeneralAgentChildResultReachesTheParentReply(t *testing.T) 
 	assertOnlyLaunchPromptFor(t, result, "create", filepath.Join(dir, "report.txt"))
 }
 
+func TestRunHeadless_APromptNamingAChildModelKeepsTheChildOnTheMainModel(t *testing.T) {
+	script := newGeneralAgentScript(
+		func(provider.Request) []byte {
+			return toolCallsChunk(toolFrag(0, "call_1", "general_agent", `{"instructions":"look"}`))
+		},
+		finalReply("child done"),
+		finalReply("parent done"),
+	)
+	defer script.install()()
+
+	result := headlessResult(t, declaredScopeDir(t), mode.NewActiveState(mode.Build, mode.SourceDefault))
+	seedOpenAIDiscoveredModels(t, SettingsPath(result.Home), []config.DiscoveredModel{
+		discoveredWithEfforts("gpt-5.5", "medium", "high"),
+		discoveredWithEfforts("gpt-6", "low", "xhigh"),
+	})
+	result.Model = model.NewActiveState(&model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: "high"}, model.SourceProject)
+	driver := NewHeadlessDriver("launch subagents using model openai/gpt-6 at effort xhigh", &bytes.Buffer{}, &bytes.Buffer{})
+	if err := driver.Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+
+	starts := decodeStoreEvents[events.ChildAgentStart](t, reloadStore(t, result.Session), events.KindChildAgentStart)
+	if len(starts) != 1 || starts[0].ProviderID != "openai" || starts[0].ModelID != "gpt-5.5" || starts[0].Effort != "high" || starts[0].ModelChosen {
+		t.Fatalf("child_agent_start = %+v, want one unchosen openai/gpt-5.5/high", starts)
+	}
+	if child := script.round(t, 1); child.Model != "gpt-5.5" || child.Effort != "high" {
+		t.Fatalf("child request = %s/%s, want gpt-5.5/high", child.Model, child.Effort)
+	}
+}
+
 func assertOnlyLaunchPromptFor(t *testing.T, result *BootstrapResult, subject, target string) {
 	t.Helper()
 	prompts := decodeStoreEvents[events.PermissionPromptShown](t, reloadStore(t, result.Session), events.KindPermissionPromptShown)
 	if len(prompts) != 1 || prompts[0].Subject != subject || prompts[0].PathScope != filepath.Dir(target) || prompts[0].ChildInvocationID != "" {
 		t.Fatalf("permission prompts = %+v, want only the parent's %s prompt for %s", prompts, subject, target)
+	}
+}
+
+func TestRunHeadless_EachChildAgentIsRecordedInItsOwnFileBesideTheRoot(t *testing.T) {
+	dir := declaredScopeDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("BUILDID-7788\n"), 0o644); err != nil {
+		t.Fatalf("seed notes.txt: %v", err)
+	}
+	result := headlessResult(t, dir, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	rootPath := result.Session.Path()
+	folder := strings.TrimSuffix(rootPath, ".json") + ".children"
+
+	delegate := func(instruction, reply string) {
+		t.Helper()
+		script := newGeneralAgentScript(
+			func(provider.Request) []byte { return generalAgentCall("call_1", instruction, "report.txt") },
+			func(provider.Request) []byte {
+				return toolCallsChunk(toolFrag(0, "child_1", "read", `{"path":"notes.txt"}`))
+			},
+			finalReply(reply),
+			finalReply("the parent is done"),
+		)
+		defer script.install()()
+		driver := NewHeadlessDriver("hand this off", &bytes.Buffer{}, &bytes.Buffer{})
+		driver.EnablePromptForApproval(strings.NewReader("1\n"))
+		if err := driver.Run(context.Background(), result); err != nil {
+			t.Fatalf("driver.Run: %v", err)
+		}
+	}
+	assertChild := func(start events.ChildAgentStart, instruction, reply string) {
+		t.Helper()
+		path := filepath.Join(folder, start.InvocationID+".json")
+		child := sessions.New(path, readSessionFile(t, path))
+		if got := child.SessionID(); got != start.InvocationID {
+			t.Errorf("child file id = %q, want %q", got, start.InvocationID)
+		}
+		user, assistant, tool := messagesByRole(child, "user"), messagesByRole(child, "assistant"), messagesByRole(child, "tool")
+		if len(user) != 1 || !strings.HasPrefix(user[0].Content.Text(), instruction) {
+			t.Fatalf("child user messages = %+v, want the instruction %q", user, instruction)
+		}
+		if len(assistant) != 2 || len(assistant[0].ToolCalls) != 1 || !strings.Contains(string(assistant[0].ToolCalls[0].Raw), "notes.txt") {
+			t.Fatalf("child assistant messages = %+v, want the read call and the reply", assistant)
+		}
+		if got := assistant[1].Content.Text(); got != reply {
+			t.Errorf("child reply = %q, want %q", got, reply)
+		}
+		if len(tool) != 1 || !strings.Contains(tool[0].Content.Text(), "BUILDID-7788") {
+			t.Fatalf("child tool results = %+v, want the file it read", tool)
+		}
+		kinds := map[string]int{}
+		for _, rec := range child.Records() {
+			if ev, ok := rec.(sessions.Event); ok {
+				kinds[ev.Kind]++
+			}
+		}
+		if kinds["provider_round_trip"] != 2 || kinds["model_response"] != 1 || kinds["turn_terminal"] == 0 {
+			t.Errorf("child events = %v, want two round trips, one model_response and a turn_terminal", kinds)
+		}
+	}
+	starts := func() []events.ChildAgentStart {
+		t.Helper()
+		root := sessions.New(rootPath, readSessionFile(t, rootPath))
+		return decodeStoreEvents[events.ChildAgentStart](t, root, "child_agent_start")
+	}
+
+	delegate("first job", "first answer")
+	first := starts()
+	if len(first) != 1 {
+		t.Fatalf("root records %d child starts, want 1", len(first))
+	}
+	assertChild(first[0], "first job", "first answer")
+
+	result.Session = sessions.New(rootPath, readSessionFile(t, rootPath))
+	delegate("second job", "second answer")
+	both := starts()
+	if len(both) != 2 {
+		t.Fatalf("root records %d child starts after the resume, want 2", len(both))
+	}
+	assertChild(both[0], "first job", "first answer")
+	assertChild(both[1], "second job", "second answer")
+	entries, err := os.ReadDir(folder)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("children folder = %v (err %v), want exactly the two child files", entries, err)
+	}
+}
+
+func scriptedUsageClient(rounds ...func() [][]byte) *stubTurnClient {
+	var next atomic.Int32
+	return &stubTurnClient{title: streamedTitle("Model title"), fn: func(context.Context, provider.Request) (provider.Response, error) {
+		i := int(next.Add(1)) - 1
+		if i >= len(rounds) {
+			return provider.Response{}, fmt.Errorf("unscripted provider round %d", i+1)
+		}
+		return provider.Response{Stream: newStream(rounds[i]()...)}, nil
+	}}
+}
+
+func pricedUsageChunk(in, out int64, cost string) []byte {
+	return []byte(fmt.Sprintf(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d,"cost":%s}}`, in, out, in+out, cost))
+}
+
+func roundUsages(t *testing.T, path string) []string {
+	t.Helper()
+	var out []string
+	for _, r := range decodeDiskEvents[events.ProviderRoundTrip](t, readSessionFile(t, path), "provider_round_trip") {
+		if r.InputTokens == nil || r.OutputTokens == nil || r.CostUSD == nil {
+			t.Fatalf("provider_round_trip in %s = %+v, want its round's tokens and cost", path, r)
+		}
+		out = append(out, fmt.Sprintf("%d/%d/%g", *r.InputTokens, *r.OutputTokens, *r.CostUSD))
+	}
+	return out
+}
+
+func TestRunHeadless_ChildUsageIsOnDiskPerRoundAndTotalledInTheRootFile(t *testing.T) {
+	dir := declaredScopeDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("BUILDID-7788\n"), 0o644); err != nil {
+		t.Fatalf("seed notes.txt: %v", err)
+	}
+	result := headlessResult(t, dir, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	rootPath := result.Session.Path()
+	childPath := func(invocation string) string {
+		return filepath.Join(strings.TrimSuffix(rootPath, ".json")+".children", invocation+".json")
+	}
+	childStarts := func() []events.ChildAgentStart {
+		return decodeDiskEvents[events.ChildAgentStart](t, readSessionFile(t, rootPath), "child_agent_start")
+	}
+	read := func(id string) []byte { return toolCallsChunk(toolFrag(0, id, "read", `{"path":"notes.txt"}`)) }
+
+	var midRun []string
+	client := scriptedUsageClient(
+		func() [][]byte {
+			return [][]byte{toolCallsChunk(toolFrag(0, "call_1", "general_agent", `{"instructions":"look"}`)), pricedUsageChunk(1000, 100, "1.5")}
+		},
+		func() [][]byte { return [][]byte{read("child_1"), pricedUsageChunk(10, 1, "0.25")} },
+		func() [][]byte {
+			starts := childStarts()
+			if len(starts) != 1 {
+				t.Errorf("child starts on disk during the child's second request = %d, want 1", len(starts))
+				return [][]byte{contentChunk("stopped")}
+			}
+			midRun = roundUsages(t, childPath(starts[0].InvocationID))
+			return [][]byte{read("child_2"), pricedUsageChunk(20, 2, "0.5")}
+		},
+		func() [][]byte { return [][]byte{contentChunk("child done"), pricedUsageChunk(30, 3, "0.125")} },
+		func() [][]byte { return [][]byte{contentChunk("parent done"), pricedUsageChunk(2000, 200, "2.5")} },
+	)
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	if err := NewHeadlessDriver("hand this off", &bytes.Buffer{}, &bytes.Buffer{}).Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+
+	if want := []string{"10/1/0.25"}; !slices.Equal(midRun, want) {
+		t.Fatalf("child rounds on disk during its second request = %v, want %v", midRun, want)
+	}
+	if got, want := roundUsages(t, rootPath), []string{"1000/100/1.5", "2000/200/2.5"}; !slices.Equal(got, want) {
+		t.Errorf("root rounds = %v, want %v", got, want)
+	}
+	starts := childStarts()
+	if len(starts) != 1 {
+		t.Fatalf("child starts = %d, want 1", len(starts))
+	}
+	child := childPath(starts[0].InvocationID)
+	if got, want := roundUsages(t, child), []string{"10/1/0.25", "20/2/0.5", "30/3/0.125"}; !slices.Equal(got, want) {
+		t.Errorf("child rounds = %v, want %v", got, want)
+	}
+	ends := decodeDiskEvents[events.ChildAgentEnd](t, readSessionFile(t, rootPath), "child_agent_end")
+	if len(ends) != 1 || ends[0].InputTokens == nil || ends[0].OutputTokens == nil || ends[0].CostUSD == nil {
+		t.Fatalf("child_agent_end = %+v, want one with tokens and cost", ends)
+	}
+	if in, out, cost := *ends[0].InputTokens, *ends[0].OutputTokens, *ends[0].CostUSD; in != 60 || out != 6 || cost != 0.875 || ends[0].CostUSDPartial {
+		t.Errorf("child_agent_end totals = %d/%d/%g partial %v, want 60/6/0.875 exact", in, out, cost, ends[0].CostUSDPartial)
+	}
+	responses := decodeDiskEvents[events.ModelResponse](t, readSessionFile(t, child), "model_response")
+	if len(responses) != 1 || responses[0].InputTokens != *ends[0].InputTokens || responses[0].OutputTokens != *ends[0].OutputTokens ||
+		responses[0].CostUSD == nil || *responses[0].CostUSD != *ends[0].CostUSD {
+		t.Errorf("child model_response = %+v, want the totals of its child_agent_end", responses)
+	}
+}
+
+func TestRunHeadless_ANestedChildNamesTheChildThatStartedIt(t *testing.T) {
+	script := newGeneralAgentScript(
+		func(provider.Request) []byte {
+			return toolCallsChunk(toolFrag(0, "call_1", "general_agent", `{"instructions":"outer"}`))
+		},
+		func(provider.Request) []byte {
+			return toolCallsChunk(toolFrag(0, "child_1", "general_agent", `{"instructions":"inner"}`))
+		},
+		finalReply("inner done"),
+		finalReply("outer done"),
+		finalReply("parent done"),
+	)
+	defer script.install()()
+	result := headlessResult(t, declaredScopeDir(t), mode.NewActiveState(mode.Build, mode.SourceDefault))
+	if err := NewHeadlessDriver("hand this off", &bytes.Buffer{}, &bytes.Buffer{}).Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+
+	starts := decodeDiskEvents[events.ChildAgentStart](t, readSessionFile(t, result.Session.Path()), "child_agent_start")
+	if len(starts) != 2 {
+		t.Fatalf("child starts = %d, want the child and its nested child", len(starts))
+	}
+	if starts[0].CallerInvocationID != "" {
+		t.Errorf("top-level caller_invocation_id = %q, want none", starts[0].CallerInvocationID)
+	}
+	if starts[1].CallerInvocationID != starts[0].InvocationID {
+		t.Errorf("nested caller_invocation_id = %q, want its caller %q", starts[1].CallerInvocationID, starts[0].InvocationID)
+	}
+}
+
+func TestRunHeadless_AChildsRefusedToolsAndFailedNestedStartsReachTheRootFile(t *testing.T) {
+	call := func(id, name, args string) func(provider.Request) []byte {
+		return func(provider.Request) []byte { return toolCallsChunk(toolFrag(0, id, name, args)) }
+	}
+	script := newGeneralAgentScript(
+		call("call_1", "general_agent", `{"instructions":"look"}`),
+		call("child_1", "bash", `{"command":"echo hidden-argument"}`),
+		call("child_2", "edit", `{"path":"hidden-argument","old_text":"a","new_text":"b"}`),
+		call("child_3", "general_agent", `{"instructions":"hidden-argument`),
+		call("child_4", "general_agent", `{"instructions":"hidden-argument","files":["report.txt"]}`),
+		finalReply("child done"),
+		finalReply("parent done"),
+	)
+	defer script.install()()
+	result := headlessResult(t, declaredScopeDir(t), mode.NewActiveState(mode.Build, mode.SourceDefault))
+	if err := NewHeadlessDriver("hand this off", &bytes.Buffer{}, &bytes.Buffer{}).Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+
+	path := result.Session.Path()
+	root := readSessionFile(t, path)
+	starts := decodeDiskEvents[events.ChildAgentStart](t, root, "child_agent_start")
+	if len(starts) != 1 {
+		t.Fatalf("child starts = %d, want only the top-level child", len(starts))
+	}
+	child := starts[0].InvocationID
+	wantRefused := []events.ChildToolRefused{
+		{InvocationID: child, ToolCallID: "child_1", ToolName: "bash", Reason: "not_available"},
+		{InvocationID: child, ToolCallID: "child_2", ToolName: "edit", Reason: "read_only_child"},
+	}
+	if got := decodeDiskEvents[events.ChildToolRefused](t, root, "child_tool_refused"); !slices.Equal(got, wantRefused) {
+		t.Errorf("child_tool_refused = %+v, want %+v", got, wantRefused)
+	}
+	wantFailed := []events.ChildAgentStartFailed{
+		{CallerInvocationID: child, ToolCallID: "child_3", Reason: "invalid_arguments"},
+		{CallerInvocationID: child, ToolCallID: "child_4", Reason: "denied"},
+	}
+	if got := decodeDiskEvents[events.ChildAgentStartFailed](t, root, "child_agent_start_failed"); !slices.Equal(got, wantFailed) {
+		t.Errorf("child_agent_start_failed = %+v, want %+v", got, wantFailed)
+	}
+
+	opts := sessionreport.ShowOptions{Kinds: []string{"child_tool_refused", "child_agent_start_failed"}}
+	if err := opts.Validate(); err != nil {
+		t.Fatalf("show options: %v", err)
+	}
+	var shown bytes.Buffer
+	sessionreport.RenderShow(&shown, path, root, sessionreport.SelectShowRecords(root.Records, opts), opts.Filtering())
+	if out := shown.String(); strings.Count(out, "kind=child_tool_refused") != 2 || strings.Count(out, "kind=child_agent_start_failed") != 2 ||
+		strings.Count(out, child) != 4 || strings.Contains(out, "hidden-argument") {
+		t.Errorf("sessions show output =\n%s\nwant the four records naming child %s and no arguments", out, child)
+	}
+}
+
+func TestRunHeadless_AChildsDispatchFailurePointsTheParentAtTheRootSession(t *testing.T) {
+	const rootID = "06h8r66qvep8"
+	dir := declaredScopeDir(t)
+	script := newGeneralAgentScript(
+		func(provider.Request) []byte {
+			return toolCallsChunk(toolFrag(0, "call_1", "general_agent", `{"instructions":"look"}`))
+		},
+		func(provider.Request) []byte { return toolCallsChunk(toolFrag(0, "child_1", "vcs_status", `{}`)) },
+		finalReply("parent done"),
+	)
+	defer script.install()()
+	result := headlessResult(t, dir, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	result.Session = storeAt(t, filepath.Join(t.TempDir(), rootID+".json"), rootID, dir)
+	prev := newVCSActionRunner
+	newVCSActionRunner = func() runner.Runner { return &fakeDispatchRunner{err: errors.New("the runner died")} }
+	defer func() { newVCSActionRunner = prev }()
+	result.ToolRegistry = &toolRegistryFactory{active: &ActiveVCS{Template: productVettedGitTemplate(t), RepoRoot: dir}}
+	if err := NewHeadlessDriver("hand this off", &bytes.Buffer{}, &bytes.Buffer{}).Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+
+	starts := decodeDiskEvents[events.ChildAgentStart](t, readSessionFile(t, result.Session.Path()), "child_agent_start")
+	if len(starts) != 1 {
+		t.Fatalf("child starts = %d, want 1", len(starts))
+	}
+	want := "run `codemeld sessions doctor " + rootID + "` to see what was recorded (child agent " + starts[0].InvocationID + ")"
+	if got := lastToolText(script.round(t, 2)); !strings.Contains(got, want) {
+		t.Fatalf("parent's tool result = %q, want it to say %q", got, want)
 	}
 }
 

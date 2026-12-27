@@ -3,8 +3,10 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"codemeld.dev/codemeld/internal/sessions"
@@ -62,6 +64,54 @@ func TestSandboxWriteRefused_RejectsInvalidRecords(t *testing.T) {
 	} {
 		if err := p.validate(); err == nil {
 			t.Errorf("%s: validate() = nil, want an error", name)
+		}
+	}
+}
+
+func TestProviderRoundTrip_UsageSerialization(t *testing.T) {
+	base := ProviderRoundTrip{Provider: "openrouter", ModelID: "m", DurationMs: 5}
+	reported, zero := base, base
+	reported.InputTokens, reported.OutputTokens, reported.CachedInputTokens, reported.CostUSD = i64(900), i64(12), i64(800), f64(0.125)
+	zero.InputTokens, zero.OutputTokens, zero.CachedInputTokens, zero.CostUSD = i64(0), i64(0), i64(0), f64(0)
+	const prefix = `{"provider":"openrouter","model_id":"m","duration_ms":5`
+	for name, tc := range map[string]struct {
+		payload ProviderRoundTrip
+		want    string
+	}{
+		"not reported":  {base, prefix + `}`},
+		"reported":      {reported, prefix + `,"input_tokens":900,"output_tokens":12,"cached_input_tokens":800,"cost_usd":0.125}`},
+		"reported zero": {zero, prefix + `,"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"cost_usd":0}`},
+	} {
+		rec, err := Build(tc.payload)
+		if err != nil {
+			t.Fatalf("%s: Build() error = %v", name, err)
+		}
+		raw := rec.(sessions.Event).Payload
+		if string(raw) != tc.want {
+			t.Errorf("%s: payload = %s, want %s", name, raw, tc.want)
+		}
+		if err := ValidatePayload("provider_round_trip", json.RawMessage(tc.want)); err != nil {
+			t.Errorf("%s: ValidatePayload() rejected the stored record: %v", name, err)
+		}
+	}
+}
+
+func TestProviderRoundTrip_RejectsInvalidUsage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(*ProviderRoundTrip)
+		field  string
+	}{
+		"negative input":  {func(p *ProviderRoundTrip) { p.InputTokens = i64(-1) }, ".input_tokens"},
+		"negative output": {func(p *ProviderRoundTrip) { p.OutputTokens = i64(-1) }, ".output_tokens"},
+		"negative cached": {func(p *ProviderRoundTrip) { p.CachedInputTokens = i64(-1) }, ".cached_input_tokens"},
+		"negative cost":   {func(p *ProviderRoundTrip) { p.CostUSD = f64(-1) }, ".cost_usd"},
+		"NaN cost":        {func(p *ProviderRoundTrip) { p.CostUSD = f64(math.NaN()) }, ".cost_usd"},
+		"infinite cost":   {func(p *ProviderRoundTrip) { p.CostUSD = f64(math.Inf(1)) }, ".cost_usd"},
+	} {
+		p := ProviderRoundTrip{Provider: "openrouter", ModelID: "m", DurationMs: 5}
+		tc.mutate(&p)
+		if _, err := Build(p); err == nil || !strings.Contains(err.Error(), tc.field) {
+			t.Errorf("Build(%s) error = %v, want one naming %s", name, err, tc.field)
 		}
 	}
 }

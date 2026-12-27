@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -892,6 +893,8 @@ type DispatchFailure struct {
 	Reason    string
 	Tool      string
 	SessionID string
+
+	ChildInvocationID string
 }
 
 func (e *DispatchFailure) Error() string {
@@ -903,7 +906,11 @@ func (e *DispatchFailure) Error() string {
 	if e.SessionID == "" {
 		return line
 	}
-	return fmt.Sprintf("%s; run `codemeld sessions doctor %s` to see what was recorded", line, e.SessionID)
+	line = fmt.Sprintf("%s; run `codemeld sessions doctor %s` to see what was recorded", line, e.SessionID)
+	if e.ChildInvocationID != "" {
+		line += fmt.Sprintf(" (child agent %s)", e.ChildInvocationID)
+	}
+	return line
 }
 
 func (e *DispatchFailure) Unwrap() error { return e.Err }
@@ -939,6 +946,11 @@ func (l *ToolLoop) classifyDispatch(err error, calls []AssembledToolCall, unitEr
 		return err
 	}
 	failure := &DispatchFailure{Err: err, Reason: events.DispatchReasonPostPlanFailed, SessionID: l.deps.Store.SessionID()}
+	dir := filepath.Base(filepath.Dir(l.deps.Store.Path()))
+	// The folder of a project named *.children has the suffix too, but no session id before it.
+	if rootID, ok := strings.CutSuffix(dir, sessions.ChildAgentsDirSuffix); ok && ids.IsValidSessionID(rootID) {
+		failure.SessionID, failure.ChildInvocationID = rootID, failure.SessionID
+	}
 	// Match the reported error back to the unit that produced it rather than taking the
 	// first failed unit: a drained sibling can also record an error, and naming its tool
 	// would attribute the failure to a call that did not cause it. Concurrent calls can

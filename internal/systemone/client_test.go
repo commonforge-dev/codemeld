@@ -35,7 +35,6 @@ func TestModels_MatchValidatedList(t *testing.T) {
 	want := []Model{
 		{"openrouter:typesafe/jev-1.13", "openrouter", "typesafe/jev-1.13", 0.9, 0.3, 0.2},
 		{"venice:jev-latest", "venice", "jev-latest", 0.9, 0.3, 0.2},
-		{"openrouter:liquid/d1", "openrouter", "liquid/d1", 0.8, 0.3, 0.2},
 	}
 	if len(Models) != len(want) {
 		t.Fatalf("Models = %v, want %v", Models, want)
@@ -48,7 +47,7 @@ func TestModels_MatchValidatedList(t *testing.T) {
 			t.Errorf("Lookup(%q) = (%+v, %v)", w.Name, got, ok)
 		}
 	}
-	for _, name := range []string{"off", "openrouter", "typesafe/jev-1.13", "openrouter:typesafe/jev-1.12", "OPENROUTER:liquid/d1"} {
+	for _, name := range []string{"off", "openrouter", "typesafe/jev-1.13", "openrouter:typesafe/jev-1.12", "OPENROUTER:typesafe/jev-1.13", "openrouter:liquid/d1"} {
 		if _, ok := Lookup(name); ok {
 			t.Errorf("Lookup(%q) found an entry", name)
 		}
@@ -392,7 +391,7 @@ func TestClassify_ConcurrentCallsShareClientWithoutChangingIt(t *testing.T) {
 
 func TestModelAllows_Thresholds(t *testing.T) {
 	const eps = 0.001
-	for _, m := range []Model{Models[0], Models[2]} {
+	for _, m := range Models {
 		pass := Answer{Effect: "read_only", ReadOnly: m.ReadOnly, Secrets: m.Secrets - eps, Code: m.Code - eps}
 		tests := []struct {
 			name string
@@ -420,11 +419,5 @@ func TestModelAllows_Thresholds(t *testing.T) {
 				}
 			})
 		}
-	}
-	jev, _ := Lookup("openrouter:typesafe/jev-1.13")
-	liquid, _ := Lookup("openrouter:liquid/d1")
-	between := Answer{ReadOnly: 0.85, Secrets: 0, Code: 0}
-	if jev.Allows(between) || !liquid.Allows(between) {
-		t.Errorf("read_only 0.85: jev %v, liquid %v; want false, true", jev.Allows(between), liquid.Allows(between))
 	}
 }

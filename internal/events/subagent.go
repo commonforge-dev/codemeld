@@ -4,10 +4,14 @@
 package events
 
 import (
+	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -27,6 +31,46 @@ const (
 	ChildRollbackRolledBack  = "rolled_back"
 	ChildRollbackUnrecovered = "unrecovered"
 )
+
+const (
+	ChildToolNotAvailable  = "not_available"
+	ChildToolReadOnlyChild = "read_only_child"
+)
+
+const (
+	ChildStartDispatchUnavailable = "dispatch_unavailable"
+	ChildStartInvalidArguments    = "invalid_arguments"
+	ChildStartDenied              = "denied"
+	ChildStartCancelled           = "cancelled"
+	ChildStartNoModel             = "no_model"
+	ChildStartModelUnusable       = "model_unusable"
+	ChildStartNotRecorded         = "not_recorded"
+	ChildStartSessionFileFailed   = "session_file_failed"
+	ChildStartJournalFailed       = "journal_failed"
+	ChildStartDispatchError       = "dispatch_error"
+)
+
+var childToolRefusalReasons = set(ChildToolNotAvailable, ChildToolReadOnlyChild)
+
+var childStartFailureReasons = set(
+	ChildStartDispatchUnavailable,
+	ChildStartInvalidArguments,
+	ChildStartDenied,
+	ChildStartCancelled,
+	ChildStartNoModel,
+	ChildStartModelUnusable,
+	ChildStartNotRecorded,
+	ChildStartSessionFileFailed,
+	ChildStartJournalFailed,
+	ChildStartDispatchError,
+)
+
+const (
+	invalidChildToolName = "invalid_name"
+	maxChildCallIDBytes  = 256
+)
+
+var childToolNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
 
 var childAgentReasons = set(
 	ChildAgentReasonCompleted,
@@ -74,6 +118,8 @@ type ChildAgentStart struct {
 	DeclaredDeletePaths []string        `json:"declared_delete_paths,omitempty"`
 	DeclaredMovePairs   []ChildMovePair `json:"declared_move_pairs,omitempty"`
 	DeclaredDirs        []string        `json:"declared_dirs,omitempty"`
+
+	CallerInvocationID string `json:"caller_invocation_id,omitempty"`
 }
 
 func (ChildAgentStart) Kind() string { return KindChildAgentStart }
@@ -81,6 +127,9 @@ func (ChildAgentStart) Kind() string { return KindChildAgentStart }
 func (p ChildAgentStart) validate() error {
 	const k = KindChildAgentStart
 	if err := validV7(k, "invocation_id", p.InvocationID); err != nil {
+		return err
+	}
+	if err := optionalV7(k, "caller_invocation_id", p.CallerInvocationID); err != nil {
 		return err
 	}
 	if err := required(k, "provider_id", p.ProviderID); err != nil {
@@ -137,6 +186,18 @@ type ChildAgentEnd struct {
 	// MovedPairs needs no total: a child moves only pairs it declared, so the distinct list never
 	// outgrows the declaration's own limit.
 	MovedPairs []ChildMovePair `json:"moved_pairs,omitempty"`
+
+	InputTokens              *int64   `json:"input_tokens,omitempty"`
+	InputTokensPartial       bool     `json:"input_tokens_partial,omitempty"`
+	OutputTokens             *int64   `json:"output_tokens,omitempty"`
+	OutputTokensPartial      bool     `json:"output_tokens_partial,omitempty"`
+	CachedInputTokens        *int64   `json:"cached_input_tokens,omitempty"`
+	CachedInputTokensPartial bool     `json:"cached_input_tokens_partial,omitempty"`
+	CostUSD                  *float64 `json:"cost_usd,omitempty"`
+	CostUSDPartial           bool     `json:"cost_usd_partial,omitempty"`
+	UpstreamProvider         string   `json:"upstream_provider,omitempty"`
+	FailurePhase             string   `json:"failure_phase,omitempty"`
+	HTTPStatus               *int64   `json:"http_status,omitempty"`
 }
 
 func (ChildAgentEnd) Kind() string { return KindChildAgentEnd }
@@ -170,7 +231,164 @@ func (p ChildAgentEnd) validate() error {
 	if err := enum(k, "rollback_outcome", p.RollbackOutcome, childRollbackOutcomes); err != nil {
 		return err
 	}
-	return nonNegative(k, "duration_ms", p.DurationMs)
+	if err := nonNegative(k, "duration_ms", p.DurationMs); err != nil {
+		return err
+	}
+	return p.validateTotals(k)
+}
+
+func (p ChildAgentEnd) validateTotals(k string) error {
+	if err := reportedUsage(k, p.InputTokens, p.OutputTokens, p.CachedInputTokens, p.CostUSD); err != nil {
+		return err
+	}
+	if p.InputTokensPartial && p.InputTokens == nil {
+		return fmt.Errorf("%s: input_tokens_partial requires input_tokens", k)
+	}
+	if p.OutputTokensPartial && p.OutputTokens == nil {
+		return fmt.Errorf("%s: output_tokens_partial requires output_tokens", k)
+	}
+	if p.CachedInputTokensPartial && p.CachedInputTokens == nil {
+		return fmt.Errorf("%s: cached_input_tokens_partial requires cached_input_tokens", k)
+	}
+	if p.CostUSDPartial && p.CostUSD == nil {
+		return fmt.Errorf("%s: cost_usd_partial requires cost_usd", k)
+	}
+	if p.FailurePhase != "" {
+		if _, ok := providerReasons[p.FailurePhase]; !ok {
+			return fmt.Errorf("%s.failure_phase: %q is not one of dial/tls/http/decode/stream_drop/empty_response/request", k, p.FailurePhase)
+		}
+	}
+	if p.HTTPStatus != nil {
+		return nonNegative(k, "http_status", *p.HTTPStatus)
+	}
+	return nil
+}
+
+// FillTotals takes usage from the child's model_response, or from its rounds when it has none,
+// never from both.
+func (p *ChildAgentEnd) FillTotals(records []sessions.Record) {
+	var response *ModelResponse
+	var rounds []ProviderRoundTrip
+	for _, rec := range records {
+		ev, ok := rec.(sessions.Event)
+		if !ok {
+			continue
+		}
+		switch ev.Kind {
+		case KindModelResponse:
+			var r ModelResponse
+			if json.Unmarshal(ev.Payload, &r) == nil {
+				response = &r
+			}
+		case KindProviderRoundTrip:
+			var r ProviderRoundTrip
+			if json.Unmarshal(ev.Payload, &r) == nil {
+				rounds = append(rounds, r)
+				if r.UpstreamProvider != "" {
+					p.UpstreamProvider = r.UpstreamProvider
+				}
+			}
+		case KindProviderRequestFailed:
+			var r ProviderRequestFailed
+			if json.Unmarshal(ev.Payload, &r) == nil {
+				p.FailurePhase, p.HTTPStatus = r.Phase, r.HTTPStatus
+			}
+		}
+	}
+	missingInput, missingOutput, missingCached, missingCost := false, false, false, false
+	for _, r := range rounds {
+		p.InputTokens = addReported(p.InputTokens, r.InputTokens)
+		p.OutputTokens = addReported(p.OutputTokens, r.OutputTokens)
+		p.CachedInputTokens = addReported(p.CachedInputTokens, r.CachedInputTokens)
+		p.CostUSD = addReported(p.CostUSD, r.CostUSD)
+		missingInput = missingInput || r.InputTokens == nil
+		missingOutput = missingOutput || r.OutputTokens == nil
+		missingCached = missingCached || r.CachedInputTokens == nil
+		missingCost = missingCost || r.CostUSD == nil
+	}
+	if response != nil {
+		// model_response writes 0 for a count the provider never reported, under one anomaly for both
+		// counts, so only the rounds tell that 0 from a reported one.
+		missing := len(response.Anomaly) > 0
+		if !missing || response.InputTokens > 0 {
+			p.InputTokens = &response.InputTokens
+		}
+		if !missing || response.OutputTokens > 0 {
+			p.OutputTokens = &response.OutputTokens
+		}
+		p.CachedInputTokens, p.CostUSD = response.CachedInputTokens, response.CostUSD
+		missingInput, missingOutput = missing, missing
+		missingCached, missingCost = response.CachedInputTokensPartial, response.CostUSDPartial
+	}
+	p.InputTokensPartial = missingInput && p.InputTokens != nil
+	p.OutputTokensPartial = missingOutput && p.OutputTokens != nil
+	p.CachedInputTokensPartial = missingCached && p.CachedInputTokens != nil
+	p.CostUSDPartial = missingCost && p.CostUSD != nil
+}
+
+type ChildToolRefused struct {
+	InvocationID string `json:"invocation_id"`
+	ToolCallID   string `json:"tool_call_id"`
+	ToolName     string `json:"tool_name"`
+	Reason       string `json:"reason"`
+}
+
+func (ChildToolRefused) Kind() string { return KindChildToolRefused }
+
+func (p ChildToolRefused) validate() error {
+	const k = KindChildToolRefused
+	if err := validV7(k, "invocation_id", p.InvocationID); err != nil {
+		return err
+	}
+	if err := validChildCallID(k, p.ToolCallID); err != nil {
+		return err
+	}
+	if !childToolNameRE.MatchString(p.ToolName) {
+		return fmt.Errorf("%s.tool_name: must match %s", k, childToolNameRE)
+	}
+	return enum(k, "reason", p.Reason, childToolRefusalReasons)
+}
+
+type ChildAgentStartFailed struct {
+	CallerInvocationID string `json:"caller_invocation_id"`
+	ToolCallID         string `json:"tool_call_id"`
+	Reason             string `json:"reason"`
+}
+
+func (ChildAgentStartFailed) Kind() string { return KindChildAgentStartFailed }
+
+func (p ChildAgentStartFailed) validate() error {
+	const k = KindChildAgentStartFailed
+	if err := validV7(k, "caller_invocation_id", p.CallerInvocationID); err != nil {
+		return err
+	}
+	if err := validChildCallID(k, p.ToolCallID); err != nil {
+		return err
+	}
+	return enum(k, "reason", p.Reason, childStartFailureReasons)
+}
+
+func validChildCallID(kind, id string) error {
+	if len(id) > maxChildCallIDBytes {
+		return fmt.Errorf("%s.tool_call_id: %d bytes exceeds the %d-byte limit", kind, len(id), maxChildCallIDBytes)
+	}
+	return required(kind, "tool_call_id", id)
+}
+
+func boundChildCallID(id string) string {
+	id = strings.ToValidUTF8(id, "\uFFFD")
+	if len(id) <= maxChildCallIDBytes {
+		return id
+	}
+	return strings.ToValidUTF8(id[:maxChildCallIDBytes], "")
+}
+
+func addReported[N int64 | float64](total, reported *N) *N {
+	if total == nil || reported == nil {
+		return cmp.Or(total, reported)
+	}
+	sum := *total + *reported
+	return &sum
 }
 
 func childPathTotal(kind, field string, total int64, recorded int) error {
@@ -225,11 +443,11 @@ func pairEndpoints(pairs []ChildMovePair) []string {
 	return out
 }
 
-// EmitChildAgentStart appends child_agent_start. It refuses a declared path outside projectRoot
-// and below no writableRoots entry, so a start-append failure — which keeps the child from
+// EmitChildAgentStart commits child_agent_start to disk. It refuses a declared path outside projectRoot
+// and below no writableRoots entry, so a start-commit failure — which keeps the child from
 // beginning its first provider round — is also what stops a path from outside the project reaching
 // the record.
-func EmitChildAgentStart(store *sessions.Store, projectRoot string, payload ChildAgentStart, writableRoots ...string) error {
+func EmitChildAgentStart(ctx context.Context, store *sessions.Store, projectRoot string, payload ChildAgentStart, writableRoots ...string) error {
 	if err := withinProjectRoot(KindChildAgentStart, "declared_paths", projectRoot, payload.DeclaredPaths, writableRoots); err != nil {
 		return err
 	}
@@ -242,16 +460,15 @@ func EmitChildAgentStart(store *sessions.Store, projectRoot string, payload Chil
 	if err := withinProjectRoot(KindChildAgentStart, "declared_dirs", projectRoot, payload.DeclaredDirs, writableRoots); err != nil {
 		return err
 	}
-	_, err := Append(store, payload)
-	return err
+	return commitChildRecord(ctx, store, payload)
 }
 
-// A terminal record that cannot be appended leaves its child_agent_start unclosed, so the one
+// A terminal record that cannot be committed leaves its child_agent_start unclosed, so the one
 // bound a well-behaved child can still exceed — a declared directory holding more distinct files
 // than the record carries — is applied here rather than refused, exactly as EmitToolExecEnd
 // bounds a stream it is handed. A path outside the project root is refused instead: the child
 // ceiling should have made it impossible, so it is a confinement breach, not a size.
-func EmitChildAgentEnd(store *sessions.Store, projectRoot string, payload ChildAgentEnd, writableRoots ...string) error {
+func EmitChildAgentEnd(ctx context.Context, store *sessions.Store, projectRoot string, payload ChildAgentEnd, writableRoots ...string) error {
 	if err := withinProjectRoot(KindChildAgentEnd, "written_paths", projectRoot, payload.WrittenPaths, writableRoots); err != nil {
 		return err
 	}
@@ -263,7 +480,30 @@ func EmitChildAgentEnd(store *sessions.Store, projectRoot string, payload ChildA
 	}
 	payload.WrittenPaths, payload.WrittenPathsTotal = boundChildPaths(payload.WrittenPaths, maxChildWrittenPaths)
 	payload.DeletedPaths, payload.DeletedPathsTotal = boundChildPaths(payload.DeletedPaths, maxChildDeletedPaths)
+	return commitChildRecord(ctx, store, payload)
+}
+
+func EmitChildToolRefused(store *sessions.Store, payload ChildToolRefused) error {
+	if !childToolNameRE.MatchString(payload.ToolName) {
+		payload.ToolName = invalidChildToolName
+	}
+	payload.ToolCallID = boundChildCallID(payload.ToolCallID)
 	_, err := Append(store, payload)
+	return err
+}
+
+func EmitChildAgentStartFailed(store *sessions.Store, payload ChildAgentStartFailed) error {
+	payload.ToolCallID = boundChildCallID(payload.ToolCallID)
+	_, err := Append(store, payload)
+	return err
+}
+
+func commitChildRecord(ctx context.Context, store *sessions.Store, payload EventPayload) error {
+	rec, err := Build(payload)
+	if err != nil {
+		return err
+	}
+	_, _, err = store.CommitRecords(ctx, rec)
 	return err
 }
 

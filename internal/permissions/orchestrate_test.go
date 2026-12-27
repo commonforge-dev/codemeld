@@ -1189,7 +1189,7 @@ func TestAuthorizeEmitsValidG300Events(t *testing.T) {
 		{
 			name:      "host session grant",
 			setup:     func(f *orchFixture, _ *sessions.Store) { f.deps.Prompt = choose(PromptAllowSession) },
-			req:       hostReq("web_search", "docs.example.com"),
+			req:       hostReq("web_fetch", "docs.example.com"),
 			wantKinds: []string{"permission_prompt_shown", "permission_decision"},
 		},
 		{
@@ -1221,9 +1221,9 @@ func TestAuthorizeEmitsValidG300Events(t *testing.T) {
 		{
 			name: "host session grant match",
 			setup: func(f *orchFixture, _ *sessions.Store) {
-				f.grants.entries = []PermissionEntry{{Kind: subjectKindTool, Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: grantKindSession}}
+				f.grants.entries = []PermissionEntry{{Kind: subjectKindTool, Subject: "web_fetch", HostScope: "docs.example.com", GrantKind: grantKindSession}}
 			},
-			req:       hostReq("web_search", "mcp.exa.ai"),
+			req:       hostReq("web_fetch", "docs.example.com"),
 			wantKinds: []string{"permission_matched"},
 		},
 		{
@@ -1836,28 +1836,26 @@ func webReq(subject string) MatchRequest {
 }
 
 func TestAuthorizeNetworkEgressPromptsInEveryMode(t *testing.T) {
-	for _, subject := range []string{"web_search", "web_fetch"} {
-		for _, m := range []string{"build", modeAutoEdits, modePlan} {
-			for _, class := range []OperationClass{ClassReadOnly, ClassMutating} {
-				t.Run(subject+"/"+m+"/"+string(class), func(t *testing.T) {
-					f := newFixture(choose(PromptAllowOnce), nil)
-					mc := ModeContext{Mode: m, Class: class, ToolName: subject, NetworkEgress: true}
+	for _, m := range []string{"build", modeAutoEdits, modePlan} {
+		for _, class := range []OperationClass{ClassReadOnly, ClassMutating} {
+			t.Run(m+"/"+string(class), func(t *testing.T) {
+				f := newFixture(choose(PromptAllowOnce), nil)
+				mc := ModeContext{Mode: m, Class: class, ToolName: "web_fetch", NetworkEgress: true}
 
-					d := mustAuthorizeMode(t, webReq(subject), mc, f.deps)
+				d := mustAuthorizeMode(t, webReq("web_fetch"), mc, f.deps)
 
-					if f.cap.prompts != 1 {
-						t.Fatalf("prompt called %d times in %s, want 1 (a web call must prompt, not auto-resolve)", f.cap.prompts, m)
+				if f.cap.prompts != 1 {
+					t.Fatalf("prompt called %d times in %s, want 1 (a web call must prompt, not auto-resolve)", f.cap.prompts, m)
+				}
+				for _, ev := range f.cap.events {
+					if ev.outcomeSource == outcomeSourceModeAuto {
+						t.Fatalf("web call produced a mode_auto event in %s: %+v (mode posture must not resolve it)", m, ev)
 					}
-					for _, ev := range f.cap.events {
-						if ev.outcomeSource == outcomeSourceModeAuto {
-							t.Fatalf("web call produced a mode_auto event in %s: %+v (mode posture must not resolve it)", m, ev)
-						}
-					}
-					if d.Outcome != outcomeOnce || d.DenyEnvelope != "" {
-						t.Fatalf("decision = %+v in %s, want a prompt-sourced once with no deny envelope", d, m)
-					}
-				})
-			}
+				}
+				if d.Outcome != outcomeOnce || d.DenyEnvelope != "" {
+					t.Fatalf("decision = %+v in %s, want a prompt-sourced once with no deny envelope", d, m)
+				}
+			})
 		}
 	}
 }
@@ -1866,9 +1864,9 @@ func TestAuthorizeNetworkEgressDenialKeepsBoundedEnvelope(t *testing.T) {
 	for _, m := range []string{"build", modeAutoEdits, modePlan} {
 		t.Run(m, func(t *testing.T) {
 			f := newFixture(choose(PromptDeny), nil)
-			mc := ModeContext{Mode: m, Class: ClassMutating, ToolName: "web_search", NetworkEgress: true}
+			mc := ModeContext{Mode: m, Class: ClassMutating, ToolName: "web_fetch", NetworkEgress: true}
 
-			d := mustAuthorizeMode(t, webReq("web_search"), mc, f.deps)
+			d := mustAuthorizeMode(t, webReq("web_fetch"), mc, f.deps)
 
 			if d.Outcome != outcomeDeny {
 				t.Fatalf("outcome = %q in %s, want %q", d.Outcome, m, outcomeDeny)
@@ -1887,10 +1885,10 @@ func TestAuthorizeNetworkEgressMatchingGrantStillShortCircuits(t *testing.T) {
 	for _, m := range []string{"build", modeAutoEdits, modePlan} {
 		t.Run(m, func(t *testing.T) {
 			f := newFixture(neverPrompt, nil)
-			f.grants.entries = []PermissionEntry{toolGrant("web_search", scopeProj, grantKindSession)}
-			mc := ModeContext{Mode: m, Class: ClassMutating, ToolName: "web_search", NetworkEgress: true}
+			f.grants.entries = []PermissionEntry{toolGrant("web_fetch", scopeProj, grantKindSession)}
+			mc := ModeContext{Mode: m, Class: ClassMutating, ToolName: "web_fetch", NetworkEgress: true}
 
-			d := mustAuthorizeMode(t, webReq("web_search"), mc, f.deps)
+			d := mustAuthorizeMode(t, webReq("web_fetch"), mc, f.deps)
 
 			if f.cap.prompts != 0 {
 				t.Fatalf("prompt called %d times in %s, want 0 (a matching grant authorizes the call)", f.cap.prompts, m)
@@ -1922,18 +1920,18 @@ func lastEvent(t *testing.T, f *orchFixture) orchEmitted {
 	return f.cap.events[len(f.cap.events)-1]
 }
 
-func TestAuthorizeHostAllowOnceIsCachedPerHostAndTool(t *testing.T) {
+func TestAuthorizeHostAllowOnceIsCachedPerHost(t *testing.T) {
 	f := newFixture(choose(PromptAllowOnce), nil)
 	f.deps.Cache = NewTurnCache()
 
-	if d := authorizeHost(t, f, "web_search", "docs.example.com"); d.Outcome != outcomeOnce {
+	if d := authorizeHost(t, f, "web_fetch", "docs.example.com"); d.Outcome != outcomeOnce {
 		t.Fatalf("first host decision = %+v, want %q", d, outcomeOnce)
 	}
 	if f.cap.prompts != 1 {
 		t.Fatalf("prompt called %d times for the first host call, want 1", f.cap.prompts)
 	}
 
-	d := authorizeHost(t, f, "web_search", "docs.example.com")
+	d := authorizeHost(t, f, "web_fetch", "docs.example.com")
 	if d.Outcome != outcomeOnce || d.Grant != nil {
 		t.Fatalf("repeated host decision = %+v, want a grantless %q", d, outcomeOnce)
 	}
@@ -1949,9 +1947,8 @@ func TestAuthorizeHostAllowOnceIsCachedPerHostAndTool(t *testing.T) {
 		subject string
 		host    string
 	}{
-		{"sibling host", "web_search", "api.example.com"},
-		{"registrable domain", "web_search", "example.com"},
-		{"other web tool", "web_fetch", "docs.example.com"},
+		{"sibling host", "web_fetch", "api.example.com"},
+		{"registrable domain", "web_fetch", "example.com"},
 	}
 	for i, p := range probes {
 		t.Run(p.name, func(t *testing.T) {
@@ -1964,16 +1961,16 @@ func TestAuthorizeHostAllowOnceIsCachedPerHostAndTool(t *testing.T) {
 	}
 }
 
-func TestAuthorizeHostDenyIsCachedPerHostAndTool(t *testing.T) {
+func TestAuthorizeHostDenyIsCachedPerHost(t *testing.T) {
 	f := newFixture(choose(PromptDeny), nil)
 	f.deps.Cache = NewTurnCache()
 
-	first := authorizeHost(t, f, "web_search", "docs.example.com")
+	first := authorizeHost(t, f, "web_fetch", "docs.example.com")
 	if first.Outcome != outcomeDeny || first.DenyEnvelope != BuildDenyEnvelope("") {
 		t.Fatalf("first host denial = %+v, want %q with the existing synthetic envelope", first, outcomeDeny)
 	}
 
-	repeat := authorizeHost(t, f, "web_search", "docs.example.com")
+	repeat := authorizeHost(t, f, "web_fetch", "docs.example.com")
 	if repeat.Outcome != outcomeDeny || repeat.DenyEnvelope != BuildDenyEnvelope("") {
 		t.Fatalf("repeated host denial = %+v, want %q with the existing synthetic envelope", repeat, outcomeDeny)
 	}
@@ -1989,8 +1986,7 @@ func TestAuthorizeHostDenyIsCachedPerHostAndTool(t *testing.T) {
 		subject string
 		host    string
 	}{
-		{"sibling host", "web_search", "api.example.com"},
-		{"other web tool", "web_fetch", "docs.example.com"},
+		{"sibling host", "web_fetch", "api.example.com"},
 	}
 	for i, p := range probes {
 		t.Run(p.name, func(t *testing.T) {
@@ -2034,14 +2030,14 @@ func TestAuthorizeHostCacheRecordCarriesCanonicalHost(t *testing.T) {
 	f := newFixture(choose(PromptAllowOnce), nil)
 	f.deps.Cache = NewTurnCache()
 
-	authorizeHost(t, f, "web_search", "mcp.exa.ai")
-	authorizeHost(t, f, "web_search", "mcp.exa.ai")
+	authorizeHost(t, f, "web_fetch", "docs.example.com")
+	authorizeHost(t, f, "web_fetch", "docs.example.com")
 
 	ev := lastEvent(t, f)
 	if ev.kind != "permission_matched" || ev.outcomeSource != outcomeSourceCache {
 		t.Fatalf("repeat event = %+v, want a cache-sourced permission_matched", ev)
 	}
-	if ev.subjectKind != subjectKindHost || ev.subject != "web_search" || ev.pathScope != "mcp.exa.ai" {
+	if ev.subjectKind != subjectKindHost || ev.subject != "web_fetch" || ev.pathScope != "docs.example.com" {
 		t.Fatalf("cache event = %+v, want the web tool with the canonical host as its scope", ev)
 	}
 	if ev.grantKind != "" || ev.grantPathScope != "" {
@@ -2053,9 +2049,9 @@ func TestAuthorizeHostAllowSessionKeepsOneExactHostGrantInMemory(t *testing.T) {
 	f := newFixture(choose(PromptAllowSession), nil)
 	f.deps.Cache = NewTurnCache()
 
-	d := authorizeHost(t, f, "web_search", "docs.example.com")
+	d := authorizeHost(t, f, "web_fetch", "docs.example.com")
 
-	want := PermissionEntry{Kind: subjectKindTool, Subject: "web_search", HostScope: "docs.example.com", GrantKind: grantKindSession}
+	want := PermissionEntry{Kind: subjectKindTool, Subject: "web_fetch", HostScope: "docs.example.com", GrantKind: grantKindSession}
 	if d.Outcome != outcomeSessionGrant || d.Grant == nil || *d.Grant != want {
 		t.Fatalf("decision = %+v, want an in-memory exact-host session grant %+v", d, want)
 	}
@@ -2065,7 +2061,7 @@ func TestAuthorizeHostAllowSessionKeepsOneExactHostGrantInMemory(t *testing.T) {
 	if len(f.cap.appends) != 1 || f.cap.appends[0] != want {
 		t.Fatalf("appended grants = %v, want exactly %+v", f.cap.appends, want)
 	}
-	for _, other := range []MatchRequest{hostReq("web_search", "api.example.com"), hostReq("web_fetch", "docs.example.com")} {
+	for _, other := range []MatchRequest{hostReq("web_fetch", "api.example.com"), hostReq("web_search", "docs.example.com")} {
 		if Match(other, f.grants.entries).Matched {
 			t.Fatalf("the session host grant matched %+v", other)
 		}
@@ -2091,6 +2087,510 @@ func TestAuthorizeHostAllowProjectHandsOffOneExactHostGrant(t *testing.T) {
 	if ev := lastEvent(t, f); ev.grantKind != grantKindProject || ev.grantPathScope != "docs.example.com" {
 		t.Fatalf("decision event = %+v, want a project grant scoped to the canonical host", ev)
 	}
+}
+
+func exaGrant() PermissionEntry {
+	return PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"}
+}
+
+func searchReq() MatchRequest {
+	return MatchRequest{Kind: "host", Subject: "web_search", Host: "mcp.exa.ai"}
+}
+
+func searchModeCtx(mode string) ModeContext {
+	return ModeContext{Mode: mode, Class: ClassReadOnly, ToolName: "web_search", NetworkEgress: true}
+}
+
+func legacySearchGrants() []PermissionEntry {
+	return []PermissionEntry{
+		{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "project"},
+		{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "session"},
+	}
+}
+
+func unusableSearchGrants() map[string]PermissionEntry {
+	change := func(edit func(*PermissionEntry)) PermissionEntry {
+		e := exaGrant()
+		edit(&e)
+		return e
+	}
+	return map[string]PermissionEntry{
+		"zero entry":      {},
+		"project":         change(func(e *PermissionEntry) { e.GrantKind = "project" }),
+		"session":         change(func(e *PermissionEntry) { e.GrantKind = "session" }),
+		"folder":          change(func(e *PermissionEntry) { e.GrantKind = "folder" }),
+		"no lifetime":     change(func(e *PermissionEntry) { e.GrantKind = "" }),
+		"project layer":   change(func(e *PermissionEntry) { e.Layer = "project" }),
+		"local layer":     change(func(e *PermissionEntry) { e.Layer = "local" }),
+		"unknown layer":   change(func(e *PermissionEntry) { e.Layer = "elsewhere" }),
+		"other tool":      change(func(e *PermissionEntry) { e.Subject = "web_fetch" }),
+		"no tool":         change(func(e *PermissionEntry) { e.Subject = "" }),
+		"direct kind":     change(func(e *PermissionEntry) { e.Kind = "direct" }),
+		"host kind":       change(func(e *PermissionEntry) { e.Kind = "host" }),
+		"other host":      change(func(e *PermissionEntry) { e.HostScope = "docs.example.com" }),
+		"uppercase host":  change(func(e *PermissionEntry) { e.HostScope = "MCP.EXA.AI" }),
+		"no host":         change(func(e *PermissionEntry) { e.HostScope = "" }),
+		"folder path":     change(func(e *PermissionEntry) { e.PathScope = scopeProj }),
+		"all paths":       change(func(e *PermissionEntry) { e.PathScope = "*" }),
+		"argument hash":   change(func(e *PermissionEntry) { e.ArgumentHash = strings.Repeat("a", 64) }),
+		"global path row": {Kind: "tool", Subject: "web_search", PathScope: "*", GrantKind: "global"},
+		"folder path row": {Kind: "tool", Subject: "web_search", PathScope: scopeProj, GrantKind: "folder"},
+	}
+}
+
+func wantNoSearchApproval(t *testing.T, f *orchFixture) {
+	t.Helper()
+	if len(f.cap.appends) != 0 || len(f.cap.records) != 0 {
+		t.Fatalf("search left state behind: appends=%+v records=%+v", f.cap.appends, f.cap.records)
+	}
+	for _, ev := range f.cap.events {
+		if ev.kind == "permission_matched" || ev.outcome == "granted" {
+			t.Fatalf("search recorded an approval: %+v", ev)
+		}
+	}
+}
+
+type loggingGrants struct {
+	*orchGrants
+	log *[]string
+}
+
+func (g loggingGrants) AppendPermission(e PermissionEntry) {
+	*g.log = append(*g.log, "append")
+	g.orchGrants.AppendPermission(e)
+}
+
+func TestAuthorizeSearchApprovalSavesBeforeEventAndAppend(t *testing.T) {
+	for _, layer := range []LayerKind{"", "global"} {
+		t.Run("layer "+string(layer), func(t *testing.T) {
+			f := newFixture(choose(PromptAllowGlobal), nil)
+			withRealEmitters(f, newStore())
+			f.deps.Cache = NewTurnCache()
+			var log []string
+			f.deps.Grants = loggingGrants{f.grants, &log}
+			f.deps.PersistGrant = func(e PermissionEntry) (PermissionEntry, error) {
+				log = append(log, "save")
+				f.cap.persists = append(f.cap.persists, e)
+				e.Layer = layer
+				return e, nil
+			}
+			emit := f.deps.EmitDecisionGrant
+			f.deps.EmitDecisionGrant = func(sk, s, ps, gk, gps, gs string, id DirectIdentity) error {
+				log = append(log, "granted")
+				return emit(sk, s, ps, gk, gps, gs, id)
+			}
+
+			d := mustAuthorizeMode(t, searchReq(), searchModeCtx(modeBuild), f.deps)
+
+			if want := []string{"save", "granted", "append"}; !slices.Equal(log, want) {
+				t.Fatalf("order = %v, want %v", log, want)
+			}
+			if !slices.Equal(f.cap.persists, []PermissionEntry{exaGrant()}) {
+				t.Fatalf("saved = %+v, want only %+v", f.cap.persists, exaGrant())
+			}
+			returned := exaGrant()
+			returned.Layer = layer
+			if !slices.Equal(f.cap.appends, []PermissionEntry{returned}) {
+				t.Fatalf("appended = %+v, want only %+v", f.cap.appends, returned)
+			}
+			if d.Outcome != "global_grant" || d.Grant == nil || *d.Grant != returned || d.PersistErr != nil {
+				t.Fatalf("decision = %+v, want global_grant with %+v", d, returned)
+			}
+			if _, hit := f.deps.Cache.Lookup(searchReq()); hit {
+				t.Fatal("the approval was recorded in the turn cache")
+			}
+			wantKinds(t, f.cap.kinds(), []string{"permission_prompt_shown", "permission_decision"})
+			ev := lastEvent(t, f)
+			if ev.subjectKind != "host" || ev.subject != "web_search" || ev.pathScope != "mcp.exa.ai" || ev.outcome != "granted" ||
+				ev.grantKind != "global" || ev.grantPathScope != "mcp.exa.ai" || ev.grantSubject != "web_search" {
+				t.Fatalf("granted event = %+v, want the global Exa grant", ev)
+			}
+
+			f.deps.Prompt = neverPrompt
+			if d := mustAuthorizeMode(t, searchReq(), searchModeCtx(modeBuild), f.deps); d.Outcome != "global_grant" {
+				t.Fatalf("repeat decision = %+v, want the saved grant to match", d)
+			}
+		})
+	}
+}
+
+func TestAuthorizeSearchStoredGlobalGrantMatchesInEveryMode(t *testing.T) {
+	stamped := exaGrant()
+	stamped.Layer = "global"
+	grants := map[string][]PermissionEntry{
+		"alone":             {exaGrant()},
+		"stamped global":    {stamped},
+		"after legacy rows": append(legacySearchGrants(), exaGrant()),
+	}
+	for _, mode := range []string{modePlan, modeAutoEdits, modeBuild} {
+		for name, entries := range grants {
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				f := newFixture(neverPrompt, nil)
+				withRealEmitters(f, newStore())
+				f.grants.entries = entries
+
+				d := mustAuthorizeMode(t, searchReq(), searchModeCtx(mode), f.deps)
+
+				if d.Outcome != "global_grant" || d.Grant == nil || *d.Grant != entries[len(entries)-1] {
+					t.Fatalf("decision = %+v, want the stored global grant", d)
+				}
+				want := []orchEmitted{{
+					kind: "permission_matched", subjectKind: "host", subject: "web_search", pathScope: "mcp.exa.ai",
+					grantKind: "global", grantPathScope: "mcp.exa.ai", outcome: "global_grant", outcomeSource: "grant",
+				}}
+				if !reflect.DeepEqual(f.cap.events, want) {
+					t.Fatalf("events = %+v, want %+v", f.cap.events, want)
+				}
+				if f.cap.prompts != 0 || len(f.cap.persists) != 0 || len(f.cap.appends) != 0 || len(f.cap.records) != 0 {
+					t.Fatalf("a stored match prompted or wrote: %+v", f.cap)
+				}
+			})
+		}
+	}
+}
+
+func TestAuthorizeSearchWithoutConsentPromptsPastModeShortcuts(t *testing.T) {
+	for _, mode := range []string{modePlan, modeAutoEdits, modeBuild} {
+		for name, set := range map[string]func(*ModeContext){
+			"read only":   func(*ModeContext) {},
+			"open read":   func(mc *ModeContext) { mc.OpenRead = true },
+			"child agent": func(mc *ModeContext) { mc.ChildAgent = true },
+		} {
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				f := newFixture(choose(PromptDeny), nil)
+				mc := searchModeCtx(mode)
+				set(&mc)
+
+				d := mustAuthorizeMode(t, searchReq(), mc, f.deps)
+
+				if d.Outcome != "deny" || f.cap.prompts != 1 {
+					t.Fatalf("decision = %+v after %d prompts, want one prompt and its denial", d, f.cap.prompts)
+				}
+				wantNoSearchApproval(t, f)
+			})
+		}
+	}
+}
+
+func TestAuthorizeSearchUnusableGrantsNeverAuthorize(t *testing.T) {
+	for name, entry := range unusableSearchGrants() {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(choose(PromptDeny), nil)
+			f.grants.entries = []PermissionEntry{entry}
+
+			d := mustAuthorizeMode(t, searchReq(), searchModeCtx(modeBuild), f.deps)
+
+			if d.Outcome != "deny" || f.cap.prompts != 1 {
+				t.Fatalf("decision = %+v after %d prompts, want one prompt and its denial", d, f.cap.prompts)
+			}
+			wantNoSearchApproval(t, f)
+		})
+	}
+}
+
+func TestAuthorizeSearchIgnoresTheTurnCache(t *testing.T) {
+	for _, cached := range []string{"once", "deny", "session_grant", "project_grant", "global_grant"} {
+		t.Run(cached, func(t *testing.T) {
+			f := newFixture(choose(PromptDeny), nil)
+			f.cache.hits[turnCacheKeyOf(searchReq())] = cached
+
+			d := mustAuthorizeMode(t, searchReq(), searchModeCtx(modeBuild), f.deps)
+
+			if d.Outcome != "deny" || f.cap.prompts != 1 {
+				t.Fatalf("decision = %+v after %d prompts, want one prompt and its denial", d, f.cap.prompts)
+			}
+			wantNoSearchApproval(t, f)
+		})
+	}
+}
+
+func TestAuthorizeSearchDenialPromptsAgainInTheSameTurn(t *testing.T) {
+	const envelope = `{"denied":"search"}`
+	f := newFixture(func(context.Context, ScopeEscalation) (PromptOutcome, error) {
+		return PromptOutcome{Choice: PromptDeny, DenyEnvelope: envelope}, nil
+	}, nil)
+	withRealEmitters(f, newStore())
+	cache := NewTurnCache()
+	f.deps.Cache = cache
+
+	for i := 1; i <= 2; i++ {
+		d := mustAuthorizeMode(t, searchReq(), searchModeCtx(modeBuild), f.deps)
+		if d.Outcome != "deny" || d.DenyEnvelope != envelope || d.Grant != nil {
+			t.Fatalf("denial %d = %+v, want a grantless deny with the prompt's envelope", i, d)
+		}
+		if f.cap.prompts != i {
+			t.Fatalf("prompted %d times over %d denials", f.cap.prompts, i)
+		}
+		if ev := lastEvent(t, f); ev.outcome != "denied" || ev.grantKind != "" || ev.grantPathScope != "" {
+			t.Fatalf("denial event = %+v, want denied without grant fields", ev)
+		}
+	}
+	if len(cache.entries) != 0 || len(f.cap.persists) != 0 {
+		t.Fatalf("denials left state: cache=%v persists=%v", cache.entries, f.cap.persists)
+	}
+	wantNoSearchApproval(t, f)
+	if IsCacheableOutcome(searchReq()) {
+		t.Fatal("a search outcome is reported as cacheable")
+	}
+}
+
+func TestAuthorizeSearchRejectsInvalidPromptOutcomes(t *testing.T) {
+	boom := errors.New("prompt failure")
+	for name, tc := range map[string]struct {
+		outcome PromptOutcome
+		err     error
+		cancel  bool
+	}{
+		"zero outcome":     {},
+		"session":          {outcome: PromptOutcome{Choice: PromptAllowSession}},
+		"folder":           {outcome: PromptOutcome{Choice: PromptAllowFolder}},
+		"project":          {outcome: PromptOutcome{Choice: PromptAllowProject}},
+		"unknown":          {outcome: PromptOutcome{Choice: 99}},
+		"negative":         {outcome: PromptOutcome{Choice: -1}},
+		"subject override": {outcome: PromptOutcome{Choice: PromptAllowGlobal, StoredSubject: "web_search"}},
+		"prompt error":     {outcome: PromptOutcome{Choice: PromptAllowGlobal}, err: boom},
+		"cancelled":        {outcome: PromptOutcome{Choice: PromptAllowGlobal}, cancel: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := newFixture(func(context.Context, ScopeEscalation) (PromptOutcome, error) {
+				if tc.cancel {
+					cancel()
+				}
+				return tc.outcome, tc.err
+			}, nil)
+
+			d, err := Authorize(ctx, searchReq(), searchModeCtx(modeBuild), f.deps)
+
+			if err == nil || !reflect.DeepEqual(d, Decision{}) {
+				t.Fatalf("Authorize = %+v, %v; want an error and no decision", d, err)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) || tc.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want the prompt's own error", err)
+			}
+			wantKinds(t, f.cap.kinds(), []string{"permission_prompt_shown"})
+			if len(f.cap.persists) != 0 {
+				t.Fatalf("an invalid answer saved %+v", f.cap.persists)
+			}
+			wantNoSearchApproval(t, f)
+		})
+	}
+}
+
+func TestAuthorizeSearchRejectsMalformedRequests(t *testing.T) {
+	requests := map[string]MatchRequest{
+		"tool kind":           {Kind: "tool", Subject: "web_search", Host: "mcp.exa.ai"},
+		"tool kind with path": {Kind: "tool", Subject: "web_search", PathScope: scopeProj},
+		"no kind":             {Subject: "web_search", Host: "mcp.exa.ai"},
+		"path scope":          {Kind: "host", Subject: "web_search", Host: "mcp.exa.ai", PathScope: scopeProj},
+		"fresh confirmation":  {Kind: "host", Subject: "web_search", Host: "mcp.exa.ai", FreshConfirmation: true},
+	}
+	for name, host := range map[string]string{
+		"empty": "", "wildcard": "*", "wildcard label": "*.exa.ai", "prefixed": "evil-mcp.exa.ai", "subdomain": "a.mcp.exa.ai",
+		"suffixed": "mcp.exa.ai.evil.test", "quoted": `"mcp.exa.ai"`, "encoded": "mcp%2Eexa.ai", "uppercase": "MCP.exa.ai",
+		"trailing dot": "mcp.exa.ai.", "port": "mcp.exa.ai:443", "URL": "https://mcp.exa.ai/mcp", "space": " mcp.exa.ai", "other": "docs.example.com",
+	} {
+		requests["host "+name] = MatchRequest{Kind: "host", Subject: "web_search", Host: host}
+	}
+	entryPoints := map[string]func(MatchRequest, AuthorizeDeps) error{
+		"single": func(req MatchRequest, deps AuthorizeDeps) error {
+			_, err := Authorize(context.Background(), req, searchModeCtx(modeBuild), deps)
+			return err
+		},
+		"batch": func(req MatchRequest, deps AuthorizeDeps) error {
+			_, err := AuthorizeBatch(context.Background(), []BatchRequest{{Req: req}}, deps)
+			return err
+		},
+		"independent": func(req MatchRequest, deps AuthorizeDeps) error {
+			_, err := AuthorizeIndependent(context.Background(), []BatchRequest{{Req: req}}, deps)
+			return err
+		},
+	}
+	for name, req := range requests {
+		for entry, authorize := range entryPoints {
+			t.Run(name+"/"+entry, func(t *testing.T) {
+				f := newFixture(choose(PromptAllowGlobal), nil)
+				f.deps.PromptBatch = func(context.Context, []BatchPromptRequest) (PromptOutcome, error) {
+					f.cap.prompts++
+					return PromptOutcome{Choice: PromptAllowGlobal}, nil
+				}
+				f.deps.PromptIndependent = func(context.Context, []BatchPromptRequest) ([]PromptOutcome, error) {
+					f.cap.prompts++
+					return []PromptOutcome{{Choice: PromptAllowGlobal}}, nil
+				}
+				f.grants.entries = []PermissionEntry{
+					exaGrant(),
+					{Kind: "tool", Subject: "web_search", HostScope: req.Host, GrantKind: "global"},
+					{Kind: "tool", Subject: "web_search", PathScope: "*", GrantKind: "global"},
+				}
+
+				if err := authorize(req, f.deps); err == nil {
+					t.Fatalf("authorized malformed request %+v", req)
+				}
+				if f.cap.prompts != 0 || len(f.cap.events) != 0 || len(f.cap.persists) != 0 {
+					t.Fatalf("a malformed request prompted, recorded or saved: %+v", f.cap)
+				}
+				wantNoSearchApproval(t, f)
+			})
+		}
+	}
+}
+
+func TestAuthorizeSearchSaveFailureBlocksAndPromptsAgain(t *testing.T) {
+	boom := errors.New("disk full")
+	saves := map[string]func(PermissionEntry) (PermissionEntry, error){
+		"no callback":          nil,
+		"zero entry and error": func(PermissionEntry) (PermissionEntry, error) { return PermissionEntry{}, boom },
+		"entry and error":      func(e PermissionEntry) (PermissionEntry, error) { return e, boom },
+	}
+	for name, entry := range unusableSearchGrants() {
+		saves["returned "+name] = func(PermissionEntry) (PermissionEntry, error) { return entry, nil }
+	}
+	for name, save := range saves {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(choose(PromptAllowGlobal), nil)
+			f.deps.PersistGrant = save
+
+			for i := 1; i <= 2; i++ {
+				d, err := Authorize(context.Background(), searchReq(), searchModeCtx(modeBuild), f.deps)
+				if err == nil || !reflect.DeepEqual(d, Decision{}) {
+					t.Fatalf("attempt %d = %+v, %v; want an error and no decision", i, d, err)
+				}
+				if strings.HasSuffix(name, "and error") && !errors.Is(err, boom) {
+					t.Fatalf("err = %v, want it to keep the save error", err)
+				}
+				if !strings.Contains(err.Error(), "web_search") {
+					t.Fatalf("err = %v, want it to name web_search", err)
+				}
+				if f.cap.prompts != i {
+					t.Fatalf("prompted %d times over %d attempts", f.cap.prompts, i)
+				}
+			}
+			wantKinds(t, f.cap.kinds(), []string{"permission_prompt_shown", "permission_prompt_shown"})
+			wantNoSearchApproval(t, f)
+		})
+	}
+}
+
+func TestAuthorizeSearchEventErrorsStopAuthorization(t *testing.T) {
+	boom := errors.New("emit failure")
+	for name, tc := range map[string]struct {
+		choice PromptChoice
+		stored []PermissionEntry
+		fail   func(*AuthorizeDeps)
+	}{
+		"prompt shown": {choice: PromptAllowGlobal, fail: func(d *AuthorizeDeps) {
+			d.EmitPromptShown = func(string, string, string, []string, DirectIdentity) error { return boom }
+		}},
+		"granted": {choice: PromptAllowGlobal, fail: func(d *AuthorizeDeps) {
+			d.EmitDecisionGrant = func(string, string, string, string, string, string, DirectIdentity) error { return boom }
+		}},
+		"denied": {choice: PromptDeny, fail: func(d *AuthorizeDeps) {
+			d.EmitDecision = func(string, string, string, string, string, string, DirectIdentity) error { return boom }
+		}},
+		"matched": {stored: []PermissionEntry{exaGrant()}, fail: func(d *AuthorizeDeps) {
+			d.EmitMatched = func(string, string, string, string, string, string, string, string, string) error { return boom }
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(choose(tc.choice), nil)
+			f.grants.entries = tc.stored
+			tc.fail(&f.deps)
+
+			d, err := Authorize(context.Background(), searchReq(), searchModeCtx(modeBuild), f.deps)
+
+			if !errors.Is(err, boom) || !reflect.DeepEqual(d, Decision{}) {
+				t.Fatalf("Authorize = %+v, %v; want %v and no decision", d, err, boom)
+			}
+			wantNoSearchApproval(t, f)
+		})
+	}
+}
+
+func TestAuthorizeBatchRejectsSharedSearchApproval(t *testing.T) {
+	search := BatchRequest{Req: searchReq(), ModeCtx: searchModeCtx(modeBuild)}
+	for order, reqs := range map[string][]BatchRequest{
+		"search first": {search, batchReq("vcs_commit")},
+		"search last":  {batchReq("vcs_commit"), search},
+		"two searches": {search, search},
+	} {
+		for _, choice := range []PromptChoice{PromptAllowGlobal, PromptAllowOnce, PromptAllowSession, PromptAllowFolder, PromptAllowProject, 99} {
+			t.Run(fmt.Sprintf("%s/%d", order, choice), func(t *testing.T) {
+				f := newFixture(neverPrompt, nil)
+				calls := 0
+				f.deps.PromptBatch = chooseBatch(&calls, choice)
+
+				decs, err := AuthorizeBatch(context.Background(), reqs, f.deps)
+
+				if err == nil || decs != nil {
+					t.Fatalf("AuthorizeBatch = %+v, %v; want an error and no decisions", decs, err)
+				}
+				if calls != 1 || len(f.cap.persists) != 0 {
+					t.Fatalf("prompts = %d, saved = %+v; want one prompt and no save", calls, f.cap.persists)
+				}
+				wantKinds(t, f.cap.kinds(), []string{"permission_prompt_shown", "permission_prompt_shown"})
+				wantNoSearchApproval(t, f)
+			})
+		}
+	}
+}
+
+func TestAuthorizeBatchSharedDenyDeniesSearchAndSibling(t *testing.T) {
+	f := newFixture(neverPrompt, nil)
+	calls := 0
+	f.deps.PromptBatch = chooseBatch(&calls, PromptDeny)
+
+	decs, err := AuthorizeBatch(context.Background(), []BatchRequest{{Req: searchReq()}, batchReq("vcs_commit")}, f.deps)
+	if err != nil {
+		t.Fatalf("AuthorizeBatch error: %v", err)
+	}
+	if len(decs) != 2 || decs[0].Outcome != "deny" || decs[1].Outcome != "deny" {
+		t.Fatalf("decisions = %+v, want both denied", decs)
+	}
+	if len(f.cap.records) != 1 || f.cap.records[0].req.Subject != "vcs_commit" {
+		t.Fatalf("cache records = %+v, want only the sibling's denial", f.cap.records)
+	}
+}
+
+func TestAuthorizeSearchApprovalAnsweredOnItsOwnInAGroup(t *testing.T) {
+	sibling := batchReq("vcs_commit")
+	search := BatchRequest{Req: searchReq(), ModeCtx: searchModeCtx(modeBuild)}
+
+	t.Run("lone prompt in a batch", func(t *testing.T) {
+		f := newFixture(neverPrompt, nil)
+		calls := 0
+		f.deps.PromptBatch = chooseBatch(&calls, PromptAllowGlobal)
+		f.grants.entries = []PermissionEntry{toolGrant("vcs_commit", scopeProj, grantKindFolder)}
+
+		decs, err := AuthorizeBatch(context.Background(), []BatchRequest{sibling, search}, f.deps)
+		if err != nil {
+			t.Fatalf("AuthorizeBatch error: %v", err)
+		}
+		if decs[0].Outcome != "folder_grant" || decs[1].Outcome != "global_grant" {
+			t.Fatalf("decisions = %+v, want folder_grant then global_grant", decs)
+		}
+		if !slices.Equal(f.cap.persists, []PermissionEntry{exaGrant()}) {
+			t.Fatalf("saved = %+v, want only the Exa grant", f.cap.persists)
+		}
+	})
+	t.Run("independent answers", func(t *testing.T) {
+		f := newFixture(neverPrompt, nil)
+		f.deps.PromptIndependent = func(context.Context, []BatchPromptRequest) ([]PromptOutcome, error) {
+			return []PromptOutcome{{Choice: PromptDeny}, {Choice: PromptAllowGlobal}}, nil
+		}
+
+		decs, err := AuthorizeIndependent(context.Background(), []BatchRequest{sibling, search}, f.deps)
+		if err != nil {
+			t.Fatalf("AuthorizeIndependent error: %v", err)
+		}
+		if decs[0].Outcome != "deny" || decs[1].Outcome != "global_grant" {
+			t.Fatalf("decisions = %+v, want deny then global_grant", decs)
+		}
+		if !slices.Equal(f.cap.persists, []PermissionEntry{exaGrant()}) {
+			t.Fatalf("saved = %+v, want only the Exa grant", f.cap.persists)
+		}
+	})
 }
 
 func freshHostReq(subject, host string) MatchRequest {

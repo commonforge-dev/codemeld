@@ -14,6 +14,8 @@ import (
 type SkillDeps struct {
 	Submit      func(text string) bool
 	ReplaceEcho func(text string)
+	ChildModel  func(skill, sha256 string) (ChildModel, bool)
+	SubmitChild func(text string, child ChildModel) bool
 }
 
 func SkillCommands(loaded []skills.Skill, deps SkillDeps) ([]Command, []string) {
@@ -54,6 +56,7 @@ func newSkillHandler(s skills.Skill, deps SkillDeps) HandlerFunc {
 		Bytes:  int64(len(body)),
 		SHA256: hex.EncodeToString(sum[:]),
 	}
+	childSetting := s.Layer == skills.Global && deps.ChildModel != nil && deps.SubmitChild != nil
 	return func(ctx CommandContext, args []string) error {
 		joined := ""
 		if len(args) > 0 {
@@ -63,8 +66,21 @@ func newSkillHandler(s skills.Skill, deps SkillDeps) HandlerFunc {
 		if strings.TrimSpace(message) == "" {
 			return refuseSkill(ctx, fmt.Sprintf("/%s produced an empty message; nothing was sent", name))
 		}
-		if !deps.Submit(message) {
+		var child ChildModel
+		var chosen, sent bool
+		if childSetting {
+			child, chosen = deps.ChildModel(name, load.SHA256)
+		}
+		if chosen {
+			sent = deps.SubmitChild(message, child)
+		} else {
+			sent = deps.Submit(message)
+		}
+		if !sent {
 			return refuseSkill(ctx, fmt.Sprintf("/%s was not sent; your input was kept", name))
+		}
+		if chosen {
+			ctx.Notice(fmt.Sprintf("/%s: child agents this turn run on %s/%s at %s (skill setting)", name, child.Provider, child.ID, child.Effort))
 		}
 		deps.ReplaceEcho(message)
 		if err := events.AppendSkillLoaded(ctx.Store(), load); err != nil {

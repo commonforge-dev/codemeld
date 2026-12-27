@@ -1383,3 +1383,181 @@ func TestUserMessageAdded_ReturnsWhenTheEventLoopStops(t *testing.T) {
 		a.UserMessageAdded(make(chan struct{}), nil, "queued", nil)
 	})
 }
+
+const childModelRow = "queued: launch subagents using model openai/gpt-6 at effort xhigh [child agents: openai/gpt-6 at xhigh]"
+
+type childQueueFixture struct {
+	*queueFixture
+	calls []childModelCall
+}
+
+func newChildQueueFixture(t *testing.T) *childQueueFixture {
+	t.Helper()
+	f := &childQueueFixture{queueFixture: newQueueFixture(t)}
+	f.busy = true
+	f.a.SetSubmit(f.entry)
+	f.a.SetChildModelCatalog(standardChildModelCatalog)
+	return f
+}
+
+func (f *childQueueFixture) entry(text string, parts ...sessions.ContentPart) bool {
+	choice, chosen := f.a.ChildModelChoice()
+	f.calls = append(f.calls, childModelCall{text, len(parts), choice, chosen})
+	if f.busy {
+		f.a.EnqueuePrompt(text, parts...)
+		return true
+	}
+	return f.accept
+}
+
+func (f *childQueueFixture) literalOnly() {
+	f.a.SetLiteralPrompt(f.entry)
+	f.a.SetSubmit(func(text string, _ ...sessions.ContentPart) bool { return f.a.SubmitLiteral(text) })
+}
+
+func (f *childQueueFixture) holdConfirmed() {
+	f.t.Helper()
+	f.enterText(childModelPrompt)
+	if !f.a.ConfirmChildModelForTest(true) {
+		f.t.Fatal("Enter opened no child model confirmation")
+	}
+	if got := f.queueRowLines(); !equalStrings(got, []string{childModelRow}) {
+		f.t.Fatalf("queue rows = %q, want %q", got, childModelRow)
+	}
+	f.calls = nil
+}
+
+func (f *childQueueFixture) wantCalls(want ...childModelCall) {
+	f.t.Helper()
+	if !reflect.DeepEqual(f.calls, want) {
+		f.t.Fatalf("entrypoint calls = %+v, want %+v", f.calls, want)
+	}
+	if choice, ok := f.a.ChildModelChoice(); ok {
+		f.t.Fatalf("ChildModelChoice() = %+v after the call, want none", choice)
+	}
+}
+
+func TestDispatchQueuedFront_ReleasesAPromptWithItsChildModel(t *testing.T) {
+	released := childModelCall{"launch subagents using model openai/gpt-6 at effort xhigh", 0, ChildModel{"openai", "gpt-6", "xhigh"}, true}
+	for _, literal := range []bool{false, true} {
+		hold := func(t *testing.T) *childQueueFixture {
+			f := newChildQueueFixture(t)
+			if literal {
+				f.literalOnly()
+			}
+			f.holdConfirmed()
+			if f.a.queued[0].literal != literal {
+				t.Fatalf("held literal = %v, want %v", f.a.queued[0].literal, literal)
+			}
+			return f
+		}
+		t.Run(fmt.Sprintf("literal=%v/accepted", literal), func(t *testing.T) {
+			f := hold(t)
+			f.busy = false
+			f.a.TurnEnded("completed")
+			f.wantCalls(released)
+			if len(f.a.queued) != 0 {
+				t.Fatalf("queued = %+v, want the released prompt gone", f.a.queued)
+			}
+		})
+		t.Run(fmt.Sprintf("literal=%v/refused then accepted", literal), func(t *testing.T) {
+			f := hold(t)
+			f.busy, f.accept = false, false
+			f.a.TurnEnded("completed")
+			f.wantCalls(released)
+			f.accept = true
+			f.a.TurnEnded("completed")
+			f.wantCalls(released, released)
+		})
+		t.Run(fmt.Sprintf("literal=%v/held again", literal), func(t *testing.T) {
+			f := hold(t)
+			f.a.TurnEnded("completed")
+			f.wantCalls(released)
+			if got := f.queueRowLines(); !equalStrings(got, []string{childModelRow}) {
+				t.Fatalf("queue rows = %q, want the prompt held again with its choice", got)
+			}
+			f.busy = false
+			f.a.TurnEnded("completed")
+			f.wantCalls(released, released)
+		})
+		t.Run(fmt.Sprintf("literal=%v/panic", literal), func(t *testing.T) {
+			f := hold(t)
+			explode := func(string, ...sessions.ContentPart) bool { panic("entrypoint") }
+			f.a.SetSubmit(explode)
+			f.a.SetLiteralPrompt(explode)
+			func() {
+				defer func() { _ = recover() }()
+				f.a.TurnEnded("completed")
+				t.Error("the entrypoint did not panic")
+			}()
+			f.wantCalls()
+		})
+	}
+}
+
+func TestEnqueuePrompt_CopiesTheChildModel(t *testing.T) {
+	f := newChildQueueFixture(t)
+	f.a.SetSubmit(func(text string, parts ...sessions.ContentPart) bool {
+		accepted := f.entry(text, parts...)
+		if f.busy {
+			f.a.child.choice.ID = "gpt-5.5"
+		}
+		return accepted
+	})
+	f.holdConfirmed()
+	f.busy = false
+	f.a.TurnEnded("completed")
+	f.wantCalls(childModelCall{childModelPrompt, 0, ChildModel{"openai", "gpt-6", "xhigh"}, true})
+}
+
+func TestDispatchQueuedFront_ChildModelStopsAtItsOwnPrompt(t *testing.T) {
+	f := newChildQueueFixture(t)
+	f.holdConfirmed()
+	f.enterText("then summarize")
+	if got := f.queueRowLines(); !equalStrings(got, []string{childModelRow, "queued: then summarize"}) {
+		t.Fatalf("queue rows = %q, want only the first to name a child model", got)
+	}
+	f.calls = nil
+	f.busy = false
+	f.a.TurnEnded("completed")
+	f.a.TurnEnded("completed")
+	f.wantCalls(
+		childModelCall{childModelPrompt, 0, ChildModel{"openai", "gpt-6", "xhigh"}, true},
+		childModelCall{text: "then summarize"},
+	)
+}
+
+func TestQueuedPrompt_WithdrawnChildModelPromptAsksAgain(t *testing.T) {
+	f := newChildQueueFixture(t)
+	f.holdConfirmed()
+	f.pressKey(tcell.KeyUp)
+	if got := f.a.input.GetText(); got != childModelPrompt || len(f.a.queued) != 0 {
+		t.Fatalf("input = %q, queued = %+v; want the prompt withdrawn into the input", got, f.a.queued)
+	}
+	f.pressKey(tcell.KeyEnter)
+	if !f.a.ConfirmChildModelForTest(false) {
+		t.Fatal("re-submitting the withdrawn prompt opened no confirmation")
+	}
+	f.wantCalls()
+	if len(f.a.queued) != 0 {
+		t.Fatalf("queued = %+v after Cancel, want nothing held", f.a.queued)
+	}
+	f.busy = false
+	f.a.TurnEnded("completed")
+	f.wantCalls()
+}
+
+func TestTurnEnded_InterruptedDiscardsAChildModelPrompt(t *testing.T) {
+	f := newChildQueueFixture(t)
+	f.holdConfirmed()
+	f.busy = false
+	f.a.TurnEnded("interrupted")
+	f.wantCalls()
+	if len(f.a.queued) != 0 {
+		t.Fatalf("queued = %+v, want the prompt discarded", f.a.queued)
+	}
+	want := []events.QueuedPromptDiscarded{{Text: childModelPrompt, Reason: "interrupted"}}
+	if got := f.discardedEvents(); !slices.Equal(got, want) {
+		t.Fatalf("discard records = %+v, want %+v", got, want)
+	}
+}

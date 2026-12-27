@@ -10,14 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/openai/openai-go/v3/packages/ssestream"
@@ -1893,4 +1896,781 @@ func TestToSDKMessages_OnlyProductPromptOccupiesTheSystemRole(t *testing.T) {
 	if msgs[4].Content != "file contents. "+injected {
 		t.Fatalf("wire messages[4].Content = %v, want the tool result carried verbatim", msgs[4].Content)
 	}
+}
+
+const redactionKey = "sk-live-7Qz9"
+
+var redactionHeaders = []struct{ name, authHeader, authValue string }{
+	{"bearer", "Authorization", "Bearer sk-live-7Qz9"},
+	{"custom template", "X-Auth", "Token key=sk-live-7Qz9"},
+}
+
+func forEachRedactionCase(t *testing.T, run func(t *testing.T, cfg ClientConfig, echo string, stream bool)) {
+	t.Helper()
+	for _, h := range redactionHeaders {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%v", h.name, stream), func(t *testing.T) {
+				cfg := ClientConfig{Name: "openai", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey}
+				run(t, cfg, "header <"+h.authValue+"> key <"+redactionKey+">", stream)
+			})
+		}
+	}
+}
+
+func assertRedacted(t *testing.T, label, text string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(strings.ToLower(text), strings.ToLower(secret)) {
+			t.Errorf("%s = %q contains the credential form %q", label, text, secret)
+		}
+	}
+	if !strings.Contains(text, "[REDACTED]") {
+		t.Errorf("%s = %q, want a [REDACTED] marker", label, text)
+	}
+}
+
+func redactionChat(cfg ClientConfig, stream bool) (Response, error) {
+	return NewClient(cfg).ChatCompletion(context.Background(), Request{
+		Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}, Stream: stream,
+	})
+}
+
+func redactionServer(t *testing.T, cfg *ClientConfig, status int, contentType, body string) *atomic.Int32 {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Retry-After", "9")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	cfg.BaseURL = srv.URL
+	return &calls
+}
+
+func TestChatCompletion_RedactsHTTPErrorBody(t *testing.T) {
+	forEachRedactionCase(t, func(t *testing.T, cfg ClientConfig, echo string, stream bool) {
+		redactionServer(t, &cfg, http.StatusUnauthorized, "application/json", `{"error":{"message":"bad `+echo+`"}}`)
+		_, err := redactionChat(cfg, stream)
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v (%T), want *HTTPError", err, err)
+		}
+		if want := `{"error":{"message":"bad header <[REDACTED]> key <[REDACTED]>"}}`; httpErr.Body != want {
+			t.Errorf("Body = %q, want %q", httpErr.Body, want)
+		}
+		assertRedacted(t, "Surface", httpErr.Surface, redactionKey, cfg.AuthValue)
+		assertRedacted(t, "Error()", err.Error(), redactionKey, cfg.AuthValue)
+		if httpErr.Status != 401 || httpErr.RetryAfter != "9" {
+			t.Errorf("Status, RetryAfter = %d, %q, want 401, \"9\"", httpErr.Status, httpErr.RetryAfter)
+		}
+	})
+}
+
+func TestChatCompletion_RedactsRoutingExhaustion(t *testing.T) {
+	forEachRedactionCase(t, func(t *testing.T, cfg ClientConfig, echo string, stream bool) {
+		cfg.Name = "openrouter"
+		redactionServer(t, &cfg, http.StatusNotFound, "application/json",
+			`{"error":{"message":"none left `+echo+`","metadata":{"failed_routing_step":"Filter by max_price"}}}`)
+		_, err := redactionChat(cfg, stream)
+		var exhausted *RoutingExhaustionError
+		if !errors.As(err, &exhausted) {
+			t.Fatalf("error = %v (%T), want *RoutingExhaustionError", err, err)
+		}
+		assertRedacted(t, "Error()", err.Error(), redactionKey, cfg.AuthValue)
+		assertRedacted(t, "HTTP.Body", exhausted.HTTP.Body, redactionKey, cfg.AuthValue)
+		assertRedacted(t, "HTTP.Surface", exhausted.HTTP.Surface, redactionKey, cfg.AuthValue)
+	})
+}
+
+func TestChatCompletion_RedactsRedirectBody(t *testing.T) {
+	forEachRedactionCase(t, func(t *testing.T, cfg ClientConfig, echo string, stream bool) {
+		redactionServer(t, &cfg, http.StatusFound, "text/plain", "moved: "+echo)
+		_, err := redactionChat(cfg, stream)
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("error = %v (%T), want *HTTPError", err, err)
+		}
+		if want := "moved: header <[REDACTED]> key <[REDACTED]>"; httpErr.Body != want {
+			t.Errorf("Body = %q, want %q", httpErr.Body, want)
+		}
+		assertRedacted(t, "Surface", httpErr.Surface, redactionKey, cfg.AuthValue)
+		if httpErr.Status != 302 || httpErr.RetryAfter != "9" {
+			t.Errorf("Status, RetryAfter = %d, %q, want 302, \"9\"", httpErr.Status, httpErr.RetryAfter)
+		}
+	})
+}
+
+const redactionChunk = `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"}}]}` + "\n\n"
+
+func drainRedactionStream(t *testing.T, resp Response, err error) error {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("ChatCompletion(stream) error = %v, want nil at open", err)
+	}
+	var content string
+	for resp.Stream.Next() {
+		content += resp.Stream.Current().Choices[0].Delta.Content
+	}
+	if content != "hello" {
+		t.Fatalf("content before the failure = %q, want %q", content, "hello")
+	}
+	if resp.Stream.Err() == nil {
+		t.Fatal("stream.Err() = nil, want an error")
+	}
+	return resp.Stream.Err()
+}
+
+func TestChatCompletion_RedactsStreamErrorEvent(t *testing.T) {
+	for _, h := range redactionHeaders {
+		t.Run(h.name, func(t *testing.T) {
+			cfg := ClientConfig{Name: "openai", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey}
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream",
+				redactionChunk+`data: {"error":{"message":"bad `+h.authValue+` or `+redactionKey+`"}}`+"\n\n")
+			resp, err := redactionChat(cfg, true)
+			err = drainRedactionStream(t, resp, err)
+			var streamErr *ssestream.StreamError
+			if !errors.As(err, &streamErr) {
+				t.Fatalf("stream.Err() = %v (%T), want *ssestream.StreamError", err, err)
+			}
+			assertRedacted(t, "stream.Err()", err.Error(), redactionKey, h.authValue)
+			assertRedacted(t, "event data", string(streamErr.Event.Data), redactionKey, h.authValue)
+		})
+	}
+}
+
+func TestChatCompletion_RedactsTransportError(t *testing.T) {
+	forEachRedactionCase(t, func(t *testing.T, cfg ClientConfig, echo string, stream bool) {
+		injected := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("proxy said " + echo)}
+		cfg.BaseURL = "https://stub.invalid"
+		cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, injected })}
+		_, err := redactionChat(cfg, stream)
+		if err == nil {
+			t.Fatal("error = nil, want the transport error")
+		}
+		assertRedacted(t, "Error()", err.Error(), redactionKey, cfg.AuthValue)
+		if !errors.Is(err, injected) {
+			t.Errorf("error %v does not unwrap to the injected error", err)
+		}
+		original, _ := ClassifyRequestError(injected)
+		got, ok := ClassifyRequestError(err)
+		if !ok || got.Phase != "dial" || got.Reason != "connect_other" || got.Phase != original.Phase || got.Reason != original.Reason {
+			t.Errorf("ClassifyRequestError = %+v, %v, want dial/connect_other like the injected error", got, ok)
+		}
+		assertRedacted(t, "ErrorDetail", got.ErrorDetail, redactionKey, cfg.AuthValue)
+	})
+}
+
+func TestChatCompletion_RedactsDecodeError(t *testing.T) {
+	for _, h := range redactionHeaders {
+		t.Run(h.name, func(t *testing.T) {
+			cfg := ClientConfig{Name: "openai", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey}
+			redactionServer(t, &cfg, http.StatusOK, "text/"+redactionKey+"; echo=\""+h.authValue+"\"", "not json")
+			_, err := redactionChat(cfg, false)
+			if err == nil {
+				t.Fatal("error = nil, want a content-type error")
+			}
+			assertRedacted(t, "Error()", err.Error(), redactionKey, h.authValue)
+		})
+	}
+}
+
+func TestChatCompletion_RedactedErrorsKeepContextIdentity(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+			t.Run(fmt.Sprintf("stream=%v/%v", stream, want), func(t *testing.T) {
+				cfg := ClientConfig{
+					Name: "openai", BaseURL: "https://stub.invalid", AuthHeader: "Authorization",
+					AuthValue: "Bearer " + redactionKey, APIKey: redactionKey,
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					})},
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer cancel()
+				if errors.Is(want, context.Canceled) {
+					cancel()
+				}
+				_, err := NewClient(cfg).ChatCompletion(ctx, Request{
+					Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}, Stream: stream,
+				})
+				if !errors.Is(err, want) {
+					t.Errorf("error = %v (%T), want errors.Is %v", err, err, want)
+				}
+				if got, ok := ClassifyRequestError(err); ok {
+					t.Errorf("ClassifyRequestError = %+v, want no classification for a context error", got)
+				}
+			})
+		}
+	}
+}
+
+func TestChatCompletion_RedactsStreamReadError(t *testing.T) {
+	for _, h := range redactionHeaders {
+		echo := "read failed: " + h.authValue + " / " + redactionKey
+		for _, tc := range []struct {
+			reason   string
+			injected error
+		}{
+			{"stream_eof", fmt.Errorf("%s: %w", echo, io.ErrUnexpectedEOF)},
+			{"stream_read_error", errors.New(echo)},
+			{"stream_read_error", fmt.Errorf("%s: %w", echo, &HTTPError{Status: 502, Surface: "bad gateway"})},
+		} {
+			t.Run(h.name+"/"+tc.reason, func(t *testing.T) {
+				cfg := ClientConfig{
+					Name: "openai", BaseURL: "https://stub.invalid", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey,
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+							Body:       &errBody{data: []byte(redactionChunk), err: tc.injected},
+							Request:    r,
+						}, nil
+					})},
+				}
+				resp, err := redactionChat(cfg, true)
+				err = drainRedactionStream(t, resp, err)
+				var bodyErr *HTTPBodyError
+				if !errors.As(err, &bodyErr) || !bodyErr.Truncated || bodyErr.Status != 200 {
+					t.Fatalf("stream.Err() = %#v, want a truncated *HTTPBodyError with status 200", err)
+				}
+				assertRedacted(t, "bodyErr.Err", bodyErr.Err.Error(), redactionKey, h.authValue)
+				got, original := ClassifyStreamDrop(bodyErr.Err, 5), ClassifyStreamDrop(tc.injected, 5)
+				assertRedacted(t, "ErrorDetail", got.ErrorDetail, redactionKey, h.authValue)
+				if got.Phase != "stream_drop" || got.Reason != tc.reason || got.Phase != original.Phase || got.Reason != original.Reason {
+					t.Errorf("classification = %s/%s, want stream_drop/%s like the injected error", got.Phase, got.Reason, tc.reason)
+				}
+				if !errors.Is(err, tc.injected) || !errors.Is(bodyErr.Err, tc.injected) {
+					t.Errorf("stream error %v does not unwrap to the injected error", err)
+				}
+			})
+		}
+	}
+}
+
+type closeErrBody struct {
+	io.Reader
+	err error
+}
+
+func (b closeErrBody) Close() error { return b.err }
+
+func TestChatCompletion_RedactsStreamCloseError(t *testing.T) {
+	for _, h := range redactionHeaders {
+		echo := "close failed: " + h.authValue + " / " + redactionKey
+		for name, injected := range map[string]error{
+			"plain":              errors.New(echo),
+			"wraps an HTTPError": fmt.Errorf("%s: %w", echo, &HTTPError{Status: 502, Surface: "bad gateway"}),
+		} {
+			t.Run(h.name+"/"+name, func(t *testing.T) {
+				cfg := ClientConfig{
+					Name: "openai", BaseURL: "https://stub.invalid", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey,
+					HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+							Body:       closeErrBody{strings.NewReader(redactionChunk), injected},
+							Request:    r,
+						}, nil
+					})},
+				}
+				resp, err := redactionChat(cfg, true)
+				if err != nil {
+					t.Fatalf("ChatCompletion error = %v, want a stream", err)
+				}
+				err = resp.Stream.Close()
+				if !errors.Is(err, injected) {
+					t.Fatalf("Close() = %v, want an error that unwraps to the injected one", err)
+				}
+				assertRedacted(t, "Close()", err.Error(), redactionKey, h.authValue)
+			})
+		}
+	}
+}
+
+func TestChatCompletion_RedactsJSONEscapedCredentials(t *testing.T) {
+	const (
+		key        = `exa"m\p/le`
+		authValue  = `Token key=exa"m\p/le`
+		shortKey   = `exa\"m\\p\/le`
+		unicodeKey = `\u0065\u0078\u0061\u0022\u006D\u005c\u0070\u002F\u006c\u0065`
+	)
+	forms := []string{key, shortKey, unicodeKey, `Token key=`, `\u0054oken`}
+	metadata := map[string]any{"provider_name": `A\cme "x"`, "codes": []any{1.0, 2.0}}
+
+	checkJSON := func(t *testing.T, raw string) {
+		t.Helper()
+		assertRedacted(t, "raw text", raw, forms...)
+		var parsed struct {
+			Error struct {
+				Message  string         `json:"message"`
+				Metadata map[string]any `json:"metadata"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("scrubbed text %q no longer parses: %v", raw, err)
+		}
+		if want := "bad [REDACTED] or [REDACTED]"; parsed.Error.Message != want {
+			t.Errorf("decoded message = %q, want %q", parsed.Error.Message, want)
+		}
+		if !reflect.DeepEqual(parsed.Error.Metadata, metadata) {
+			t.Errorf("metadata = %v, want %v", parsed.Error.Metadata, metadata)
+		}
+	}
+
+	for _, tc := range []struct{ name, header, key string }{
+		{"short escapes", `Token key=` + shortKey, shortKey},
+		{"unicode escapes", `\u0054oken\u0020key\u003d` + unicodeKey, unicodeKey},
+	} {
+		message := `bad ` + tc.header + ` or ` + tc.key
+		body := `{"error":{"message":"` + message + `","metadata":{"provider_name":"A\\cme \"x\"","codes":[1,2]}}}`
+		cfg := ClientConfig{Name: "openai", AuthHeader: "X-Auth", AuthValue: authValue, APIKey: key}
+
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/http/stream=%v", tc.name, stream), func(t *testing.T) {
+				cfg := cfg
+				redactionServer(t, &cfg, http.StatusUnauthorized, "application/json", body)
+				_, err := redactionChat(cfg, stream)
+				var httpErr *HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("error = %v (%T), want *HTTPError", err, err)
+				}
+				checkJSON(t, httpErr.Body)
+				assertRedacted(t, "Surface", httpErr.Surface, forms...)
+				if got, want := FriendlyHTTPMessage("openai", 401, httpErr.Body), "provider openai returned HTTP 401: bad [REDACTED] or [REDACTED]"; got != want {
+					t.Errorf("FriendlyHTTPMessage = %q, want %q", got, want)
+				}
+			})
+			t.Run(fmt.Sprintf("%s/truncated/stream=%v", tc.name, stream), func(t *testing.T) {
+				cfg := cfg
+				redactionServer(t, &cfg, http.StatusUnauthorized, "application/json", `{"error":{"message":"`+message)
+				_, err := redactionChat(cfg, stream)
+				var httpErr *HTTPError
+				if !errors.As(err, &httpErr) {
+					t.Fatalf("error = %v (%T), want *HTTPError", err, err)
+				}
+				assertRedacted(t, "Body", httpErr.Body, forms...)
+				assertRedacted(t, "Surface", httpErr.Surface, forms...)
+			})
+		}
+		t.Run(tc.name+"/stream event", func(t *testing.T) {
+			cfg := cfg
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream", redactionChunk+"data: "+body+"\n\n")
+			resp, err := redactionChat(cfg, true)
+			err = drainRedactionStream(t, resp, err)
+			assertRedacted(t, "stream.Err()", err.Error(), forms...)
+			var streamErr *ssestream.StreamError
+			if !errors.As(err, &streamErr) {
+				t.Fatalf("stream.Err() = %v (%T), want *ssestream.StreamError", err, err)
+			}
+			checkJSON(t, string(streamErr.Event.Data))
+		})
+		t.Run(tc.name+"/stream event with string error", func(t *testing.T) {
+			cfg := cfg
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream", redactionChunk+`data: {"error":"`+message+`"}`+"\n\n")
+			resp, err := redactionChat(cfg, true)
+			err = drainRedactionStream(t, resp, err)
+			if want := "received error while streaming: bad [REDACTED] or [REDACTED]"; err.Error() != want {
+				t.Errorf("stream.Err() = %q, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestChatCompletion_RedactsInvalidToolNames(t *testing.T) {
+	forEachRedactionCase(t, func(t *testing.T, cfg ClientConfig, echo string, stream bool) {
+		calls := redactionServer(t, &cfg, http.StatusOK, "application/json", minimalCompletionBody)
+		for name, req := range map[string]Request{
+			"advertised": {Tools: []ToolDefinition{{Name: echo}}},
+			"replayed":   {Messages: []Message{{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Name: echo}}}}},
+		} {
+			req.Model, req.Stream = "m", stream
+			_, err := NewClient(cfg).ChatCompletion(context.Background(), req)
+			if err == nil {
+				t.Fatalf("%s: error = nil, want an invalid-name error", name)
+			}
+			assertRedacted(t, name, err.Error(), redactionKey, cfg.AuthValue)
+			if !strings.Contains(err.Error(), "invalid tool") {
+				t.Errorf("%s: error = %q, want the invalid-name text kept", name, err)
+			}
+		}
+		if got := calls.Load(); got != 0 {
+			t.Errorf("requests = %d, want 0", got)
+		}
+	})
+
+	for _, key := range []string{"k\xff1", "\xffk1\xfe", "k\U000e00011"} {
+		for _, header := range []string{"Bearer ", "Token key="} {
+			cfg := ClientConfig{Name: "openai", AuthHeader: "X-Auth", AuthValue: header + key, APIKey: key}
+			calls := redactionServer(t, &cfg, http.StatusOK, "application/json", minimalCompletionBody)
+			echo := "<" + cfg.AuthValue + "> <" + key + ">"
+			for want, req := range map[string]Request{
+				`invalid tool name "<[REDACTED]> <[REDACTED]>"`:      {Tools: []ToolDefinition{{Name: echo}}},
+				`invalid tool-call name "<[REDACTED]> <[REDACTED]>"`: {Messages: []Message{{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Name: echo}}}}},
+			} {
+				for _, stream := range []bool{false, true} {
+					req.Model, req.Stream = "m", stream
+					_, err := NewClient(cfg).ChatCompletion(context.Background(), req)
+					if err == nil {
+						t.Fatalf("key %q, stream=%v: error = nil, want %s", key, stream, want)
+					}
+					quoted := strings.Trim(strconv.Quote(key), `"`)
+					assertRedacted(t, "Error()", err.Error(), key, quoted)
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("key %q, stream=%v: error = %q, want it to contain %s", key, stream, err, want)
+					}
+				}
+			}
+			if got := calls.Load(); got != 0 {
+				t.Errorf("key %q: requests = %d, want 0", key, got)
+			}
+		}
+	}
+}
+
+func TestCredentialRedactor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		authValue string
+		apiKey    string
+		in        string
+		want      string
+	}{
+		{"longer secret first", "k-1", "k-1 end", "a k-1 end b k-1", "a [REDACTED] b [REDACTED]"},
+		{"empty secrets", "", " \t", "plain text", "plain text"},
+		{"one empty secret", "Bearer k-1", "", "x Bearer k-1 y", "x [REDACTED] y"},
+		{"bare scheme without a key", "Bearer ", "", "send Bearer tokens", "send Bearer tokens"},
+		{"key spelled like the scheme", "Token key=Bearer", "Bearer", "bad key Bearer", "bad key [REDACTED]"},
+		{"key spelled like the scheme, default header", "Bearer Bearer", "Bearer", "Bearer Bearer / Bearer", "[REDACTED] / [REDACTED]"},
+		{"key spelled like the scheme, bare header", "Bearer", "Bearer", "bad key Bearer", "bad key [REDACTED]"},
+		{"regexp metacharacters", "a.b*(c)[d]$^|+?{2}", "", "a.b*(c)[d]$^|+?{2} axbb(c)", "[REDACTED] axbb(c)"},
+		{"outer whitespace trimmed", "k-1 \n", "", "<k-1>", "<[REDACTED]>"},
+		{"nested escapes", `k"/1`, "", `"{\"m\":\"k\\\"\\\/\\u0031\"}"`, `"{\"m\":\"[REDACTED]\"}"`},
+		{"deeply nested unicode escape", "key", "", `\\\\\\\u006B\\\\u0065y`, "[REDACTED]"},
+		{"surrogate pair, both cases", "k😀1", "", `k😀1 k\ud83d\ude001 k\uD83D\\uDE001`, "[REDACTED] [REDACTED] [REDACTED]"},
+		{"nested backslashes", `a\b`, "", `a\b a\\b a\\\\b a\u005Cb a\\u005cb`, "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]"},
+		{"trailing backslash before an escaped quote", `ab\`, "", `{"m":"\"ab\\\" ab\\"}`, `{"m":"\"[REDACTED]\" [REDACTED]"}`},
+		{"one of two backslashes escaped", `a\\b`, "", `a\\\b a\\b a\\\\b a\\u005cb a\u005c\\b a\\\u005Cb`, strings.TrimSuffix(strings.Repeat("[REDACTED] ", 6), " ")},
+		{"too few backslashes", `a\\b`, "", `a\b ab`, `a\b ab`},
+		{"trailing backslash before escaped backslashes", `ab\`, "", `{"m":"ab\\\\x ab\\\\\\\" ab\\\u005c ab\u005c\\"}`, `{"m":"[REDACTED]\\x [REDACTED]\\\\\" [REDACTED]\u005c [REDACTED]\\"}`},
+		{"two trailing backslashes", `ab\\`, "", `{"m":"ab\\\\\\x ab\\\" ab\\\u005C\""}`, `{"m":"[REDACTED]\\x [REDACTED]\" [REDACTED]\""}`},
+		{"trailing backslash, plain and nested", `ab\`, "", `ab\ ab\u005c ab\\u005c`, "[REDACTED] [REDACTED] [REDACTED]"},
+		{"two trailing backslashes, one escaped as unicode", `ab\\`, "", `ab\\u005c ab\u005c\`, "[REDACTED] [REDACTED]"},
+		{"leading quote after escaped backslashes", `"ab`, "", `{"m":"x\\\"ab \"ab"}`, `{"m":"x\\[REDACTED] [REDACTED]"}`},
+		{"leading backslash and quote after escaped backslashes", `\"ab`, "", `{"m":"x\\\\\"ab"}`, `{"m":"x\\[REDACTED]"}`},
+		{"leading backslash after escaped backslashes", `\ab`, "", `{"m":"x\\\\ab \u005cab"}`, `{"m":"x\\[REDACTED] [REDACTED]"}`},
+		{"tab", "a\tb", "", "a\tb " + `a\tb a\u0009b`, "[REDACTED] [REDACTED] [REDACTED]"},
+		{"invalid UTF-8", "k\xff1", "", "k\xff1 k\ufffd1 " + `k\uFFFD1` + " \xfe", "[REDACTED] [REDACTED] [REDACTED] \xfe"},
+		{"Go-quoted invalid UTF-8", "k\xff\xfe1", "", fmt.Sprintf("malformed HTTP response %q", "<k\xff\xfe1> \xff"), `malformed HTTP response "<[REDACTED]> \xff"`},
+		{"Go-quoted invalid UTF-8 after a backslash, quoted twice", "k\\\xff1", "", fmt.Sprintf("%q", fmt.Sprintf("%q", "k\\\xff1")), `"\"[REDACTED]\""`},
+		{"Go-quoted unprintable rune", "k\U000e00011", "", fmt.Sprintf("%q", "k\U000e00011"), `"[REDACTED]"`},
+		{"other invalid bytes unchanged", "k\xff1", "", "k\xff1 k\xfe1 k\xff\xfe1", "[REDACTED] k\xfe1 k\xff\xfe1"},
+		{"replacement character in the key", "k\ufffd1", "", "k\ufffd1 k\xff1 " + `k\ufffd1`, "[REDACTED] k\xff1 [REDACTED]"},
+		{"non-ASCII key", "ké1", "", "ké1 k\xe91 é " + `k\u00E91`, "[REDACTED] k\xe91 é [REDACTED]"},
+		{"partial rune completed by the next byte", "key\xc3", "", "key\xc3\xa9", "[REDACTED]\xa9"},
+		{"text outside a match unchanged", "key", "", `\u0041 \\ \n k\u0065z`, `\u0041 \\ \n k\u0065z`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newCredentialRedactor(tc.authValue, tc.apiKey)(tc.in); got != tc.want {
+				t.Errorf("redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChatCompletion_RedactsLongBackslashRuns(t *testing.T) {
+	slashes := strings.Repeat(`\`, 1000)
+	for name, key := range map[string]string{
+		"1000 leading":  slashes + "a",
+		"1001 leading":  slashes + `\a`,
+		"1001 inside":   "a" + slashes + `\b`,
+		"1001 trailing": "a" + slashes + `\`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer " + key, APIKey: key}
+			escaped := strings.ReplaceAll(key, `\`, `\\`)
+			redactionServer(t, &cfg, http.StatusUnauthorized, "text/plain", "<Bearer "+key+"> <"+key+"> <"+escaped+">")
+			_, err := redactionChat(cfg, false)
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error = %v (%T), want *HTTPError", err, err)
+			}
+			if want := "<[REDACTED]> <[REDACTED]> <[REDACTED]>"; httpErr.Body != want {
+				t.Errorf("Body is %d bytes, want %q", len(httpErr.Body), want)
+			}
+		})
+	}
+}
+
+func TestCredentialRedactor_OversizedCredentialHidesAllText(t *testing.T) {
+	for _, char := range []string{"k", `\`} {
+		key := strings.Repeat(char, 1<<16)
+		if got := newCredentialRedactor("Bearer "+key, key)("bad " + key); got != "[REDACTED]" {
+			t.Errorf("%q: redacted text is %d bytes, want only the placeholder", char, len(got))
+		}
+	}
+}
+
+func TestChatCompletion_StreamKeepsOtherInvalidBytes(t *testing.T) {
+	key := "k\xff1"
+	cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer " + key, APIKey: key}
+	chunk := `{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"` + key + ` k` + "\xfe" + `1"}}]}`
+	redactionServer(t, &cfg, http.StatusOK, "text/event-stream", "data: "+chunk+"\n\ndata: [DONE]\n\n")
+	resp, err := redactionChat(cfg, true)
+	if err != nil {
+		t.Fatalf("ChatCompletion(stream) error = %v, want nil", err)
+	}
+	if !resp.Stream.Next() {
+		t.Fatalf("no chunk, stream.Err() = %v", resp.Stream.Err())
+	}
+	if got := resp.Stream.Current().RawJSON(); got != chunk {
+		t.Errorf("chunk = %q, want %q", got, chunk)
+	}
+}
+
+func redactedBody(t *testing.T, body io.ReadCloser) io.ReadCloser {
+	t.Helper()
+	redact := newCredentialRedactor("Bearer "+redactionKey, redactionKey)
+	res, err := redactStreamBodyErrors(redact)(nil, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+	})
+	if err != nil {
+		t.Fatalf("redactStreamBodyErrors error = %v, want nil", err)
+	}
+	return res.Body
+}
+
+func TestRedactStreamBodyErrors_ReaderShapes(t *testing.T) {
+	long := strings.Repeat("x", 70_000)
+	in := "data: a\r\n\r\n: c\rlone\n\n\xff\xfe\ndata: " + long + "\ndata: " + redactionKey + "\nlast Bearer " + redactionKey
+	for name, wrap := range map[string]func(io.Reader) io.Reader{
+		"plain":            func(r io.Reader) io.Reader { return r },
+		"one byte reads":   iotest.OneByteReader,
+		"data with EOF":    iotest.DataErrReader,
+		"data then failed": func(r io.Reader) io.Reader { return io.MultiReader(r, iotest.ErrReader(io.ErrUnexpectedEOF)) },
+	} {
+		for _, size := range []int{1, 7, 4096} {
+			t.Run(fmt.Sprintf("%s/buffer=%d", name, size), func(t *testing.T) {
+				body := redactedBody(t, io.NopCloser(wrap(strings.NewReader(in))))
+				var got strings.Builder
+				_, err := io.CopyBuffer(&got, struct{ io.Reader }{body}, make([]byte, size))
+				if got.String() != in {
+					t.Errorf("read %d bytes, want the %d-byte input unchanged", got.Len(), len(in))
+				}
+				if name == "data then failed" {
+					if !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Errorf("error = %v, want io.ErrUnexpectedEOF", err)
+					}
+				} else if err != nil {
+					t.Errorf("error = %v, want a clean end", err)
+				}
+			})
+		}
+	}
+}
+
+func TestRedactStreamBodyErrors_DeliversLinesWithoutWaitingAndCloses(t *testing.T) {
+	pr, pw := io.Pipe()
+	var closed atomic.Bool
+	body := redactedBody(t, &closeTrackingBody{ReadCloser: pr, closed: &closed})
+	go func() { _, _ = io.WriteString(pw, "data: first\n") }()
+	got := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := body.Read(buf)
+		got <- string(buf[:n])
+	}()
+	select {
+	case line := <-got:
+		if line != "data: first\n" {
+			t.Errorf("first read = %q, want %q", line, "data: first\n")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a complete line was held back while the stream stayed open")
+	}
+	if err := body.Close(); err != nil || !closed.Load() {
+		t.Errorf("Close() = %v, closed = %v, want the wrapped body closed", err, closed.Load())
+	}
+}
+
+func TestChatCompletion_StreamWithoutCredentialPassesUnchanged(t *testing.T) {
+	chunks := []string{
+		`{"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"a \\ \"q\" \u0041\u00e9 \ud83d\ude00\n/ \/ Bearer sk-live"}}]}`,
+		`{"id":"c1", "object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"é😀"}}] }`,
+	}
+	cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer " + redactionKey, APIKey: redactionKey}
+	redactionServer(t, &cfg, http.StatusOK, "text/event-stream", "data: "+chunks[0]+"\r\n\r\ndata: "+chunks[1]+"\n\ndata: [DONE]\n\n")
+	resp, err := redactionChat(cfg, true)
+	if err != nil {
+		t.Fatalf("ChatCompletion(stream) error = %v, want nil", err)
+	}
+	var got []string
+	for resp.Stream.Next() {
+		got = append(got, resp.Stream.Current().RawJSON())
+	}
+	if err := resp.Stream.Err(); err != nil {
+		t.Fatalf("stream.Err() = %v, want nil", err)
+	}
+	if !slices.Equal(got, chunks) {
+		t.Errorf("chunks = %q, want %q", got, chunks)
+	}
+}
+
+func TestChatCompletion_StreamPassesRepliesHoldingCredentialUnchanged(t *testing.T) {
+	for _, key := range []string{"ollama", "x", "error", "EOF"} {
+		t.Run(key, func(t *testing.T) {
+			chunks := []string{
+				`{"id":"c-` + key + `","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Install ` + key + ` first, Bearer ` + key + `"}}]}`,
+				`{"id":"c-` + key + `","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":"an ` + key + ` in text"}}]}`,
+				`{"id":"c-` + key + `","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"view","arguments":"{\"path\":\"docs/ollama.md\",\"q\":\"` + key + `\"}"}}]}}]}`,
+			}
+			cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer " + key, APIKey: key}
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream", "data: "+strings.Join(chunks, "\n\ndata: ")+"\n\ndata: [DONE]\n\n")
+			resp, err := redactionChat(cfg, true)
+			if err != nil {
+				t.Fatalf("ChatCompletion(stream) error = %v, want nil", err)
+			}
+			var got []string
+			for resp.Stream.Next() {
+				got = append(got, resp.Stream.Current().RawJSON())
+			}
+			if err := resp.Stream.Err(); err != nil {
+				t.Fatalf("stream.Err() = %v, want nil", err)
+			}
+			if !slices.Equal(got, chunks) {
+				t.Errorf("chunks = %q, want %q", got, chunks)
+			}
+		})
+	}
+}
+
+func TestChatCompletion_StreamErrorEventFoundWhenKeyIsError(t *testing.T) {
+	cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer error", APIKey: "error"}
+	redactionServer(t, &cfg, http.StatusOK, "text/event-stream", redactionChunk+"event: failed\ndata: "+`{"error":{"message":"bad error"}}`+"\n\n")
+	resp, err := redactionChat(cfg, true)
+	err = drainRedactionStream(t, resp, err)
+	var streamErr *ssestream.StreamError
+	if !errors.As(err, &streamErr) {
+		t.Fatalf("stream.Err() = %v (%T), want *ssestream.StreamError", err, err)
+	}
+	if want := `received [REDACTED] while streaming: {"message":"bad [REDACTED]"}`; streamErr.Message != want {
+		t.Errorf("Message = %q, want %q", streamErr.Message, want)
+	}
+	if got, want := strings.TrimSpace(string(streamErr.Event.Data)), `{"[REDACTED]":{"message":"bad [REDACTED]"}}`; got != want {
+		t.Errorf("Event.Data = %q, want %q", got, want)
+	}
+	if streamErr.Event.Type != "failed" {
+		t.Errorf("Event.Type = %q, want %q", streamErr.Event.Type, "failed")
+	}
+}
+
+func TestChatCompletion_StreamIgnoresErrorEventAfterDone(t *testing.T) {
+	cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer " + redactionKey, APIKey: redactionKey}
+	redactionServer(t, &cfg, http.StatusOK, "text/event-stream",
+		redactionChunk+"data: [DONE]\n\n"+`data: {"error":{"message":"late"}}`+"\n\n")
+	resp, err := redactionChat(cfg, true)
+	if err != nil {
+		t.Fatalf("ChatCompletion(stream) error = %v, want nil", err)
+	}
+	chunks := 0
+	for resp.Stream.Next() {
+		chunks++
+	}
+	if err := resp.Stream.Err(); err != nil || chunks != 1 {
+		t.Errorf("chunks = %d, stream.Err() = %v, want 1, nil", chunks, err)
+	}
+}
+
+func TestChatCompletion_RedactsMalformedStreamEvents(t *testing.T) {
+	for _, h := range redactionHeaders {
+		cfg := ClientConfig{Name: "openai", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey}
+		drain := func(t *testing.T, event string) error {
+			t.Helper()
+			cfg := cfg
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream", redactionChunk+"data: "+event+"\n\n")
+			resp, err := redactionChat(cfg, true)
+			return drainRedactionStream(t, resp, err)
+		}
+		for name, event := range map[string]string{
+			"truncated": `{"id":"` + h.authValue,
+			"bare text": h.authValue,
+			"bad value": `{"id":` + redactionKey + `}`,
+		} {
+			t.Run(h.name+"/"+name, func(t *testing.T) {
+				if text := drain(t, event).Error(); strings.Contains(text, redactionKey) {
+					t.Errorf("stream.Err() = %q contains the credential", text)
+				}
+			})
+		}
+		t.Run(h.name+"/error key", func(t *testing.T) {
+			err := drain(t, `{"error":{"message":"bad `+h.authValue+` or `+redactionKey)
+			var streamErr *ssestream.StreamError
+			if !errors.As(err, &streamErr) {
+				t.Fatalf("stream.Err() = %v (%T), want *ssestream.StreamError", err, err)
+			}
+			assertRedacted(t, "stream.Err()", err.Error(), redactionKey, h.authValue)
+			assertRedacted(t, "event data", string(streamErr.Event.Data), redactionKey, h.authValue)
+		})
+	}
+}
+
+func TestChatCompletion_RedactsDummyKeyInStreamFailures(t *testing.T) {
+	for _, tc := range []struct{ name, key, body string }{
+		{"quoted character", "x", redactionChunk + `data: {"id":x}` + "\n\n"},
+		{"syntax error wording", "invalid", redactionChunk + `data: {"id":x}` + "\n\n"},
+		{"truncated event wording", "JSON", redactionChunk + `data: {"id":"c1"` + "\n\n"},
+		{"missing body wording", "response", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ClientConfig{Name: "openai", AuthHeader: "Authorization", AuthValue: "Bearer " + tc.key, APIKey: tc.key}
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream", tc.body)
+			resp, err := redactionChat(cfg, true)
+			if err != nil {
+				t.Fatalf("ChatCompletion(stream) error = %v, want nil at open", err)
+			}
+			for resp.Stream.Next() {
+				if got := resp.Stream.Current().RawJSON(); "data: "+got+"\n\n" != redactionChunk {
+					t.Errorf("chunk = %q, want the bytes sent", got)
+				}
+			}
+			err = resp.Stream.Err()
+			if err == nil {
+				t.Fatal("stream.Err() = nil, want an error")
+			}
+			assertRedacted(t, "stream.Err()", err.Error(), tc.key)
+		})
+	}
+}
+
+func TestChatCompletion_RedactedStreamErrorKeepsUnavailableUpstream(t *testing.T) {
+	for _, h := range redactionHeaders {
+		t.Run(h.name, func(t *testing.T) {
+			cfg := ClientConfig{Name: "openrouter", AuthHeader: h.authHeader, AuthValue: h.authValue, APIKey: redactionKey}
+			redactionServer(t, &cfg, http.StatusOK, "text/event-stream",
+				redactionChunk+`data: {"error":{"message":"Upstream error from Together: bad `+h.authValue+` or `+redactionKey+`","metadata":{"error_type":"provider_unavailable"}}}`+"\n\n")
+			resp, err := redactionChat(cfg, true)
+			err = drainRedactionStream(t, resp, err)
+			if slug, ok := UnavailableUpstreamProvider("openrouter", err); !ok || slug != "together" {
+				t.Errorf("UnavailableUpstreamProvider = %q, %v, want \"together\", true", slug, ok)
+			}
+			var streamErr *ssestream.StreamError
+			if !errors.As(err, &streamErr) {
+				t.Fatalf("stream.Err() = %v (%T), want *ssestream.StreamError", err, err)
+			}
+			assertRedacted(t, "event data", string(streamErr.Event.Data), redactionKey, h.authValue)
+		})
+	}
+}
+
+func TestRedactStreamBodyErrors_RedactsErrorWrappingEOF(t *testing.T) {
+	injected := fmt.Errorf("proxy said %s: %w", redactionKey, io.EOF)
+	_, err := io.ReadAll(redactedBody(t, io.NopCloser(iotest.ErrReader(injected))))
+	if !errors.Is(err, injected) {
+		t.Fatalf("read error = %v, want one that unwraps to the injected error", err)
+	}
+	assertRedacted(t, "read error", err.Error(), redactionKey)
 }

@@ -102,9 +102,9 @@ func newRunCommand(stdout, stderr io.Writer) *ucli.Command {
 			agentsFlagsHelp +
 			"With --prompt-for-approval a tool or command that would otherwise be denied instead\n" +
 			"pauses and asks on the terminal (the request prints to stderr, your choice is read\n" +
-			"from stdin); the run then continues headless. Every run offers\n" +
+			"from stdin); the run then continues headless. For anything but web_search every run offers\n" +
 			"allow in this folder for this run (run this call; the same tool or command in the same\n" +
-			"folder, or the same tool on the same web host, offered as allow this host for this run,\n" +
+			"folder, or web_fetch on the same web host, offered as allow this host for this run,\n" +
 			"is not asked again in the run), deny (refuse it), and allow for this session (allow\n" +
 			"this and matching calls for the rest of the run). A delete or move instead offers\n" +
 			"allow this once and asks every time. In an\n" +
@@ -125,8 +125,14 @@ func newRunCommand(stdout, stderr io.Writer) *ucli.Command {
 			"and the folders it will cover.\n" +
 			"Every other subject — a literal command, a structured tool, a host — keeps its fixed\n" +
 			"subject and is not asked.\n" +
-			"The 'allow globally' option is never offered here, so a headless run cannot write a\n" +
-			"machine-wide permission.\n" +
+			"A web_search request offers only two choices, in this order: Deny and Allow across all\n" +
+			"projects. To allow it, type the line Allow across all projects exactly, with the same\n" +
+			"capital letters, and press Enter; any other answer denies that one request. Allowing\n" +
+			"saves web_search at mcp.exa.ai permanently in your global settings, for later runs in\n" +
+			"every approved project. It is the only approval a headless run can save globally. An\n" +
+			"unapproved project blocks web_search without asking, even if you allowed it elsewhere. If\n" +
+			"saving fails, the run ends with an error: nothing is searched, and no temporary or\n" +
+			"project approval is used instead.\n" +
 			"The flag requires an interactive terminal on stdin, which is what licenses recording\n" +
 			"a permanent choice at all in an approved project; with piped or redirected stdin it\n" +
 			"refuses to start (exit 2). Without the flag the run stays fail-closed and writes no grant\n" +
@@ -211,7 +217,7 @@ func newRunCommand(stdout, stderr io.Writer) *ucli.Command {
 			},
 			&ucli.BoolFlag{
 				Name:  "prompt-for-approval",
-				Usage: "ask on the terminal (allow-once / deny / allow-for-this-session, plus allow-in-this-project in an approved project) instead of denying; requires a tty on stdin; never grants globally",
+				Usage: "ask on the terminal (allow-once / deny / allow-for-this-session, plus allow-in-this-project in an approved project) instead of denying; requires a tty on stdin. web_search offers only Deny or Allow across all projects: the second must be typed exactly (case-sensitive) and is saved in your global settings, the only global approval a run can save; an unapproved project blocks web_search even after that approval, and if saving fails the run ends with an error and nothing is searched",
 			},
 			&ucli.StringSliceFlag{
 				Name:  "files-authorized",

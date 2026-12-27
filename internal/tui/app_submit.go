@@ -18,6 +18,14 @@ func (a *App) beep() {
 	_ = a.screen.Beep()
 }
 
+type outgoingPrompt struct {
+	text        string
+	parts       []sessions.ContentPart
+	historyText string
+	historyRefs []fileRefSegment
+	rejections  []imagePathRejection
+}
+
 // submitCurrent passes the trimmed prompt text to the submit hook, clearing the
 // field only if the hook accepts it. Whitespace-only input is ignored. It
 // returns whether the input was submitted and accepted. The submitted value is the
@@ -69,14 +77,23 @@ func (a *App) submitCurrent() bool {
 		}
 		return false
 	}
+	p := outgoingPrompt{text: text, parts: imageParts, historyText: historyText, historyRefs: historyRefs, rejections: rejections}
+	if m, ok := a.childModelNamed(text); ok {
+		a.openChildModelConfirm(p, m)
+		return false
+	}
+	return a.sendPrompt(p, nil)
+}
+
+func (a *App) sendPrompt(p outgoingPrompt, child *ChildModel) bool {
 	// Record every submitted entry at the Enter boundary, before dispatch decides
 	// whether the field clears or stays editable: history holds all
 	// submissions (slash commands, bare exit/quit, model prompts), accepted or
 	// retained alike, with no dedup. An image-only submission has no text to recall,
 	// so nothing is appended for it.
-	if text != "" {
-		a.history.Append(historyText)
-		a.input.rememberFileRefs(historyText, historyRefs)
+	if p.text != "" {
+		a.history.Append(p.historyText)
+		a.input.rememberFileRefs(p.historyText, p.historyRefs)
 	}
 	// Clear any pinned transient notice as a new submission is entered, so a prior
 	// turn's notice cannot carry into — and re-render below — this turn's output.
@@ -88,7 +105,7 @@ func (a *App) submitCurrent() bool {
 	// can suppress its own echo (via ResetTranscript), then consume it once below.
 	a.suppressNextEcho = false
 	a.echoOverride = ""
-	accepted := a.submit(text, imageParts...)
+	accepted := a.submitWithChildModel(p, child)
 	suppress, echo := a.suppressNextEcho, a.echoOverride
 	a.suppressNextEcho = false
 	a.echoOverride = ""
@@ -107,11 +124,11 @@ func (a *App) submitCurrent() bool {
 	if !suppress && echo != "" {
 		a.transcript.append(userBlockLines(echo, nil))
 	} else if !suppress {
-		a.transcript.append(userBlockLines(text, imageParts))
+		a.transcript.append(userBlockLines(p.text, p.parts))
 	}
 	a.input.SetText("")
-	if len(rejections) > 0 {
-		a.Notice(imageRejectionsNotice(rejections))
+	if len(p.rejections) > 0 {
+		a.Notice(imageRejectionsNotice(p.rejections))
 	}
 	return true
 }

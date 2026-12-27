@@ -89,6 +89,7 @@ const (
 	settingsRowHiddenEnv
 	settingsRowConcurrency
 	settingsRowIgnoredProjects
+	settingsRowSkillModels
 )
 
 const (
@@ -122,6 +123,7 @@ type settingsPickerSession struct {
 	mcp          *mcpPage
 	hiddenEnv    *hiddenEnvPage
 	ignored      *ignoredProjectsPage
+	skillModels  *skillModelsPage
 }
 
 type maxPriceEditor struct {
@@ -167,6 +169,7 @@ type SessionSettings struct {
 	AgentMaxConcurrency    func() (n int, source string)
 	SetAgentMaxConcurrency func(n int, project bool) (shadowed bool, err error)
 	IgnoredProjects        IgnoredProjectSettings
+	SkillModels            SkillModelSettings
 }
 
 type settingsPicker struct {
@@ -316,6 +319,9 @@ func (a *App) settingsTabRows(tab int) []string {
 		if pp != nil && pp.session.IgnoredProjects.List != nil {
 			rows = append(rows, renderSettingsRow(ignoredProjectsRowLabel, ignoredProjectsRowValue(pp.session.IgnoredProjects)))
 		}
+		if pp != nil && pp.session.SkillModels.List != nil {
+			rows = append(rows, renderSettingsRow(skillModelsRowLabel, skillModelsRowValue(pp.session.SkillModels)))
+		}
 		return rows
 	}
 	return nil
@@ -381,11 +387,22 @@ func (pp *settingsPickerSession) rowPlace(id int) (tab, index int) {
 			i++
 		}
 		return permTabIndexSettings, i
+	case settingsRowSkillModels:
+		_, i := pp.rowPlace(settingsRowIgnoredProjects)
+		if pp.session.IgnoredProjects.List != nil {
+			i++
+		}
+		return permTabIndexSettings, i
 	}
 	return settingsRowPlace(pp.deps, id)
 }
 
 func (pp *settingsPickerSession) rowID(tab, index int) (int, bool) {
+	if pp.session.SkillModels.List != nil {
+		if t, i := pp.rowPlace(settingsRowSkillModels); t == tab && i == index {
+			return settingsRowSkillModels, true
+		}
+	}
 	if pp.session.IgnoredProjects.List != nil {
 		if t, i := pp.rowPlace(settingsRowIgnoredProjects); t == tab && i == index {
 			return settingsRowIgnoredProjects, true
@@ -486,6 +503,9 @@ func (a *App) actOnSettingsRow(row int) {
 		return
 	case settingsRowIgnoredProjects:
 		a.openIgnoredProjects()
+		return
+	case settingsRowSkillModels:
+		a.openSkillModels()
 		return
 	default:
 		return
@@ -1028,6 +1048,8 @@ func (a *App) settingsRowHelp(id int) string {
 		return "Max tool calls and reads run at once in a turn; 1 runs them one at a time"
 	case settingsRowIgnoredProjects:
 		return "Projects you chose not to be asked about; Enter lists them"
+	case settingsRowSkillModels:
+		return "Enter picks the model and effort a skill's child agents use when you type its command"
 	}
 	return ""
 }
@@ -1101,6 +1123,7 @@ func (a *App) dismissSettingsPicker() {
 	a.pages.RemovePage(settingsMCPDetailPage)
 	a.pages.RemovePage(settingsHiddenEnvPage)
 	a.pages.RemovePage(settingsIgnoredProjectsPage)
+	a.pages.RemovePage(settingsSkillModelsPage)
 	for _, page := range openRouterModelsPages {
 		a.pages.RemovePage(page)
 	}
@@ -1414,6 +1437,8 @@ func (a *App) confirmSettingsRemove(text string, remove func() string) {
 		switch {
 		case pp.ignored != nil:
 			list, repaint = pp.ignored.list, pp.ignored.fill
+		case pp.skillModels != nil:
+			list, repaint = pp.skillModels.list, pp.skillModels.fill
 		case pp.writableList != nil:
 			list, repaint = pp.writableList, pp.addWritableRows
 		}
@@ -1626,6 +1651,8 @@ func (a *App) refocusSettingsList() {
 		list = pp.writableList
 	case pp != nil && pp.ignored != nil:
 		list = pp.ignored.list
+	case pp != nil && pp.skillModels != nil:
+		list = pp.skillModels.list
 	}
 	if list != nil {
 		a.app.SetFocus(list)
@@ -1747,11 +1774,10 @@ func (a *App) pressEnterOnSettingsRowForTest(row int) string {
 }
 
 func (a *App) settingsRowTextForTest(row int) string {
-	var deps SettingsDeps
+	tab, i := settingsRowPlace(SettingsDeps{}, row)
 	if pp := a.settingsPicker; pp != nil {
-		deps = pp.deps
+		tab, i = pp.rowPlace(row)
 	}
-	tab, i := settingsRowPlace(deps, row)
 	return a.settingsTabRows(tab)[i]
 }
 

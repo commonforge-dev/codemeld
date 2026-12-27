@@ -770,3 +770,28 @@ func slicesEqual(a, b []string) bool {
 	}
 	return true
 }
+
+func TestListResumable_ChildAgentFilesAreNeitherListedNorSkipped(t *testing.T) {
+	home, root, rawCWD, canonical, folderDir := resumeEnv(t)
+	dir := listFolder(t, root, folderDir, canonical)
+	rootPath := filepath.Join(dir, "root.json")
+	writeFile(t, rootPath, listSessionDoc(canonical, "2026-05-25T12:00:02.000Z"))
+	folder := seedChildAgents(t, rootPath)
+	writeFile(t, filepath.Join(folder, childInvocation+".json"), listSessionDoc(canonical, "2026-05-25T12:00:03.000Z"))
+
+	entries, skipped, err := ListResumable(home, rawCWD)
+	if err != nil {
+		t.Fatalf("ListResumable() error = %v", err)
+	}
+	if got := entryIDs(entries); !slicesEqual(got, []string{"root"}) || len(skipped) != 0 {
+		t.Errorf("ListResumable = %v, skipped %v, want only the root and no skip", got, skipped)
+	}
+
+	all, skips, err := ListResumableAll(home)
+	if err != nil {
+		t.Fatalf("ListResumableAll() error = %v", err)
+	}
+	if got := entryIDs(all); !slicesEqual(got, []string{"root"}) || len(skips) != 0 {
+		t.Errorf("ListResumableAll = %v, skipped %v, want only the root and no skip", got, skips)
+	}
+}

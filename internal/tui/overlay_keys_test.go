@@ -43,6 +43,11 @@ func req600Overlays() []req600Overlay {
 			a.SetModelPickerDeps(ModelPickerDeps{Catalog: selectedModelCatalog(), Applier: &providerModelApplierFake{}})
 			a.openModelPicker()
 		}},
+		{name: "childModel", open: func(_ *testing.T, a *App) {
+			a.SetSubmit(func(string, ...sessions.ContentPart) bool { return true })
+			a.SetChildModelCatalog(standardChildModelCatalog)
+			a.SubmitInput(childModelPrompt)
+		}},
 		{name: "resumePicker", open: func(_ *testing.T, a *App) {
 			a.openResumePicker(resumePickerEntries(), func(PickerResult) {}, ResumeActions{})
 		}},

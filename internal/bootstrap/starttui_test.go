@@ -1668,6 +1668,164 @@ func TestStartTUI_CompactThroughInstalledSubmitCreatesOwnedSummaryChild(t *testi
 	}
 }
 
+func TestStartTUI_ForkAndCompactInheritTheLaunchAgentInstructions(t *testing.T) {
+	for name, selection := range map[string]agentinstr.SelectionMode{
+		"discover all":  agentinstr.DiscoverAll,
+		"discover none": agentinstr.DiscoverNone,
+		"explicit file": agentinstr.ExplicitFile,
+	} {
+		for _, command := range []string{"/fork", "/compact"} {
+			t.Run(name+" "+command, func(t *testing.T) {
+				f := newSelectionFixture(t)
+				sel := agentinstr.Selection{Mode: selection}
+				if selection == agentinstr.ExplicitFile {
+					sel.Path = f.explicitPath
+				}
+				globalPath := filepath.Join(f.home, ".codemeld", "global", "AGENTS.md")
+				launchPath := filepath.Join(f.launchDir, "AGENTS.md")
+				parent := storeAt(t, filepath.Join(t.TempDir(), "parent.json"), "01890000-0000-7000-8000-0000000c0021", f.launchDir)
+				entries, err := loadAgentInstructions(context.Background(), parent, f.home, f.launchDir, nil, f.launchDir, nil, sel)
+				if err != nil {
+					t.Fatalf("loadAgentInstructions: %v", err)
+				}
+
+				var turns sync.WaitGroup
+				defer swapGoTurn(waitableGoTurn(&turns))()
+				var prompts []string
+				client := &stubTurnClient{
+					title: streamedTitle(""),
+					fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+						if !req.Stream {
+							return provider.Response{Completion: &openai.ChatCompletion{
+								Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Content: "summary"}}},
+							}}, nil
+						}
+						prompts = append(prompts, req.Messages[0].Content)
+						return provider.Response{Stream: newStream(contentChunk("ok"), finishChunk("stop"))}, nil
+					},
+				}
+				defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+				var child *sessions.Store
+				defer swapRunApp(func(app *tui.App) error {
+					if !app.SubmitInput("hello") {
+						t.Fatal("the parent prompt was rejected")
+					}
+					turns.Wait()
+					if err := os.WriteFile(globalPath, []byte("# altered\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					for _, path := range []string{launchPath, f.explicitPath} {
+						if err := os.Remove(path); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if !app.SubmitInput(command) || app.ActiveStore() == parent {
+						t.Fatalf("%s did not switch sessions; notice %q", command, app.NoticeText())
+					}
+					child = app.ActiveStore()
+					if !app.SubmitInput("again") {
+						t.Fatal("the child prompt was rejected")
+					}
+					turns.Wait()
+					return nil
+				})()
+				seedOpenAIDiscovered(t, SettingsPath(f.home), "gpt-5.5")
+				result := &BootstrapResult{
+					Home:              f.home,
+					LaunchDir:         f.launchDir,
+					ProjectRoot:       f.launchDir,
+					Session:           parent,
+					Model:             selectedState(),
+					Mode:              selectedModeState(),
+					AgentInstructions: entries,
+					Config:            modesProviderConfig(),
+					ConfigLayerPaths:  []string{SettingsPath(f.home)},
+				}
+				if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+					t.Fatalf("StartTUI: %v", err)
+				}
+
+				disk := readSessionFile(t, child.Path())
+				inherited := diskAgentInstr(t, disk)
+				if selection == agentinstr.DiscoverAll {
+					want := []events.AgentInstructionsLoaded{
+						{Path: globalPath, Layer: "global", LoadOrder: 1},
+						{Path: launchPath, Layer: "walked", LoadOrder: 2},
+					}
+					if !slices.Equal(inherited, want) {
+						t.Fatalf("child agent_instructions_loaded = %+v, want %+v", inherited, want)
+					}
+				} else {
+					f.assertSelectionOutcome(t, sel, result, child)
+				}
+				if captured := diskAgentInstr(t, readSessionFile(t, parent.Path())); !slices.Equal(inherited, captured) {
+					t.Fatalf("child agent_instructions_loaded = %+v, want the parent's %+v", inherited, captured)
+				}
+				kinds := eventKinds(disk.Records)
+				if n := len(inherited); kinds[0] != "launch_began" || kinds[n+1] != "execution_capability" {
+					t.Fatalf("child event kinds = %v, want launch_began, %d agent_instructions_loaded, execution_capability", kinds, n)
+				}
+				if len(prompts) != 2 || prompts[0] != prompts[1] {
+					t.Fatalf("system prompts = %q, want the child's equal to the parent's", prompts)
+				}
+			})
+		}
+	}
+}
+
+func TestStartTUI_ForkAndCompactReplayFailureLeavesTheParentActive(t *testing.T) {
+	for _, command := range []string{"/fork", "/compact"} {
+		t.Run(command, func(t *testing.T) {
+			result, parent, restore := midTurnSwitchResult(t, command)
+			defer restore()
+			parent.Append(sessions.Message{ID: ids.NewV7(), Role: "user", Content: sessions.TextContent("plan the work"), Timestamp: testStart})
+			mustFlush(t, parent)
+			result.AgentInstructions = []agentinstr.LoadEntry{{Path: "relative/AGENTS.md", Layer: agentinstr.LayerWalked, LoadOrder: 2}}
+			defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client {
+				return &stubTurnClient{fn: func(context.Context, provider.Request) (provider.Response, error) {
+					return provider.Response{Completion: &openai.ChatCompletion{
+						Choices: []openai.ChatCompletionChoice{{Message: openai.ChatCompletionMessage{Content: "summary"}}},
+					}}, nil
+				}}
+			})()
+			dir := filepath.Dir(parent.Path())
+			sessionFiles := func() []string {
+				files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
+			existing := sessionFiles()
+			defer swapRunApp(func(app *tui.App) error {
+				app.SubmitInput(command)
+				if app.ActiveStore() != parent {
+					t.Fatalf("%s left the parent after a failed replay", command)
+				}
+				if got := len(kindEvents(t, parent, events.KindSessionForked)); got != 0 {
+					t.Fatalf("parent session_forked events = %d, want 0", got)
+				}
+				cmds := slashCmds(t, parent)
+				if len(cmds) != 1 || cmds[0].Outcome != "error" {
+					t.Fatalf("parent slash_command events = %+v, want one error", cmds)
+				}
+				created := slices.DeleteFunc(sessionFiles(), func(path string) bool { return slices.Contains(existing, path) })
+				if len(created) != 1 {
+					t.Fatalf("child files = %v, want one", created)
+				}
+				if resumeLockHeld(t, created[0]) {
+					t.Fatal("the abandoned child is still owned")
+				}
+				return nil
+			})()
+			if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+				t.Fatalf("StartTUI: %v", err)
+			}
+		})
+	}
+}
+
 func TestStartTUI_CompactWithArgumentsRejectedBeforeProviderWork(t *testing.T) {
 	var ran *tui.App
 	defer swapRunApp(func(a *tui.App) error { ran = a; return nil })()
@@ -1961,7 +2119,7 @@ func TestForkDeps_StrictFlushPreservesWriteError(t *testing.T) {
 	app := tui.New(nil)
 	app.SetActiveStore(store)
 
-	deps := newForkDeps(context.Background(), app, t.TempDir(), &resumeLockHolder{}, &turnController{}, statusState{}, fixedRecorder(injectedResolution), nil)
+	deps := newForkDeps(context.Background(), app, t.TempDir(), nil, &resumeLockHolder{}, &turnController{}, statusState{}, fixedRecorder(injectedResolution), nil)
 	if err := deps.FlushParent(store); err == nil {
 		t.Fatal("strict fork flush swallowed an atomic-write failure; a handled newCommandFlush would return nil and let the fork proceed past an unwritten parent")
 	}
@@ -2365,7 +2523,7 @@ func TestPromptEntrypoint_NoTurnStartsBeforeEarlierTurnEnds(t *testing.T) {
 				}
 			})
 			reg := tui.BuildRegistry(map[string]tui.HandlerFunc{
-				"fork": tui.NewForkHandler(newForkDeps(ctx, app, t.TempDir(), &resumeLockHolder{}, ctl, statusState{}, fixedRecorder(injectedResolution), nil)),
+				"fork": tui.NewForkHandler(newForkDeps(ctx, app, t.TempDir(), nil, &resumeLockHolder{}, ctl, statusState{}, fixedRecorder(injectedResolution), nil)),
 			})
 			app.SetSubmit(tui.NewSubmitFunc(reg, app, newPromptEntrypoint(ctx, app, ctl)))
 			app.SetScreenFactoryForTest(func() (tcell.Screen, error) { return tcell.NewSimulationScreen("UTF-8"), nil })
@@ -5527,8 +5685,8 @@ func captureSettingsDeps(t *testing.T) *tui.SettingsDeps {
 	t.Helper()
 	var captured tui.SettingsDeps
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
-		captured = production(app, cache, active, authorizer, writable)
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+		captured = production(app, cache, active, authorizer, writable, loaded)
 		return captured
 	}
 	t.Cleanup(func() { newSettingsDeps = production })
@@ -6818,9 +6976,9 @@ func captureLiveBlocked(t *testing.T) func() *permissions.BlockedPaths {
 	t.Helper()
 	var blocked atomic.Pointer[permissions.BlockedPaths]
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 		blocked.Store(a.blocked)
-		return production(app, cache, active, a, writable)
+		return production(app, cache, active, a, writable, loaded)
 	}
 	t.Cleanup(func() { newSettingsDeps = production })
 	return blocked.Load
@@ -8889,9 +9047,9 @@ func captureStartedAuthorizer(t *testing.T) **productionAuthorizer {
 	t.Helper()
 	var captured *productionAuthorizer
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 		captured = authorizer
-		return production(app, cache, active, authorizer, writable)
+		return production(app, cache, active, authorizer, writable, loaded)
 	}
 	t.Cleanup(func() { newSettingsDeps = production })
 	return &captured
@@ -9370,5 +9528,212 @@ func TestNewSettingsDeps_HiddenEnvUnhideHonoursExternalHideRemoval(t *testing.T)
 	}
 	if row := hiddenEnvSeamRow(t, seam, "MYAPP_PW2"); row.Hidden || !row.LaunchHidden || row.Locked != "" {
 		t.Errorf("MYAPP_PW2 row = %+v, want Hidden=false LaunchHidden=true unlocked", row)
+	}
+}
+
+const childModelPrompt = "launch subagents using model openai/gpt-6 at effort xhigh"
+
+func childModelResult(t *testing.T) *BootstrapResult {
+	t.Helper()
+	result := headlessResult(t, t.TempDir(), mode.NewActiveState(mode.Build, mode.SourceDefault))
+	seedOpenAIDiscoveredModels(t, SettingsPath(result.Home), []config.DiscoveredModel{
+		discoveredWithEfforts("gpt-5.5", "medium", "high"),
+		discoveredWithEfforts("gpt-6", "low", "xhigh"),
+	})
+	result.Model = model.NewActiveState(&model.Selection{Provider: "openai", ID: "gpt-5.5", Effort: "high"}, model.SourceProject)
+	result.Session = titledStore(t)
+	return result
+}
+
+func delegatingTurnRounds() []func(provider.Request) []byte {
+	return []func(provider.Request) []byte{
+		func(provider.Request) []byte {
+			return toolCallsChunk(toolFrag(0, "call_1", "general_agent", `{"instructions":"look"}`))
+		},
+		finalReply("child done"),
+		finalReply("parent done"),
+	}
+}
+
+func confirmChildModelPrompt(t *testing.T, app *tui.App, use bool) {
+	t.Helper()
+	if app.SubmitInput(childModelPrompt) {
+		t.Fatal("the prompt was sent before the child model was confirmed")
+	}
+	if !app.ConfirmChildModelForTest(use) {
+		t.Fatal("the prompt opened no child model confirmation")
+	}
+}
+
+func (s *generalAgentScript) assertModels(t *testing.T, want ...string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var got []string
+	for _, req := range s.requests {
+		got = append(got, req.Model+"/"+req.Effort)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("provider requests ran on %q, want %q", got, want)
+	}
+}
+
+func assertChildStarts(t *testing.T, store *sessions.Store, want ...string) {
+	t.Helper()
+	var got []string
+	for _, s := range decodeStoreEvents[events.ChildAgentStart](t, store, events.KindChildAgentStart) {
+		got = append(got, fmt.Sprintf("%s/%s/%s chosen=%v", s.ProviderID, s.ModelID, s.Effort, s.ModelChosen))
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("child starts = %q, want %q", got, want)
+	}
+}
+
+type heldTurns []func()
+
+func (h *heldTurns) runWaiting(t *testing.T) {
+	t.Helper()
+	waiting := *h
+	if len(waiting) == 0 {
+		t.Fatal("no turn is waiting to run")
+	}
+	*h = nil
+	for _, fn := range waiting {
+		fn()
+	}
+}
+
+func TestStartTUI_ConfirmedChildModelLastsOneTurn(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	script := newGeneralAgentScript(append(delegatingTurnRounds(), delegatingTurnRounds()...)...)
+	defer script.install()()
+	result := childModelResult(t)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	confirmChildModelPrompt(t, app, true)
+	turns.runWaiting(t)
+	script.assertModels(t, "gpt-5.5/high", "gpt-6/xhigh", "gpt-5.5/high")
+	assertChildStarts(t, result.Session, "openai/gpt-6/xhigh chosen=true")
+
+	if !app.SubmitInput("look again") {
+		t.Fatal("the next plain prompt was rejected")
+	}
+	turns.runWaiting(t)
+	script.assertModels(t, "gpt-5.5/high", "gpt-6/xhigh", "gpt-5.5/high", "gpt-5.5/high", "gpt-5.5/high", "gpt-5.5/high")
+	assertChildStarts(t, result.Session, "openai/gpt-6/xhigh chosen=true", "openai/gpt-5.5/high chosen=false")
+}
+
+func TestStartTUI_CancelledChildModelStartsNoTurn(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	script := newGeneralAgentScript()
+	defer script.install()()
+	result := childModelResult(t)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	confirmChildModelPrompt(t, app, false)
+	if len(turns) != 0 || script.count() != 0 || userMessageCount(result.Session) != 0 {
+		t.Fatalf("turns = %d, provider requests = %d, user messages = %d after Cancel; want none", len(turns), script.count(), userMessageCount(result.Session))
+	}
+	if got := app.InputText(); got != childModelPrompt {
+		t.Fatalf("input = %q, want the prompt kept", got)
+	}
+}
+
+func TestStartTUI_ConfirmedChildModelWaitsForItsOwnTurn(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	script := newGeneralAgentScript(append(delegatingTurnRounds(), delegatingTurnRounds()...)...)
+	defer script.install()()
+	result := childModelResult(t)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	if !app.SubmitInput("first prompt") {
+		t.Fatal("the first prompt was rejected")
+	}
+	confirmChildModelPrompt(t, app, true)
+	if !app.HasQueuedPrompt() || app.InputText() != "" {
+		t.Fatalf("queued = %v, input = %q; want the confirmed prompt held, not added to the running turn", app.HasQueuedPrompt(), app.InputText())
+	}
+
+	turns.runWaiting(t)
+	script.assertModels(t, "gpt-5.5/high", "gpt-5.5/high", "gpt-5.5/high")
+	assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false")
+	if got := lastUserContent(script.round(t, 2)); got != "first prompt" {
+		t.Fatalf("the first turn's last user message = %q, want no added message", got)
+	}
+
+	turns.runWaiting(t)
+	script.assertModels(t, "gpt-5.5/high", "gpt-5.5/high", "gpt-5.5/high", "gpt-5.5/high", "gpt-6/xhigh", "gpt-5.5/high")
+	assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false", "openai/gpt-6/xhigh chosen=true")
+	if got := lastUserContent(script.round(t, 3)); got != childModelPrompt {
+		t.Fatalf("the second turn's user message = %q, want the released prompt", got)
+	}
+	if len(turns) != 0 || app.HasQueuedPrompt() {
+		t.Fatalf("turns waiting = %d, queued = %v; want nothing left", len(turns), app.HasQueuedPrompt())
+	}
+}
+
+func TestStartTUI_ClearDropsAHeldChildModelPrompt(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	ready := make(chan struct{})
+	script := newGeneralAgentScript(delegatingTurnRounds()...)
+	var calls atomic.Int32
+	client := &stubTurnClient{title: streamedTitle("Title"), fn: func(ctx context.Context, req provider.Request) (provider.Response, error) {
+		if calls.Add(1) == 1 {
+			return provider.Response{Stream: blockingStream(ctx, contentChunk("Hi"), ready)}, nil
+		}
+		return script.client.fn(ctx, req)
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+	result := childModelResult(t)
+	prior := result.Session
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	var fresh *sessions.Store
+	defer runLiveApp(t, tcell.NewSimulationScreen("UTF-8"), func(app *tui.App) {
+		if !submitOnEventLoop(t, app, "first prompt") {
+			t.Fatal("the first prompt was rejected")
+		}
+		<-ready
+		onEventLoop(t, app, func() {
+			confirmChildModelPrompt(t, app, true)
+			if !app.HasQueuedPrompt() {
+				t.Error("the confirmed prompt was not held")
+			}
+		})
+		if !submitOnEventLoop(t, app, "/clear") {
+			t.Fatal("/clear was rejected")
+		}
+		turns.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("provider requests after /clear = %d, want only the first turn's", got)
+		}
+		if !submitOnEventLoop(t, app, "look again") {
+			t.Fatal("the prompt after /clear was rejected")
+		}
+		turns.Wait()
+		onEventLoop(t, app, func() { fresh = app.ActiveStore() })
+		turns.Wait()
+	})()
+	if err := runApp(app); err != nil {
+		t.Fatalf("event loop error: %v", err)
+	}
+
+	if fresh == prior {
+		t.Fatal("/clear did not switch to a fresh session")
+	}
+	script.assertModels(t, "gpt-5.5/high", "gpt-5.5/high", "gpt-5.5/high")
+	assertChildStarts(t, prior)
+	assertChildStarts(t, fresh, "openai/gpt-5.5/high chosen=false")
+	want := []events.QueuedPromptDiscarded{{Text: childModelPrompt, Reason: "interrupted"}}
+	if got := decodeStoreEvents[events.QueuedPromptDiscarded](t, prior, events.KindQueuedPromptDiscarded); !slices.Equal(got, want) {
+		t.Fatalf("prior discard events = %+v, want %+v", got, want)
 	}
 }

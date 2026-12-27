@@ -42,7 +42,9 @@ Read the log since the last tag and group the changes by area. $ARGUMENTS
   [How the model uses skills](#how-the-model-uses-skills).
 
 codemeld reads only those three keys. Others, such as `allowed-tools`, `context` or `model`, are
-ignored. A key it reads that has the wrong type, such as a `name` that is a number or a
+ignored. A `model` key sets nothing, for child agents either; see
+[Choosing the model for a skill's child agents](#choosing-the-model-for-a-skills-child-agents).
+A key codemeld reads that has the wrong type, such as a `name` that is a number or a
 `disable-model-invocation` that is `null` or a string, makes codemeld skip the whole skill.
 
 `SKILL.md` may be at most `agent_instructions.max_file_bytes` bytes, 65536 (64 KiB) by default. This
@@ -66,6 +68,36 @@ codemeld does nothing else to the instructions. Lines starting with `!` are not 
 
 A slash command needs a name that starts with a letter. A skill such as `7zip` loads, but it gets no
 slash command, and codemeld warns at startup.
+
+## Choosing the model for a skill's child agents
+
+Child agents run on the main model and effort unless you
+[choose others in a message](../README.md#child-agents-model). For a skill in `~/.codemeld/skills`,
+you can save the choice instead:
+
+1. Open `/settings`, go to the **settings** tab, and press Enter on **Skill child agent models**.
+2. Press Enter on the skill and type the model and effort as `provider/id effort`, such as
+   `openrouter/somemodel medium`. To clear it later, press `r` on the skill.
+
+The choice is saved only in `~/.codemeld/global/settings.yaml`. A project's settings files cannot
+hold it.
+
+It applies when you type `/<name>`, for that turn only. codemeld does not ask; it shows one line:
+
+```text
+/release-notes: child agents this turn run on openrouter/somemodel at medium (skill setting)
+```
+
+A model named in the text after `/<name>` is not used for child agents.
+
+The saved choice does not apply:
+
+- after the skill's instructions change. codemeld notices at its next start, and the settings page
+  then marks the skill `(skill changed; not applied)`. Set the model again to use it with the new
+  instructions. Front matter edits do not count as a change.
+- while a project skill with the same name replaces yours. The page then marks it
+  `(skill not installed)`.
+- when the model loads the skill itself with the `skill` tool.
 
 ## How the model uses skills
 

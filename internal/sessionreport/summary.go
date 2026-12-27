@@ -95,9 +95,16 @@ type executionRow struct {
 }
 
 type summaryReport struct {
-	Session         string              `json:"session"`
-	Folder          string              `json:"folder"`
-	Execution       *executionRow       `json:"execution"`
+	Session   string        `json:"session"`
+	Folder    string        `json:"folder"`
+	Execution *executionRow `json:"execution"`
+
+	Root                   agentUsage `json:"root"`
+	Agents                 []agentRow `json:"agents"`
+	Combined               agentUsage `json:"combined"`
+	ChildFilesWithoutStart []string   `json:"child_files_without_start"`
+	DuplicateInvocationIDs []string   `json:"duplicate_invocation_ids"`
+
 	ShellExec       []shellExecRow      `json:"shell_exec"`
 	StructuredReads []structuredReadRow `json:"structured_reads"`
 	PathScopes      []pathScopeRow      `json:"path_scopes"`
@@ -138,13 +145,18 @@ type cachedAccumulator struct {
 	omitted  int
 }
 
-func (c *cachedAccumulator) add(p events.ModelResponse) {
-	if p.CachedInputTokens == nil {
+func (c *cachedAccumulator) add(tokens *int64, partial bool) {
+	if tokens == nil {
 		c.omitted++
 		return
 	}
-	c.tokens += *p.CachedInputTokens
-	if p.CachedInputTokensPartial {
+	if *tokens > math.MaxInt64-c.tokens {
+		c.tokens = math.MaxInt64
+		c.partial++
+		return
+	}
+	c.tokens += *tokens
+	if partial {
 		c.partial++
 		return
 	}
@@ -178,17 +190,17 @@ type costAccumulator struct {
 	omitted  int
 }
 
-func (c *costAccumulator) add(p events.ModelResponse) {
-	if p.CostUSD == nil {
+func (c *costAccumulator) add(usd *float64, partial bool) {
+	if usd == nil {
 		c.omitted++
 		return
 	}
-	if math.IsInf(c.usd+*p.CostUSD, 0) {
+	if math.IsInf(c.usd+*usd, 0) {
 		c.partial++
 		return
 	}
-	c.usd += *p.CostUSD
-	if p.CostUSDPartial {
+	c.usd += *usd
+	if partial {
 		c.partial++
 		return
 	}
@@ -215,16 +227,17 @@ func (c *costAccumulator) total() costTotal {
 	return t
 }
 
-
 func BuildSummaryReport(path string, sess *sessions.Session) (summaryReport, error) {
+	return BuildCheckedSummaryReport(path, sess, func(string, string) error { return nil })
+}
+
+func BuildCheckedSummaryReport(path string, sess *sessions.Session, check func(folder, file string) error) (summaryReport, error) {
 	shell := map[execKey]*shellExecAgg{}
 	reads := map[string]*structuredReadAgg{}
 	scopes := map[string]*pathScopeAgg{}
 	pairs := map[providerModelPair]bool{}
 	turnIDs := map[string]bool{}
 	roundIDs := map[RoundKey]bool{}
-	cached := &cachedAccumulator{}
-	cost := &costAccumulator{}
 	totals := summaryTotals{}
 	var execution *executionRow
 	var waits []waitInterval
@@ -307,11 +320,7 @@ func BuildSummaryReport(path string, sess *sessions.Session) (summaryReport, err
 				continue
 			}
 			totals.ModelResponses++
-			totals.InputTokens += p.InputTokens
-			totals.OutputTokens += p.OutputTokens
 			pairs[providerModelPair{p.Provider, p.ModelID}] = true
-			cached.add(p)
-			cost.add(p)
 		case events.KindExecutionCapability:
 			var p events.ExecutionCapability
 			if json.Unmarshal(ev.Payload, &p) != nil {
@@ -348,6 +357,15 @@ func BuildSummaryReport(path string, sess *sessions.Session) (summaryReport, err
 	totals.IdentifiedRounds = len(roundIDs)
 	totals.IncompleteRounds = totals.IdentifiedRounds - totals.TerminatedRounds
 	totals.ProviderModels = sortedProviderModels(pairs)
+	usage := readStreamUsage(sess.Records)
+	cached, cost := usage.cached, usage.cost
+	if !usage.roundUsage {
+		// A session recorded before rounds carried usage keeps totals scoped to its responses.
+		cached.omitted -= usage.uncoveredRounds
+		cost.omitted -= usage.uncoveredRounds
+	}
+	totals.InputTokens = usage.input.tokens
+	totals.OutputTokens = usage.output.tokens
 	totals.CachedInputTokens = cached.total()
 	totals.CostUSD = cost.total()
 	waitMs, ok := unionMs(waits)
@@ -357,14 +375,24 @@ func BuildSummaryReport(path string, sess *sessions.Session) (summaryReport, err
 	totals.ApprovalWaitMs = waitMs
 	totals.approvalWaitEvents = len(waits)
 
+	root := usage.amounts()
+	children, err := readChildAgents(path, sess, check)
+	if err != nil {
+		return summaryReport{}, err
+	}
 	return summaryReport{
-		Session:         path,
-		Folder:          sess.Metadata.Folder,
-		Execution:       execution,
-		ShellExec:       shellExecRows(shell),
-		StructuredReads: structuredReadRows(reads),
-		PathScopes:      pathScopeRows(scopes),
-		Totals:          totals,
+		Session:                path,
+		Folder:                 sess.Metadata.Folder,
+		Execution:              execution,
+		Root:                   root,
+		Agents:                 children.rows,
+		Combined:               combinedUsage(root, children),
+		ChildFilesWithoutStart: children.unmatchedFiles,
+		DuplicateInvocationIDs: children.duplicateIDs,
+		ShellExec:              shellExecRows(shell),
+		StructuredReads:        structuredReadRows(reads),
+		PathScopes:             pathScopeRows(scopes),
+		Totals:                 totals,
 	}, nil
 }
 
@@ -493,4 +521,3 @@ func sortedProviderModels(pairs map[providerModelPair]bool) []providerModelPair 
 	})
 	return out
 }
-

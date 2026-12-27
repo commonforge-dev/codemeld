@@ -4,9 +4,23 @@
 
 **codemeld** is a coding assistant you run in your own projects, from your own terminal. You choose the model provider and the version-control system, you decide what leaves your machine, and you set how much the agent may do before it asks, from read-only to auto-approved edits inside your project.
 
-> **Status:** beta. Get the latest version from the [releases page](https://github.com/commonforge-dev/codemeld/releases/latest); see [the roadmap](ROADMAP.md) for what's planned.
+codemeld is for developers who work in the terminal and want a coding agent that isn't tied to one model provider or to Git. It aims for a balance between convenience and safety: fewer interruptions for routine work, and a question before anything riskier.
+
+> **Status:** beta. Get the latest version from the [releases page](https://github.com/commonforge-dev/codemeld/releases); see [the roadmap](ROADMAP.md) for what's planned.
 
 ---
+
+## Quick start
+
+1. **Install.** Download a Linux binary from the [releases page](https://github.com/commonforge-dev/codemeld/releases), or run `go install codemeld.dev/codemeld/cmd/codemeld@latest`.
+2. **Connect a provider.** Run `codemeld` once; it writes its global settings file and exits. Then:
+   - **ChatGPT subscription:** run `codemeld auth login openai-chatgpt`.
+   - **OpenRouter or Venice:** run `codemeld` again, press Esc to close the model list, type `/connect`, pick the provider, and paste its API key.
+
+   Keep `~/.codemeld/global/settings.yaml` private: it holds your API keys and ChatGPT session token in plaintext.
+3. **Start a session.** `cd` into a project and run `codemeld`. The first time, pick a model from the list that opens.
+
+More detail: [Install](#install) and [First run](#first-run).
 
 ## Why try it
 
@@ -111,13 +125,15 @@ Then follow the steps below, using `./codemeld` in place of `codemeld`.
    - **ChatGPT subscription** (no API key): run `codemeld auth login openai-chatgpt` in your shell. This prints a URL to open in your browser, with a device-code fallback if the local callback listener cannot bind.
 
    A ChatGPT subscription and the OpenAI Platform are separate, separately billed options.
-
-   For CI or servers with an API key (`codemeld run`): the host's settings file needs the provider's entry under `provider:`, with `base_url` and `api_key`. Pick the model with `codemeld run --model <provider>/<id>`. If that API-key provider has no entry at all in `~/.codemeld/global/models.yaml`, the first such run fetches its model list once and prints `codemeld: fetching the model list for <provider>...`; after a successful fetch the run checks the whole selection again, and it rejects the selection if the fetch fails, the model is still missing or the selection is otherwise invalid (for example an effort the model does not support). A provider that already has an entry is not fetched again, and `openai-chatgpt` is never fetched this way. To avoid the fetch, load the list once in the app, through `/connect` or the model picker, or copy to the host a `models.yaml` the app wrote that lists the provider and model. For `openai` only, a set `OPENAI_API_KEY` takes precedence over the entry's `api_key` (which may then be empty) when the run sends requests. The variable does not create the entry. `/connect` checks the key you paste; a model-picker refresh, or the headless first-use fetch, for `openai` uses `OPENAI_API_KEY` first when it is set.
-
-   Check your OpenAI setup with `codemeld auth status`. It reports only the OpenAI Platform key and the ChatGPT login, reads only local files, and prints no secrets; add `--json` for machine-readable output.
 4. **Resume a session in the same folder:** `codemeld --resume` lists resumable sessions, and `codemeld --resume <id>` opens one.
 
 > **Keep the global settings file private.** It is written with mode `0600`, but it holds plaintext provider API keys and your ChatGPT session token (there is no OS keychain support). Don't commit it, paste it into bug reports, or sync it to untrusted places.
+
+### Headless and CI use
+
+For CI or servers with an API key (`codemeld run`): the host's settings file needs the provider's entry under `provider:`, with `base_url` and `api_key`. Pick the model with `codemeld run --model <provider>/<id>`. If that API-key provider has no entry at all in `~/.codemeld/global/models.yaml`, the first such run fetches its model list once and prints `codemeld: fetching the model list for <provider>...`; after a successful fetch the run checks the whole selection again, and it rejects the selection if the fetch fails, the model is still missing or the selection is otherwise invalid (for example an effort the model does not support). A provider that already has an entry is not fetched again, and `openai-chatgpt` is never fetched this way. To avoid the fetch, load the list once in the app, through `/connect` or the model picker, or copy to the host a `models.yaml` the app wrote that lists the provider and model. For `openai` only, a set `OPENAI_API_KEY` takes precedence over the entry's `api_key` (which may then be empty) when the run sends requests. The variable does not create the entry. `/connect` checks the key you paste; a model-picker refresh, or the headless first-use fetch, for `openai` uses `OPENAI_API_KEY` first when it is set.
+
+Check your OpenAI setup with `codemeld auth status`. It reports only the OpenAI Platform key and the ChatGPT login, reads only local files, and prints no secrets; add `--json` for machine-readable output.
 
 ---
 
@@ -139,6 +155,26 @@ By default, codemeld reads only the `.codemeld/settings.yaml` in the folder you 
 
 A skill is a folder with a `SKILL.md` of instructions, in `~/.codemeld/skills/<name>/` or `<project>/.codemeld/skills/<name>/`. Start one with `/<name>` in the app, or let the model load it when a request matches its description. How to write one and how codemeld treats it: [docs/skills.md](docs/skills.md).
 
+### Child agents' model
+
+The agent can hand part of its work to child agents. They run on the main model and effort, and the agent cannot pick others.
+
+To run one turn's child agents on another model, name the model as `provider/id`, and an effort, in your message:
+
+```text
+launch subagents using model openrouter/somemodel at effort medium
+```
+
+When you press Enter, codemeld asks whether to run this turn's child agents on that model and effort. **Use for child agents** sends the message, and the choice lasts for the one turn it starts. **Cancel** or Esc sends nothing and keeps your text.
+
+codemeld asks only when the message names one model and one effort that model supports, or `no-reasoning`. Write the model exactly: the provider's id, such as `openrouter` or `openai-chatgpt`, then `/` and the model id as the model picker shows it. Otherwise no question appears and the message is sent as usual.
+
+If a turn is already running, the confirmed message waits for it to end and then starts its own turn; the running turn does not change. The waiting row shows the choice, such as `[child agents: openrouter/somemodel at medium]`. Taking the message back with ↑ drops the choice, and so does codemeld discarding it because the running turn was interrupted or failed.
+
+If the chosen model or effort is no longer available when a child agent starts, that child does not start. codemeld does not use the main model instead.
+
+You can also save a choice for one of your own skills: [Choosing the model for a skill's child agents](docs/skills.md#choosing-the-model-for-a-skills-child-agents). Nothing else gives child agents another model: not `AGENTS.md`, the contents of files, tool output, or a skill the agent loads itself. In `codemeld run`, child agents always use the run's own model and effort.
+
 ---
 
 ## Learn more
@@ -148,6 +184,8 @@ A skill is a folder with a `SKILL.md` of instructions, in `~/.codemeld/skills/<n
 - [Permissions](docs/approvals.md): what codemeld does without asking, what it asks about, and what it refuses
 - [Tech stack](docs/tech-stack.md): libraries and tooling choices
 - [Design rationale](docs/RATIONALE.md): what existing tools got wrong, in the author's view
+
+Ask questions in [GitHub issues](https://github.com/commonforge-dev/codemeld/issues).
 
 Bug reports and design feedback are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

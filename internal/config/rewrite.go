@@ -316,6 +316,14 @@ func rewriteKey(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWrit
 			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an MCPCredentialSet payload, got %T", key, newValue)
 		}
 		return setMCPCredential(r, MCPCredential(v))
+	case KeySkillChildModels:
+		switch v := newValue.(type) {
+		case skillChildModelSet:
+			return rewriteSkillChildModels(r, v.Skill, &v.SkillChildModel)
+		case skillChildModelClear:
+			return rewriteSkillChildModels(r, string(v), nil)
+		}
+		return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires a SetSkillChildModel or ClearSkillChildModel payload, got %T", key, newValue)
 	case KeyAuthMCPOAuth:
 		switch v := newValue.(type) {
 		case MCPOAuthSet:

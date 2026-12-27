@@ -636,9 +636,13 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 	// provider_round_trip covers the whole round — including full stream
 	// consumption — to whichever terminal outcome it reaches.
 	roundStart := now()
+	requested := streamCtx.Err() == nil
 	resp, err := r.deps.Client.ChatCompletion(streamCtx, req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if requested {
+				r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
+			}
 			return nil, errors.Join(err, r.recordTerminal(ctx, roundID, events.TurnOutcomeCancelled, "", false))
 		}
 		// A non-2xx provider response is surfaced as a TUI notice
@@ -682,7 +686,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 			httpStatus := int64(httpErr.Status)
 			// Pre-stream HTTP-error round: record its timing before the failure event so
 			// both ride the EmitProviderRequestFailed flush, making the slow failure durable.
-			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0)
+			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
 			emit := func(onWriteFailure events.WriteFailureHandler, attempts int) {
 				r.deps.Notice(r.renderFailureNotice(friendly, phase, reason, httpErr.Status, attempts))
 				// error_detail receives Body, not Surface, so codemeld's synthetic prefix is
@@ -715,7 +719,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 			// client returns this directly; the streaming path surfaces the same shape
 			// from the stream-error branch below. Never retried: the status is the 2xx
 			// that arrived, outside the retry-status set.
-			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0)
+			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
 			phase := r.emitHTTPBodyFailure(ctx, sel, bodyErr)
 			return nil, errors.Join(err, r.recordTerminal(ctx, roundID, events.TurnOutcomeProviderFailed, phase, false))
 		}
@@ -728,7 +732,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 			// fall through unchanged. The event's flush routes write failures through
 			// OnFailureWrite; no model_response is emitted. Dial and recoverable
 			// TLS failures are retry candidates; a bad cert or decode error is not.
-			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0)
+			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
 			httpStatus := 0
 			if class.HTTPStatus != nil {
 				httpStatus = int(*class.HTTPStatus)
@@ -770,7 +774,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 		// emits a model_response.
 		if resp.Completion != nil {
 			if class, ok := provider.ClassifyEmptyCompletion(resp.Completion); ok {
-				r.recordProviderRound(sel, roundID, roundStart, "", 0, 0)
+				r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
 				// Surface the one-line notice, like the streamed
 				// empty_response branch below; empty_response carries no hint.
 				surface := fmt.Sprintf("provider %s request to model %s failed (%s/%s): %s",
@@ -789,10 +793,10 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 				// error is nil (this path completes the turn without an error today).
 				return r.deferOrCommit(class, 0, false, 0, false, nil, commit), nil
 			}
-			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0)
+			r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
 			return nil, errors.Join(errors.New("turn: provider returned a non-streamed completion for a streaming request"), r.recordTerminal(ctx, roundID, events.TurnOutcomeInvalidResponse, "", false))
 		}
-		r.recordProviderRound(sel, roundID, roundStart, "", 0, 0)
+		r.recordProviderRound(sel, roundID, roundStart, "", 0, 0, usage, usageValid)
 		return nil, errors.Join(errors.New("turn: provider returned no stream for a streaming request"), r.recordTerminal(ctx, roundID, events.TurnOutcomeInvalidResponse, "", false))
 	}
 
@@ -802,7 +806,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 	var toolCallDeltas [][]openai.ChatCompletionChunkChoiceDeltaToolCall
 	var chunks int64
 	recordStreamRound := func() {
-		r.recordProviderRound(sel, roundID, roundStart, upstream, chunks, int64(utf8.RuneCountInString(reasoning.text.String())))
+		r.recordProviderRound(sel, roundID, roundStart, upstream, chunks, int64(utf8.RuneCountInString(reasoning.text.String())), usage, usageValid)
 	}
 
 	// A small/open model can emit its whole reply as a text tool call — a bare JSON
@@ -844,7 +848,12 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 		cancel()
 		if read != nil && <-read {
 			chunks++
-			for _, choice := range stream.Current().Choices {
+			chunk := stream.Current()
+			if chunk.JSON.Usage.Valid() {
+				usage = chunk.Usage
+				usageValid = true
+			}
+			for _, choice := range chunk.Choices {
 				reasoning.add(choice.Delta.JSON.ExtraFields)
 			}
 		}
@@ -1019,6 +1028,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 			}
 			// A cancellation is never a retry candidate: surface it as a
 			// terminal outcome so the loop ends the turn.
+			recordStreamRound()
 			return nil, errors.Join(serr, r.recordTerminal(ctx, roundID, events.TurnOutcomeCancelled, "", false))
 		}
 		var bodyErr *provider.HTTPBodyError
@@ -1085,6 +1095,7 @@ func (r *Runner) runAttempt(ctx context.Context, req provider.Request, sel model
 	// A stream can finish cleanly after the time limit cancelled its context; ToolLoop wraps
 	// up instead of accepting its reply or dispatching its tool calls.
 	if errors.Is(context.Cause(ctx), errTimeLimit) {
+		recordStreamRound()
 		return nil, errors.Join(context.Cause(ctx), r.recordTerminal(ctx, roundID, events.TurnOutcomeCancelled, "", false))
 	}
 
@@ -1400,8 +1411,8 @@ func (r *Runner) emitStreamIdleDurable(ctx context.Context, sel model.Selection,
 // backward clock adjustment cannot produce a payload the validator would reject.
 // An append error (only possible on a nil store/payload, neither of which occurs
 // here) is ignored: a missing observability event must not fail the turn.
-func (r *Runner) recordProviderRound(sel model.Selection, roundID string, start time.Time, upstream string, chunks, reasoningChars int64) {
-	_, _ = events.Append(r.deps.Store, events.ProviderRoundTrip{
+func (r *Runner) recordProviderRound(sel model.Selection, roundID string, start time.Time, upstream string, chunks, reasoningChars int64, usage openai.CompletionUsage, usageValid bool) {
+	round := events.ProviderRoundTrip{
 		Provider:         sel.Provider,
 		ModelID:          sel.ID,
 		DurationMs:       elapsedMs(start),
@@ -1410,7 +1421,17 @@ func (r *Runner) recordProviderRound(sel model.Selection, roundID string, start 
 		UpstreamProvider: upstream,
 		Chunks:           chunks,
 		ReasoningChars:   reasoningChars,
-	})
+	}
+	input, output, cached, cost, _ := model.UsageFromStreamUsage(usage, usageValid)
+	// UsageFromStreamUsage returns 0 for a count the provider left out and for a reported 0.
+	if usage.JSON.PromptTokens.Valid() && usage.PromptTokens >= 0 {
+		round.InputTokens = &input
+	}
+	if usage.JSON.CompletionTokens.Valid() && usage.CompletionTokens >= 0 {
+		round.OutputTokens = &output
+	}
+	round.CachedInputTokens, round.CostUSD = cached, cost
+	_, _ = events.Append(r.deps.Store, round)
 }
 
 // recordTurnLatency appends one turn_latency event for a completed turn, measured

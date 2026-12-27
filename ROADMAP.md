@@ -12,6 +12,17 @@
 ## Ongoing
 
 ## Completed
+- **0.5.5 Beta — December 2026:**
+  - A project can set its own launch mode for you alone, or lock the mode so it can't be switched during a session
+  - Choose the model and effort for one message's child agents by naming them in the message and confirming, or save a choice for each of your own skills in settings
+  - Each child agent's full activity is saved in its own session file, and the session reports show every agent's model, tokens, cost, errors and refused calls
+  - Fix: a forked or compacted session keeps the AGENTS.md choice its parent was started with
+  - Fix: the agent can read past session reports again when using a ChatGPT subscription
+  - Long answers typed in question forms wrap and scroll instead of hiding earlier words, and a line separates the agent's reply from the question
+  - Security fix: provider API keys are removed from error messages before they are shown or saved
+  - Security fix: the agent's file tools refuse Linux's /proc folder, which can expose the environment variables of running programs
+  - System One: removed the Liquid D1 choice, which OpenRouter no longer serves
+  - Web search is approved once for all your trusted projects; earlier session or project approvals no longer count, so it asks again
 - **0.5.4 Beta — December 2026:**
   - A prompt is still sent when an image can't be attached, with a notice naming each file left out; a prompt that was only that image sends nothing
   - Clearer messages: a missing folder in a file tool names the folder and cause, and a refused /tmp write points the agent at its own temp folder

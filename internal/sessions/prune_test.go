@@ -605,3 +605,79 @@ func TestStartBackgroundPrune_InvokesCallbackWithResult(t *testing.T) {
 		t.Fatal("background prune callback was not invoked")
 	}
 }
+
+func TestPrune_RemovesTheChildAgentsFolderAndThenTheProjectFolder(t *testing.T) {
+	pinNow(t)
+	home := t.TempDir()
+	subdir := makePruneSubdir(t, home, "/home/u/proj")
+	folder := seedChildAgents(t, writeSessionUpdatedAt(t, subdir, "expired", daysAgo(40)))
+
+	result, err := Prune(home, 30)
+	if err != nil {
+		t.Fatalf("Prune error: %v", err)
+	}
+	assertCounts(t, result, 1, 1, 0)
+	if !gone(folder) || !gone(subdir) {
+		t.Fatalf("children folder gone = %v, project folder gone = %v, want both removed", gone(folder), gone(subdir))
+	}
+}
+
+func TestPrune_LockContendedKeepsTheChildAgentsFolder(t *testing.T) {
+	pinNow(t)
+	home := t.TempDir()
+	path := writeSessionUpdatedAt(t, makePruneSubdir(t, home, "/home/u/proj"), "expired", daysAgo(40))
+	folder := seedChildAgents(t, path)
+	release, reason, err := locks.TryAcquire(ResumeLockPath(path))
+	if err != nil || reason != locks.ReasonNone {
+		t.Fatalf("test could not pre-acquire sidecar lock: reason=%q err=%v", reason, err)
+	}
+	defer release()
+
+	result, err := Prune(home, 30)
+	if err != nil {
+		t.Fatalf("Prune error: %v", err)
+	}
+	assertCounts(t, result, 1, 0, 0)
+	if gone(path) || len(fileNames(t, folder)) != 3 {
+		t.Fatalf("root gone = %v, children = %v, want both intact", gone(path), fileNames(t, folder))
+	}
+}
+
+func TestPrune_UnremovableChildAgentsFolderIsRetriedOnTheNextPass(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses directory mode bits; unlink failure unobservable")
+	}
+	pinNow(t)
+	home := t.TempDir()
+	subdir := makePruneSubdir(t, home, "/home/u/proj")
+	path := writeSessionUpdatedAt(t, subdir, "expired", daysAgo(40))
+	folder := seedChildAgents(t, path)
+	if err := os.Chmod(folder, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(folder, 0o700) })
+
+	result, err := Prune(home, 30)
+	if err != nil {
+		t.Fatalf("Prune error: %v", err)
+	}
+	assertCounts(t, result, 1, 0, 1)
+	if f := result.Failures[0]; f.Kind != FailureFileDelete || f.Path != path || f.Reason != fserrors.PermissionDenied {
+		t.Fatalf("failure = %+v, want a %s for %s", f, FailureFileDelete, path)
+	}
+	if gone(path) || gone(folder) {
+		t.Fatalf("root gone = %v, children folder gone = %v, want both kept", gone(path), gone(folder))
+	}
+
+	if err := os.Chmod(folder, 0o700); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	result, err = Prune(home, 30)
+	if err != nil {
+		t.Fatalf("second Prune error: %v", err)
+	}
+	assertCounts(t, result, 1, 1, 0)
+	if !gone(subdir) {
+		t.Fatal("the project folder survived the retry")
+	}
+}

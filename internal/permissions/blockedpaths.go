@@ -239,6 +239,20 @@ func (b *BlockedPaths) BlockedWithin(target string) (BlockedEntry, bool) {
 	return b.first(slices.Concat(b.load(), []BlockedEntry{b.floor}), target, true)
 }
 
+func UnderProc(path string) bool {
+	return runtime.GOOS == "linux" && slices.ContainsFunc(blockedForms(path), func(form string) bool {
+		return IsDescendantOrEqual(form, "/proc")
+	})
+}
+
+func BuildProcDenyEnvelope(target string) string {
+	const suffix = " is under /proc, which codemeld's read, search and list tools do not open on Linux"
+	if room := maxDenyReasonBytes - len(suffix); len(target) > room {
+		target = capUTF8Bytes(target, room-len("…")) + "…"
+	}
+	return buildDenyEnvelope(deniedByGuard, target+suffix)
+}
+
 type RepositoryEntry struct {
 	Entry      BlockedEntry
 	Candidates []string

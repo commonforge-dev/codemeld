@@ -3010,6 +3010,62 @@ func TestRunFresh_UntrustedLaunchWithholdsTheLocalSettingsLayer(t *testing.T) {
 	}
 }
 
+var localModeLaunchCases = []struct {
+	name       string
+	trusted    bool
+	global     string
+	files      map[string]string
+	wantMode   string
+	wantSource string
+}{
+	{
+		"approved, over shared and global", true, "mode:\n  default: auto_edits\n",
+		map[string]string{"settings.yaml": "mode:\n  default: build\n", "settings.local.yaml": "mode:\n  default: plan\n"},
+		"plan", "config",
+	},
+	{
+		"approved, local file alone", true, "",
+		map[string]string{"settings.local.yaml": "mode:\n  default: plan\n"},
+		"plan", "config",
+	},
+	{
+		"unapproved, global set", false, "mode:\n  default: auto_edits\n",
+		map[string]string{"settings.local.yaml": "mode:\n  default: plan\n"},
+		"auto_edits", "config",
+	},
+	{
+		"unapproved, local file alone", false, "",
+		map[string]string{"settings.local.yaml": "mode:\n  default: plan\n"},
+		"build", "default",
+	},
+}
+
+func TestRunFresh_LocalModeDefaultSeedsTheLaunchMode(t *testing.T) {
+	for _, tc := range localModeLaunchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []string
+			steps, home, projectRoot := localLayerFixture(t, &order, tc.trusted, tc.files)
+			writeGlobalSettings(t, home, tc.global, 0o600)
+			steps.LoadGlobalSettings = defaultLoadGlobalSettings
+			steps.InitMode = DefaultFreshSteps(io.Discard, io.Discard).InitMode
+			store := mkStore(t)
+			steps.EnsureFreshSession = func(string, string) (*sessions.Store, error) { return store, nil }
+
+			res, err := RunFresh(context.Background(), projectRoot, steps)
+			if err != nil {
+				t.Fatalf("RunFresh error: %v", err)
+			}
+			if res.TrustDecision.Trusted != tc.trusted {
+				t.Fatalf("decision = %#v, want trusted = %v", res.TrustDecision, tc.trusted)
+			}
+			im := diskInteractionMode(t, readSessionFile(t, store.Path()))
+			if len(im) != 1 || im[0].Mode != tc.wantMode || im[0].Source != tc.wantSource || im[0].Trigger != "launch" {
+				t.Fatalf("durable interaction_mode = %+v, want one {%s, %s, launch}", im, tc.wantMode, tc.wantSource)
+			}
+		})
+	}
+}
+
 func localLayerFixtureChangedAfterTheGate(t *testing.T, change func(projectRoot string)) (FreshSteps, string) {
 	t.Helper()
 	var order []string

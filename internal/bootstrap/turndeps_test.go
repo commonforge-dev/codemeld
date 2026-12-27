@@ -137,6 +137,10 @@ func waitableGoTurn(wg *sync.WaitGroup) func(func()) {
 	}
 }
 
+func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) error {
+	return c.dispatchTurn(store, submitStart, nil)
+}
+
 // --- streamed-chunk fixtures ------------------------------------------------
 
 func contentChunk(text string) []byte {
@@ -715,6 +719,43 @@ func TestBuildTurnClient_GlobalOpenRouterRoutingReachesRequests(t *testing.T) {
 	want := map[string]any{"sort": "latency", "data_collection": "deny", "require_parameters": true}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("request provider object = %#v, want %#v", got, want)
+	}
+}
+
+func TestBuildTurnClient_PassesAPIKeyForRedaction(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-from-env")
+	composed := map[string]any{"provider": map[string]any{
+		"openai": map[string]any{"base_url": "https://stub.invalid", "api_key": "sk-from-file"},
+		"custom": map[string]any{
+			"base_url": "https://stub.invalid", "api_key": "custom-key",
+			"auth_header": map[string]any{"name": "X-Auth", "value": "Token key={api_key}"},
+		},
+	}}
+	cache, err := config.NewCache(composed, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("config.NewCache: %v", err)
+	}
+	for _, tc := range []struct {
+		providerID string
+		kind       provider.AuthKind
+		want       string
+	}{
+		{"openai", provider.AuthKindPlatform, "sk-from-env"},
+		{"custom", provider.AuthKindConfigured, "custom-key"},
+	} {
+		t.Run(tc.providerID, func(t *testing.T) {
+			var got provider.ClientConfig
+			defer swapTurnProviderClient(func(cfg provider.ClientConfig) provider.Client {
+				got = cfg
+				return nil
+			})()
+			if _, ok := buildTurnClient(tc.providerID, tc.kind, cache, nil, ""); !ok {
+				t.Fatal("buildTurnClient ok = false, want true")
+			}
+			if got.APIKey != tc.want {
+				t.Errorf("ClientConfig.APIKey = %q, want %q", got.APIKey, tc.want)
+			}
+		})
 	}
 }
 
@@ -5309,4 +5350,49 @@ func TestNewLaunchCache_AgentMaxConcurrencyLayers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTurnController_DispatchTurnPublishesTheChildSelectionForThatTurnOnly(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	var requests []provider.Request
+	client := &stubTurnClient{fn: func(_ context.Context, req provider.Request) (provider.Response, error) {
+		requests = append(requests, req)
+		return provider.Response{Stream: newStream(contentChunk("Hi"), finishChunk("stop"))}, nil
+	}}
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	cache, _, _, active, _ := generalAgentFixture(t)
+	parent := &parentTurnHolder{}
+	ctl := newTurnController(context.Background(), &recordingSurface{}, cache, active, nil, nil)
+	ctl.setGeneralAgentParent(parent)
+	store := mkStore(t)
+	assertPublished := func(rounds int, want *model.Selection) {
+		t.Helper()
+		turns.Wait()
+		published, ok := parent.current()
+		if !ok || !reflect.DeepEqual(published.child, want) {
+			t.Fatalf("published child selection = %+v (published %v), want %+v", published.child, ok, want)
+		}
+		if len(requests) != rounds || requests[rounds-1].Model != "gpt-5.5" || requests[rounds-1].Effort != "high" {
+			t.Fatalf("main turn requests = %+v, want %d, the last on gpt-5.5/high", requests, rounds)
+		}
+	}
+
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	assertPublished(1, nil)
+
+	child := &model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"}
+	if err := ctl.dispatchTurn(store, time.Time{}, child); err != nil {
+		t.Fatalf("dispatchTurn error = %v", err)
+	}
+	child.ID = "changed-by-caller"
+	assertPublished(2, &model.Selection{Provider: "openai", ID: "gpt-6", Effort: "xhigh"})
+
+	if err := ctl.dispatch(store, time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v", err)
+	}
+	assertPublished(3, nil)
 }

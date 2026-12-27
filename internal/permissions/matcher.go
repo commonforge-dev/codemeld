@@ -1,7 +1,10 @@
 // Real-grant permission matching across direct, literal, and structured-tool subjects with path-scope rules.
 package permissions
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // subjectKindDirect and subjectKindLiteral are the discriminators for
 // direct-command and literal-command subjects, alongside the package-level
@@ -12,6 +15,8 @@ const (
 )
 
 const subjectKindHost = "host"
+
+const toolNameWebSearch = "web_search"
 
 // grant_kind values that a grant may carry. folder and global come from the
 // on-disk parser (entry.go); session is in-memory only but is
@@ -89,6 +94,9 @@ func grantMatches(req MatchRequest, grant PermissionEntry) bool {
 	if req.Kind == subjectKindHost {
 		return hostGrantMatches(req, grant)
 	}
+	if isSearchRequest(req) {
+		return false
+	}
 	if grant.HostScope != "" {
 		return false
 	}
@@ -109,7 +117,36 @@ func mcpGrantMatches(req MatchRequest, grant PermissionEntry) bool {
 	return grant.Subject == req.Subject || grant.Subject == mcpSubjectPrefix+server+"__*"
 }
 
+// A direct or literal request with this subject runs a shell command of the same name.
+func isSearchRequest(req MatchRequest) bool {
+	return req.Subject == toolNameWebSearch && req.Kind != subjectKindDirect && req.Kind != subjectKindLiteral
+}
+
+func checkSearchRequest(req MatchRequest) error {
+	if req.Kind != subjectKindHost || req.Host != globalHostScope || req.PathScope != "" {
+		return fmt.Errorf("permissions: a web_search request must be a host request for exactly %s with no path scope", globalHostScope)
+	}
+	if req.FreshConfirmation {
+		return errors.New("permissions: a fresh confirmation is not valid for web_search")
+	}
+	return nil
+}
+
+func isSearchGrant(grant PermissionEntry) bool {
+	if grant.Layer == LayerGlobal {
+		grant.Layer = ""
+	}
+	return grant == searchGrant()
+}
+
+func searchGrant() PermissionEntry {
+	return PermissionEntry{Kind: subjectKindTool, Subject: toolNameWebSearch, HostScope: globalHostScope, GrantKind: grantKindGlobal}
+}
+
 func hostGrantMatches(req MatchRequest, grant PermissionEntry) bool {
+	if isSearchRequest(req) {
+		return checkSearchRequest(req) == nil && isSearchGrant(grant)
+	}
 	if !hostSubjects[req.Subject] {
 		return false
 	}

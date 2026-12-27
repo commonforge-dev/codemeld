@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -642,6 +643,53 @@ func captureResponsesBody(t *testing.T, req Request) []byte {
 		t.Fatalf("ChatCompletion() error = %v", err)
 	}
 	return cap.body
+}
+
+func TestChatGPTClient_SendsToolsNonStrictWithParametersUnchanged(t *testing.T) {
+	raw := captureResponsesBody(t, Request{
+		Model:    "gpt-5.5",
+		Stream:   true,
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Tools: []ToolDefinition{
+			{Name: "grep", Description: "search", Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"pattern": map[string]any{"type": "string"},
+					"path":    map[string]any{"type": "string"},
+				},
+				"required": []string{"pattern"},
+			}},
+			{Name: "mcp_lookup", Description: "look up", Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"id": map[string]any{"type": "integer"}},
+				"required":   []string{"id"},
+			}},
+		},
+	})
+	var body struct {
+		Tools []map[string]any `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("request body is not valid JSON: %v", err)
+	}
+	want := []map[string]any{
+		{"type": "function", "name": "grep", "description": "search", "strict": false, "parameters": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"pattern": map[string]any{"type": "string"},
+				"path":    map[string]any{"type": "string"},
+			},
+			"required": []any{"pattern"},
+		}},
+		{"type": "function", "name": "mcp_lookup", "description": "look up", "strict": false, "parameters": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"id": map[string]any{"type": "integer"}},
+			"required":   []any{"id"},
+		}},
+	}
+	if !reflect.DeepEqual(body.Tools, want) {
+		t.Fatalf("tools = %v, want %v", body.Tools, want)
+	}
 }
 
 func TestChatGPTClient_AdvertisedTokensForwardedUnchanged(t *testing.T) {

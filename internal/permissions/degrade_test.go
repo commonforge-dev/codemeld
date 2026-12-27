@@ -54,6 +54,32 @@ func TestDegradeGrant_ProjectHostKeepsCanonicalHostAndTool(t *testing.T) {
 	}
 }
 
+func TestDegradeGrant_SearchHasNoSessionForm(t *testing.T) {
+	for name, entry := range map[string]PermissionEntry{
+		"global":                 {Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"},
+		"legacy project":         {Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "project"},
+		"session":                {Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "session"},
+		"path scoped":            {Kind: "tool", Subject: "web_search", PathScope: "*", GrantKind: "global"},
+		"shell kind with a host": {Kind: "direct", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := DegradeGrant(entry, scopeProj); got != (PermissionEntry{}) {
+				t.Fatalf("DegradeGrant(%+v) = %+v, want the zero entry", entry, got)
+			}
+		})
+	}
+}
+
+func TestDegradeGrant_ShellCommandNamedWebSearchStillDegrades(t *testing.T) {
+	for _, kind := range []string{"direct", "literal"} {
+		got := DegradeGrant(PermissionEntry{Kind: kind, Subject: "web_search", PathScope: "*", GrantKind: "global"}, scopeProj)
+		want := PermissionEntry{Kind: kind, Subject: "web_search", PathScope: scopeProj, GrantKind: "session"}
+		if got != want {
+			t.Fatalf("DegradeGrant(%s web_search) = %+v, want %+v", kind, got, want)
+		}
+	}
+}
+
 func TestDegradeGrant_DegradedProjectHostStillAuthorizesSameHostAndTool(t *testing.T) {
 	degraded := DegradeGrant(hostGrant("web_fetch", "docs.example.com"), scopeProj)
 	grants := []PermissionEntry{degraded}

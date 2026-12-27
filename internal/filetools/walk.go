@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -233,6 +234,9 @@ func WalkContext(ctx context.Context, opts WalkOptions, visit WalkVisitor) error
 				continue // hidden: not emitted and, for a directory, not descended
 			}
 			abs := filepath.Join(dir, name)
+			if runtime.GOOS == "linux" && abs == "/proc" {
+				continue
+			}
 			rel, relErr := filepath.Rel(opts.ProjectRoot, abs)
 			if relErr != nil {
 				return relErr

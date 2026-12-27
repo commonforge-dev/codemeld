@@ -10,14 +10,14 @@ import (
 )
 
 // deleteSessionUnderLock takes the session's dedicated sidecar lock non-blockingly
-// and, with it held, unlinks the session file and then the sidecar lock file (the
-// lock ordering). It is the shared core of prune's tryDeleteExpired and the
+// and, with it held, removes the child agents' folder, then the session file, then the
+// sidecar lock file (the lock ordering). It is the shared core of prune's tryDeleteExpired and the
 // explicit DeleteSession, so the two can never drift on lock probing or sidecar
 // handling.
 //
 // reason reports the lock outcome. locks.ReasonNone means the lock was taken and the
 // unlink attempted — cat/err then carry the unlink result (("", nil) on success, the
-// category plus the error on a session-file unlink failure). A non-None reason
+// category plus the error when the folder or the session file could not be removed). A non-None reason
 // means the file was left untouched: locks.ReasonLockContended for a lock held by
 // another instance (err nil), or locks.ReasonLockAcquireError for a lock-syscall
 // failure (err carries it). The sidecar unlink, once the session file is gone, is
@@ -31,6 +31,11 @@ func deleteSessionUnderLock(sessionPath string) (reason locks.LockReason, cat fs
 	}
 	defer release()
 
+	// Folder first: a failure must leave the root file behind, or no later delete or prune
+	// would find the folder again.
+	if cat, rmErr := removeChildAgents(sessionPath); rmErr != nil {
+		return locks.ReasonNone, cat, rmErr
+	}
 	if rmErr := os.Remove(sessionPath); rmErr != nil {
 		return locks.ReasonNone, fserrors.CategorizeErrno(rmErr), rmErr
 	}
@@ -60,8 +65,8 @@ func lockContentionCategory(sessionPath string, reason locks.LockReason, lockErr
 // It returns the error category and a non-nil error on failure, or ("", nil)
 // on success. A lock already held by another codemeld instance (the session is being
 // resumed elsewhere) is refused with fserrors.InUse and the file is left intact; any
-// other lock-acquire failure returns its categorized error; a session-file unlink
-// failure returns the unlink's category.
+// other lock-acquire failure returns its categorized error; a failure to remove the
+// child agents' folder or the session file returns that failure's category.
 func DeleteSession(path string) (fserrors.Category, error) {
 	reason, cat, err := deleteSessionUnderLock(path)
 	if reason != locks.ReasonNone {

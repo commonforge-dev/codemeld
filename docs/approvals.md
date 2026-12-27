@@ -15,7 +15,7 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 
 | Mode | Reads | Changes through codemeld's own tools | Shell commands |
 |---|---|---|---|
-| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model; `web_search` and `web_fetch` are, when web research is on, and ask unless that tool is already allowed for that host; some requests (an unusual port, a redirect that changes scheme or port) ask again. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
+| **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model; `web_search` and `web_fetch` are, when web research is on, and ask unless that tool is already allowed for that host (an unapproved project [blocks `web_search`](#web-access) instead); some requests (an unusual port, a redirect that changes scheme or port) ask again. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
 | **Build** (default) | Allowed | Asked, unless a saved approval covers the request | Sandboxed where available, with Auto edits' reach for files, [history stores](#history-stores) and network; asked unless read-only or already approved, as without the sandbox |
 | **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
 
@@ -38,26 +38,27 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
 
 ## Approving a request
 
-When codemeld asks, you choose one of:
+A `web_search` request offers only *Deny* and *Allow across all projects*; see
+[Web access](#web-access). For any other request, you choose one of:
 
-- **Allow in this folder for this turn only** (*allow this host for this turn only* for web
-  access): this call. For the rest of the turn codemeld does not ask again for the same tool in the
-  same folder, or the same command in the same folder; for web access, the same tool for the same
-  host. A delete or a move that reaches this prompt asks with *allow this once* every time, and so
-  do a command Auto edits flags as exceptional (below), a sandboxed command in Plan or Auto edits
-  while a settings file is broken, and an Auto edits write to a
-  [protected history store](#history-stores): those are asked again each time.
+- **Allow in this folder for this turn only** (*allow this host for this turn only* for
+  `web_fetch`): this call. For the rest of the turn codemeld does not ask again for the same tool in
+  the same folder, or the same command in the same folder, or `web_fetch` on the same host. A delete
+  or a move that reaches this prompt asks with *allow this once* every time, and so do a command
+  Auto edits flags as exceptional (below), a sandboxed command in Plan or Auto edits while a
+  settings file is broken, and an Auto edits write to a [protected history store](#history-stores):
+  those are asked again each time.
 - **Allow for this session**: kept in memory until codemeld exits; no settings file is written.
-- **Allow in this folder permanently** (*allow in this project* for web and network access): saved
-  to the project's `.codemeld/settings.local.yaml`. Not offered in an unapproved project.
+- **Allow in this folder permanently** (*allow in this project* for `web_fetch` and network access):
+  saved to the project's `.codemeld/settings.local.yaml`. Not offered in an unapproved project.
 - **Allow globally** (*allow everywhere — global settings* for network access): saved to
-  `~/.codemeld/global/settings.yaml` and used in every folder. Not offered for web access or in a
+  `~/.codemeld/global/settings.yaml` and used in every folder. Not offered for `web_fetch` or in a
   headless run.
 - **Deny**: nothing runs and no approval is saved. The denial is recorded in the session and shown
   to you, and the turn stops after that round, so the model gets no further round to try another
   way. Within that round the same request is denied without asking, except a delete, a move, a
-  command flagged as exceptional, and a web request on a non-default scheme or port, which are
-  asked again.
+  command flagged as exceptional, a `web_search`, and a web request on a non-default scheme or port,
+  which are asked again.
   Deny at the two connection prompts, the sandboxed network prompt and the
   [connect prompt](#connect-grants), is different: it refuses only that connection and the turn
   goes on ([Sandboxed network](#sandboxed-network)).
@@ -761,10 +762,37 @@ reduced environment (`ActionTool.execQueryIn` in `internal/vcs/tool.go`).
 
 ## Web access
 
-`web_search` and `web_fetch` never run without your approval, in any mode: each call needs an answer
-at the prompt or an approval for that exact host and tool, for this session or saved in the
-project. Every connection to a nonstandard port requires a fresh one-time answer, including a
-redirect hop to one, unless the hop stays on the same host, scheme and port as the hop before it; a
+`web_search` and `web_fetch` never run without your approval, in any mode, and approving one never
+approves the other.
+
+A search is approved once for all projects. Its prompt offers, in this order
+(`searchOptionsInOrder` in `internal/tui/prompt.go`, `renderSearch` in
+`internal/bootstrap/headlessprompt.go`):
+
+- **Deny**: refuses this request only; the next search asks again.
+- **Allow across all projects**: saves `web_search` at `mcp.exa.ai` permanently in
+  `~/.codemeld/global/settings.yaml`. Later sessions in every approved project then search without
+  asking. You can revoke it in `/settings`.
+
+In the terminal UI *Deny* is selected at first, so Enter, Esc and `d` all deny. To allow, move to
+*Allow across all projects* and press Enter, or click it; no letter or number key allows it. In a
+headless run with `--prompt-for-approval`, type the line `Allow across all projects` exactly, with the
+same capital letters, and press Enter; any other answer, or input that ends before the Enter, denies
+the request (`promptSearch` in `internal/bootstrap/headlessprompt.go`).
+
+`web_search` is blocked in an [unapproved project](#project-approval-for-cloned-repositories): codemeld
+does not ask, and an approval you saved elsewhere does not count there (`Authorize` in
+`internal/bootstrap/authdeps.go` and `internal/bootstrap/headless.go`). A `web_search` approval left in
+a project's settings by an earlier version is ignored, so the first search asks again
+(`isSearchGrant` in `internal/permissions/matcher.go`). If the approval cannot be saved, the turn or
+headless run ends with one error, nothing is searched, and codemeld does not use a session or project
+approval instead (`applySearchOutcome` in `internal/permissions/orchestrate.go`). If the save fails
+only after the file was replaced, the approval stays in the file and later sessions use it
+(`WriteAtomicReplaceAt` in `internal/fsutil/atomic.go`).
+
+A `web_fetch` call needs an answer at the prompt or an approval for that exact host, for this session
+or saved in the project. Every connection to a nonstandard port requires a fresh one-time answer,
+including a redirect hop to one, unless the hop stays on the same host, scheme and port as the hop before it; a
 redirect that changes scheme or port also requires one (`admit` in `internal/webresearch/fetch.go`).
 An initial HTTP URL on its standard port follows host/tool approval rules, with an HTTPS
 attempt first.
@@ -843,13 +871,14 @@ denial stays, and any failure or pause note is added to its reason
 
 - `--prompt-for-approval` asks on the terminal instead of denying. It needs a terminal on stdin and
   exits before starting without one. Its choices are a first allow choice, deny, allow for this
-  session, and allow in this project (offered only for an approved project), for tool, web and
+  session, and allow in this project (offered only for an approved project), for tool, `web_fetch` and
   [network](#sandboxed-network) prompts alike, except a fresh-confirmation web request. The first choice is *allow in this folder for this
   run* for a tool or command (*allow this once* for a delete or a move and for the other
   asked-every-time cases under [Approving a request](#approving-a-request)), *allow this host for this
-  run* for web access, and *allow once* for network access. A [web](#web-access) request that needs a
-  fresh confirmation offers only *allow this once* and *deny*. It never offers a global approval, so
-  the network prompt's *allow everywhere* is terminal-UI only. The [connect prompt](#connect-grants) offers only
+  run* for `web_fetch`, and *allow once* for network access. A [web](#web-access) request that needs a
+  fresh confirmation offers only *allow this once* and *deny*. A `web_search` prompt offers
+  *Deny* and *Allow across all projects* instead, and that is the only global approval a headless run
+  can save; the network prompt's *allow everywhere* is terminal-UI only. The [connect prompt](#connect-grants) offers only
   allow once, deny and allow for this session.
 - Without `--prompt-for-approval`, a sandboxed command's connection to a destination that no saved
   grant or session approval covers is refused.

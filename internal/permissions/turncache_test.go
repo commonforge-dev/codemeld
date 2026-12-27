@@ -118,6 +118,40 @@ func TestTurnCache_KeyIgnoresSubjectTokens(t *testing.T) {
 	}
 }
 
+func TestTurnCache_DirectRequestsKeyOnArguments(t *testing.T) {
+	request := func(t *testing.T, tokens ...string) MatchRequest {
+		t.Helper()
+		subject, err := DirectStageRequestSubject(tokens, nil, false, make([]bool, len(tokens)))
+		if err != nil {
+			t.Fatalf("DirectStageRequestSubject(%q): %v", tokens, err)
+		}
+		return MatchRequest{Kind: "direct", Subject: subject, SubjectTokens: tokens, PathScope: "/work"}
+	}
+
+	c := NewTurnCache()
+	c.Record(request(t, "go", "test", "./..."), "once")
+
+	if got, hit := c.Lookup(request(t, "go", "test", "./...")); !hit || got != "once" {
+		t.Fatalf("Lookup(identical retry) = (%q, %v), want (%q, true)", got, hit, "once")
+	}
+
+	misses := []struct {
+		name   string
+		tokens []string
+	}{
+		{"different subcommand", []string{"go", "build"}},
+		{"extra arguments", []string{"go", "test", "./...", "-run", "X"}},
+		{"same words with a quoted token boundary", []string{"go", "test ./..."}},
+	}
+	for _, m := range misses {
+		t.Run(m.name, func(t *testing.T) {
+			if got, hit := c.Lookup(request(t, m.tokens...)); hit {
+				t.Fatalf("Lookup(%q) = (%q, true), want miss", m.tokens, got)
+			}
+		})
+	}
+}
+
 func TestTurnCache_HostRequestsKeyOnCanonicalHost(t *testing.T) {
 	c := NewTurnCache()
 	recorded := hostReq("web_search", "docs.example.com")

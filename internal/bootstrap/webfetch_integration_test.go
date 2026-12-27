@@ -782,21 +782,18 @@ func TestWebFetchIntegration_ApprovedHostPersistsOneProjectGrantAFreshAuthorizer
 		t.Fatalf("controlled origin served %d requests, want 4 (the approval, the reload, and both canonical forms)", got)
 	}
 
-	decision, err := fresh.auth.Authorize(context.Background(),
+	_, err := fresh.auth.Authorize(context.Background(),
 		permissions.MatchRequest{Kind: matchKindHost, Subject: webSearchToolName, Host: "example.test"},
 		dispatch.PromptDisplay{HostRequest: origins.url("example.test")},
 		permissions.ModeContext{Class: permissions.ClassMutating, ToolName: webSearchToolName, NetworkEgress: true})
-	if err != nil {
-		t.Fatalf("cross-tool Authorize error = %v, want nil", err)
+	if err == nil || !strings.Contains(err.Error(), "web_search") {
+		t.Fatalf("cross-tool Authorize error = %v, want an error naming web_search", err)
 	}
-	if decision.DenyEnvelope == "" {
-		t.Fatal("the web_fetch host grant authorized web_search on the same host, want a separate decision")
+	if got := fresh.prompts.requests(); len(got) != 0 {
+		t.Fatalf("cross-tool prompts = %+v, want none", got)
 	}
-	if got := fresh.prompts.hosts(); !slices.Equal(got, []string{"example.test"}) {
-		t.Fatalf("cross-tool prompted hosts = %v, want one fresh prompt for web_search", got)
-	}
-	if got := fresh.prompts.requests()[0].HostTool; got != webSearchToolName {
-		t.Fatalf("cross-tool prompt tool = %q, want %q", got, webSearchToolName)
+	if got := origins.served("example.test"); got != 4 {
+		t.Fatalf("controlled origin served %d requests after the refused search, want the same 4", got)
 	}
 	if got := origins.escapes(); len(got) != 0 {
 		t.Fatalf("dials outside the controlled origins = %v, want none", got)

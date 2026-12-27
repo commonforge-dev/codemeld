@@ -1066,6 +1066,36 @@ func TestSessionsShow_KindFilterSelectsSkillLoads(t *testing.T) {
 	}
 }
 
+func TestSessionsShow_KindFilterSelectsChildRefusalsAndFailedStarts(t *testing.T) {
+	const child = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a02"
+	path := filepath.Join(t.TempDir(), "fixture.json")
+	sess := buildFixtureSession("/some/folder")
+	sess.Records = append(sess.Records,
+		eventRecord("child_tool_refused", map[string]any{
+			"invocation_id": child, "tool_call_id": "call_1", "tool_name": "bash", "reason": "not_available",
+		}),
+		eventRecord("child_agent_start_failed", map[string]any{
+			"caller_invocation_id": child, "tool_call_id": "call_2", "reason": "denied",
+		}),
+	)
+	writeFixtureSession(t, path, sess)
+
+	for kind, wants := range map[string][]string{
+		"child_tool_refused":       {`"invocation_id": "` + child + `"`, `"tool_call_id": "call_1"`, `"tool_name": "bash"`, `"reason": "not_available"`},
+		"child_agent_start_failed": {`"caller_invocation_id": "` + child + `"`, `"tool_call_id": "call_2"`, `"reason": "denied"`},
+	} {
+		out := runShow(t, path, "--kind", kind)
+		if !strings.Contains(out, "records: 1 of "+strconv.Itoa(len(sess.Records))) || !strings.Contains(out, "kind="+kind) {
+			t.Errorf("--kind %s did not select its one record:\n%s", kind, out)
+		}
+		for _, want := range wants {
+			if !strings.Contains(out, want) {
+				t.Errorf("--kind %s output missing %s:\n%s", kind, want, out)
+			}
+		}
+	}
+}
+
 func TestSessionsShow_RendersConnectDecisionsWithAGrantHintOnDenial(t *testing.T) {
 	const (
 		grantFiles = " to connect_grants in ~/.codemeld/global/settings.yaml or .codemeld/settings.local.yaml"
@@ -4136,9 +4166,14 @@ func TestSessionsHelp(t *testing.T) {
 				"render a session's message, event, and compaction records in order",
 				"list the permission prompts a human was shown, their decisions, and the explicit revocation requests",
 				"report the web searches, the sources fetched, and which of them a later answer cited",
-				"report a session's execution records, permission path scopes, turns, and tokens",
+				"report a session's models, tokens and cost per agent, execution records, permission path scopes, turns, and current execution capability",
+				"codemeld sessions summary <session-id|path>      report models, tokens and cost per agent, execution records, permission path scopes, and turns",
+				"models, tokens and cost of the main agent and each child agent, the durable",
 				"prompts a human was shown with their decisions and the explicit revocation",
-				"codemeld sessions permissions <session-id|path>  list the permission prompts shown, their decisions, and explicit revocation requests",
+				"codemeld sessions permissions <session-id|path>  list the permission prompts shown, their decisions, and explicit revocation requests, then each child agent's refusals",
+				"codemeld sessions doctor <session-id|path>       report recorded errors, failures, and anomalies per agent, HTTP failures first",
+				"main agent and each child agent, HTTP failures first",
+				"then what each child agent was allowed and refused",
 				"An id is found no matter which directory you run from:",
 				"which refuses a session recorded in another",
 				"these commands only read, so they report the session and name the folder it was",
@@ -4197,8 +4232,13 @@ func TestSessionsHelp(t *testing.T) {
 				"not proof that this run is what",
 				"through the /settings revoke control",
 				"A recorded request means /settings saw",
+				"The report ends with one group per child agent,",
+				"none of its records is a prompt",
+				"requests were denied because a child agent cannot ask; the tools it was refused,",
+				"counted by tool and reason (not_available, read_only_child); and the nested child",
+				"This is a historical read of the session file and its child agent files",
 			},
-			notWants: []string{"/permissions"},
+			notWants: []string{"/permissions", "one session file"},
 		},
 		{
 			name: "help sessions permissions",
@@ -4229,6 +4269,12 @@ func TestSessionsHelp(t *testing.T) {
 				"A sandbox_write_refused finding (a warning) names a write the sandbox likely",
 				"that names it, and the fix (/settings, settings tab, writable folders,",
 				"press a). A refusal no folder can fix gives its reason instead.",
+				"and those of its child agents, HTTP failures first",
+				"own file in the .children folder beside the session file",
+				"labelled root (the main agent) or child with its invocation id, provider and",
+				"such as HTTP 402",
+				"(no_end_record)", "(rollback_unrecovered)", "(child_agent_start_failed)",
+				"Tools refused to a child agent are not findings",
 			},
 		},
 		{
@@ -5842,5 +5888,369 @@ func TestSessionsShow_KnownKindsWriteNothingToStderr(t *testing.T) {
 		if _, errOut := runSessionsCmd(t, append([]string{"show", id}, extra...)...); errOut != "" {
 			t.Fatalf("show %v stderr = %q, want empty", extra, errOut)
 		}
+	}
+}
+
+const (
+	incidentLabel  = "child " + childA + " openrouter/anthropic/claude-opus-4.6"
+	fixtureTimeOut = "2026-05-25T12:00:00.000Z"
+)
+
+func incidentChildStart(id, caller string) sessions.Event {
+	return eventRecord(events.KindChildAgentStart, events.ChildAgentStart{
+		InvocationID: id, CallerInvocationID: caller, ProviderID: "openrouter", ModelID: "anthropic/claude-opus-4.6",
+		DeclaredPaths: []string{}, StepCap: 200, InstructionBytes: 4, InstructionDigest: strings.Repeat("a", 64),
+	})
+}
+
+func paymentRefused(status int64) sessions.Event {
+	return eventRecord(events.KindProviderRequestFailed, events.ProviderRequestFailed{
+		Provider: "openrouter", ModelID: "anthropic/claude-opus-4.6", Phase: "http", Reason: "http_error",
+		HTTPStatus: &status, ErrorDetail: "Insufficient credits",
+	})
+}
+
+func matchedEvent(child, subject, outcome, source string) sessions.Event {
+	return eventRecord(events.KindPermissionMatched, events.PermissionMatched{
+		SubjectKind: "tool", Subject: subject, PathScope: "/some/folder", Outcome: outcome, OutcomeSource: source, ChildInvocationID: child,
+	})
+}
+
+func toolRefusedEvent(child, tool, reason string) sessions.Event {
+	return eventRecord(events.KindChildToolRefused, events.ChildToolRefused{InvocationID: child, ToolCallID: "call", ToolName: tool, Reason: reason})
+}
+
+func startFailedEvent(caller, reason string) sessions.Event {
+	return eventRecord(events.KindChildAgentStartFailed, events.ChildAgentStartFailed{CallerInvocationID: caller, ToolCallID: "call", Reason: reason})
+}
+
+func incidentRootRecords() []sessions.Record {
+	return []sessions.Record{
+		textMsg("user", "review the batch"),
+		roundTripEvent(turn1, turn2),
+		terminalEvent(turn1, turn2, events.TurnOutcomeCompleted, "", true),
+		promptEvent("tool", "general_agent", "/some/folder", nil),
+		eventRecord(events.KindPermissionDecision, events.PermissionDecision{SubjectKind: "tool", Subject: "general_agent", PathScope: "/some/folder", Outcome: "granted"}),
+		matchedEvent("", "read", "once", "mode_auto"),
+		matchedEvent("", "edit", "deny", "blocked_path"),
+	}
+}
+
+func incidentChildRecords() []sessions.Record {
+	childPrompt := events.PermissionPromptShown{SubjectKind: "tool", Subject: "general_agent", PathScope: "/some/folder", ChildInvocationID: childA}
+	return []sessions.Record{
+		incidentChildStart(childA, ""),
+		matchedEvent(childA, "read", "once", "open_read"),
+		matchedEvent(childA, "grep", "once", "open_read"),
+		matchedEvent(childA, "edit", "deny", "protected_state"),
+		eventRecord(events.KindPermissionPromptShown, childPrompt),
+		eventRecord(events.KindPermissionDecision, events.PermissionDecision{
+			SubjectKind: "tool", Subject: "general_agent", PathScope: "/some/folder", Outcome: "denied", ChildInvocationID: childA,
+		}),
+		toolRefusedEvent(childA, "edit", "read_only_child"),
+		toolRefusedEvent(childA, "bash", "not_available"),
+		toolRefusedEvent(childA, "bash", "not_available"),
+		matchedEvent(childA, "general_agent", "deny", "declared_scope"),
+		startFailedEvent(childA, "denied"),
+		childEnd(childA, "failed", 71, func(e *events.ChildAgentEnd) { e.FailurePhase, e.HTTPStatus = "http", ptrInt64(402) }),
+	}
+}
+
+func incidentSession(t *testing.T) string {
+	t.Helper()
+	path := writeSession(t, "incident", append(incidentRootRecords(), incidentChildRecords()...))
+	writeChildFile(t, path, childA, textMsg("user", "work"),
+		roundTripEvent(turn1, turn1), terminalEvent(turn1, turn1, events.TurnOutcomeCompleted, "", true),
+		roundTripEvent(turn1, turn2), paymentRefused(402), terminalEvent(turn1, turn2, events.TurnOutcomeProviderFailed, "http", false))
+	return path
+}
+
+func TestSessionsDoctor_OpensWithTheChildThatWasRefusedForPayment(t *testing.T) {
+	path := incidentSession(t)
+	want := "session: " + path + "\nfolder: /some/folder\n" +
+		"agents with failures:\n  " + incidentLabel + ": HTTP 402, errors=2\n" +
+		"findings: 3 (error: 2, warning: 1, info: 0)\n\n" +
+		"  [warning] child_agent_start_failed  " + fixtureTimeOut + "  " + incidentLabel + "  reason=denied\n" +
+		"  [error] provider_request_failed  " + fixtureTimeOut + "  " + incidentLabel + "  phase=http reason=http_error http_status=402 error_detail=\"Insufficient credits\"\n" +
+		"  [error] turn_terminal  " + fixtureTimeOut + "  " + incidentLabel + "  outcome=provider_failed failure_phase=http turn_id=" + turn1 + " round_id=" + turn2 + "\n"
+	if got := runDoctor(t, path); got != want {
+		t.Fatalf("doctor =\n%s\nwant\n%s", got, want)
+	}
+
+	type agent struct {
+		Agent        string  `json:"agent"`
+		Provider     string  `json:"provider"`
+		ModelID      string  `json:"model_id"`
+		HTTPStatuses []int64 `json:"http_statuses"`
+		Errors       int     `json:"errors"`
+	}
+	var report struct {
+		Agents   []agent `json:"agents"`
+		Findings []agent `json:"findings"`
+		Summary  struct{ Error, Warning, Info int }
+	}
+	if err := json.Unmarshal([]byte(runDoctor(t, path, "--json")), &report); err != nil {
+		t.Fatal(err)
+	}
+	child := agent{Agent: childA, Provider: "openrouter", ModelID: "anthropic/claude-opus-4.6"}
+	failed := child
+	failed.HTTPStatuses, failed.Errors = []int64{402}, 2
+	if !reflect.DeepEqual(report.Agents, []agent{failed}) || !reflect.DeepEqual(report.Findings, []agent{child, child, child}) {
+		t.Fatalf("JSON agents = %+v findings = %+v, want every one labelled %+v", report.Agents, report.Findings, child)
+	}
+	if report.Summary.Error != 2 || report.Summary.Warning != 1 || report.Summary.Info != 0 {
+		t.Fatalf("JSON summary = %+v, want the child's findings counted", report.Summary)
+	}
+}
+
+func TestSessionsDoctor_ChildAgentFindings(t *testing.T) {
+	const (
+		labelA = "  " + incidentLabel
+		labelB = "  child " + childB + " openrouter/anthropic/claude-opus-4.6"
+		at     = "  " + fixtureTimeOut
+	)
+	completed := func(id string) sessions.Event { return childEnd(id, "completed", 1, nil) }
+	endedOn402 := childEnd(childA, "failed", 1, func(e *events.ChildAgentEnd) { e.FailurePhase, e.HTTPStatus = "http", ptrInt64(402) })
+	exitOne := func(child string) sessions.Event {
+		return eventRecord(events.KindToolExecEnd, events.ToolExecEnd{
+			SubjectKind: "tool", Subject: "vcs_diff", ExitCode: 1, DurationMs: 5, InvocationID: turn1, ChildInvocationID: child,
+		})
+	}
+	tests := []struct {
+		name  string
+		root  []sessions.Record
+		files map[string][]sessions.Record
+		raw   string
+		want  string
+	}{
+		{
+			name: "a nested child's failure names the nested child and sorts above other errors",
+			root: []sessions.Record{exitOne(""), incidentChildStart(childA, ""), incidentChildStart(childB, childA), completed(childB), completed(childA)},
+			files: map[string][]sessions.Record{
+				childA: {textMsg("user", "a")},
+				childB: {textMsg("user", "b"), paymentRefused(429), paymentRefused(402), paymentRefused(402)},
+			},
+			want: "agents with failures:\n" + labelB + ": HTTP 429, HTTP 402, errors=3\n  root: errors=1\n" +
+				"findings: 4 (error: 4, warning: 0, info: 0)\n\n" +
+				"  [error] tool_exec_end" + at + "  root  failed_tool=vcs_diff subject_kind=tool invocation_id=" + turn1 + " duration_ms=5 exit_code=1\n" +
+				"  [error] provider_request_failed" + at + labelB + "  phase=http reason=http_error http_status=429 error_detail=\"Insufficient credits\"\n" +
+				strings.Repeat("  [error] provider_request_failed"+at+labelB+"  phase=http reason=http_error http_status=402 error_detail=\"Insufficient credits\"\n", 2),
+		},
+		{
+			name: "a round pairs only with a terminal of its own file",
+			root: []sessions.Record{
+				terminalEvent(turn1, turn1, events.TurnOutcomeCompleted, "", true), roundTripEvent(turn2, turn2),
+				incidentChildStart(childA, ""), completed(childA),
+			},
+			files: map[string][]sessions.Record{childA: {roundTripEvent(turn1, turn1), terminalEvent(turn2, turn2, events.TurnOutcomeCompleted, "", true)}},
+			want: "agents with failures:\n  root: errors=1\n" + labelA + ": errors=1\n" +
+				"findings: 2 (error: 2, warning: 0, info: 0)\n\n" +
+				"  [error] provider_round_trip" + at + "  root  reason=incomplete_round turn_id=" + turn2 + " round_id=" + turn2 + "\n" +
+				"  [error] provider_round_trip" + at + labelA + "  reason=incomplete_round turn_id=" + turn1 + " round_id=" + turn1 + "\n",
+		},
+		{
+			name:  "a record in the root file tagged with a child belongs to that child",
+			root:  []sessions.Record{incidentChildStart(childA, ""), exitOne(childA), completed(childA)},
+			files: map[string][]sessions.Record{childA: {textMsg("user", "a")}},
+			want: "agents with failures:\n" + labelA + ": errors=1\nfindings: 1 (error: 1, warning: 0, info: 0)\n\n" +
+				"  [error] tool_exec_end" + at + labelA + "  failed_tool=vcs_diff subject_kind=tool invocation_id=" + turn1 + " duration_ms=5 exit_code=1\n",
+		},
+		{
+			name: "a legacy child without a file gets a warning and no failure",
+			root: []sessions.Record{incidentChildStart(childA, ""), childEnd(childA, "failed", 3, nil)},
+			want: "findings: 1 (error: 0, warning: 1, info: 0)\n\n" +
+				"  [warning] child_agent_file" + at + labelA + "  reason=missing path=<children>/" + childA + ".json\n",
+		},
+		{
+			name: "a missing file still names the HTTP failure its end record holds",
+			root: []sessions.Record{incidentChildStart(childA, ""), endedOn402},
+			want: "agents with failures:\n" + labelA + ": HTTP 402, errors=0\nfindings: 1 (error: 0, warning: 1, info: 0)\n\n" +
+				"  [warning] child_agent_file" + at + labelA + "  reason=missing path=<children>/" + childA + ".json failure_phase=http http_status=402\n",
+		},
+		{
+			name: "an unreadable file is a warning",
+			root: []sessions.Record{incidentChildStart(childA, ""), completed(childA)},
+			raw:  "not a session\n",
+			want: "findings: 1 (error: 0, warning: 1, info: 0)\n\n" +
+				"  [warning] child_agent_file" + at + labelA + "  reason=unreadable: malformed path=<children>/" + childA + ".json\n",
+		},
+		{
+			name:  "a child with no end record never finished",
+			root:  []sessions.Record{incidentChildStart(childA, "")},
+			files: map[string][]sessions.Record{childA: {textMsg("user", "a")}},
+			want: "agents with failures:\n" + labelA + ": errors=1\nfindings: 1 (error: 1, warning: 0, info: 0)\n\n" +
+				"  [error] child_agent_start" + at + labelA + "  reason=no_end_record\n",
+		},
+		{
+			name: "an unrecovered rollback is an error and a clean one is not",
+			root: []sessions.Record{
+				incidentChildStart(childA, ""), childEnd(childA, "failed", 1, func(e *events.ChildAgentEnd) { e.RollbackOutcome = "unrecovered" }),
+				incidentChildStart(childB, ""), childEnd(childB, "failed", 1, func(e *events.ChildAgentEnd) { e.RollbackOutcome = "rolled_back" }),
+			},
+			files: map[string][]sessions.Record{childA: {textMsg("user", "a")}, childB: {textMsg("user", "b")}},
+			want: "agents with failures:\n" + labelA + ": errors=1\nfindings: 1 (error: 1, warning: 0, info: 0)\n\n" +
+				"  [error] child_agent_end" + at + labelA + "  reason=rollback_unrecovered\n",
+		},
+		{
+			name: "a repeated invocation id and a file without a start are info, and a refused tool is no finding",
+			root: []sessions.Record{incidentChildStart(childA, ""), incidentChildStart(childA, ""), toolRefusedEvent(childA, "bash", "not_available"), completed(childA)},
+			files: map[string][]sessions.Record{
+				childA: {textMsg("user", "a")}, "stray\x1b[2J": {textMsg("user", "b"), paymentRefused(402)},
+			},
+			want: "agents with failures:\n  child stray\\x1B[2J.json: HTTP 402, errors=1\n" +
+				"findings: 3 (error: 1, warning: 0, info: 2)\n\n" +
+				"  [info] child_agent_start" + at + labelA + "  reason=repeated_invocation_id\n" +
+				"  [info] child_agent_file  root  reason=no_start_record path=<children>/stray\\x1B[2J.json\n" +
+				"  [error] provider_request_failed" + at + "  child stray\\x1B[2J.json  phase=http reason=http_error http_status=402 error_detail=\"Insufficient credits\"\n",
+		},
+		{
+			name: "a file without a start keeps its failures and pairs its rounds alone",
+			root: []sessions.Record{roundTripEvent(turn1, turn1), terminalEvent(turn1, turn1, events.TurnOutcomeCompleted, "", true)},
+			files: map[string][]sessions.Record{
+				childB: {roundTripEvent(turn1, turn1), roundTripEvent(turn2, turn2), terminalEvent(turn2, turn2, events.TurnOutcomeCompleted, "", true), paymentRefused(402)},
+			},
+			want: "agents with failures:\n  child " + childB + ": HTTP 402, errors=2\n" +
+				"findings: 3 (error: 2, warning: 0, info: 1)\n\n" +
+				"  [info] child_agent_file  root  reason=no_start_record path=<children>/" + childB + ".json\n" +
+				"  [error] provider_round_trip" + at + "  child " + childB + "  reason=incomplete_round turn_id=" + turn1 + " round_id=" + turn1 + "\n" +
+				"  [error] provider_request_failed" + at + "  child " + childB + "  phase=http reason=http_error http_status=402 error_detail=\"Insufficient credits\"\n",
+		},
+		{
+			name: "an unreadable file without a start is info and a warning",
+			raw:  "not a session\n",
+			want: "findings: 2 (error: 0, warning: 1, info: 1)\n\n" +
+				"  [info] child_agent_file  root  reason=no_start_record path=<children>/" + childA + ".json\n" +
+				"  [warning] child_agent_file  child " + childA + "  reason=unreadable: malformed path=<children>/" + childA + ".json\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSession(t, "children", append([]sessions.Record{textMsg("user", "go")}, tt.root...))
+			for id, records := range tt.files {
+				writeChildFile(t, path, id, records...)
+			}
+			if tt.raw != "" {
+				if err := os.WriteFile(writeChildFile(t, path, childA), []byte(tt.raw), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := "session: " + path + "\nfolder: /some/folder\n" +
+				strings.ReplaceAll(tt.want, "<children>", filepath.Dir(childFilePath(path, childA)))
+			if got := runDoctor(t, path); got != want {
+				t.Fatalf("doctor =\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
+}
+
+func TestSessionsDoctor_JSONCountsTheFailuresOfAChildWithoutAStart(t *testing.T) {
+	path := writeSession(t, "orphan", []sessions.Record{textMsg("user", "go")})
+	writeChildFile(t, path, childA, roundTripEvent(turn1, turn1), paymentRefused(402))
+	type labels struct {
+		Agent, Kind, Reason, Provider string
+		ModelID                       string  `json:"model_id"`
+		HTTPStatuses                  []int64 `json:"http_statuses"`
+		Errors                        int
+	}
+	var report struct {
+		Agents, Findings []labels
+		Summary          struct{ Error, Warning, Info int }
+	}
+	if err := json.Unmarshal([]byte(runDoctor(t, path, "--json")), &report); err != nil {
+		t.Fatal(err)
+	}
+	wantAgents := []labels{{Agent: childA, HTTPStatuses: []int64{402}, Errors: 2}}
+	wantFindings := []labels{
+		{Agent: "root", Kind: "child_agent_file", Reason: "no_start_record"},
+		{Agent: childA, Kind: events.KindProviderRoundTrip, Reason: "incomplete_round"},
+		{Agent: childA, Kind: events.KindProviderRequestFailed, Reason: "http_error"},
+	}
+	if !reflect.DeepEqual(report.Agents, wantAgents) || !reflect.DeepEqual(report.Findings, wantFindings) {
+		t.Fatalf("JSON agents = %+v findings = %+v, want %+v and %+v", report.Agents, report.Findings, wantAgents, wantFindings)
+	}
+	if report.Summary.Error != 2 || report.Summary.Warning != 0 || report.Summary.Info != 1 {
+		t.Fatalf("JSON summary = %+v, want the child's two errors and the info finding", report.Summary)
+	}
+}
+
+func TestSessionsReports_ChildModelCannotWriteTerminalControls(t *testing.T) {
+	start := incidentChildStart(childA, "")
+	start.Payload = json.RawMessage(strings.Replace(string(start.Payload), `"openrouter"`, `"p\u001b[1m\nroot"`, 1))
+	path := writeSession(t, "controls", []sessions.Record{textMsg("user", "go"), start})
+	for _, out := range []string{runDoctor(t, path), runPermissions(t, path)} {
+		if want := "child " + childA + ` p\x1B[1m\x0Aroot/anthropic/claude-opus-4.6`; !strings.Contains(out, want) || strings.Contains(out, "\x1b") {
+			t.Fatalf("report does not escape the child's provider:\n%q", out)
+		}
+	}
+}
+
+func TestSessionsPermissions_GroupsEachChildApartFromThePrompts(t *testing.T) {
+	rootOnly := "folder: /some/folder\n" +
+		"prompts shown: 1 (granted: 1, denied: 0, pending: 0)\n\n" +
+		"  1. [granted] tool  general_agent  scope=/some/folder  grant=allow_once\n\n" +
+		"non-prompted authorizations: 1 (grant: 0, cache: 0, mode_auto: 1, declared_scope: 0, declared_command: 0, open_read: 0, confined: 0, system_one_check: 0)\n" +
+		"refused before approval: 1 (blocked_path: 1, protected_state: 0)\n\n" +
+		"System One checks: 0 (allowed: 0, declined: 0, failed: 0, skipped: 0)\n" +
+		"failed by reason: credits: 0, auth: 0, rate_limited: 0, timeout: 0, server: 0, network: 0, malformed: 0, no_key: 0\n" +
+		"skipped by reason: paused: 0, text: 0, blocked_paths_unavailable: 0, substitution: 0, blocked_path: 0, wrapper: 0, program_location: 0, shell_shape: 0\n\n" +
+		"explicit revocation requests: 0\n"
+	path := writeSession(t, "rootonly", incidentRootRecords())
+	if got, want := runPermissions(t, path), "session: "+path+"\n"+rootOnly; got != want {
+		t.Fatalf("root-only permissions =\n%s\nwant\n%s", got, want)
+	}
+
+	path = incidentSession(t)
+	want := "session: " + path + "\n" + rootOnly +
+		"\nchild agents: 1 (nothing below is a prompt)\n  " + incidentLabel + "\n" +
+		"    non-prompted decisions: 3 (grant: 0, cache: 0, mode_auto: 0, declared_scope: 1, declared_command: 0, open_read: 2, confined: 0, system_one_check: 0)\n" +
+		"    refused before approval: 1 (blocked_path: 0, protected_state: 1)\n" +
+		"    denied because a child agent cannot ask: 1\n" +
+		"    refused tools: bash not_available:2,edit read_only_child:1\n" +
+		"    failed nested starts: denied:1\n"
+	if got := runPermissions(t, path); got != want {
+		t.Fatalf("permissions =\n%s\nwant\n%s", got, want)
+	}
+
+	var report struct {
+		Prompts []json.RawMessage `json:"prompts"`
+		Agents  []struct {
+			Agent, Provider string
+			ModelID         string                    `json:"model_id"`
+			NonPrompted     map[string]int            `json:"non_prompted"`
+			Refused         map[string]int            `json:"refused"`
+			DeniedNoAsk     int                       `json:"denied_without_asking"`
+			RefusedTools    map[string]map[string]int `json:"refused_tools"`
+			FailedStarts    map[string]int            `json:"failed_nested_starts"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(runPermissions(t, path, "--json")), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Prompts) != 1 || len(report.Agents) != 1 {
+		t.Fatalf("JSON has %d prompts and %d agents, want one of each", len(report.Prompts), len(report.Agents))
+	}
+	a := report.Agents[0]
+	if a.Agent != childA || a.Provider != "openrouter" || a.ModelID != "anthropic/claude-opus-4.6" || a.NonPrompted["open_read"] != 2 ||
+		a.NonPrompted["declared_scope"] != 1 || a.Refused["protected_state"] != 1 || a.DeniedNoAsk != 1 ||
+		!reflect.DeepEqual(a.RefusedTools, map[string]map[string]int{"bash": {"not_available": 2}, "edit": {"read_only_child": 1}}) ||
+		!reflect.DeepEqual(a.FailedStarts, map[string]int{"denied": 1}) {
+		t.Fatalf("JSON child group = %+v", a)
+	}
+}
+
+func TestSessionsPermissions_SeparatesTwoChildren(t *testing.T) {
+	path := writeSession(t, "two", []sessions.Record{
+		textMsg("user", "go"), incidentChildStart(childA, ""), incidentChildStart(childB, childA),
+		matchedEvent(childB, "read", "once", "cache"), toolRefusedEvent(childA, "bash", "not_available"), startFailedEvent(childB, "no_model"),
+	})
+	out := runPermissions(t, path)
+	groupA, groupB, ok := strings.Cut(out[strings.Index(out, "\nchild agents: 2 "):], "  child "+childB)
+	if !ok || !strings.Contains(groupA, "child "+childA) || !strings.Contains(groupA, "non-prompted decisions: 0 ") ||
+		!strings.Contains(groupA, "refused tools: bash not_available:1\n") || !strings.Contains(groupA, "failed nested starts: none\n") {
+		t.Fatalf("first child's group is wrong:\n%s", out)
+	}
+	if !strings.Contains(groupB, "non-prompted decisions: 1 (grant: 0, cache: 1,") || !strings.Contains(groupB, "refused tools: none\n") ||
+		!strings.Contains(groupB, "failed nested starts: no_model:1\n") {
+		t.Fatalf("second child's group is wrong:\n%s", out)
 	}
 }

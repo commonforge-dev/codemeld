@@ -13,12 +13,11 @@ import (
 var testSystemOneChoices = []SystemOneChoice{
 	{Name: "openrouter:typesafe/jev-1.13", Provider: "openrouter", ModelID: "typesafe/jev-1.13"},
 	{Name: "venice:jev-latest", Provider: "venice", ModelID: "jev-latest"},
-	{Name: "openrouter:liquid/d1", Provider: "openrouter", ModelID: "liquid/d1"},
 }
 
 const (
-	systemOneChoicesText = "choices: off, openrouter:typesafe/jev-1.13, venice:jev-latest, openrouter:liquid/d1"
-	systemOneUsage       = "usage: /systemone <off|openrouter:typesafe/jev-1.13|venice:jev-latest|openrouter:liquid/d1>"
+	systemOneChoicesText = "choices: off, openrouter:typesafe/jev-1.13, venice:jev-latest"
+	systemOneUsage       = "usage: /systemone <off|openrouter:typesafe/jev-1.13|venice:jev-latest>"
 )
 
 type fakeSystemOne struct {
@@ -83,8 +82,8 @@ func TestSystemOneHandler_Status(t *testing.T) {
 			"System One: openrouter:typesafe/jev-1.13 (provider openrouter, model typesafe/jev-1.13); applies only in Plan and Auto edits; API key: configured; " + systemOneChoicesText},
 		{"venice without key", "venice:jev-latest", map[string]bool{"openrouter": true}, "",
 			"System One: venice:jev-latest (provider venice, model jev-latest); applies only in Plan and Auto edits; API key: none, run /connect venice; " + systemOneChoicesText},
-		{"appended status line", "openrouter:liquid/d1", map[string]bool{"openrouter": true}, "System One check paused for this session: credits",
-			"System One: openrouter:liquid/d1 (provider openrouter, model liquid/d1); applies only in Plan and Auto edits; API key: configured; " + systemOneChoicesText + "; System One check paused for this session: credits"},
+		{"appended status line", "venice:jev-latest", map[string]bool{"venice": true}, "System One check paused for this session: credits",
+			"System One: venice:jev-latest (provider venice, model jev-latest); applies only in Plan and Auto edits; API key: configured; " + systemOneChoicesText + "; System One check paused for this session: credits"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -104,7 +103,7 @@ func TestSystemOneHandler_Status(t *testing.T) {
 func TestSystemOneHandler_Selections(t *testing.T) {
 	for _, tc := range []struct{ arg, want string }{
 		{"venice:jev-latest", "System One set to venice:jev-latest"},
-		{"openrouter:liquid/d1", "System One set to openrouter:liquid/d1"},
+		{"openrouter:typesafe/jev-1.13", "System One set to openrouter:typesafe/jev-1.13"},
 		{"off", "System One turned off"},
 	} {
 		t.Run(tc.arg, func(t *testing.T) {
@@ -133,6 +132,7 @@ func TestSystemOneHandler_Refusals(t *testing.T) {
 		{"unknown name", "foo", map[string]bool{"openrouter": true}, systemOneUsage},
 		{"bare provider", "openrouter", map[string]bool{"openrouter": true}, systemOneUsage},
 		{"wrong case", "VENICE:jev-latest", map[string]bool{"venice": true}, systemOneUsage},
+		{"retired model", "openrouter:liquid/d1", map[string]bool{"openrouter": true}, systemOneUsage},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -225,23 +225,23 @@ func TestSystemOnePicker_RowsSelectionAndHeader(t *testing.T) {
 		header   string
 	}{
 		{"off", "off", map[string]bool{"openrouter": true, "venice": true}, "",
-			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1"}, 0,
+			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest"}, 0,
 			"System One: off; applies only in Plan and Auto edits"},
-		{"model with key", "openrouter:liquid/d1", map[string]bool{"openrouter": true, "venice": true}, "",
-			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1"}, 3,
-			"System One: openrouter:liquid/d1 (provider openrouter, model liquid/d1); applies only in Plan and Auto edits; API key: configured"},
+		{"model with key", "venice:jev-latest", map[string]bool{"openrouter": true, "venice": true}, "",
+			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest"}, 2,
+			"System One: venice:jev-latest (provider venice, model jev-latest); applies only in Plan and Auto edits; API key: configured"},
 		{"current without key", "venice:jev-latest", map[string]bool{"openrouter": true}, "",
-			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest  no API key, run /connect venice", "openrouter:liquid/d1"}, 2,
+			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest  no API key, run /connect venice"}, 2,
 			"System One: venice:jev-latest (provider venice, model jev-latest); applies only in Plan and Auto edits; API key: none, run /connect venice"},
 		{"paused", "openrouter:typesafe/jev-1.13", map[string]bool{"openrouter": true}, "System One check paused for this session: credits",
-			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest  no API key, run /connect venice", "openrouter:liquid/d1"}, 1,
+			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest  no API key, run /connect venice"}, 1,
 			"System One: openrouter:typesafe/jev-1.13 (provider openrouter, model typesafe/jev-1.13); applies only in Plan and Auto edits; API key: configured; System One check paused for this session: credits"},
 		{"paused while off", "off", nil, "System One check paused for this session: credits",
-			[]string{"off", "openrouter:typesafe/jev-1.13  no API key, run /connect openrouter", "venice:jev-latest  no API key, run /connect venice", "openrouter:liquid/d1  no API key, run /connect openrouter"}, 0,
+			[]string{"off", "openrouter:typesafe/jev-1.13  no API key, run /connect openrouter", "venice:jev-latest  no API key, run /connect venice"}, 0,
 			"System One: off; applies only in Plan and Auto edits; System One check paused for this session: credits"},
 		{"unmatched current", "openrouter:retired/x", map[string]bool{"openrouter": true, "venice": true}, "",
-			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1"}, 0,
-			"System One: openrouter:retired/x; applies only in Plan and Auto edits"},
+			[]string{"off", "openrouter:typesafe/jev-1.13", "venice:jev-latest"}, 0,
+			"System One: openrouter:retired/x is no longer available, so no check runs; choose another model or off; applies only in Plan and Auto edits"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -380,7 +380,7 @@ func TestSystemOnePicker_EnterConfirmsTheHighlightedRow(t *testing.T) {
 	})
 
 	t.Run("current value", func(t *testing.T) {
-		f := &fakeSystemOne{current: "openrouter:liquid/d1", keys: map[string]bool{"venice": true}}
+		f := &fakeSystemOne{current: "openrouter:typesafe/jev-1.13", keys: map[string]bool{"venice": true}}
 		a, list := openSystemOnePicker(t, f)
 		pressPickerKeys(list, tcell.KeyEnter)
 		if len(f.sets) != 0 || a.transcript.notice != "" || a.SystemOnePickerOpen() {
@@ -439,7 +439,7 @@ func TestSystemOnePicker_LongRowWrapsWholeAndHeaderGivesWayFirst(t *testing.T) {
 	f := &fakeSystemOne{current: "off", keys: map[string]bool{"openrouter": true}, status: "System One check paused for this session: out of credits on venice"}
 	a, _ := openSystemOnePicker(t, f)
 	page := a.pages.GetPage(systemOnePickerPage)
-	rows := "offopenrouter:typesafe/jev-1.13venice:jev-latestnoAPIkey,run/connectveniceopenrouter:liquid/d1"
+	rows := "offopenrouter:typesafe/jev-1.13venice:jev-latestnoAPIkey,run/connectvenice"
 	for _, height := range []int{30, 9} {
 		got := drawnPickerText(t, page, 30, height)
 		if !strings.HasSuffix(got, rows) || !strings.HasPrefix(got, "SystemOne:") {

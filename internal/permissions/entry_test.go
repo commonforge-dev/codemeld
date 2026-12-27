@@ -79,6 +79,26 @@ func TestParseEntry_Valid(t *testing.T) {
 			want: PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "project"},
 		},
 		{
+			name: "tool web_search global Exa host",
+			raw: map[string]any{
+				"kind":       "tool",
+				"subject":    "web_search",
+				"host_scope": "mcp.exa.ai",
+				"grant_kind": "global",
+			},
+			want: PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "global"},
+		},
+		{
+			name: "legacy web_search project host is still canonicalized",
+			raw: map[string]any{
+				"kind":       "tool",
+				"subject":    "web_search",
+				"host_scope": "MCP.Exa.AI.",
+				"grant_kind": "project",
+			},
+			want: PermissionEntry{Kind: "tool", Subject: "web_search", HostScope: "mcp.exa.ai", GrantKind: "project"},
+		},
+		{
 			name: "tool web_fetch project host is an IP literal",
 			raw: map[string]any{
 				"kind":       "tool",
@@ -259,9 +279,59 @@ func TestParseEntry_Rejects(t *testing.T) {
 			want: "requires grant_kind",
 		},
 		{
-			name: "host grant with global grant_kind",
-			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": "mcp.exa.ai", "grant_kind": "global"},
+			name: "web_fetch grant with global grant_kind",
+			raw:  map[string]any{"kind": "tool", "subject": "web_fetch", "host_scope": "mcp.exa.ai", "grant_kind": "global"},
 			want: "requires grant_kind",
+		},
+		{
+			name: "global search grant at another host",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": "docs.example.com", "grant_kind": "global"},
+			want: "requires exactly",
+		},
+		{
+			name: "global search grant with a wildcard host",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": "*", "grant_kind": "global"},
+			want: "requires exactly",
+		},
+		{
+			name: "global search grant with a malformed host",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": "exa mple.com", "grant_kind": "global"},
+			want: "requires exactly",
+		},
+		{
+			name: "global search grant with an uppercase host",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": "MCP.exa.ai", "grant_kind": "global"},
+			want: "requires exactly",
+		},
+		{
+			name: "global search grant with a trailing-dot host",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": "mcp.exa.ai.", "grant_kind": "global"},
+			want: "requires exactly",
+		},
+		{
+			name: "global search grant missing host_scope",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "grant_kind": "global"},
+			want: "requires host_scope",
+		},
+		{
+			name: "global search grant with a non-string host_scope",
+			raw:  map[string]any{"kind": "tool", "subject": "web_search", "host_scope": 7, "grant_kind": "global"},
+			want: "must be a string",
+		},
+		{
+			name: "global search grant carrying path_scope",
+			raw: map[string]any{
+				"kind": "tool", "subject": "web_search", "host_scope": "mcp.exa.ai", "path_scope": "*", "grant_kind": "global",
+			},
+			want: "must not set path_scope",
+		},
+		{
+			name: "global search grant carrying argument_hash",
+			raw: map[string]any{
+				"kind": "tool", "subject": "web_search", "host_scope": "mcp.exa.ai", "grant_kind": "global",
+				"argument_hash": literalHash("web_search"),
+			},
+			want: "only allowed for literal",
 		},
 		{
 			name: "host grant with session grant_kind",

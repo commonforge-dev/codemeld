@@ -1,9 +1,11 @@
 package sessionreport
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"codemeld.dev/codemeld/internal/events"
@@ -168,6 +170,17 @@ type revocationRow struct {
 	ArgumentHash string `json:"argument_hash,omitempty"`
 }
 
+type childPermissions struct {
+	Agent               string                    `json:"agent"`
+	Provider            string                    `json:"provider,omitempty"`
+	ModelID             string                    `json:"model_id,omitempty"`
+	NonPrompted         nonPromptedCounts         `json:"non_prompted"`
+	Refused             refusedCounts             `json:"refused"`
+	DeniedWithoutAsking int                       `json:"denied_without_asking"`
+	RefusedTools        map[string]map[string]int `json:"refused_tools"`
+	FailedNestedStarts  map[string]int            `json:"failed_nested_starts"`
+}
+
 type permissionsReport struct {
 	Session     string            `json:"session"`
 	Folder      string            `json:"folder"`
@@ -179,6 +192,8 @@ type permissionsReport struct {
 	Refused     refusedCounts     `json:"refused"`
 	SystemOne   systemOneReport   `json:"system_one"`
 	Revocations []revocationRow   `json:"revocation_requests"`
+
+	Agents []*childPermissions `json:"agents,omitempty"`
 }
 
 func requestScope(subjectKind, pathScope, hostScope string) string {
@@ -314,19 +329,98 @@ func correlationKey(subjectKind, subject, scope, commandSubject, requestSubject 
 	return tupleKey{subjectKind: subjectKind, subject: requestSubject, scope: scope, identity: true}, true
 }
 
+func tallyMatch(n *nonPromptedCounts, refused *refusedCounts, source string) {
+	counts := map[string]*int{
+		"grant": &n.Grant, "cache": &n.Cache, "mode_auto": &n.ModeAuto, "declared_scope": &n.DeclaredScope,
+		"declared_command": &n.DeclaredCommand, "open_read": &n.OpenRead, "confined": &n.Confined,
+		"system_one_check": &n.SystemOneCheck, "blocked_path": &refused.BlockedPath, "protected_state": &refused.ProtectedState,
+	}
+	if count := counts[source]; count != nil {
+		*count++
+	}
+}
+
+func childPermissionGroups(sess *sessions.Session, rows []agentRow) []*childPermissions {
+	var groups []*childPermissions
+	group := func(id string) *childPermissions {
+		i := slices.IndexFunc(groups, func(g *childPermissions) bool { return g.Agent == id })
+		if i < 0 {
+			i = len(groups)
+			groups = append(groups, &childPermissions{Agent: id, RefusedTools: map[string]map[string]int{}, FailedNestedStarts: map[string]int{}})
+		}
+		return groups[i]
+	}
+	for _, row := range rows {
+		g := group(row.InvocationID)
+		g.Provider, g.ModelID = row.Provider, row.ModelID
+	}
+	for _, rec := range sess.Records {
+		ev, _ := rec.(sessions.Event)
+		var p struct {
+			events.ChildToolRefused
+			ChildInvocationID  string `json:"child_invocation_id"`
+			CallerInvocationID string `json:"caller_invocation_id"`
+			Outcome            string `json:"outcome"`
+			OutcomeSource      string `json:"outcome_source"`
+		}
+		if json.Unmarshal(ev.Payload, &p) != nil {
+			continue
+		}
+		switch {
+		case ev.Kind == events.KindPermissionMatched && p.ChildInvocationID != "":
+			g := group(p.ChildInvocationID)
+			tallyMatch(&g.NonPrompted, &g.Refused, p.OutcomeSource)
+		case ev.Kind == events.KindPermissionDecision && p.ChildInvocationID != "" && p.Outcome == outcomeDenied:
+			group(p.ChildInvocationID).DeniedWithoutAsking++
+		case ev.Kind == events.KindChildToolRefused:
+			g := group(p.InvocationID)
+			if g.RefusedTools[p.ToolName] == nil {
+				g.RefusedTools[p.ToolName] = map[string]int{}
+			}
+			g.RefusedTools[p.ToolName][p.Reason]++
+		case ev.Kind == events.KindChildAgentStartFailed:
+			group(p.CallerInvocationID).FailedNestedStarts[p.Reason]++
+		}
+	}
+	return groups
+}
+
+const agentRoot = "root"
+
+func agentLabel(agent, provider, modelID string) string {
+	if agent == agentRoot {
+		return agent
+	}
+	label := "child " + permissions.SingleLineControlEscape(agent)
+	if modelID != "" {
+		label += " " + permissions.SingleLineControlEscape(provider+"/"+modelID)
+	}
+	return label
+}
+
+func BuildPermissionsReport(path string, sess *sessions.Session) permissionsReport {
+	r, _ := BuildCheckedPermissionsReport(path, sess, func(string, string) error { return nil })
+	return r
+}
+
 // Only prompts already seen are queued, so a decision can never satisfy a prompt
 // shown after it. permission_matched records an authorization no human saw, so it
 // only feeds the tally; permission_revoke_requested is not an authorization at all.
-func BuildPermissionsReport(path string, sess *sessions.Session) permissionsReport {
+func BuildCheckedPermissionsReport(path string, sess *sessions.Session, check func(folder, file string) error) (permissionsReport, error) {
+	children, err := readChildAgents(path, sess, check)
+	if err != nil {
+		return permissionsReport{}, err
+	}
 	r := permissionsReport{
 		Session: path, Folder: sess.Metadata.Folder, Rows: []promptRow{}, Revocations: []revocationRow{},
 		SystemOne: systemOneReport{Allowed: []systemOneAllowedRow{}},
+		Agents:    childPermissionGroups(sess, children.rows),
 	}
 	unanswered := map[tupleKey][]int{}
 	var prior []storedGrant
 	for _, rec := range sess.Records {
 		ev, ok := rec.(sessions.Event)
-		if !ok {
+		if !ok || childInvocationID(ev) != "" {
 			continue
 		}
 		switch ev.Kind {
@@ -370,28 +464,7 @@ func BuildPermissionsReport(path string, sess *sessions.Session) permissionsRepo
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				continue
 			}
-			switch p.OutcomeSource {
-			case "grant":
-				r.NonPrompted.Grant++
-			case "cache":
-				r.NonPrompted.Cache++
-			case "mode_auto":
-				r.NonPrompted.ModeAuto++
-			case "declared_scope":
-				r.NonPrompted.DeclaredScope++
-			case "declared_command":
-				r.NonPrompted.DeclaredCommand++
-			case "open_read":
-				r.NonPrompted.OpenRead++
-			case "confined":
-				r.NonPrompted.Confined++
-			case "system_one_check":
-				r.NonPrompted.SystemOneCheck++
-			case "blocked_path":
-				r.Refused.BlockedPath++
-			case "protected_state":
-				r.Refused.ProtectedState++
-			}
+			tallyMatch(&r.NonPrompted, &r.Refused, p.OutcomeSource)
 		case events.KindPermissionSystemOneCheck:
 			var p events.PermissionSystemOneCheck
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
@@ -423,7 +496,7 @@ func BuildPermissionsReport(path string, sess *sessions.Session) permissionsRepo
 			r.Pending++
 		}
 	}
-	return r
+	return r, nil
 }
 
 // The tally and the revocation count are printed even when they are zero, because
@@ -445,8 +518,7 @@ func RenderPermissions(w io.Writer, r permissionsReport) {
 			_, _ = fmt.Fprintln(w, line)
 		}
 	}
-	_, _ = fmt.Fprintf(w, "\nnon-prompted authorizations: %d (grant: %d, cache: %d, mode_auto: %d, declared_scope: %d, declared_command: %d, open_read: %d, confined: %d, system_one_check: %d)\n",
-		r.NonPrompted.total(), r.NonPrompted.Grant, r.NonPrompted.Cache, r.NonPrompted.ModeAuto, r.NonPrompted.DeclaredScope, r.NonPrompted.DeclaredCommand, r.NonPrompted.OpenRead, r.NonPrompted.Confined, r.NonPrompted.SystemOneCheck)
+	_, _ = fmt.Fprintf(w, "\nnon-prompted authorizations: %s\n", formatNonPrompted(r.NonPrompted))
 	_, _ = fmt.Fprintf(w, "refused before approval: %d (blocked_path: %d, protected_state: %d)\n",
 		r.Refused.BlockedPath+r.Refused.ProtectedState, r.Refused.BlockedPath, r.Refused.ProtectedState)
 
@@ -472,6 +544,31 @@ func RenderPermissions(w io.Writer, r permissionsReport) {
 		}
 		_, _ = fmt.Fprintln(w, line)
 	}
+	renderChildPermissions(w, r.Agents)
+}
+
+func renderChildPermissions(w io.Writer, agents []*childPermissions) {
+	if len(agents) > 0 {
+		_, _ = fmt.Fprintf(w, "\nchild agents: %d (nothing below is a prompt)\n", len(agents))
+	}
+	for _, a := range agents {
+		refusedTools := map[string]int{}
+		for tool, reasons := range a.RefusedTools {
+			for reason, n := range reasons {
+				refusedTools[tool+" "+reason] = n
+			}
+		}
+		_, _ = fmt.Fprintf(w, "  %s\n    non-prompted decisions: %s\n    refused before approval: %d (blocked_path: %d, protected_state: %d)\n    denied because a child agent cannot ask: %d\n    refused tools: %s\n    failed nested starts: %s\n",
+			agentLabel(a.Agent, a.Provider, a.ModelID), formatNonPrompted(a.NonPrompted),
+			a.Refused.BlockedPath+a.Refused.ProtectedState, a.Refused.BlockedPath, a.Refused.ProtectedState,
+			a.DeniedWithoutAsking, cmp.Or(formatOutcomes(outcomeCounts(refusedTools)), "none"),
+			cmp.Or(formatOutcomes(outcomeCounts(a.FailedNestedStarts)), "none"))
+	}
+}
+
+func formatNonPrompted(n nonPromptedCounts) string {
+	return fmt.Sprintf("%d (grant: %d, cache: %d, mode_auto: %d, declared_scope: %d, declared_command: %d, open_read: %d, confined: %d, system_one_check: %d)",
+		n.total(), n.Grant, n.Cache, n.ModeAuto, n.DeclaredScope, n.DeclaredCommand, n.OpenRead, n.Confined, n.SystemOneCheck)
 }
 
 func rowDetail(row promptRow) string {

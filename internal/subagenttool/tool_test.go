@@ -1,6 +1,8 @@
 package subagenttool
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,7 @@ import (
 
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/filetools"
+	"codemeld.dev/codemeld/internal/fserrors"
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
@@ -233,6 +236,12 @@ func (h *harness) childRecords(t *testing.T) (starts []events.ChildAgentStart, e
 	if _, _, err := h.store.Flush(context.Background()); err != nil {
 		t.Fatalf("Store.Flush() error = %v", err)
 	}
+	return h.committedChildRecords(t)
+}
+
+// committedChildRecords flushes nothing, so it sees only what the tool itself put on disk.
+func (h *harness) committedChildRecords(t *testing.T) (starts []events.ChildAgentStart, ends []events.ChildAgentEnd, raw []byte) {
+	t.Helper()
 	raw, err := os.ReadFile(h.sessionPath)
 	if err != nil {
 		t.Fatalf("session file not written: %v", err)
@@ -1007,7 +1016,7 @@ func TestGeneralAgent_ConfinementLeavesPermittedCallsInTheSameRoundIntact(t *tes
 // directly, since no loop-level test can.
 func TestConfinedDispatcher_DispatchRefusesANonPinnedNameDirectly(t *testing.T) {
 	inner := &stubDispatcher{}
-	d := &confinedDispatcher{inner: inner, permitted: childPermittedTools(nil, false)}
+	d := &confinedDispatcher{inner: inner, permitted: childPermittedTools(nil, false), refused: func(turn.AssembledToolCall, string) {}}
 
 	res, err := d.Dispatch(t.Context(), turn.AssembledToolCall{ID: "call-1", Name: "bash"})
 	if err != nil {
@@ -1052,7 +1061,7 @@ func TestConfinedDispatcher_ChildOnlyRefusalSetsRefused(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &confinedDispatcher{inner: &stubDispatcher{}, permitted: childPermittedTools(nil, tc.readOnly)}
+			d := &confinedDispatcher{inner: &stubDispatcher{}, permitted: childPermittedTools(nil, tc.readOnly), refused: func(turn.AssembledToolCall, string) {}}
 			call := turn.AssembledToolCall{ID: "call-1", Name: tc.tool}
 
 			plan := d.Plan([]turn.AssembledToolCall{call}, 1)
@@ -1409,11 +1418,13 @@ func TestGeneralAgent_StartRecordsTheChildsEffortAndWhetherItsModelDiffers(t *te
 	for _, tc := range []struct {
 		name       string
 		extra      map[string]any
+		chosen     bool
 		wantEffort string
 		wantChosen bool
 	}{
 		{name: "model omitted", extra: nil, wantEffort: "high", wantChosen: false},
 		{name: "parent's exact selection", extra: map[string]any{"model": "openai/gpt-5.5", "effort": "high"}, wantEffort: "high", wantChosen: false},
+		{name: "selection chosen by the user", chosen: true, wantEffort: "high", wantChosen: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -1421,6 +1432,7 @@ func TestGeneralAgent_StartRecordsTheChildsEffortAndWhetherItsModelDiffers(t *te
 			h.deps.Snapshot = func(ctx context.Context) (Snapshot, bool) {
 				snap, ok := parentSnapshot(ctx)
 				snap.SupportedEffort = func(string, string) []string { return []string{"high", "xhigh"} }
+				snap.Chosen = tc.chosen
 				return snap, ok
 			}
 
@@ -4012,5 +4024,785 @@ func TestGeneralAgent_AWritableFolderHoldingTheCodemeldHomeDoesNotStopAProjectOn
 	res, err := l.h.tool().Invoke(t.Context(), callArgs("do it", "a.txt"))
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Invoke = %+v (stderr %q, err %v), want a project-only child started", res, res.Stderr, err)
+	}
+}
+
+func reasoningChunk(text string) []byte {
+	return []byte(fmt.Sprintf(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"reasoning":%q},"finish_reason":""}]}`, text))
+}
+
+func (h *harness) childFolder() string {
+	return strings.TrimSuffix(h.sessionPath, ".json") + ".children"
+}
+
+func (h *harness) childFile(t *testing.T, invocation string) []sessions.Record {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.childFolder(), invocation+".json"))
+	if err != nil {
+		t.Fatalf("read child file: %v", err)
+	}
+	session, err := sessions.Unmarshal(data)
+	if err != nil {
+		t.Fatalf("parse child file: %v", err)
+	}
+	if session.Metadata.ID != invocation || session.Metadata.Folder != h.dir {
+		t.Fatalf("child metadata = %+v, want id %s and folder %s", session.Metadata, invocation, h.dir)
+	}
+	return session.Records
+}
+
+func (h *harness) wantChildFiles(t *testing.T, invocations ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(h.childFolder())
+	if err != nil {
+		t.Fatalf("read children folder: %v", err)
+	}
+	var got, want []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	for _, id := range invocations {
+		want = append(want, id+".json")
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("children folder holds %v, want exactly %v", got, want)
+	}
+}
+
+func (h *harness) moveChildFolderAway(t *testing.T) (restore func()) {
+	t.Helper()
+	away := h.childFolder() + ".away"
+	if err := os.Rename(h.childFolder(), away); err != nil {
+		t.Errorf("move the children folder away: %v", err)
+	}
+	return func() {
+		if err := os.Rename(away, h.childFolder()); err != nil {
+			t.Errorf("restore the children folder: %v", err)
+		}
+	}
+}
+
+func swapChildFlush(t *testing.T, fn func(*sessions.Store, context.Context) error) {
+	t.Helper()
+	original := flushChildStore
+	flushChildStore = func(store *sessions.Store, ctx context.Context) (fserrors.Category, sessions.WriteReason, error) {
+		return "", sessions.ReasonNone, fn(store, ctx)
+	}
+	t.Cleanup(func() { flushChildStore = original })
+}
+
+func transcript(records []sessions.Record) (messages []string, kinds map[string]int) {
+	kinds = map[string]int{}
+	for _, rec := range records {
+		switch r := rec.(type) {
+		case sessions.Event:
+			kinds[r.Kind]++
+		case sessions.Message:
+			line := r.Role + ": " + r.Content.Text()
+			if r.Reasoning != nil {
+				line += " | thought: " + r.Reasoning.Text
+			}
+			for _, call := range r.ToolCalls {
+				line += " | call: " + string(call.Raw)
+			}
+			messages = append(messages, line)
+		}
+	}
+	return messages, kinds
+}
+
+func lastEvent(t *testing.T, records []sessions.Record) (kind string, payload map[string]any) {
+	t.Helper()
+	if len(records) == 0 {
+		t.Fatal("no records on disk")
+	}
+	ev, ok := records[len(records)-1].(sessions.Event)
+	if !ok {
+		t.Fatalf("last record = %+v, want an event", records[len(records)-1])
+	}
+	if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+		t.Fatalf("decode %s: %v", ev.Kind, err)
+	}
+	return ev.Kind, payload
+}
+
+const (
+	childFlushLine = "general_agent: the child agent's session file could not be completed: "
+	childRunLine   = "general_agent: the child agent failed: "
+	childEndLine   = "general_agent: the child agent's outcome could not be recorded in the session: "
+)
+
+func TestGeneralAgent_WritesTheWholeChildTranscriptToItsOwnFile(t *testing.T) {
+	h := newHarness(t,
+		streamRound(reasoningChunk("I should look"), toolCallChunkWithArgs("call_1", "read", `{"path":"notes.txt"}`)),
+		streamRound(reasoningChunk("now I know"), contentChunk("the answer"), finishChunk()),
+	)
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("look it up"))
+	if err != nil || res.ExitCode != 0 || len(res.Stderr) != 0 {
+		t.Fatalf("Invoke = %+v, %v, want a clean completion", res, err)
+	}
+
+	start, _, _ := h.onePair(t)
+	h.wantChildFiles(t, start.InvocationID)
+	messages, kinds := transcript(h.childFile(t, start.InvocationID))
+	if len(messages) != 4 {
+		t.Fatalf("child messages = %q, want instruction, tool call, result and reply", messages)
+	}
+	for i, want := range [][]string{
+		{"user: look it up"},
+		{"assistant: ", "thought: I should look", `"name":"read"`, `notes.txt`},
+		{"tool: ok"},
+		{"assistant: the answer", "thought: now I know"},
+	} {
+		for _, part := range want {
+			if !strings.Contains(messages[i], part) {
+				t.Errorf("child message %d = %q, want it to hold %q", i, messages[i], part)
+			}
+		}
+	}
+	if kinds["provider_round_trip"] != 2 || kinds["model_response"] != 1 || kinds["turn_latency"] != 1 || kinds["turn_terminal"] == 0 {
+		t.Errorf("child events = %v, want both round trips, one model_response, one turn_latency and a turn_terminal", kinds)
+	}
+}
+
+func TestGeneralAgent_ACancelledChildsFileEndsWithItsTerminalRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry bool
+	}{{name: "written by the run"}, {name: "written by the final flush", retry: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := newHarness(t, streamRound(toolCallChunkWithArgs("call_1", "read", `{"path":"a.txt"}`)))
+			var restore func()
+			h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+				return &createOrOKDispatcher{onCall: func() {
+					if tc.retry {
+						restore = h.moveChildFolderAway(t)
+					}
+					cancel()
+				}}
+			}
+			if tc.retry {
+				original := flushChildStore
+				swapChildFlush(t, func(store *sessions.Store, ctx context.Context) error {
+					restore()
+					_, _, err := original(store, ctx)
+					return err
+				})
+			}
+
+			res, err := h.tool().Invoke(ctx, callArgs("look it up"))
+			if err != nil {
+				t.Fatalf("Invoke error = %v, want nil", err)
+			}
+			if !strings.Contains(string(res.Stdout), "child agent cancelled") || len(res.Stderr) != 0 {
+				t.Fatalf("result = %q / %q, want the cancelled outcome and nothing on stderr", res.Stdout, res.Stderr)
+			}
+
+			start, _, _ := h.onePair(t)
+			records := h.childFile(t, start.InvocationID)
+			kind, payload := lastEvent(t, records)
+			if kind != "turn_terminal" || payload["outcome"] != "cancelled" {
+				t.Fatalf("last child record = %s %v, want a cancelled turn_terminal", kind, payload)
+			}
+			if _, kinds := transcript(records); kinds["provider_round_trip"] != 1 {
+				t.Fatalf("child events = %v, want the last round's round trip", kinds)
+			}
+		})
+	}
+}
+
+type cancellingDecoder struct {
+	sliceDecoder
+	cancel context.CancelFunc
+}
+
+func (d *cancellingDecoder) Next() bool {
+	if d.sliceDecoder.Next() {
+		return true
+	}
+	d.cancel()
+	return false
+}
+
+func (d *cancellingDecoder) Err() error { return context.Canceled }
+
+func TestGeneralAgent_AChildCancelledMidStreamRecordsItsLastRound(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := newHarness(t, func() (provider.Response, error) {
+		dec := &cancellingDecoder{sliceDecoder{events: [][]byte{contentChunk("partial")}}, cancel}
+		return provider.Response{Stream: ssestream.NewStream[openai.ChatCompletionChunk](dec, nil)}, nil
+	})
+
+	res, err := h.tool().Invoke(ctx, callArgs("look it up"))
+	if err != nil || !strings.Contains(string(res.Stdout), "child agent cancelled") {
+		t.Fatalf("Invoke = %q, %v, want the cancelled outcome", res.Stdout, err)
+	}
+	start, _, _ := h.onePair(t)
+	records := h.childFile(t, start.InvocationID)
+	if kind, payload := lastEvent(t, records); kind != "turn_terminal" || payload["outcome"] != "cancelled" {
+		t.Fatalf("last child record = %s %v, want a cancelled turn_terminal", kind, payload)
+	}
+	if kind, payload := lastEvent(t, records[:len(records)-1]); kind != "provider_round_trip" || payload["chunks"] != 1.0 {
+		t.Fatalf("record before it = %s %v, want the interrupted round's provider_round_trip", kind, payload)
+	}
+	if _, kinds := transcript(records); kinds["provider_round_trip"] != 1 {
+		t.Fatalf("child events = %v, want one round trip", kinds)
+	}
+}
+
+func TestGeneralAgent_ACancelledChildWhoseFileStaysUnwritableReportsBoth(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := newHarness(t, streamRound(toolCallChunk("call_1", "read")))
+	h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+		return &createOrOKDispatcher{onCall: func() {
+			h.moveChildFolderAway(t)
+			cancel()
+		}}
+	}
+
+	res, err := h.tool().Invoke(ctx, callArgs("look it up"))
+	if err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	if res.ExitCode != 1 || !strings.Contains(string(res.Stdout), "child agent cancelled") {
+		t.Fatalf("result = exit %d, %q, want the cancelled outcome", res.ExitCode, res.Stdout)
+	}
+	if got := string(res.Stderr); !strings.HasPrefix(got, childFlushLine) || strings.Count(got, "\n") != 1 {
+		t.Fatalf("stderr = %q, want only the final-flush line", got)
+	}
+	if _, end, _ := h.onePair(t); end.Reason != "cancelled" {
+		t.Fatalf("end reason = %q, want cancelled", end.Reason)
+	}
+}
+
+func TestGeneralAgent_ANestedChildsFileJoinsTheRootsFolder(t *testing.T) {
+	h := newHarness(t,
+		streamRound(toolCallChunkWithArgs("call_1", ToolName, `{"instructions":"nested work","files":["a.txt"]}`)),
+		streamRound(contentChunk("nested reply"), finishChunk()),
+		streamRound(contentChunk("outer reply"), finishChunk()),
+	)
+	tool := h.tool()
+	h.override = func(mc permissions.ModeContext) turn.ToolDispatcher {
+		if !mc.GeneralAgentResolved {
+			return &stubDispatcher{}
+		}
+		return nestingDispatcher{tool: tool}
+	}
+
+	if res, err := tool.Invoke(t.Context(), callArgs("delegate onward", "a.txt")); err != nil || res.ExitCode != 0 {
+		t.Fatalf("Invoke = %+v, %v, want a completed child", res, err)
+	}
+
+	starts, _, _ := h.childRecords(t)
+	if len(starts) != 2 {
+		t.Fatalf("child starts = %d, want the child and its nested child", len(starts))
+	}
+	h.wantChildFiles(t, starts[0].InvocationID, starts[1].InvocationID)
+	outer, _ := transcript(h.childFile(t, starts[0].InvocationID))
+	nested, _ := transcript(h.childFile(t, starts[1].InvocationID))
+	if len(outer) != 4 || outer[3] != "assistant: outer reply" {
+		t.Errorf("outer child messages = %q, want its own conversation", outer)
+	}
+	if len(nested) != 2 || !strings.HasPrefix(nested[0], "user: nested work") || nested[1] != "assistant: nested reply" {
+		t.Errorf("nested child messages = %q, want its own conversation", nested)
+	}
+}
+
+type nestingDispatcher struct{ tool *Tool }
+
+func (d nestingDispatcher) Plan([]turn.AssembledToolCall, int) turn.ToolPlan { return turn.ToolPlan{} }
+
+func (d nestingDispatcher) Dispatch(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+		return turn.ToolResult{}, err
+	}
+	res, err := d.tool.Invoke(ctx, args)
+	return turn.ToolResult{Content: string(res.Stdout) + string(res.Stderr)}, err
+}
+
+type siblingClient struct {
+	arrived sync.WaitGroup
+}
+
+func (c *siblingClient) ChatCompletion(_ context.Context, req provider.Request) (provider.Response, error) {
+	name, _, _ := strings.Cut(req.Messages[1].Content, "\n")
+	if len(req.Messages) == 2 {
+		c.arrived.Done()
+		c.arrived.Wait()
+		return streamRound(toolCallChunkWithArgs("call_"+name, "read", fmt.Sprintf(`{"path":%q}`, name+".txt")))()
+	}
+	return streamRound(contentChunk("reply of "+name), finishChunk())()
+}
+
+func TestGeneralAgent_OverlappingSiblingsEachGetACompleteFile(t *testing.T) {
+	h := newHarness(t)
+	client := &siblingClient{}
+	client.arrived.Add(2)
+	var mu sync.Mutex
+	snapshot, newDispatcher := h.deps.Snapshot, h.deps.NewDispatcher
+	h.deps.Snapshot = func(ctx context.Context) (Snapshot, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		snap, ok := snapshot(ctx)
+		snap.Client = client
+		return snap, ok
+	}
+	h.deps.NewDispatcher = func(mc permissions.ModeContext) turn.ToolDispatcher {
+		mu.Lock()
+		defer mu.Unlock()
+		return newDispatcher(mc)
+	}
+	h.deps.Store = func() *sessions.Store { return h.store }
+	tool := h.tool()
+
+	names := []string{"alpha", "beta"}
+	results := make([]tools.Result, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Go(func() { results[i], _ = tool.Invoke(context.Background(), callArgs(name, name+".txt")) })
+	}
+	wg.Wait()
+
+	starts, _, _ := h.childRecords(t)
+	if len(starts) != 2 || results[0].ExitCode != 0 || results[1].ExitCode != 0 {
+		t.Fatalf("starts = %d, results = %+v, want two completed children", len(starts), results)
+	}
+	h.wantChildFiles(t, starts[0].InvocationID, starts[1].InvocationID)
+	var replies []string
+	for _, start := range starts {
+		messages, kinds := transcript(h.childFile(t, start.InvocationID))
+		if len(messages) != 4 || kinds["provider_round_trip"] != 2 || kinds["turn_terminal"] == 0 {
+			t.Fatalf("child file = %q with events %v, want one complete conversation", messages, kinds)
+		}
+		name, _, _ := strings.Cut(strings.TrimPrefix(messages[0], "user: "), "\n")
+		if !strings.Contains(messages[1], name+".txt") || messages[3] != "assistant: reply of "+name {
+			t.Errorf("child %s file = %q, want only its own conversation", name, messages)
+		}
+		replies = append(replies, name)
+	}
+	slices.Sort(replies)
+	if !slices.Equal(replies, names) {
+		t.Errorf("children recorded = %v, want %v", replies, names)
+	}
+}
+
+func TestGeneralAgent_AChildFileThatCannotBeCreatedStartsNoChild(t *testing.T) {
+	h := newHarness(t)
+	if err := os.WriteFile(h.childFolder(), []byte("in the way"), 0o600); err != nil {
+		t.Fatalf("occupy the children folder: %v", err)
+	}
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("do it", "a.txt"))
+	if err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	if want := "general_agent: the child agent's session file could not be created, so no child agent started: "; res.ExitCode != 1 || !strings.HasPrefix(string(res.Stderr), want) {
+		t.Fatalf("result = exit %d, %q, want 1 and %q", res.ExitCode, res.Stderr, want)
+	}
+	if len(h.client.requests) != 0 {
+		t.Fatalf("provider requests = %d, want none", len(h.client.requests))
+	}
+	if starts, ends, _ := h.childRecords(t); len(starts)+len(ends) != 0 {
+		t.Fatalf("persisted records = %d start / %d end, want none", len(starts), len(ends))
+	}
+	if left := journalsLeft(t, h.deps.Home); len(left) != 0 {
+		t.Fatalf("journals left = %v, want none opened", left)
+	}
+}
+
+func TestGeneralAgent_AFinalFlushFailureAloneFailsTheCallButKeepsTheWork(t *testing.T) {
+	h := newHarness(t)
+	target := filepath.Join(h.dir, "a.txt")
+	h.client.rounds = []func() (provider.Response, error){
+		streamRound(toolCallChunkWithArgs("call_1", "create", fmt.Sprintf(`{"path":%q,"content":"CHILD MADE THIS\n"}`, target))),
+		streamRound(contentChunk("wrote it"), finishChunk()),
+	}
+	h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+		return &writingDispatcher{create: filetools.NewCreateTool(h.deps.Home, h.dir, h.dir)}
+	}
+	swapChildFlush(t, func(*sessions.Store, context.Context) error { return errors.New("disk full") })
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("write it", "a.txt"))
+	if err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	if res.ExitCode != 1 || string(res.Stderr) != childFlushLine+"disk full\n" {
+		t.Fatalf("result = exit %d, %q, want 1 and only the final-flush line", res.ExitCode, res.Stderr)
+	}
+	if data, rerr := os.ReadFile(target); rerr != nil || string(data) != "CHILD MADE THIS\n" {
+		t.Fatalf("%s = %q (err=%v), want the completed child's work kept", target, data, rerr)
+	}
+	if _, end, _ := h.onePair(t); end.Reason != "completed" {
+		t.Fatalf("end reason = %q, want completed", end.Reason)
+	}
+}
+
+func TestGeneralAgent_ReportsRunFlushAndEndRecordFailuresInThatOrder(t *testing.T) {
+	h := newHarness(t)
+	h.client.rounds = []func() (provider.Response, error){
+		streamRound(toolCallChunk("call_1", "create")),
+		func() (provider.Response, error) {
+			h.moveChildFolderAway(t)
+			return provider.Response{}, errors.New("provider is down")
+		},
+	}
+	h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+		return writeTargetDispatcher{target: filepath.Join(t.TempDir(), "outside.txt")}
+	}
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("do it", "a.txt"))
+	if err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	stderr := string(res.Stderr)
+	run, flush, end := strings.Index(stderr, childRunLine), strings.Index(stderr, childFlushLine), strings.Index(stderr, childEndLine)
+	if res.ExitCode != 1 || run != 0 || flush <= run || end <= flush {
+		t.Fatalf("result = exit %d, %q, want the run error, then the final flush, then the end record", res.ExitCode, stderr)
+	}
+}
+
+func TestGeneralAgent_ClosesTheChildStoreWhenTheCallReturns(t *testing.T) {
+	h := newHarness(t)
+	var child *sessions.Store
+	original := flushChildStore
+	swapChildFlush(t, func(store *sessions.Store, ctx context.Context) error {
+		child = store
+		_, _, err := original(store, ctx)
+		return err
+	})
+
+	if _, err := h.tool().Invoke(t.Context(), callArgs("do it")); err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	before := len(child.Records())
+	child.Append(sessions.Message{ID: "01890000-0000-7000-8000-000000000002", Role: "user", Content: sessions.TextContent("late"), Timestamp: sessionStart})
+	if got := len(child.Records()); got != before {
+		t.Fatalf("records after a late append = %d, want the closed store to keep %d", got, before)
+	}
+}
+
+func usageChunk(in, out int64, cost string) []byte {
+	return []byte(fmt.Sprintf(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d%s}}`, in, out, in+out, cost))
+}
+
+func wantEndTotals(t *testing.T, end events.ChildAgentEnd, want string) {
+	t.Helper()
+	raw, err := json.Marshal(end)
+	if err != nil {
+		t.Fatalf("marshal end: %v", err)
+	}
+	var fields, wanted map[string]any
+	if err := errors.Join(json.Unmarshal(raw, &fields), json.Unmarshal([]byte(want), &wanted)); err != nil {
+		t.Fatalf("decode end totals: %v", err)
+	}
+	got := map[string]any{}
+	for _, name := range []string{"input_tokens", "output_tokens", "cached_input_tokens", "cached_input_tokens_partial", "cost_usd", "cost_usd_partial",
+		"upstream_provider", "failure_phase", "http_status"} {
+		if v, ok := fields[name]; ok {
+			got[name] = v
+		}
+	}
+	if !maps.Equal(got, wanted) {
+		t.Fatalf("end totals = %v, want %v", got, wanted)
+	}
+}
+
+func TestGeneralAgent_TheStartIsOnDiskBeforeTheChildsFirstRequest(t *testing.T) {
+	h := newHarness(t)
+	var starts []events.ChildAgentStart
+	var ends []events.ChildAgentEnd
+	h.client.rounds = []func() (provider.Response, error){func() (provider.Response, error) {
+		starts, ends, _ = h.committedChildRecords(t)
+		return streamRound(contentChunk("done"), finishChunk())()
+	}}
+
+	if _, err := h.tool().Invoke(t.Context(), callArgs("do it")); err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	if len(starts) != 1 || len(ends) != 0 {
+		t.Fatalf("on disk at the first request = %d start / %d end, want the start alone", len(starts), len(ends))
+	}
+	if starts[0].CallerInvocationID != "" {
+		t.Fatalf("caller_invocation_id = %q, want none for a child of the main agent", starts[0].CallerInvocationID)
+	}
+	if _, ends, _ = h.committedChildRecords(t); len(ends) != 1 || ends[0].InvocationID != starts[0].InvocationID {
+		t.Fatalf("ends on disk after the call = %+v, want the one closing %s", ends, starts[0].InvocationID)
+	}
+}
+
+func TestGeneralAgent_ACancelledChildsEndIsOnDiskWithTheUsageItReported(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := newHarness(t,
+		streamRound(toolCallChunk("call_1", "read"), usageChunk(100, 20, `,"cost":0.25`)),
+		func() (provider.Response, error) {
+			cancel()
+			return provider.Response{}, context.Canceled
+		},
+	)
+
+	if _, err := h.tool().Invoke(ctx, callArgs("look it up")); err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	_, ends, _ := h.committedChildRecords(t)
+	if len(ends) != 1 || ends[0].Reason != "cancelled" {
+		t.Fatalf("ends on disk = %+v, want one cancelled", ends)
+	}
+	wantEndTotals(t, ends[0], `{"input_tokens":100,"output_tokens":20,"cost_usd":0.25,"cost_usd_partial":true}`)
+}
+
+func TestGeneralAgent_AnHTTPFailureIsNamedInTheEndWithoutACost(t *testing.T) {
+	h := newHarness(t, func() (provider.Response, error) {
+		return provider.Response{}, &provider.HTTPError{Status: 402, Body: `{"error":{"message":"insufficient credits"}}`}
+	})
+
+	if _, err := h.tool().Invoke(t.Context(), callArgs("do it")); err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	_, ends, _ := h.committedChildRecords(t)
+	if len(ends) != 1 || ends[0].Reason != "failed" || ends[0].Steps != 1 {
+		t.Fatalf("ends = %+v, want one failed after one request", ends)
+	}
+	wantEndTotals(t, ends[0], `{"failure_phase":"http","http_status":402}`)
+}
+
+func TestGeneralAgent_AClosedRootSessionStartsNoChild(t *testing.T) {
+	h := newHarness(t)
+	h.store.Close()
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("do it", "a.txt"))
+	if err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	if res.ExitCode == 0 || !strings.Contains(string(res.Stderr), "could not be recorded in the session, so no child agent started") {
+		t.Fatalf("result = %+v, want the in-band start-record failure", res)
+	}
+	if len(h.client.requests) != 0 {
+		t.Fatalf("provider requests = %d, want none", len(h.client.requests))
+	}
+	if left := journalsLeft(t, h.deps.Home); len(left) != 0 {
+		t.Fatalf("journals left = %v, want the opened one resolved", left)
+	}
+}
+
+func TestGeneralAgent_ARootSessionClosedWhileTheChildRunsReportsTheLostEnd(t *testing.T) {
+	h := newHarness(t)
+	h.client.rounds = []func() (provider.Response, error){func() (provider.Response, error) {
+		h.store.Close()
+		return streamRound(contentChunk("done"), finishChunk())()
+	}}
+
+	res, err := h.tool().Invoke(t.Context(), callArgs("do it"))
+	if err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	if got := string(res.Stderr); res.ExitCode != 1 || !strings.HasPrefix(got, childEndLine) || strings.Count(got, "\n") != 1 {
+		t.Fatalf("result = exit %d, %q, want only the lost end record reported", res.ExitCode, got)
+	}
+}
+
+func (h *harness) rootPayloads(t *testing.T, kind string) []string {
+	t.Helper()
+	_, _, raw := h.childRecords(t)
+	loaded, err := sessions.Unmarshal(raw)
+	if err != nil {
+		t.Fatalf("parse root file: %v", err)
+	}
+	var out []string
+	for _, rec := range loaded.Records {
+		if ev, ok := rec.(sessions.Event); ok && ev.Kind == kind {
+			var line bytes.Buffer
+			if err := json.Compact(&line, ev.Payload); err != nil {
+				t.Fatalf("compact %s: %v", kind, err)
+			}
+			out = append(out, line.String())
+		}
+	}
+	return out
+}
+
+func TestGeneralAgent_RecordsEveryToolRefusedToTheChildWithoutItsArguments(t *testing.T) {
+	const args = `{"path":"SECRET-ARGUMENT"}`
+	for _, tc := range []struct {
+		name  string
+		files []string
+		want  [][2]string
+	}{
+		{"a read-only child", nil, [][2]string{
+			{"bash", "not_available"}, {"web_fetch", "not_available"}, {"web_search", "not_available"}, {"mcp__srv__run", "not_available"},
+			{"ask_user", "not_available"}, {"vcs_commit", "not_available"}, {"bash", "not_available"},
+			{"create", "read_only_child"}, {"edit", "read_only_child"}, {"delete", "read_only_child"}, {"move", "read_only_child"}, {"mkdir", "read_only_child"},
+		}},
+		{"a child with a declared file", []string{"a.txt"}, [][2]string{{"bash", "not_available"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := [][2]string{{"read", args}}
+			for _, w := range tc.want {
+				calls = append(calls, [2]string{w[0], args})
+			}
+			h := newHarness(t, streamRound(toolCallsChunk(calls...)))
+
+			if _, err := h.tool().Invoke(t.Context(), callArgs("do it", tc.files...)); err != nil {
+				t.Fatalf("Invoke error = %v, want nil", err)
+			}
+			start, _, _ := h.onePair(t)
+			var want []string
+			for i, w := range tc.want {
+				want = append(want, fmt.Sprintf(`{"invocation_id":%q,"tool_call_id":"call-%s-%d","tool_name":%q,"reason":%q}`, start.InvocationID, w[0], i+1, w[0], w[1]))
+			}
+			if got := h.rootPayloads(t, "child_tool_refused"); !slices.Equal(got, want) {
+				t.Fatalf("child_tool_refused =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if got := h.rootPayloads(t, "child_agent_start_failed"); len(got) != 0 {
+				t.Fatalf("child_agent_start_failed = %v, want none for calls to other tools", got)
+			}
+		})
+	}
+}
+
+type dispatchFunc func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error)
+
+func (dispatchFunc) Plan([]turn.AssembledToolCall, int) turn.ToolPlan { return turn.ToolPlan{} }
+
+func (f dispatchFunc) Dispatch(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
+	return f(ctx, call)
+}
+
+func TestGeneralAgent_RecordsWhyANestedChildDidNotStart(t *testing.T) {
+	answer := func(res turn.ToolResult, err error) func(*testing.T, *harness, *Tool) turn.ToolDispatcher {
+		return func(*testing.T, *harness, *Tool) turn.ToolDispatcher {
+			return dispatchFunc(func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error) { return res, err })
+		}
+	}
+	before := func(prepare func(t *testing.T, h *harness)) func(*testing.T, *harness, *Tool) turn.ToolDispatcher {
+		return func(t *testing.T, h *harness, tool *Tool) turn.ToolDispatcher {
+			return dispatchFunc(func(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
+				prepare(t, h)
+				return nestingDispatcher{tool: tool}.Dispatch(ctx, call)
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		args   string
+		nested func(*testing.T, *harness, *Tool) turn.ToolDispatcher
+		want   string
+	}{
+		{"no dispatcher for the call", "", func(*testing.T, *harness, *Tool) turn.ToolDispatcher { return nil }, "dispatch_unavailable"},
+		{"no dispatcher for the nested child", "", before(func(_ *testing.T, h *harness) {
+			h.override = func(permissions.ModeContext) turn.ToolDispatcher { return nil }
+		}), "dispatch_unavailable"},
+		{"an in-band refusal", "", answer(turn.ToolResult{Content: "bad SECRET", Refused: "bad SECRET"}, nil), "invalid_arguments"},
+		{"a denial", "", answer(turn.ToolResult{Content: "no SECRET", Denied: true}, nil), "denied"},
+		{"a cancellation", "", answer(turn.ToolResult{}, fmt.Errorf("SECRET: %w", context.Canceled)), "cancelled"},
+		{"a deadline", "", answer(turn.ToolResult{}, fmt.Errorf("SECRET: %w", context.DeadlineExceeded)), "cancelled"},
+		{"any other dispatch failure", "", answer(turn.ToolResult{}, errors.New("SECRET")), "dispatch_error"},
+		{"no model snapshot", "", before(func(_ *testing.T, h *harness) { h.snapshotOK = false }), "no_model"},
+		{"a model of the child's choice", `{"instructions":"SECRET","model":"other/big","effort":"high"}`, before(func(*testing.T, *harness) {}), "model_unusable"},
+		{"no session store", "", before(func(_ *testing.T, h *harness) { h.storeAt = func(int) *sessions.Store { return nil } }), "not_recorded"},
+		{"a start record that is not committed", "", func(_ *testing.T, _ *harness, tool *Tool) turn.ToolDispatcher {
+			return dispatchFunc(func(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
+				ctx, cancel := context.WithCancel(ctx)
+				cancel()
+				return nestingDispatcher{tool: tool}.Dispatch(ctx, call)
+			})
+		}, "not_recorded"},
+		{"no session file for the nested child", "", func(t *testing.T, h *harness, tool *Tool) turn.ToolDispatcher {
+			return dispatchFunc(func(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
+				restore := h.moveChildFolderAway(t)
+				if err := os.WriteFile(h.childFolder(), nil, 0o600); err != nil {
+					t.Errorf("occupy the children folder: %v", err)
+				}
+				defer func() {
+					if err := os.Remove(h.childFolder()); err != nil {
+						t.Errorf("free the children folder: %v", err)
+					}
+					restore()
+				}()
+				return nestingDispatcher{tool: tool}.Dispatch(ctx, call)
+			})
+		}, "session_file_failed"},
+		{"no journal for the nested child", `{"instructions":"SECRET","files":["a.txt"]}`, before(func(*testing.T, *harness) {}), "journal_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, streamRound(toolCallChunkWithArgs("call_1", ToolName, cmp.Or(tc.args, `{"instructions":"SECRET"}`))))
+			if tc.want == "journal_failed" {
+				h.deps.Home = h.dir
+			}
+			tool := h.tool()
+			h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+				h.override = func(permissions.ModeContext) turn.ToolDispatcher {
+					h.override = nil
+					return tc.nested(t, h, tool)
+				}
+				return &stubDispatcher{}
+			}
+
+			if _, err := tool.Invoke(t.Context(), callArgs("do it")); err != nil {
+				t.Fatalf("Invoke error = %v, want nil", err)
+			}
+			start, _, _ := h.onePair(t)
+			want := []string{fmt.Sprintf(`{"caller_invocation_id":%q,"tool_call_id":"call_1","reason":%q}`, start.InvocationID, tc.want)}
+			if got := h.rootPayloads(t, "child_agent_start_failed"); !slices.Equal(got, want) {
+				t.Fatalf("child_agent_start_failed = %v, want %v", got, want)
+			}
+			if got := h.rootPayloads(t, "child_tool_refused"); len(got) != 0 {
+				t.Fatalf("child_tool_refused = %v, want none for a nested general_agent call", got)
+			}
+		})
+	}
+}
+
+func TestGeneralAgent_AStartedNestedChildIsNoFailedStart(t *testing.T) {
+	h := newHarness(t,
+		streamRound(toolCallChunkWithArgs("outer_call", ToolName, `{"instructions":"second"}`)),
+		streamRound(toolCallChunkWithArgs("inner_call", ToolName, `{"instructions":"third","model":"other/big","effort":"high"}`)),
+		func() (provider.Response, error) { return provider.Response{}, errors.New("provider down") },
+	)
+	tool := h.tool()
+	h.override = func(permissions.ModeContext) turn.ToolDispatcher { return nestingDispatcher{tool: tool} }
+
+	if _, err := tool.Invoke(t.Context(), callArgs("first")); err != nil {
+		t.Fatalf("Invoke error = %v, want nil", err)
+	}
+	starts, ends, _ := h.childRecords(t)
+	if len(starts) != 2 || len(ends) != 2 || ends[0].InvocationID != starts[1].InvocationID || ends[0].Reason != "failed" {
+		t.Fatalf("starts = %+v, ends = %+v, want the nested child started and failed", starts, ends)
+	}
+	want := []string{fmt.Sprintf(`{"caller_invocation_id":%q,"tool_call_id":"inner_call","reason":"model_unusable"}`, starts[1].InvocationID)}
+	if got := h.rootPayloads(t, "child_agent_start_failed"); !slices.Equal(got, want) {
+		t.Fatalf("child_agent_start_failed = %v, want only the nested child's own refused call %v", got, want)
+	}
+}
+
+func TestGeneralAgent_ATopLevelFailedStartLeavesNoRecord(t *testing.T) {
+	for name, tc := range map[string]struct {
+		snapshotOK bool
+		extra      map[string]any
+	}{
+		"no model":                   {false, nil},
+		"a model that is not chosen": {true, map[string]any{modelArg: "other/big", effortArg: "high"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.snapshotOK = tc.snapshotOK
+			res, err := h.tool().Invoke(t.Context(), modelArgs("do it", tc.extra))
+			if err != nil || res.ExitCode != 1 {
+				t.Fatalf("Invoke = %+v, %v, want the in-band refusal", res, err)
+			}
+			if _, _, err := h.store.Flush(t.Context()); err != nil {
+				t.Fatalf("Flush() error = %v", err)
+			}
+			if got := h.store.Records(); len(got) != 0 {
+				t.Fatalf("root records = %+v, want none", got)
+			}
+		})
 	}
 }

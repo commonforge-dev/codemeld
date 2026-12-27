@@ -321,6 +321,40 @@ func TestValidateGlobalSettingsBytes_RejectsHostGrant(t *testing.T) {
 	}
 }
 
+func TestValidateSettingsBytes_OnlyGlobalYAMLSuppliesGlobalExaConsent(t *testing.T) {
+	const content = "permissions:\n  - kind: direct\n    subject: ls\n    path_scope: /home/u\n    grant_kind: folder\n" +
+		"  - kind: tool\n    subject: web_search\n    host_scope: mcp.exa.ai\n    grant_kind: global\n"
+	const folderOnly = "permissions:\n  - kind: direct\n    subject: ls\n    path_scope: /home/u\n    grant_kind: folder\n"
+
+	raw, cat, err := ValidateGlobalSettingsBytes([]byte(content), "settings.yaml")
+	if cat != LoadOK || err != nil {
+		t.Fatalf("global cat = %q, err = %v; want LoadOK and nil", cat, err)
+	}
+	if list, _ := raw["permissions"].([]any); len(list) != 2 {
+		t.Fatalf("global permissions = %#v, want both entries kept", raw["permissions"])
+	}
+
+	for name, validate := range map[string]func([]byte, string) (map[string]any, LoadFailure, error){
+		"project": ValidateProjectSettingsBytes,
+		"local":   ValidateLocalSettingsBytes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, cat, err := validate([]byte(folderOnly), "settings.yaml"); cat != LoadOK || err != nil {
+				t.Fatalf("without the forged grant: cat = %q, err = %v; want LoadOK and nil", cat, err)
+			}
+			raw, cat, err := validate([]byte(content), "settings.yaml")
+			if cat != SchemaValidationError || err == nil || raw != nil {
+				t.Fatalf("raw = %v, cat = %q, err = %v; want the forged grant rejected", raw, cat, err)
+			}
+			for _, part := range []string{"permissions.1", "~/.codemeld/global/settings.yaml"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Fatalf("error %q missing %q", err, part)
+				}
+			}
+		})
+	}
+}
+
 const globalDeclaredCommandsYAML = "declared_commands:\n  - \"prep-open-tasks.sh --only\"\n"
 
 func TestValidateGlobalSettingsBytes_RejectsDeclaredCommands(t *testing.T) {
@@ -577,6 +611,17 @@ func TestValidateProjectSettingsBytes_RejectsConfinementKeys(t *testing.T) {
 				t.Fatalf("error %q does not contain %q", err, want)
 			}
 		})
+	}
+}
+
+func TestValidateProjectSettingsBytes_RejectsSkillChildModels(t *testing.T) {
+	content := "skill_child_models:\n  - {skill: docs, sha256: " + strings.Repeat("0a", 32) + ", provider: openai, id: gpt-x, effort: low}\n"
+	raw, cat, err := ValidateProjectSettingsBytes([]byte(content), "/home/u/proj/.codemeld/settings.yaml")
+	if cat != SchemaValidationError || err == nil || raw != nil {
+		t.Fatalf("cat = %q, err = %v, raw = %v; want a global-only rejection", cat, err, raw)
+	}
+	if want := "schema validation failed at skill_child_models: " + globalOnlyDetail; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q does not contain %q", err, want)
 	}
 }
 

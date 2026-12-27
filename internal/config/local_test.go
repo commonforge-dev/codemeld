@@ -256,6 +256,55 @@ func TestValidateLocalSettingsBytes_RejectsKeysOutsideTheAllowList(t *testing.T)
 	}
 }
 
+func validateLocalFile(t *testing.T, content string) (path string, raw map[string]any, cat LoadFailure, err error) {
+	t.Helper()
+	path = LocalSettingsPath(t.TempDir())
+	mkDirs(t, filepath.Dir(path))
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write local settings: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read local settings: %v", err)
+	}
+	raw, cat, err = ValidateLocalSettingsBytes(data, path)
+	return path, raw, cat, err
+}
+
+func TestLocalSettingsFile_AcceptsModeDefault(t *testing.T) {
+	for _, want := range []string{"plan", "build", "auto_edits"} {
+		t.Run(want, func(t *testing.T) {
+			_, raw, cat, err := validateLocalFile(t, "mode:\n  default: "+want+"\n")
+			if cat != LoadOK || err != nil {
+				t.Fatalf("cat = %q, err = %v; want LoadOK and nil", cat, err)
+			}
+			if !reflect.DeepEqual(raw["mode"], map[string]any{"default": want}) {
+				t.Fatalf("raw = %v, want mode.default %q preserved", raw, want)
+			}
+		})
+	}
+}
+
+func TestLocalSettingsFile_RejectionsNameTheFileAndDottedKey(t *testing.T) {
+	const globalGrant = "permissions:\n  - kind: direct\n    subject: ls\n    path_scope: \"*\"\n    grant_kind: global\n"
+	for name, tc := range map[string]struct{ content, key string }{
+		"unknown mode subkey":      {"mode:\n  default: plan\n  surprise: true\n", "mode.surprise"},
+		"invalid mode.default":     {"mode:\n  default: turbo\n", "mode.default"},
+		"disallowed top-level key": {"mode:\n  default: plan\nvcs:\n  force: hg\n", "vcs"},
+		"global grant":             {"mode:\n  default: plan\n" + globalGrant, "permissions.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, raw, cat, err := validateLocalFile(t, tc.content)
+			if cat != SchemaValidationError || err == nil || raw != nil {
+				t.Fatalf("cat = %q, err = %v, raw = %v; want a rejection", cat, err, raw)
+			}
+			if want := path + ": schema validation failed at " + tc.key + ": "; !strings.HasPrefix(err.Error(), want) {
+				t.Fatalf("error %q, want prefix %q", err, want)
+			}
+		})
+	}
+}
+
 // An unknown model subkey is refused by the shared schema before the local allow-list runs, so
 // the message names model rather than the dotted subkey.
 func TestValidateLocalSettingsBytes_RejectsUnknownModelSubkey(t *testing.T) {
@@ -274,6 +323,11 @@ func TestValidateLocalSettingsBytes_GlobalOnlyKeysKeepTheirRemediation(t *testin
 	_, _, err := ValidateLocalSettingsBytes([]byte("attribution: true\n"), path)
 	if err == nil || !strings.Contains(err.Error(), globalOnlyDetail) {
 		t.Fatalf("error = %v, want the global-only remediation", err)
+	}
+
+	_, _, err = ValidateLocalSettingsBytes([]byte("skill_child_models:\n  - {skill: docs, sha256: "+strings.Repeat("0a", 32)+", provider: openai, id: gpt-x, effort: low}\n"), path)
+	if want := "schema validation failed at skill_child_models: " + globalOnlyDetail; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
 	}
 
 	_, _, err = ValidateLocalSettingsBytes([]byte("declared_commands: [\"ls\"]\n"), path)

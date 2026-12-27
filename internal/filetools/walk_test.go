@@ -1231,3 +1231,54 @@ func TestWalk_BoundarySwappedBeforeSubtreeOpenRefused(t *testing.T) {
 		walkAssertRefused(t, got, err)
 	})
 }
+
+func TestWalk_RootLeavesOutProc(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc is left out on Linux only")
+	}
+	entries, _, err := Walk(WalkOptions{
+		Root: "/", ProjectRoot: "/", MaxDepth: 1, IncludeHidden: true, IncludeIgnored: true,
+		OnBlocked: func(abs string) {
+			if abs == "/proc" {
+				t.Error("OnBlocked called for /proc")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Walk(/) error = %v", err)
+	}
+	got := relPaths(entries)
+	if contains(got, "proc") || !contains(got, "etc") {
+		t.Fatalf("Walk(/) = %v, want etc and no proc", got)
+	}
+}
+
+type onlyProcMatcher struct{ below []string }
+
+func (m *onlyProcMatcher) ShouldSkip(rel string, _ EntryKind) bool {
+	if strings.HasPrefix(rel, "proc/") {
+		m.below = append(m.below, rel)
+	}
+	return rel != "proc"
+}
+
+func TestWalk_DoesNotDescendProc(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc is left out on Linux only")
+	}
+	orig := walkBeforeChildOpen
+	t.Cleanup(func() { walkBeforeChildOpen = orig })
+	opened := 0
+	walkBeforeChildOpen = func() { opened++ }
+	matcher := &onlyProcMatcher{}
+
+	entries, _, err := Walk(WalkOptions{
+		Root: "/", ProjectRoot: "/", MaxDepth: 2, IncludeHidden: true, Ignore: []IgnoreMatcher{matcher},
+	})
+	if err != nil {
+		t.Fatalf("Walk(/) error = %v", err)
+	}
+	if len(entries) != 0 || len(matcher.below) != 0 || opened != 0 {
+		t.Fatalf("Walk(/) emitted %v, asked about %d paths below proc and opened %d folders; want none", relPaths(entries), len(matcher.below), opened)
+	}
+}

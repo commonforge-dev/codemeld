@@ -136,6 +136,7 @@ type Client interface {
 
 // ClientConfig holds the resolved per-provider values a Client needs. AuthHeader
 // and AuthValue are the name/value returned by ProviderEntry.ResolveAuthHeader.
+// APIKey is the bare key inside AuthValue, needed only to remove it from error text.
 // Name is the provider's display name, woven into the HTTP-error surface prefix.
 // HTTPClient is optional and lets tests point the client at a stub
 // server.
@@ -144,6 +145,7 @@ type ClientConfig struct {
 	BaseURL      string
 	AuthHeader   string
 	AuthValue    string
+	APIKey       string
 	Attribution  bool
 	Routing      Routing
 	HTTPClient   *http.Client
@@ -155,6 +157,7 @@ type openAIClient struct {
 	routing      Routing
 	bestValueTag func(ctx context.Context, model, level string, ignored []string) string
 	svc          openai.ChatCompletionService
+	redact       func(string) string
 }
 
 // OpenRouter groups dashboard activity by HTTP-Referer and fetches that URL for the
@@ -193,13 +196,14 @@ func NewClient(cfg ClientConfig) Client {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	opts = append(opts, option.WithHTTPClient(pinRedirects(hc)), option.WithMiddleware(refuseRedirect(cfg.Name)))
-	return &openAIClient{name: cfg.Name, routing: cfg.Routing, bestValueTag: cfg.BestValueTag, svc: openai.NewChatCompletionService(opts...)}
+	redact := newCredentialRedactor(cfg.AuthValue, cfg.APIKey)
+	opts = append(opts, option.WithHTTPClient(pinRedirects(hc)), option.WithMiddleware(refuseRedirect(cfg.Name, redact)))
+	return &openAIClient{name: cfg.Name, routing: cfg.Routing, bestValueTag: cfg.BestValueTag, svc: openai.NewChatCompletionService(opts...), redact: redact}
 }
 
 func (c *openAIClient) ChatCompletion(ctx context.Context, req Request) (Response, error) {
 	if err := validateToolNames(req); err != nil {
-		return Response{}, err
+		return Response{}, redactError(err, c.redact)
 	}
 	params := openai.ChatCompletionNewParams{
 		Model:    req.Model,
@@ -273,13 +277,14 @@ func (c *openAIClient) send(ctx context.Context, params openai.ChatCompletionNew
 		// surfaces from the incremental read as a status-carrying *HTTPBodyError
 		// (the non-streaming detectHTTPBodyFailure buffers and cannot be reused
 		// here)..
-		s := c.svc.NewStreaming(ctx, params, append(opts, option.WithMiddleware(detectStreamingBodyFailure))...)
+		var res *http.Response
+		s := c.svc.NewStreaming(ctx, params, append(opts, option.WithResponseInto(&res), option.WithMiddleware(detectStreamingBodyFailure, redactStreamBodyErrors(c.redact)))...)
 		if err := s.Err(); err != nil {
 			err = c.surfaceHTTPError(err)
 			_ = s.Close()
 			return Response{}, err
 		}
-		return Response{Stream: s}, nil
+		return Response{Stream: newErrorRedactingStream(res, c.redact)}, nil
 	}
 	// The non-streaming detector buffers the response body to tell a
 	// missing/truncated 2xx body apart, which is safe only off the streaming path
@@ -352,7 +357,7 @@ func (c *openAIClient) routingExhaustion(err error, req Request, sent Quantizati
 
 // refuseRedirect is needed because openai-go builds API errors only for status >= 400
 // and would otherwise decode a refused redirect's body as a success.
-func refuseRedirect(name string) option.Middleware {
+func refuseRedirect(name string, redact func(string) string) option.Middleware {
 	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 		res, err := next(req)
 		if err != nil || res == nil || res.StatusCode < 300 || res.StatusCode >= 400 {
@@ -360,7 +365,7 @@ func refuseRedirect(name string) option.Middleware {
 		}
 		body, _ := io.ReadAll(res.Body)
 		_ = res.Body.Close()
-		return nil, newHTTPError(name, res.StatusCode, string(body), res.Header.Get("Retry-After"))
+		return nil, newHTTPError(name, res.StatusCode, redact(string(body)), res.Header.Get("Retry-After"))
 	}
 }
 
@@ -450,14 +455,12 @@ func (b *bodyFailureReader) Read(p []byte) (int, error) {
 func (b *bodyFailureReader) Close() error { return b.rc.Close() }
 
 // surfaceHTTPError converts an openai-go API error (a non-2xx HTTP response)
-// into a typed *HTTPError carrying the verbatim response body, leaving every
-// other error (transport, decode, context) untouched for the separate
-// transport-level failure path. The body is re-read from the response openai-go re-populated,
+// into a typed *HTTPError. The body is re-read from the response openai-go re-populated,
 // so arbitrary bytes are preserved without going through the SDK's JSON parse.
 func (c *openAIClient) surfaceHTTPError(err error) error {
 	var apiErr *openai.Error
 	if !errors.As(err, &apiErr) {
-		return err
+		return redactError(err, c.redact)
 	}
 	var body, retryAfter string
 	if apiErr.Response != nil {
@@ -470,7 +473,7 @@ func (c *openAIClient) surfaceHTTPError(err error) error {
 			}
 		}
 	}
-	return newHTTPError(c.name, apiErr.StatusCode, body, retryAfter)
+	return newHTTPError(c.name, apiErr.StatusCode, c.redact(body), retryAfter)
 }
 
 // toSDKTools maps codemeld's provider-agnostic tool definitions onto the openai-go

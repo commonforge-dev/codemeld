@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -100,11 +101,92 @@ type questionBlock struct {
 	form    *questionForm
 	flex    *tview.Flex
 	options *questionOptions
-	field   *tview.InputField
+	field   *questionField
 
 	chosen     []bool
 	customOn   bool
 	customText string
+	customRows int
+}
+
+type questionField struct {
+	*mcpElicitEditor
+	form  *questionForm
+	enter func()
+	limit int
+}
+
+func (f *questionForm) newField(limit int, enter func()) *questionField {
+	q := &questionField{mcpElicitEditor: newMCPElicitEditor(""), form: f, enter: enter, limit: limit}
+	q.SetLabelWidth(tview.TaggedStringWidth(promptLabel))
+	q.SetFocusFunc(func() { f.trackFocus(q) })
+	return q
+}
+
+func (q *questionField) accepts(added string) bool {
+	return q.limit == 0 || utf8.RuneCountInString(q.GetText()+added) <= q.limit
+}
+
+func (q *questionField) SetText(text string) {
+	q.Replace(0, q.GetTextLength(), text)
+	q.move(len(text), len(text), -1)
+}
+
+func (q *questionField) wantRows(width int) int {
+	cells := wrapMCPElicitText(q.GetText(), max(width-q.GetLabelWidth(), 1))
+	return cells[len(cells)-1].row + 1
+}
+
+func (q *questionField) Draw(screen tcell.Screen) {
+	q.mcpElicitEditor.Draw(screen)
+	x, y, width, height := q.GetInnerRect()
+	if height > 0 {
+		tview.Print(screen, promptLabel, x, y, width, tview.AlignLeft, tcell.ColorDefault)
+	}
+}
+
+func (q *questionField) InputHandler() func(*tcell.EventKey, func(tview.Primitive)) {
+	return func(ev *tcell.EventKey, setFocus func(tview.Primitive)) {
+		switch ev.Key() {
+		case tcell.KeyCtrlS:
+			q.form.app.submitQuestionForm()
+			return
+		case tcell.KeyEnter:
+			q.enter()
+			return
+		case tcell.KeyUp:
+			q.form.focusPrev(q)
+			return
+		case tcell.KeyDown, tcell.KeyTab:
+			q.form.focusNext(q)
+			return
+		case tcell.KeyRune:
+			if ev.Modifiers()&tcell.ModAlt == 0 && !q.accepts(string(ev.Rune())) {
+				return
+			}
+		}
+		q.mcpElicitEditor.InputHandler()(ev, setFocus)
+	}
+}
+
+func (q *questionField) PasteHandler() func(string, func(tview.Primitive)) {
+	return func(text string, setFocus func(tview.Primitive)) {
+		if q.accepts(text) {
+			q.mcpElicitEditor.PasteHandler()(text, setFocus)
+		}
+	}
+}
+
+// The embedded editor would claim focus and mouse capture for itself, and the form does not
+// recognize it as one of its controls.
+func (q *questionField) MouseHandler() func(tview.MouseAction, *tcell.EventMouse, func(tview.Primitive)) (bool, tview.Primitive) {
+	return func(action tview.MouseAction, event *tcell.EventMouse, setFocus func(tview.Primitive)) (bool, tview.Primitive) {
+		consumed, capture := q.mcpElicitEditor.MouseHandler()(action, event, func(tview.Primitive) { setFocus(q) })
+		if capture != nil {
+			capture = q
+		}
+		return consumed, capture
+	}
 }
 
 type questionForm struct {
@@ -125,7 +207,7 @@ type questionForm struct {
 	prev         *tview.Button
 	next         *tview.Button
 	clarify      *tview.Button
-	clarifyField *tview.InputField
+	clarifyField *questionField
 	submit       *tview.Button
 	cancel       *tview.Button
 	resultCh     chan QuestionResult
@@ -135,6 +217,7 @@ type questionForm struct {
 	contextText   string
 	contextWidth  int
 	contextHeight int
+	sectionRows   int
 }
 
 // questionStage is a column flex holding the position counter and the one question being

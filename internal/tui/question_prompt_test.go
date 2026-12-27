@@ -95,7 +95,7 @@ func tabToCancel(t *testing.T, a *App) {
 			p.InputHandler()(tab, noFocus)
 		case *tview.Button:
 			p.InputHandler()(tab, noFocus)
-		case *tview.InputField:
+		case *questionField:
 			p.InputHandler()(tab, noFocus)
 		default:
 			t.Fatalf("focus = %T, which the form's Tab ring does not own", p)
@@ -3297,6 +3297,16 @@ func lineOf(lines []string, want string) int {
 	return -1
 }
 
+func ruleRowOf(lines []string) int {
+	for i, line := range lines {
+		runes := []rune(line)
+		if i > 0 && i < len(lines)-1 && string(runes[1:len(runes)-1]) == strings.Repeat("─", len(runes)-2) {
+			return i
+		}
+	}
+	return -1
+}
+
 func assertInsideForm(t *testing.T, lines []string, wants ...string) {
 	t.Helper()
 	for _, want := range wants {
@@ -3317,6 +3327,50 @@ func TestQuestionPrompt_ReplyTextIsDrawnAboveTheQuestions(t *testing.T) {
 		t.Errorf("rows: reply %d, context %d, prompt %d; want the reply first, then the context, then the question:\n%s",
 			reply, context, prompt, strings.Join(lines, "\n"))
 	}
+}
+
+func TestQuestionPrompt_RuleDividesTheReplyFromTheQuestion(t *testing.T) {
+	const reply = "Both designs work.\nLast reply line."
+	t.Run("with context", func(t *testing.T) {
+		a := New(nil)
+		openQuestions(t, a, replyQuestion(reply, "Per-question context."))
+
+		screen := drawPrimitive(t, a.pages, 100, 24)
+		lines := screenRows(screen)
+
+		last, rule, context := lineOf(lines, "Last reply line."), ruleRowOf(lines), lineOf(lines, "Per-question context.")
+		counter, prompt := lineOf(lines, "Question 1 of 1"), lineOf(lines, "Pick one?")
+		if last < 1 || last >= rule || rule >= context || context >= counter || counter >= prompt {
+			t.Fatalf("rows: last reply line %d, rule %d, context %d, counter %d, prompt %d; want them in that order:\n%s",
+				last, rule, context, counter, prompt, strings.Join(lines, "\n"))
+		}
+		cells, width, _ := screen.GetContents()
+		if fg, _, _ := cells[rule*width+1].Style.Decompose(); fg != tcell.ColorDefault {
+			t.Errorf("rule color = %v, want the terminal's default", fg)
+		}
+	})
+	t.Run("without context", func(t *testing.T) {
+		a := New(nil)
+		openQuestions(t, a, replyQuestion(reply, ""))
+
+		lines := screenRows(drawPrimitive(t, a.pages, 100, 24))
+
+		last, rule, counter := lineOf(lines, "Last reply line."), ruleRowOf(lines), lineOf(lines, "Question 1 of 1")
+		if last < 1 || last >= rule || rule >= counter {
+			t.Errorf("rows: last reply line %d, rule %d, counter %d; want them in that order:\n%s",
+				last, rule, counter, strings.Join(lines, "\n"))
+		}
+	})
+	t.Run("context only", func(t *testing.T) {
+		a := New(nil)
+		openQuestions(t, a, replyQuestion("", "Per-question context."))
+
+		lines := screenRows(drawPrimitive(t, a.pages, 100, 24))
+
+		if rule := ruleRowOf(lines); rule != -1 {
+			t.Errorf("a form without reply text drew a rule on row %d:\n%s", rule, strings.Join(lines, "\n"))
+		}
+	})
 }
 
 func TestQuestionPrompt_BlankReplyTextDrawsTheFormAsBefore(t *testing.T) {
@@ -3371,6 +3425,9 @@ func TestQuestionPrompt_ReplyAndContextLeaveTheQuestionOnSmallTerminals(t *testi
 		lines := screenRows(drawPrimitive(t, a.pages, 60, 12))
 
 		assertInsideForm(t, lines, "Reply first.", "Context first.", "Pick one?", "Alpha", "Submit")
+		if reply, rule, context := lineOf(lines, "Reply first."), ruleRowOf(lines), lineOf(lines, "Context first."); reply >= rule || rule >= context {
+			t.Errorf("rows: reply %d, rule %d, context %d; want the rule between them:\n%s", reply, rule, context, strings.Join(lines, "\n"))
+		}
 	})
 	t.Run("10 rows with reply only", func(t *testing.T) {
 		a := New(nil)
@@ -3379,6 +3436,9 @@ func TestQuestionPrompt_ReplyAndContextLeaveTheQuestionOnSmallTerminals(t *testi
 		lines := screenRows(drawPrimitive(t, a.pages, 60, 10))
 
 		assertInsideForm(t, lines, "Reply first.", "Pick one?", "Alpha", "Submit")
+		if rule := ruleRowOf(lines); rule != -1 {
+			t.Errorf("rule drawn on row %d of a terminal too short for it:\n%s", rule, strings.Join(lines, "\n"))
+		}
 	})
 }
 
@@ -3397,6 +3457,26 @@ func TestQuestionPrompt_ReplyLayoutSurvivesSwitchingQuestions(t *testing.T) {
 	if got := screenText(drawPrimitive(t, a.pages, 60, 10)); got != first {
 		t.Errorf("returning to the first question changed the layout:\n%s\nwant\n%s", got, first)
 	}
+
+	t.Run("12 rows keep the rule in place", func(t *testing.T) {
+		a := New(nil)
+		openQuestions(t, a, req)
+		want := ruleRowOf(screenRows(drawPrimitive(t, a.pages, 60, 12)))
+		if want < 1 {
+			t.Fatal("no rule on the first question")
+		}
+		for _, step := range []struct {
+			delta  int
+			prompt string
+		}{{1, "Pick two?"}, {-1, "Pick one?"}} {
+			a.questionForm.showAdjacent(step.delta)
+			lines := screenRows(drawPrimitive(t, a.pages, 60, 12))
+			assertInsideForm(t, lines, "Reply first.", step.prompt, "Submit")
+			if got := ruleRowOf(lines); got != want {
+				t.Errorf("%s: rule on row %d, want %d:\n%s", step.prompt, got, want, strings.Join(lines, "\n"))
+			}
+		}
+	})
 }
 
 func TestQuestionPrompt_ReplyTextKeepsVisibleTextAroundUndrawableCharacters(t *testing.T) {
@@ -3453,4 +3533,480 @@ func TestAskQuestions_ShutdownWhileFormOpenReturnsShutdownErrorAndDismissesIt(t 
 	errc := askQuestionsAsync(a)
 	waitOnLoop(t, a, "question form mount", func() bool { return a.pages.HasPage(questionFormPage) })
 	assertQuestionShutdown(t, a, errc, holdEventLoop(t, a))
+}
+
+type fieldScreen struct {
+	t      *testing.T
+	a      *App
+	screen tcell.SimulationScreen
+	w, h   int
+	result chan QuestionResult
+}
+
+func openFieldScreen(t *testing.T, multi bool, w, h int) *fieldScreen {
+	t.Helper()
+	return openFieldRequest(t, QuestionRequest{Questions: []QuestionSpec{
+		{ID: "q", Prompt: "Pick?", Options: []string{"Alpha", "Beta"}, MultiSelect: multi, AllowCustom: true},
+	}}, w, h)
+}
+
+func openFieldRequest(t *testing.T, req QuestionRequest, w, h int) *fieldScreen {
+	t.Helper()
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatalf("screen init: %v", err)
+	}
+	a := New(nil)
+	s := &fieldScreen{t: t, a: a, screen: screen, w: w, h: h}
+	s.result = openQuestions(t, a, req)
+	s.draw()
+	return s
+}
+
+func (s *fieldScreen) draw() {
+	s.screen.SetSize(s.w, s.h)
+	s.a.pages.SetRect(0, 0, s.w, s.h)
+	s.a.pages.Draw(s.screen)
+	s.screen.Show()
+}
+
+func (s *fieldScreen) key(keys ...tcell.Key) {
+	for _, key := range keys {
+		s.a.pages.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(p tview.Primitive) { s.a.app.SetFocus(p) })
+		s.draw()
+	}
+}
+
+func (s *fieldScreen) typeText(text string) {
+	for _, r := range text {
+		s.a.pages.InputHandler()(tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone), func(p tview.Primitive) { s.a.app.SetFocus(p) })
+		s.draw()
+	}
+}
+
+func (s *fieldScreen) paste(text string) {
+	s.a.pages.PasteHandler()(text, func(p tview.Primitive) { s.a.app.SetFocus(p) })
+	s.draw()
+}
+
+func (s *fieldScreen) openCustom() *questionField {
+	s.t.Helper()
+	b := s.a.questionForm.focused
+	s.a.questionForm.focus(b.options)
+	s.key(tcell.KeyDown, tcell.KeyDown, tcell.KeyEnter)
+	s.wantFocus(b.field)
+	return b.field
+}
+
+func (s *fieldScreen) openClarify() *questionField {
+	s.t.Helper()
+	s.a.questionForm.focus(s.a.questionForm.clarify)
+	s.key(tcell.KeyEnter)
+	s.wantFocus(s.a.questionForm.clarifyField)
+	return s.a.questionForm.clarifyField
+}
+
+func (s *fieldScreen) wantFocus(want tview.Primitive) {
+	s.t.Helper()
+	if got := s.a.app.GetFocus(); got != want {
+		s.t.Fatalf("focus = %s, want %s", controlName(s.a.questionForm, got), controlName(s.a.questionForm, want))
+	}
+}
+
+func (s *fieldScreen) cells(x, y, width int) string {
+	cells, screenWidth, _ := s.screen.GetContents()
+	var b strings.Builder
+	for col := x; col < x+width; {
+		text := string(cells[y*screenWidth+col].Runes)
+		b.WriteString(text)
+		col += max(tview.TaggedStringWidth(text), 1)
+	}
+	return b.String()
+}
+
+func (s *fieldScreen) rows(field *questionField) []string {
+	x, y, width, height := field.GetRect()
+	rows := make([]string, height)
+	for i := range rows {
+		rows[i] = strings.TrimRight(s.cells(x, y+i, width), " ")
+	}
+	return rows
+}
+
+func (s *fieldScreen) wantControlsVisible() {
+	s.t.Helper()
+	text := screenText(s.screen)
+	for _, want := range []string{"Pick?", "Alpha", "Beta", "Type your own answer", "Next ›", "Ask clarification", "Submit", "Cancel"} {
+		if !strings.Contains(text, want) {
+			s.t.Fatalf("%q is not on screen:\n%s", want, strings.Join(screenRows(s.screen), "\n"))
+		}
+	}
+}
+
+// wantCursorAt checks the cursor against the drawn text on both sides of it, so a cursor on the
+// wrong row fails even when it is somewhere inside the field.
+func (s *fieldScreen) wantCursorAt(field *questionField, text string, index int) {
+	s.t.Helper()
+	x, y, width, height := field.GetRect()
+	cx, cy, visible := s.screen.GetCursor()
+	if !visible || cx < x+2 || cx >= x+width || cy < y || cy >= y+height {
+		s.t.Fatalf("cursor (%d,%d) visible=%v is outside the field at (%d,%d) %dx%d:\n%s",
+			cx, cy, visible, x, y, width, height, strings.Join(screenRows(s.screen), "\n"))
+	}
+	before := s.cells(x+2, cy, cx-x-2)
+	after := strings.TrimRight(s.cells(cx, cy, x+width-cx), " ")
+	if !strings.HasSuffix(text[:index], before) || !strings.HasPrefix(text[index:], after) || (after == "" && index < len(text) && text[index] != ' ') {
+		s.t.Fatalf("cursor sits between %q and %q, want it at %d in %q:\n%s",
+			before, after, index, text, strings.Join(screenRows(s.screen), "\n"))
+	}
+}
+
+func eachField(t *testing.T, run func(t *testing.T, open func(*fieldScreen) *questionField, submitted func(QuestionResult) string)) {
+	t.Run("custom answer", func(t *testing.T) {
+		run(t, (*fieldScreen).openCustom, func(r QuestionResult) string { return r.Answers[0].Custom })
+	})
+	t.Run("clarification", func(t *testing.T) {
+		run(t, (*fieldScreen).openClarify, func(r QuestionResult) string { return r.Clarification })
+	})
+}
+
+func countedWords(n int) string {
+	words := make([]string, n)
+	for i := range words {
+		words[i] = fmt.Sprintf("w%02d", i)
+	}
+	return strings.Join(words, " ")
+}
+
+func TestQuestionField_WrapsByWordThenByCharacter(t *testing.T) {
+	const accented = "e\u0301"
+	for _, tc := range []struct {
+		name, text string
+		rows       []string
+		cursorX    int
+	}{
+		{"words", "a quick brown fox jumped over lazy dogs", []string{"› a quick brown fox", "  jumped over lazy", "  dogs"}, 7},
+		{"hyphenated word", "seventeen letters abc-def", []string{"› seventeen letters", "  abc-def"}, 10},
+		{"long token", "see " + strings.Repeat("a", 45), []string{"› see", "  " + strings.Repeat("a", 20), "  " + strings.Repeat("a", 20), "  aaaaa"}, 8},
+		{"wide", "a" + strings.Repeat("日", 12), []string{"› a" + strings.Repeat("日", 9), "  日日日"}, 9},
+		{"combining", strings.Repeat(accented, 25), []string{"› " + strings.Repeat(accented, 20), "  " + strings.Repeat(accented, 5)}, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachField(t, func(t *testing.T, open func(*fieldScreen) *questionField, submitted func(QuestionResult) string) {
+				s := openFieldScreen(t, false, 24, 24)
+				field := open(s)
+				s.typeText(tc.text)
+
+				if got := s.rows(field); !slices.Equal(got, tc.rows) {
+					t.Errorf("rows = %q, want %q", got, tc.rows)
+				}
+				_, y, _, _ := field.GetRect()
+				if cx, cy, visible := s.screen.GetCursor(); !visible || cx != tc.cursorX || cy != y+len(tc.rows)-1 {
+					t.Errorf("cursor = (%d,%d) visible=%v, want (%d,%d)", cx, cy, visible, tc.cursorX, y+len(tc.rows)-1)
+				}
+				s.key(tcell.KeyCtrlS)
+				if got := submitted(waitResult(t, s.result)); got != tc.text {
+					t.Errorf("submitted %q, want %q", got, tc.text)
+				}
+			})
+		})
+	}
+}
+
+func TestQuestionField_GrowsBeforeItScrolls(t *testing.T) {
+	eachField(t, func(t *testing.T, open func(*fieldScreen) *questionField, _ func(QuestionResult) string) {
+		s := openFieldScreen(t, false, 26, 16)
+		field := open(s)
+		text := countedWords(40)
+		for i, r := range text {
+			s.typeText(string(r))
+			typed := text[:i+1]
+			s.wantCursorAt(field, typed, len(typed))
+			s.wantControlsVisible()
+			rows := s.rows(field)
+			needed := (len(typed)-2)/20 + 1
+			if want := min(needed, 5); len(rows) != want {
+				t.Fatalf("field has %d rows after %d characters, want %d", len(rows), len(typed), want)
+			}
+			if first := strings.HasPrefix(rows[0], "› w00"); len(typed) >= 3 && first != (needed <= 5) {
+				t.Fatalf("first word shown = %v after %d characters; rows %q", first, len(typed), rows)
+			}
+		}
+	})
+}
+
+func TestQuestionField_GrowsOnlyIntoRowsTheReplyAndContextLeave(t *testing.T) {
+	spec := QuestionSpec{ID: "q", Prompt: "Pick?", Options: []string{"Alpha", "Beta"}, AllowCustom: true}
+	explained := spec
+	explained.Context = "Why."
+	for _, tc := range []struct {
+		name string
+		req  QuestionRequest
+		rows int
+	}{
+		{"context", QuestionRequest{Questions: []QuestionSpec{explained}}, 5},
+		{"reply", QuestionRequest{Questions: []QuestionSpec{spec}, ReplyText: "Reply."}, 4},
+		{"reply and context", QuestionRequest{Questions: []QuestionSpec{explained}, ReplyText: "Reply."}, 3},
+		{"context of another question", QuestionRequest{Questions: []QuestionSpec{explained, spec}}, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openFieldRequest(t, tc.req, 26, 18)
+			for s.a.questionForm.focused != s.a.questionForm.blocks[len(tc.req.Questions)-1] {
+				s.key(tcell.KeyTab)
+			}
+			field := s.openCustom()
+			text := countedWords(50)
+			s.typeText(text)
+
+			s.wantControlsVisible()
+			s.wantCursorAt(field, text, len(text))
+			if got := len(s.rows(field)); got != tc.rows {
+				t.Errorf("field has %d rows, want %d:\n%s", got, tc.rows, strings.Join(screenRows(s.screen), "\n"))
+			}
+		})
+	}
+}
+
+func TestQuestionField_CursorStaysVisibleWhileEditingAndResizing(t *testing.T) {
+	eachField(t, func(t *testing.T, open func(*fieldScreen) *questionField, submitted func(QuestionResult) string) {
+		s := openFieldScreen(t, false, 26, 14)
+		field := open(s)
+		text := countedWords(30)
+		s.typeText(text)
+		at := len(text)
+		for ; at > 0; at-- {
+			s.wantCursorAt(field, text, at)
+			s.key(tcell.KeyLeft)
+		}
+		for ; at < 40; at++ {
+			s.wantCursorAt(field, text, at)
+			s.key(tcell.KeyRight)
+		}
+		resize := func() {
+			t.Helper()
+			for _, size := range [][2]int{{20, 14}, {60, 14}, {26, 14}, {26, 11}, {26, 30}, {33, 12}, {26, 14}} {
+				s.w, s.h = size[0], size[1]
+				s.draw()
+				s.wantCursorAt(field, text, at)
+				options := s.a.questionForm.blocks[0].options
+				if _, _, _, height := options.GetRect(); s.h >= 14 && height != options.contentHeight() {
+					t.Fatalf("at %dx%d the options have %d of their %d rows", s.w, s.h, height, options.contentHeight())
+				}
+			}
+		}
+		resize()
+		for range 10 {
+			s.key(tcell.KeyDelete)
+			text = text[:at] + text[at+1:]
+			s.wantCursorAt(field, text, at)
+		}
+		for range 25 {
+			s.key(tcell.KeyBackspace2)
+			text = text[:at-1] + text[at:]
+			at--
+			s.wantCursorAt(field, text, at)
+		}
+		for ; at < len(text); at++ {
+			s.key(tcell.KeyRight)
+		}
+		resize()
+		for len(text) > 0 {
+			s.key(tcell.KeyBackspace2)
+			text = text[:len(text)-1]
+			s.wantCursorAt(field, text, len(text))
+		}
+		if got := len(s.rows(field)); got != 1 {
+			t.Errorf("emptied field has %d rows, want 1", got)
+		}
+		s.typeText("done")
+		s.key(tcell.KeyCtrlS)
+		if got := submitted(waitResult(t, s.result)); got != "done" {
+			t.Errorf("submitted %q, want %q", got, "done")
+		}
+	})
+}
+
+func TestQuestionField_ForwardDeleteFollowsAWordPulledOntoTheRowAbove(t *testing.T) {
+	s := openFieldScreen(t, false, 24, 24)
+	field := s.openCustom()
+	text := "a quick brown foxes jumped"
+	s.typeText(text)
+	at := strings.Index(text, "jumped")
+	for range len(text) - at {
+		s.key(tcell.KeyLeft)
+	}
+	for range 6 {
+		s.key(tcell.KeyDelete)
+	}
+	text = text[:at]
+	s.wantCursorAt(field, text, at)
+	s.key(tcell.KeyLeft, tcell.KeyLeft, tcell.KeyLeft)
+	s.key(tcell.KeyLeft, tcell.KeyLeft, tcell.KeyLeft)
+	s.wantCursorAt(field, text, at-6)
+
+	field.SetText(countedWords(20))
+	s.draw()
+	s.wantCursorAt(field, countedWords(20), len(countedWords(20)))
+}
+
+func TestQuestionField_OneRowStillShowsTheCursorAfterAFullRow(t *testing.T) {
+	s := openFieldScreen(t, false, 24, 12)
+	field := s.openCustom()
+	text := strings.Repeat("a", 20)
+	s.typeText(text)
+	if got := len(s.rows(field)); got != 1 {
+		t.Fatalf("setup: field has %d rows, want 1", got)
+	}
+	s.wantCursorAt(field, text, 20)
+	s.typeText("b")
+	s.wantCursorAt(field, text+"b", 21)
+}
+
+func TestQuestionField_BothFieldsShareTheFreeRows(t *testing.T) {
+	s := openFieldScreen(t, false, 26, 16)
+	form := s.a.questionForm
+	custom := s.openCustom()
+	answer := countedWords(40)
+	s.typeText(answer)
+	clarify := s.openClarify()
+	question := "x" + countedWords(40)
+	s.typeText(question)
+
+	s.wantControlsVisible()
+	s.wantCursorAt(clarify, question, len(question))
+	if a, c := len(s.rows(custom)), len(s.rows(clarify)); a+c != 5 || a < 2 || c < 2 {
+		t.Errorf("rows: custom %d, clarification %d; want the five free rows shared", a, c)
+	}
+
+	for _, step := range []struct {
+		from tview.Primitive
+		key  tcell.Key
+		want tview.Primitive
+	}{
+		{custom, tcell.KeyEnter, form.clarify},
+		{custom, tcell.KeyTab, form.clarify},
+		{custom, tcell.KeyDown, form.clarify},
+		{custom, tcell.KeyUp, form.blocks[0].options},
+		{clarify, tcell.KeyTab, form.submit},
+		{clarify, tcell.KeyDown, form.submit},
+		{clarify, tcell.KeyUp, form.clarify},
+		{custom, tcell.KeyLeft, custom},
+		{clarify, tcell.KeyLeft, clarify},
+		{clarify, tcell.KeyRight, clarify},
+	} {
+		form.focus(step.from)
+		s.draw()
+		s.key(step.key)
+		s.wantFocus(step.want)
+	}
+	form.focus(custom)
+	s.draw()
+	s.wantCursorAt(custom, answer, len(answer)-1)
+	s.typeText("+")
+	if want := answer[:len(answer)-1] + "+" + answer[len(answer)-1:]; custom.GetText() != want {
+		t.Errorf("custom answer = %q, want %q", custom.GetText(), want)
+	}
+
+	form.focus(clarify)
+	s.key(tcell.KeyEnter)
+	if got := waitResult(t, s.result).Clarification; got != question {
+		t.Errorf("Enter submitted clarification %q, want %q", got, question)
+	}
+}
+
+func TestQuestionField_ClosingClarificationCollapsesItAndKeepsTheCustomAnswer(t *testing.T) {
+	s := openFieldScreen(t, false, 26, 16)
+	custom := s.openCustom()
+	answer := countedWords(40)
+	s.typeText(answer)
+	clarify := s.openClarify()
+	s.typeText(countedWords(12))
+
+	s.a.questionForm.focus(s.a.questionForm.clarify)
+	s.key(tcell.KeyEnter)
+
+	if a, c := len(s.rows(custom)), len(s.rows(clarify)); a != 5 || c != 0 {
+		t.Errorf("rows: custom %d, clarification %d; want 5 and 0", a, c)
+	}
+	s.openClarify()
+	if got := s.rows(clarify); !slices.Equal(got, []string{"›"}) {
+		t.Errorf("reopened clarification shows %q, want it empty", got)
+	}
+	s.key(tcell.KeyCtrlS)
+	if got := waitResult(t, s.result).Answers[0].Custom; got != answer {
+		t.Errorf("custom answer = %q, want %q", got, answer)
+	}
+}
+
+func TestQuestionField_ClarificationLimitCoversTypingAndPasting(t *testing.T) {
+	s := openFieldScreen(t, false, 80, 24)
+	s.openClarify()
+	full := strings.Repeat("é", 999)
+	s.paste(full)
+	s.paste("no")
+	s.typeText("yn")
+	s.key(tcell.KeyEnter)
+	if got := waitResult(t, s.result).Clarification; got != full+"y" {
+		t.Errorf("clarification has %d runes ending %q, want 1000 ending in y", utf8.RuneCountInString(got), got[max(len(got)-4, 0):])
+	}
+}
+
+func TestQuestionField_AnswersKeepTheTypedTextAndTheChoices(t *testing.T) {
+	long := countedWords(20)
+	for _, tc := range []struct {
+		name, typed, pasted, want string
+	}{
+		{"wrapped", "  " + long + "  ", "", long},
+		{"blank", strings.Repeat(" ", 30), "", ""},
+		{"pasted line break", "", "one\ntwo", "one\ntwo"},
+	} {
+		for _, multi := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s multi=%v", tc.name, multi), func(t *testing.T) {
+				s := openFieldScreen(t, multi, 24, 24)
+				s.key(tcell.KeyEnter)
+				field := s.openCustom()
+				s.typeText(tc.typed)
+				if tc.pasted != "" {
+					s.paste(tc.pasted)
+					if got := s.rows(field); !slices.Equal(got, []string{"› one", "  two"}) {
+						t.Errorf("rows = %q, want the pasted lines on their own rows", got)
+					}
+				}
+				s.key(tcell.KeyEnter, tcell.KeyCtrlS)
+
+				answer := waitResult(t, s.result).Answers[0]
+				if answer.Custom != tc.want {
+					t.Errorf("custom answer = %q, want %q", answer.Custom, tc.want)
+				}
+				chosen := []string{}
+				if multi {
+					chosen = []string{"Alpha"}
+				}
+				if !slices.Equal(answer.Selected, chosen) {
+					t.Errorf("selected = %q, want %q", answer.Selected, chosen)
+				}
+			})
+		}
+	}
+}
+
+func TestQuestionField_ClickFocusesTheFieldAtTheClickedCharacter(t *testing.T) {
+	eachField(t, func(t *testing.T, open func(*fieldScreen) *questionField, _ func(QuestionResult) string) {
+		s := openFieldScreen(t, false, 24, 24)
+		field := open(s)
+		text := countedWords(12)
+		s.typeText(text)
+		s.a.questionForm.focus(s.a.questionForm.submit)
+		x, y, _, _ := field.GetRect()
+
+		ev := tcell.NewEventMouse(x+6, y+1, tcell.Button1, tcell.ModNone)
+		_, capture := s.a.pages.MouseHandler()(tview.MouseLeftDown, ev, func(p tview.Primitive) { s.a.app.SetFocus(p) })
+		s.draw()
+
+		s.wantFocus(field)
+		if capture != tview.Primitive(field) {
+			t.Errorf("the press handed later mouse events to %T, want the field", capture)
+		}
+		s.wantCursorAt(field, text, 24)
+	})
 }

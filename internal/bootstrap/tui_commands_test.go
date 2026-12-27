@@ -48,6 +48,7 @@ import (
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/securitystate"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/skills"
 	"codemeld.dev/codemeld/internal/trust"
 	"codemeld.dev/codemeld/internal/tui"
 )
@@ -516,7 +517,7 @@ func TestSystemOneCommand_WritesGlobalFileAndShowsEachChange(t *testing.T) {
 	app.HandleEsc()
 	for _, step := range []struct{ name, confirm, status string }{
 		{"venice:jev-latest", "System One set to venice:jev-latest", "System One: venice:jev-latest (provider venice, model jev-latest); "},
-		{"openrouter:liquid/d1", "System One set to openrouter:liquid/d1", "System One: openrouter:liquid/d1 (provider openrouter, model liquid/d1); "},
+		{"openrouter:typesafe/jev-1.13", "System One set to openrouter:typesafe/jev-1.13", "System One: openrouter:typesafe/jev-1.13 (provider openrouter, model typesafe/jev-1.13); "},
 		{"off", "System One turned off", "System One: off; "},
 	} {
 		if !app.SubmitInput("/systemone " + step.name) {
@@ -539,7 +540,7 @@ func TestSystemOneCommand_WritesGlobalFileAndShowsEachChange(t *testing.T) {
 	if app.SubmitInput("/systemone foo") {
 		t.Fatal("/systemone foo accepted")
 	}
-	usage := "usage: /systemone <off|openrouter:typesafe/jev-1.13|venice:jev-latest|openrouter:liquid/d1>"
+	usage := "usage: /systemone <off|openrouter:typesafe/jev-1.13|venice:jev-latest>"
 	if got := app.NoticeText(); got != usage {
 		t.Fatalf("notice = %q, want %q", got, usage)
 	}
@@ -727,6 +728,30 @@ func TestSystemOnePicker_ChoicesPersistToTheGlobalFile(t *testing.T) {
 	}
 }
 
+func TestSystemOnePicker_RetiredSettingIsExplainedAndReplaced(t *testing.T) {
+	seed := systemOneKeysSeed + "system_one: \"openrouter:liquid/d1\"\n"
+	app, global, _ := startSystemOneTUI(t, seed)
+
+	app.SubmitInput("/systemone")
+	want := "System One: openrouter:liquid/d1 is no longer available, so no check runs; choose another model or off; applies only in Plan and Auto edits"
+	if got := app.SystemOnePickerStatusText(); got != want {
+		t.Fatalf("header = %q, want %q", got, want)
+	}
+	app.HandleEsc()
+
+	if app.SubmitInput("/systemone openrouter:liquid/d1") || !strings.HasPrefix(app.NoticeText(), "usage: /systemone ") {
+		t.Fatalf("notice = %q, want the retired model refused with the usage message", app.NoticeText())
+	}
+	if got := readFileString(t, global); got != seed {
+		t.Fatalf("refusal changed the global file:\n%q\nwant\n%q", got, seed)
+	}
+
+	pickSystemOne(t, app, "off")
+	if got := systemOneOnDisk(t, global); got != "off" {
+		t.Fatalf("system_one on disk = %#v, want off", got)
+	}
+}
+
 func TestSystemOnePicker_CurrentChoiceWithoutKeyClosesSilently(t *testing.T) {
 	const seed = "provider:\n  venice:\n    base_url: https://api.venice.ai/api/v1\n    api_key: v-key\nsystem_one: openrouter:typesafe/jev-1.13\n"
 	app, global, _ := startSystemOneTUI(t, seed)
@@ -741,7 +766,7 @@ func TestSystemOnePicker_RefusalsWriteNothing(t *testing.T) {
 	t.Run("different model without key", func(t *testing.T) {
 		const seed = "provider:\n  venice:\n    base_url: https://api.venice.ai/api/v1\n    api_key: v-key\n"
 		app, global, _ := startSystemOneTUI(t, seed)
-		pickSystemOne(t, app, "openrouter:liquid/d1")
+		pickSystemOne(t, app, "openrouter:typesafe/jev-1.13")
 		if got, want := app.NoticeText(), "System One: openrouter has no API key; run /connect openrouter"; got != want {
 			t.Fatalf("notice = %q, want %q", got, want)
 		}
@@ -850,9 +875,9 @@ func startPermissionsSettingsTUIWithDiscovered(t *testing.T, seed string, sel *m
 	}
 	var cache *config.Cache
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 		cache = c
-		return production(app, c, active, authorizer, writable)
+		return production(app, c, active, authorizer, writable, loaded)
 	}
 	t.Cleanup(func() { newSettingsDeps = production })
 
@@ -1346,9 +1371,9 @@ func TestPermissionsRevoke_SessionGrantIsDurableWithoutTouchingSettings(t *testi
 
 	var live *syncGrants
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 		live = authorizer.grants
-		return production(app, cache, active, authorizer, writable)
+		return production(app, cache, active, authorizer, writable, loaded)
 	}
 	defer func() { newSettingsDeps = production }()
 
@@ -3874,9 +3899,9 @@ func startEstimateTUI(t *testing.T, baseURL string, sel *model.Selection, store 
 	t.Cleanup(func() { openRouterEndpoints = prevStore })
 	h := &estimateTUI{t: t}
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 		h.cache = c
-		return production(app, c, active, authorizer, writable)
+		return production(app, c, active, authorizer, writable, loaded)
 	}
 	t.Cleanup(func() { newSettingsDeps = production })
 	openrouter := map[string]any{"base_url": baseURL, "api_key": "or-key"}
@@ -4241,4 +4266,220 @@ func TestStartTUI_SettingsRemovesAnIgnoredProjectWhoseFolderIsGone(t *testing.T)
 	if roots, ok := trust.IgnoredProjects(home); !ok || !slices.Equal(roots, []string{project}) {
 		t.Fatalf("ignored projects on disk = %q (readable %v), want only %q", roots, ok, project)
 	}
+}
+
+const (
+	reviewSkillBody   = "Review the code"
+	reviewSkillSHA256 = "707bb62444733f06da5cbfd0fadbdaa478896e624862f712f72296e4dbdcb59c"
+)
+
+func skillModelResult(t *testing.T) (result *BootstrapResult, settings string) {
+	t.Helper()
+	result = childModelResult(t)
+	writeSkillBody(t, filepath.Join(result.Home, ".codemeld", "skills"), "review", reviewSkillBody)
+	settings = SettingsPath(result.Home)
+	seedOpenAIDiscoveredModels(t, settings, []config.DiscoveredModel{discoveredWithEfforts("gpt-5.5", "high"), discoveredWithEfforts("gpt-6", "xhigh")})
+	return result, settings
+}
+
+func seedReviewModel(t *testing.T, settings, sum string) {
+	t.Helper()
+	body := "skill_child_models:\n  - skill: review\n    sha256: " + sum + "\n    provider: openai\n    id: gpt-6\n    effort: xhigh\n"
+	if err := os.WriteFile(settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertSavedSkillModels(t *testing.T, settings string, want any) {
+	t.Helper()
+	data, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc["skill_child_models"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("saved skill_child_models = %#v, want %#v", got, want)
+	}
+}
+
+func openSettingsPage(t *testing.T, app *tui.App) {
+	t.Helper()
+	if !app.SubmitInput("/settings") {
+		t.Fatal("/settings rejected")
+	}
+}
+
+func submitTurn(t *testing.T, app *tui.App, turns *heldTurns, input string) {
+	t.Helper()
+	if !app.SubmitInput(input) {
+		t.Fatalf("%q was rejected: %s", input, app.NoticeText())
+	}
+	turns.runWaiting(t)
+}
+
+func TestStartTUI_SkillChildModelIsSetAppliedAndCleared(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	script := newGeneralAgentScript(slices.Concat(delegatingTurnRounds(), delegatingTurnRounds(), delegatingTurnRounds())...)
+	defer script.install()()
+	result, settings := skillModelResult(t)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	openSettingsPage(t, app)
+	if got, want := app.SetSkillChildModelForTest("review", "openai/gpt-6 xhigh"), "child agents of /review run on openai/gpt-6 at xhigh"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
+	}
+	assertSavedSkillModels(t, settings, []any{map[string]any{
+		"skill": "review", "sha256": reviewSkillSHA256, "provider": "openai", "id": "gpt-6", "effort": "xhigh",
+	}})
+	for _, path := range []string{projectSettingsPath(result.ProjectRoot), config.LocalSettingsPath(result.ProjectRoot)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stat %s = %v, want no such file", path, err)
+		}
+	}
+	if got, want := app.SkillModelsPageRowsForTest(), []string{"review   openai/gpt-6 at xhigh"}; !slices.Equal(got, want) {
+		t.Fatalf("page rows = %q, want %q", got, want)
+	}
+	app.HandleEsc()
+	app.HandleEsc()
+
+	submitTurn(t, app, &turns, "/review")
+	assertChildStarts(t, result.Session, "openai/gpt-6/xhigh chosen=true")
+	submitTurn(t, app, &turns, "look again")
+	assertChildStarts(t, result.Session, "openai/gpt-6/xhigh chosen=true", "openai/gpt-5.5/high chosen=false")
+
+	openSettingsPage(t, app)
+	if got, want := app.ClearSkillChildModelForTest("review", true), "child agents of /review run on the main model"; got != want {
+		t.Fatalf("notice = %q, want %q", got, want)
+	}
+	assertSavedSkillModels(t, settings, nil)
+	if got, want := app.SkillModelsPageRowsForTest(), []string{"review   main model"}; !slices.Equal(got, want) {
+		t.Fatalf("page rows after the clear = %q, want %q", got, want)
+	}
+	app.HandleEsc()
+	app.HandleEsc()
+	submitTurn(t, app, &turns, "/review")
+	assertChildStarts(t, result.Session, "openai/gpt-6/xhigh chosen=true", "openai/gpt-5.5/high chosen=false", "openai/gpt-5.5/high chosen=false")
+}
+
+func TestStartTUI_SkillChildModelRefusesUnlistedText(t *testing.T) {
+	result, settings := skillModelResult(t)
+	seedReviewModel(t, settings, reviewSkillSHA256)
+	before, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+	openSettingsPage(t, app)
+	const malformed = "child agent model for review must be written provider/id effort"
+	for _, tc := range []struct{ text, want string }{
+		{"gpt-6 xhigh", malformed},
+		{"/gpt-6 xhigh", malformed},
+		{"openai/gpt-6", malformed},
+		{"openai/gpt-6 at xhigh", malformed},
+		{"openai/gpt-9 xhigh", "openai/gpt-9 at xhigh is not a model and effort codemeld lists"},
+		{"openai/gpt-6 low", "openai/gpt-6 at low is not a model and effort codemeld lists"},
+	} {
+		if got := app.SetSkillChildModelForTest("review", tc.text); got != tc.want {
+			t.Errorf("notice for %q = %q, want %q", tc.text, got, tc.want)
+		}
+		if after, err := os.ReadFile(settings); err != nil || !bytes.Equal(after, before) {
+			t.Errorf("settings file after %q = %q, %v; want it unchanged", tc.text, after, err)
+		}
+	}
+}
+
+func TestStartTUI_SkillChildModelSkipsAModelInvokedSkill(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	loadSkill := func(provider.Request) []byte {
+		return toolCallsChunk(toolFrag(0, "call_0", "skill", `{"name":"review"}`))
+	}
+	script := newGeneralAgentScript(append([]func(provider.Request) []byte{loadSkill}, delegatingTurnRounds()...)...)
+	defer script.install()()
+	result, settings := skillModelResult(t)
+	seedReviewModel(t, settings, reviewSkillSHA256)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	submitTurn(t, app, &turns, "review this")
+	if got := lastToolText(script.round(t, 1)); !strings.Contains(got, reviewSkillBody) {
+		t.Fatalf("skill tool result = %q, want the loaded skill body", got)
+	}
+	assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false")
+}
+
+func TestStartTUI_SkillChildModelNeedsTheSameGlobalSkill(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		sum             string
+		projectOverride bool
+		rows            []string
+	}{
+		{name: "changed skill", sum: strings.Repeat("a", 64), rows: []string{"review   openai/gpt-6 at xhigh (skill changed; not applied)"}},
+		{name: "project override", sum: reviewSkillSHA256, projectOverride: true, rows: []string{"review   openai/gpt-6 at xhigh (skill not installed)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var turns heldTurns
+			defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+			script := newGeneralAgentScript(delegatingTurnRounds()...)
+			defer script.install()()
+			result, settings := skillModelResult(t)
+			if tc.projectOverride {
+				writeSkillBody(t, filepath.Join(result.ProjectRoot, ".codemeld", "skills"), "review", reviewSkillBody)
+			}
+			seedReviewModel(t, settings, tc.sum)
+			app, restore := startCaptured(t, context.Background(), result, io.Discard)
+			defer restore()
+
+			submitTurn(t, app, &turns, "/review")
+			assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false")
+			openSettingsPage(t, app)
+			if got := app.SkillModelsPageRowsForTest(); !slices.Equal(got, tc.rows) {
+				t.Fatalf("page rows = %q, want %q", got, tc.rows)
+			}
+		})
+	}
+}
+
+func TestStartTUI_SkillChildModelReportsUnreadableSettings(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	script := newGeneralAgentScript(delegatingTurnRounds()...)
+	defer script.install()()
+	result, settings := skillModelResult(t)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	const broken = "skill_child_models: [\n"
+	for _, act := range []func() string{
+		func() string { return app.SetSkillChildModelForTest("review", "openai/gpt-6 xhigh") },
+		func() string { return app.ClearSkillChildModelForTest("review", true) },
+	} {
+		seedReviewModel(t, settings, reviewSkillSHA256)
+		openSettingsPage(t, app)
+		app.SkillModelsPageRowsForTest()
+		if err := os.WriteFile(settings, []byte(broken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := act(), "child agent model for review not saved: "; !strings.HasPrefix(got, want) {
+			t.Errorf("notice = %q, want it to start with %q", got, want)
+		}
+		if rows := app.SkillModelsPageRowsForTest(); len(rows) != 1 || !strings.HasPrefix(rows[0], settings+" cannot be read: ") {
+			t.Errorf("page rows = %q, want one naming the unreadable file", rows)
+		}
+		if after, err := os.ReadFile(settings); err != nil || string(after) != broken {
+			t.Errorf("settings file = %q, %v; want it unchanged", after, err)
+		}
+		app.HandleEsc()
+		app.HandleEsc()
+	}
+
+	submitTurn(t, app, &turns, "/review")
+	assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false")
 }

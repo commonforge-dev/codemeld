@@ -587,6 +587,7 @@ func buildTurnClient(providerID string, kind provider.AuthKind, cache *config.Ca
 		BaseURL:     entry.BaseURL,
 		AuthHeader:  authHeader,
 		AuthValue:   authValue,
+		APIKey:      entry.APIKey,
 		Attribution: cache.Attribution(),
 		Routing:     entry.Routing,
 	}
@@ -599,7 +600,7 @@ func buildTurnClient(providerID string, kind provider.AuthKind, cache *config.Ca
 	return newTurnProviderClient(cfg), true
 }
 
-// dispatch starts a provider turn for the already-persisted active store. It runs
+// dispatchTurn starts a provider turn for the already-persisted active store. It runs
 // on the tview event-loop goroutine (as the persist-before-dispatch callback):
 // it snapshots the run-scoped active model state, resolves the selected provider's
 // credential source from the selectable catalog (so a built-in openai-chatgpt
@@ -628,7 +629,7 @@ func buildTurnClient(providerID string, kind provider.AuthKind, cache *config.Ca
 // onto the turn's Deps so the final provider round records one end-to-end turn_latency
 // event for the whole turn. A zero submitStart (a path that issues a turn without
 // the pre-turn boundary) records no turn_latency.
-func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) error {
+func (c *turnController) dispatchTurn(store *sessions.Store, submitStart time.Time, child *model.Selection) error {
 	sel, source, ok := c.active.Current()
 	if !ok {
 		return nil
@@ -691,7 +692,7 @@ func (c *turnController) dispatch(store *sessions.Store, submitStart time.Time) 
 	}
 
 	if c.generalAgentParent != nil {
-		c.generalAgentParent.publish(sel, source, modeName, systemPrompt)
+		c.generalAgentParent.publish(sel, source, modeName, systemPrompt, child)
 	}
 
 	var refreshTools func() []provider.ToolDefinition

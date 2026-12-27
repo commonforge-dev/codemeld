@@ -50,6 +50,7 @@ type Snapshot struct {
 	Mode            string
 	Model           model.Selection
 	ModelSource     model.Source
+	Chosen          bool
 	SupportedEffort func(providerID, modelID string) []string
 	SystemPrompt    string
 	Client          provider.Client
@@ -66,7 +67,8 @@ type Deps struct {
 	ProjectRoot   string
 	Snapshot      func(context.Context) (Snapshot, bool)
 	NewDispatcher func(permissions.ModeContext) turn.ToolDispatcher
-	// Store is the parent's session store: a child records into it rather than one of its own.
+	// Store is the root session's store: it takes the child lifecycle records, and each child's own
+	// session file is placed beside its file.
 	Store func() *sessions.Store
 	// Activity is the optional live surface for the child lifecycle. It is display-only: the
 	// durable record is the start/end pair below, and a nil sink changes nothing.
@@ -228,13 +230,15 @@ func (t *Tool) prepare(ctx context.Context, args map[string]any) (string, map[st
 	return instruction, write, remove, moves, dirs, sel, nil
 }
 
+var flushChildStore = (*sessions.Store).Flush
+
 func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, sel *model.Selection) (tools.Result, error) {
 	snap, ok := t.deps.Snapshot(ctx)
 	if !ok {
-		return failResult("no model is resolvable, so no child agent can start"), nil
+		return failStart(ctx, events.ChildStartNoModel, "no model is resolvable, so no child agent can start"), nil
 	}
 	if sel != nil && *sel != snap.Model {
-		return failResult(refuseModelChoice), nil
+		return failStart(ctx, events.ChildStartModelUnusable, refuseModelChoice), nil
 	}
 	ctx = vcs.WithConfinementMode(ctx, snap.Mode)
 	invocation := ids.NewV7()
@@ -248,7 +252,7 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 		DeclaredDirs:      dirs,
 	})
 	if dispatcher == nil {
-		return failResult("child agent dispatch is unavailable"), nil
+		return failStart(ctx, events.ChildStartDispatchUnavailable, "child agent dispatch is unavailable"), nil
 	}
 
 	// One store resolves both halves of the lifecycle pair: re-reading the accessor at the end
@@ -256,8 +260,14 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 	// appended would then have nothing to close it.
 	store, serr := t.store()
 	if serr != nil {
-		return failResult("the child agent could not be recorded in the session, so no child agent started: " + serr.Error()), nil
+		return failStart(ctx, events.ChildStartNotRecorded, "the child agent could not be recorded in the session, so no child agent started: "+serr.Error()), nil
 	}
+
+	child, cerr := sessions.NewChildAgentStore(store, invocation)
+	if cerr != nil {
+		return failStart(ctx, events.ChildStartSessionFileFailed, "the child agent's session file could not be created, so no child agent started: "+cerr.Error()), nil
+	}
+	defer child.Close()
 
 	readOnly := len(write)+len(remove)+len(moves)+len(dirs) == 0
 	roots := t.journalRoots(ctx, write, remove, moves, dirs)
@@ -266,19 +276,23 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 		var jerr error
 		journal, jerr = t.openJournal(ctx, write, remove, moves, dirs, roots)
 		if jerr != nil {
-			return failResult("the child agent's changes could not be made undoable, so no child agent started: " + jerr.Error()), nil
+			return failStart(ctx, events.ChildStartJournalFailed, "the child agent's changes could not be made undoable, so no child agent started: "+jerr.Error()), nil
 		}
 	}
 
 	// A failed start record stops the child, so the journal opened above has to be resolved by
 	// hand here: subagent.Run, which normally does it, is never reached.
-	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap, false)
-	if err := events.EmitChildAgentStart(store, t.deps.ProjectRoot, start, roots...); err != nil {
+	start := childStartPayload(invocation, instruction, write, remove, moves, dirs, snap, snap.Chosen)
+	start.CallerInvocationID = vcs.ChildInvocationID(ctx)
+	if err := events.EmitChildAgentStart(ctx, store, t.deps.ProjectRoot, start, roots...); err != nil {
 		if journal != nil {
 			journal.Finish(subagent.ReasonFailed)
 			journal.Close()
 		}
-		return failResult("the child agent could not be recorded in the session, so no child agent started: " + err.Error()), nil
+		return failStart(ctx, events.ChildStartNotRecorded, "the child agent could not be recorded in the session, so no child agent started: "+err.Error()), nil
+	}
+	if nested, ok := ctx.Value(nestedStartKey{}).(*nestedStart); ok {
+		nested.committed = true
 	}
 	if t.deps.Activity != nil {
 		t.deps.Activity.ChildAgentStarted(start)
@@ -297,16 +311,22 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 		Dispatcher: &confinedDispatcher{
 			inner:     dispatcher,
 			permitted: permitted,
-			nested:    t.nestedGeneralAgent(snap.Mode, write, remove, moves, dirs, invocation),
+			nested:    t.nestedGeneralAgent(snap.Mode, write, remove, moves, dirs, invocation, store),
+			refused: func(call turn.AssembledToolCall, reason string) {
+				_ = events.EmitChildToolRefused(store, events.ChildToolRefused{InvocationID: invocation, ToolCallID: call.ID, ToolName: call.Name, Reason: reason})
+			},
 		},
 		StepCap:      subagent.DefaultStepCap,
+		Store:        child,
 		Journal:      journal,
 		InvocationID: invocation,
 		Activity:     t.deps.Activity,
 		Notice:       t.deps.Notice,
 	})
+	_, _, flushErr := flushChildStore(child, context.WithoutCancel(ctx))
 	end := childEndPayload(invocation, res, time.Since(started))
-	endErr := events.EmitChildAgentEnd(store, t.deps.ProjectRoot, end, roots...)
+	end.FillTotals(child.Records())
+	endErr := events.EmitChildAgentEnd(context.WithoutCancel(ctx), store, t.deps.ProjectRoot, end, roots...)
 	// The block closes from the in-process outcome even when the record could not be
 	// appended, so a session that lost its end record does not leave a child shown as running.
 	if t.deps.Activity != nil {
@@ -318,6 +338,10 @@ func (t *Tool) InvokeWithPreparedGeneralAgent(ctx context.Context, instruction s
 		// the child's declared writes were rolled back, and reporting only the error would hide that.
 		out.ExitCode = 1
 		out.Stderr = []byte(ToolName + ": the child agent failed: " + runErr.Error() + "\n")
+	}
+	if flushErr != nil {
+		out.ExitCode = 1
+		out.Stderr = append(out.Stderr, []byte(ToolName+": the child agent's session file could not be completed: "+flushErr.Error()+"\n")...)
 	}
 	if endErr != nil {
 		out.ExitCode = 1
@@ -793,7 +817,8 @@ type confinedDispatcher struct {
 	// nested handles a general_agent call the child itself makes. That one call is withheld from the
 	// inner dispatcher so no grant, turn-cache entry, mode auto-allow, or prompt reachable there
 	// can authorize it; the child's own declaration is the only route.
-	nested func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error)
+	nested  func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error)
+	refused func(call turn.AssembledToolCall, reason string)
 }
 
 var _ turn.ToolDispatcher = (*confinedDispatcher)(nil)
@@ -854,7 +879,12 @@ func (d *confinedDispatcher) answer(ctx context.Context, call turn.AssembledTool
 	if d.handlesNested(call.Name) {
 		return d.nested(ctx, call)
 	}
-	return refuseChildTool(call.Name), nil
+	reason := events.ChildToolNotAvailable
+	if childWriteToolNames[call.Name] {
+		reason = events.ChildToolReadOnlyChild
+	}
+	d.refused(call, reason)
+	return refuseChildTool(call.Name, reason), nil
 }
 
 func (d *confinedDispatcher) Dispatch(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
@@ -864,7 +894,37 @@ func (d *confinedDispatcher) Dispatch(ctx context.Context, call turn.AssembledTo
 	return d.inner.Dispatch(ctx, call)
 }
 
-func (t *Tool) nestedGeneralAgent(mode string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, invocation string) func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error) {
+type nestedStartKey struct{}
+
+type nestedStart struct {
+	committed bool
+	reason    string
+}
+
+func failStart(ctx context.Context, reason, msg string) tools.Result {
+	if nested, ok := ctx.Value(nestedStartKey{}).(*nestedStart); ok {
+		nested.reason = reason
+	}
+	return failResult(msg)
+}
+
+func failedStartReason(res turn.ToolResult, err error) string {
+	switch {
+	case res.Denied:
+		return events.ChildStartDenied
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return events.ChildStartCancelled
+	case err != nil:
+		return events.ChildStartDispatchError
+	default:
+		return events.ChildStartInvalidArguments
+	}
+}
+
+func (t *Tool) nestedGeneralAgent(mode string, write, remove map[string]bool, moves map[permissions.MovePair]bool, dirs map[string]bool, invocation string, store *sessions.Store) func(context.Context, turn.AssembledToolCall) (turn.ToolResult, error) {
+	startFailed := func(call turn.AssembledToolCall, reason string) {
+		_ = events.EmitChildAgentStartFailed(store, events.ChildAgentStartFailed{CallerInvocationID: invocation, ToolCallID: call.ID, Reason: reason})
+	}
 	return func(ctx context.Context, call turn.AssembledToolCall) (turn.ToolResult, error) {
 		nestedWrite, nestedDelete, nestedMoves, nestedDirs, resolved := t.nestedDeclaration(ctx, call.Arguments)
 		dispatcher := t.deps.NewDispatcher(permissions.ModeContext{
@@ -882,9 +942,15 @@ func (t *Tool) nestedGeneralAgent(mode string, write, remove map[string]bool, mo
 			GeneralAgentResolved: resolved,
 		})
 		if dispatcher == nil {
+			startFailed(call, events.ChildStartDispatchUnavailable)
 			return turn.ToolResult{Content: ToolName + ": child agent dispatch is unavailable"}, nil
 		}
-		return dispatcher.Dispatch(ctx, call)
+		var start nestedStart
+		res, err := dispatcher.Dispatch(context.WithValue(ctx, nestedStartKey{}, &start), call)
+		if !start.committed {
+			startFailed(call, cmp.Or(start.reason, failedStartReason(res, err)))
+		}
+		return res, err
 	}
 }
 
@@ -904,8 +970,8 @@ func (t *Tool) nestedDeclaration(ctx context.Context, arguments string) (write, 
 // question — the tool does not exist for a child at all — so the child should read the
 // refusal and pick a permitted alternative rather than have the turn halt on it. Minting a
 // deny envelope is the authorizer's business, not this package's.
-func refuseChildTool(name string) turn.ToolResult {
-	if childWriteToolNames[name] {
+func refuseChildTool(name, reason string) turn.ToolResult {
+	if reason == events.ChildToolReadOnlyChild {
 		return turn.ToolResult{
 			Content: fmt.Sprintf("tool %q is not available to a read-only child agent: its general_agent call declared no path in files, files_delete, files_move or files_mkdir", name),
 			Refused: "not available to a read-only child agent",

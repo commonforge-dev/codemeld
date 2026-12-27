@@ -432,7 +432,6 @@ func TestTerminalPrompter_RendersHostFactsAndOptions(t *testing.T) {
 		host    string
 		request string
 	}{
-		{"search", "web_search", "mcp.exa.ai", "golang error wrapping"},
 		{"fetch", "web_fetch", "docs.example.com", "https://docs.example.com/guide"},
 	}
 	for _, tc := range cases {
@@ -494,7 +493,6 @@ func TestTerminalPrompter_HostDirectHTTPDisclosure(t *testing.T) {
 	}{
 		{"direct http", "web_fetch", "http://docs.example.com/guide", true, true},
 		{"direct https", "web_fetch", "https://docs.example.com/guide", false, false},
-		{"search originated", "web_search", "golang error wrapping", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -537,7 +535,7 @@ func TestTerminalPrompter_HostNeverReachesFolderOrGlobalGrant(t *testing.T) {
 		"global\n", "GLOBAL\n", "allow-global\n", "g\n", "always\n", "everywhere\n",
 		"folder\n", "allow-folder\n", "f\n", "", "\n", "maybe\n",
 	} {
-		_, outcome := promptHost(t, input, hostRequest("web_search", "mcp.exa.ai"), dispatch.PromptDisplay{})
+		_, outcome := promptHost(t, input, hostRequest("web_fetch", "docs.example.com"), dispatch.PromptDisplay{})
 		if outcome.Choice == permissions.PromptAllowGlobal {
 			t.Fatalf("input %q resolved to a global grant — adr-040 forbids a machine-wide network grant", input)
 		}
@@ -546,7 +544,7 @@ func TestTerminalPrompter_HostNeverReachesFolderOrGlobalGrant(t *testing.T) {
 		}
 	}
 	for _, input := range []string{"5\n", "global\n", "allow-global\n", "g\n", "folder\n", "", "maybe\n"} {
-		_, outcome := promptHost(t, input, hostRequest("web_search", "mcp.exa.ai"), dispatch.PromptDisplay{})
+		_, outcome := promptHost(t, input, hostRequest("web_fetch", "docs.example.com"), dispatch.PromptDisplay{})
 		if outcome.Choice != permissions.PromptDeny {
 			t.Fatalf("input %q = %d, want the default deny", input, outcome.Choice)
 		}
@@ -666,7 +664,7 @@ func TestTerminalPrompter_SchemeOrPortConfirmationRejectsSessionAndProject(t *te
 		"folder\n", "allow-folder\n", "f\n", "5\n", "global\n", "g\n",
 		"", "\n", "maybe\n",
 	} {
-		_, outcome := promptHost(t, input, freshHostRequest("web_search", "mcp.exa.ai"), dispatch.PromptDisplay{})
+		_, outcome := promptHost(t, input, freshHostRequest("web_fetch", "docs.example.com"), dispatch.PromptDisplay{})
 		if outcome.Choice != permissions.PromptDeny {
 			t.Fatalf("confirmation input %q = %d, want the deny a scheme/port confirmation gives every non-once answer", input, outcome.Choice)
 		}
@@ -3611,5 +3609,226 @@ func TestTerminalPrompter_ConnectPromptWithdrawnWhenTheSessionEndsRefusesAsSessi
 	endRun()
 	if got := awaitConnect(t, pending); got != (connectResult{"", "not approved (session ended)"}) {
 		t.Fatalf("connect = %+v, want not approved (session ended)", got)
+	}
+}
+
+func searchDisplay() dispatch.PromptDisplay {
+	return dispatch.PromptDisplay{Action: dispatch.ActionRunTool, Subject: "web_search", HostRequest: "golang \x1b[2J error wrapping"}
+}
+
+func promptSearchWith(in io.Reader, out io.Writer) (permissions.PromptOutcome, error) {
+	p := newTerminalPrompter(in, out)
+	return p.build(hostRequest("web_search", "mcp.exa.ai"), searchDisplay())(context.Background(), permissions.ScopeEscalation{})
+}
+
+const searchPromptText = `
+codemeld: approval required for a tool call (nothing pre-authorized it)
+  tool: web_search
+  request: golang \x1B[2J error wrapping
+  host: mcp.exa.ai
+  Summary: Sends this request over the network to the requested host.
+  Request: host request, 1 lines, 26 characters, effect: contacts a host
+  Requested target: mcp.exa.ai
+  Allow across all projects is saved permanently in your global settings and covers web_search in every trusted project. Deny refuses only this request.
+Deny
+Allow across all projects
+codemeld: type Allow across all projects or Deny: `
+
+func requireSearchDeny(t *testing.T, what string, outcome permissions.PromptOutcome, err error) {
+	t.Helper()
+	want := permissions.PromptOutcome{Choice: permissions.PromptDeny, DenyEnvelope: permissions.BuildDenyEnvelope("")}
+	if err != nil || outcome != want {
+		t.Fatalf("%s = %+v / %v, want a denial", what, outcome, err)
+	}
+}
+
+func TestTerminalPrompter_SearchExactLineAllowsAcrossAllProjects(t *testing.T) {
+	for name, answer := range map[string]string{
+		"LF":                   "Allow across all projects\n",
+		"CRLF":                 "Allow across all projects\r\n",
+		"a second line unused": "Allow across all projects\nDeny\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			outcome, err := promptSearchWith(strings.NewReader(answer), &out)
+			if err != nil || outcome != (permissions.PromptOutcome{Choice: permissions.PromptAllowGlobal}) {
+				t.Fatalf("prompt = %+v / %v, want the global approval alone", outcome, err)
+			}
+			if got := out.String(); got != searchPromptText {
+				t.Fatalf("prompt =\n%q\nwant\n%q", got, searchPromptText)
+			}
+		})
+	}
+}
+
+func TestTerminalPrompter_SearchDeniesEveryOtherAnswer(t *testing.T) {
+	for _, answer := range []string{
+		"", "\n", "\r\n", "Deny\n", "Deny\r\n", "Deny", "deny\n",
+		"Allow across all projects", "Allow across all projects\r",
+		"1\n", "2\n", "3\n", "4\n", "5\n",
+		"allow\n", "once\n", "allow-once\n", "o\n", "session\n", "allow-session\n", "s\n",
+		"project\n", "allow-project\n", "p\n", "folder\n", "f\n", "y\n", "yes\n",
+		"g\n", "G\n", "global\n", "allow-global\n",
+		"Allow\n", "Allow across\n", "Allow across all project\n", "llow across all projects\n",
+		"Allow across all projects.\n", "Allow across all projects now\n", "Allow across all projectsDeny\n",
+		"\"Allow across all projects\"\n", "'Allow across all projects'\n", "`Allow across all projects`\n",
+		"Allow%20across%20all%20projects\n", "Allow+across+all+projects\n", "Allow\\ across\\ all\\ projects\n",
+		" Allow across all projects\n", "Allow across all projects \n", "Allow  across all projects\n",
+		"\tAllow across all projects\n", "Allow across all projects\t\n", "Allow\tacross all projects\n",
+		"Allow across all projects\r\r\n", "Allow across all projects \r\n", "\rAllow across all projects\n",
+		"allow across all projects\n", "ALLOW ACROSS ALL PROJECTS\n", "Allow Across All Projects\n",
+		"\u0410llow across all projects\n", "Allow \u0430cross all projects\n", "Allow\u00a0across all projects\n",
+		"Allow across all projects\u200b\n", "\ufeffAllow across all projects\n", "\uff21llow across all projects\n",
+		"Deny\nAllow across all projects\n", "\nAllow across all projects\n",
+	} {
+		t.Run(fmt.Sprintf("%q", answer), func(t *testing.T) {
+			var out bytes.Buffer
+			outcome, err := promptSearchWith(strings.NewReader(answer), &out)
+			requireSearchDeny(t, "answer", outcome, err)
+			if n := strings.Count(out.String(), "codemeld: type "); n != 1 {
+				t.Fatalf("the question was asked %d times, want once:\n%s", n, out.String())
+			}
+		})
+	}
+}
+
+func TestTerminalPrompter_SearchReadThatFailsApprovesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		text string
+		err  error
+	}{
+		"partial line then an error": {"Allow across all", errors.New("terminal lost")},
+		"whole phrase then an error": {"Allow across all projects", errors.New("terminal lost")},
+		"error alone":                {"", errors.New("terminal lost")},
+		"whole phrase then EOF":      {"Allow across all projects", io.EOF},
+		"LF line with an error":      {"Allow across all projects\n", errors.New("terminal lost")},
+		"LF line with EOF":           {"Allow across all projects\n", io.EOF},
+		"CRLF line with an error":    {"Allow across all projects\r\n", errors.New("terminal lost")},
+		"CRLF line with EOF":         {"Allow across all projects\r\n", io.EOF},
+	} {
+		t.Run(name, func(t *testing.T) {
+			outcome, err := promptSearchWith(readerFunc(func(b []byte) (int, error) { return copy(b, tc.text), tc.err }), io.Discard)
+			requireSearchDeny(t, "failed read", outcome, err)
+		})
+	}
+
+	t.Run("line split across reads still approves", func(t *testing.T) {
+		parts := []string{"Allow across ", "all projects", "\n"}
+		outcome, err := promptSearchWith(readerFunc(func(b []byte) (int, error) {
+			n := copy(b, parts[0])
+			parts = parts[1:]
+			return n, nil
+		}), io.Discard)
+		if err != nil || outcome.Choice != permissions.PromptAllowGlobal {
+			t.Fatalf("prompt = %+v / %v, want the global approval", outcome, err)
+		}
+	})
+}
+
+func TestTerminalPrompter_SearchCancellationKeepsTheContextError(t *testing.T) {
+	t.Run("while waiting for the answer", func(t *testing.T) {
+		in := newSteppedReader("Allow across all projects\n")
+		t.Cleanup(in.releaseAbandoned)
+		p := newTerminalPrompter(in, io.Discard)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan promptResult, 1)
+		go func() {
+			outcome, err := p.build(hostRequest("web_search", "mcp.exa.ai"), searchDisplay())(ctx, permissions.ScopeEscalation{})
+			done <- promptResult{outcome, err}
+		}()
+		in.awaitBlocked(t)
+		cancel()
+		awaitCancelledPrompt(t, done)
+	})
+
+	for name, runCtx := range map[string]context.Context{
+		"as the exact approval arrives":                      nil,
+		"of the call alone as the approval arrives in a run": context.Background(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := newTerminalPrompter(readerFunc(func(b []byte) (int, error) {
+				cancel()
+				return copy(b, "Allow across all projects\n"), nil
+			}), io.Discard)
+			p.runCtx = runCtx
+			outcome, err := p.build(hostRequest("web_search", "mcp.exa.ai"), searchDisplay())(ctx, permissions.ScopeEscalation{})
+			if !errors.Is(err, context.Canceled) || outcome != (permissions.PromptOutcome{}) {
+				t.Fatalf("prompt = %+v / %v, want no outcome and context.Canceled", outcome, err)
+			}
+		})
+	}
+}
+
+type searchPromptWriter struct {
+	short int
+	err   error
+}
+
+func (w searchPromptWriter) Write(p []byte) (int, error) { return len(p) - w.short, w.err }
+
+func TestTerminalPrompter_SearchPromptThatCannotBeShownReadsNoAnswer(t *testing.T) {
+	lost := errors.New("stderr lost")
+	for name, tc := range map[string]struct {
+		out  searchPromptWriter
+		want error
+	}{
+		"failing writer": {searchPromptWriter{short: 1, err: lost}, lost},
+		"short writer":   {searchPromptWriter{short: 1}, io.ErrShortWrite},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := strings.NewReader("Allow across all projects\n")
+			outcome, err := promptSearchWith(in, tc.out)
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), "web_search") || outcome != (permissions.PromptOutcome{}) {
+				t.Fatalf("prompt = %+v / %v, want no outcome and an error naming web_search that wraps %v", outcome, err, tc.want)
+			}
+			if in.Len() != 26 {
+				t.Fatalf("%d bytes of the waiting answer are left, want all 26", in.Len())
+			}
+		})
+	}
+}
+
+func TestTerminalPrompter_SearchThatCannotBeApprovedIsDeniedWithoutAsking(t *testing.T) {
+	tool := permissions.MatchRequest{Kind: matchKindTool, Subject: "web_search", Host: "mcp.exa.ai"}
+	for name, tc := range map[string]struct {
+		req       permissions.MatchRequest
+		untrusted bool
+	}{
+		"untrusted project":  {hostRequest("web_search", "mcp.exa.ai"), true},
+		"no host":            {hostRequest("web_search", ""), false},
+		"another host":       {hostRequest("web_search", "exa.ai"), false},
+		"another subdomain":  {hostRequest("web_search", "mcp.exa.ai.example.test"), false},
+		"fresh confirmation": {freshHostRequest("web_search", "mcp.exa.ai"), false},
+		"tool request":       {tool, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			in := strings.NewReader("Allow across all projects\n")
+			p := newTerminalPrompter(in, &out)
+			p.projectUntrusted = tc.untrusted
+			outcome, err := p.build(tc.req, searchDisplay())(context.Background(), permissions.ScopeEscalation{})
+			requireSearchDeny(t, "prompt", outcome, err)
+			if out.Len() != 0 || in.Len() != 26 {
+				t.Fatalf("the refusal printed %q and left %d bytes of input, want nothing printed or read", out.String(), in.Len())
+			}
+		})
+	}
+}
+
+func TestTerminalPrompter_SearchPhraseApprovesNoOtherTool(t *testing.T) {
+	for name, req := range map[string]permissions.MatchRequest{
+		"web_fetch at the search host": hostRequest("web_fetch", "mcp.exa.ai"),
+		"another tool":                 {Kind: matchKindTool, Subject: "edit_file"},
+		"a command named web_search":   directRequest("/proj", "web_search"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTerminalPrompter(strings.NewReader("Allow across all projects\n"), io.Discard)
+			disp := dispatch.PromptDisplay{Action: "Run tool", Subject: "web_search"}
+			outcome, err := p.build(req, disp)(context.Background(), permissions.ScopeEscalation{})
+			requireSearchDeny(t, "prompt", outcome, err)
+		})
 	}
 }

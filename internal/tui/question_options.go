@@ -308,32 +308,8 @@ func newQuestionBlock(f *questionForm, spec QuestionSpec) *questionBlock {
 	b.flex = tview.NewFlex().SetDirection(tview.FlexRow)
 	b.flex.AddItem(b.options, 0, 1, true)
 	if spec.AllowCustom {
-		b.field = tview.NewInputField()
-		b.field.SetLabel("\u203a ")
-		// No accent on the label — inherit the terminal default instead of tview's built-in
-		// yellow, which is unreadable on a light terminal background.
-		b.field.SetLabelStyle(tcell.StyleDefault.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault))
-		b.field.SetChangedFunc(func(text string) { b.customText = text })
-		b.field.SetFocusFunc(func() { f.trackFocus(b.field) })
-		b.field.SetDoneFunc(func(key tcell.Key) {
-			if key == tcell.KeyEnter || key == tcell.KeyTab {
-				f.focusNext(b.field)
-			}
-		})
-		b.field.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
-			switch ev.Key() {
-			case tcell.KeyCtrlS:
-				f.app.submitQuestionForm()
-				return nil
-			case tcell.KeyUp:
-				f.focusPrev(b.field)
-				return nil
-			case tcell.KeyDown:
-				f.focusNext(b.field)
-				return nil
-			}
-			return ev
-		})
+		b.field = f.newField(0, func() { f.focusNext(b.field) })
+		b.field.SetChangedFunc(func() { b.customText = b.field.GetText() })
 		b.flex.AddItem(b.field, 0, 0, false)
 	}
 	b.options.render(0)
@@ -456,7 +432,7 @@ func (b *questionBlock) layout(width, max int) int {
 	rows := b.options.contentHeight()
 	fieldHeight := 0
 	if b.field != nil && b.customOn {
-		fieldHeight = 1
+		fieldHeight = b.customRows
 	}
 	if max > 0 && rows+fieldHeight > max {
 		if rows = max - fieldHeight; rows < 1 {

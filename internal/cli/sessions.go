@@ -47,22 +47,25 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 			"recorded in.\n\n" +
 			"Use 'sessions list' to find a session: it lists the sessions recorded for the\n" +
 			"current folder, or for every recorded folder with --all, newest first. Use\n" +
-			"'sessions doctor' to surface recorded errors, failures, and anomalies,\n" +
-			"'sessions show' to read the message, event, and compaction records in order with\n" +
-			"tool-call arguments unescaped — narrowed with --kind, --turn, and --last, or\n" +
+			"'sessions doctor' to surface recorded errors, failures, and anomalies of the\n" +
+			"main agent and each child agent, HTTP failures first, 'sessions show' to read the\n" +
+			"message, event, and compaction records in order with tool-call arguments\n" +
+			"unescaped — narrowed with --kind, --turn, and --last, or\n" +
 			"emitted machine-readably with --json — 'sessions permissions' to list the permission\n" +
 			"prompts a human was shown with their decisions and the explicit revocation\n" +
-			"requests, 'sessions research' to report the web searches, the sources fetched,\n" +
-			"and which of them a later answer cited, and 'sessions summary' to aggregate the\n" +
-			"durable execution records, the permission path scopes they ran under, and the\n" +
-			"turn, round, and token totals.\n\n" +
+			"requests, then what each child agent was allowed and refused, 'sessions research'\n" +
+			"to report the web searches, the sources fetched, and which of them a later\n" +
+			"answer cited, and 'sessions summary' to aggregate the\n" +
+			"models, tokens and cost of the main agent and each child agent, the durable\n" +
+			"execution records, the permission path scopes they ran under, and the turn,\n" +
+			"round, and token totals.\n\n" +
 			"EXAMPLES:\n" +
 			"   codemeld sessions list [--all] [--json]          list recorded sessions, newest first\n" +
-			"   codemeld sessions doctor <session-id|path>       report recorded errors, failures, and anomalies\n" +
+			"   codemeld sessions doctor <session-id|path>       report recorded errors, failures, and anomalies per agent, HTTP failures first\n" +
 			"   codemeld sessions show <session-id|path> [options]  read the message, event, and compaction records in order\n" +
-			"   codemeld sessions permissions <session-id|path>  list the permission prompts shown, their decisions, and explicit revocation requests\n" +
+			"   codemeld sessions permissions <session-id|path>  list the permission prompts shown, their decisions, and explicit revocation requests, then each child agent's refusals\n" +
 			"   codemeld sessions research <session-id|path>     report the web searches, fetches, and cited sources\n" +
-			"   codemeld sessions summary <session-id|path>      report the execution records, permission path scopes, turns, and tokens",
+			"   codemeld sessions summary <session-id|path>      report models, tokens and cost per agent, execution records, permission path scopes, and turns",
 		Commands: []*ucli.Command{
 			{
 				Name:      "list",
@@ -98,15 +101,28 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 			},
 			{
 				Name:      "doctor",
-				Usage:     "report a session's recorded errors, failures, and anomalies",
+				Usage:     "report a session's recorded errors, failures, and anomalies, and those of its child agents, HTTP failures first",
 				UsageText: "codemeld sessions doctor <session-id|path> [--json]",
 				ArgsUsage: "<session-id|path>",
 				Description: "Scan a session and report every recorded error, failure, and anomaly event,\n" +
-					"grouped by a derived severity (error, warning, info) and ending with a count\n" +
-					"per severity. Each finding shows its kind, timestamp, and the event's typed\n" +
+					"each with a derived severity (error, warning, info), and a count per severity.\n" +
+					"Each finding shows its kind, timestamp, and the event's typed\n" +
 					"fields (phase, reason, error_category, error_detail, http_status, a non-zero\n" +
 					"tool exit_code, model_response anomaly tokens, a slash-command error, and the\n" +
 					"turn_id/round_id/outcome/failure_phase of a turn lifecycle record).\n\n" +
+					"The session's child agents are covered too: the report reads each child agent's\n" +
+					"own file in the .children folder beside the session file. Every finding is\n" +
+					"labelled root (the main agent) or child with its invocation id, provider and\n" +
+					"model. The report opens with 'agents with failures': one line per agent with an\n" +
+					"error or an HTTP failure, those with an HTTP failure first, naming its status,\n" +
+					"such as HTTP 402. With --json these are agents.\n\n" +
+					"A child agent with no child_agent_end record is an error (no_end_record): it\n" +
+					"never finished, its end was lost, or it is still running. So is a failed undo of\n" +
+					"its changes (rollback_unrecovered). A child agent another child tried to start but\n" +
+					"could not (child_agent_start_failed) and a child file that is missing or\n" +
+					"unreadable are warnings. A child file with no start record and a repeated\n" +
+					"invocation id are info. Tools refused to a child agent are not findings; use\n" +
+					"'sessions permissions' for those.\n\n" +
 					"A failed tool call also names its subject_kind, invocation_id, and duration_ms,\n" +
 					"and identifies the tool as failed_tool by program name only: the executable for\n" +
 					"a direct run, the tool name for a structured or vcs_* run, and nothing at all\n" +
@@ -238,17 +254,27 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 					"and the t_read_only threshold applied, so its margin can be reviewed. An allowed\n" +
 					"check is counted once among the non-prompted authorizations, under\n" +
 					"system_one_check.\n\n" +
-					"The report ends with the explicit revocation requests: the grants a human removed\n" +
-					"through the /settings revoke control, each naming the stored grant's own kind,\n" +
-					"subject, scope, and grant kind. These are read only from recorded revocation\n" +
-					"events, never inferred from a settings file that no longer holds a grant, so a\n" +
-					"session that recorded none reports zero. A recorded request means /settings saw\n" +
+					"The main agent's part ends with the explicit revocation requests: the grants a\n" +
+					"human removed through the /settings revoke control, each naming the stored\n" +
+					"grant's own kind, subject, scope, and grant kind. These are read only from\n" +
+					"recorded revocation events, never inferred from a settings file that no longer\n" +
+					"holds a grant, so a session that recorded none reports zero.\n" +
+					"A recorded request means /settings saw\n" +
 					"the grant and asked for it to be deleted; it is not proof that this run is what\n" +
 					"removed it from disk, and a revoke whose recording failed leaves no event at all.\n\n" +
-					"This is a historical read of one session file, never a live authorization\n" +
-					"decision. Pass --json for the same facts machine-readably. The report prints\n" +
-					"session content verbatim, so its output is as sensitive as the session file\n" +
-					"itself.",
+					"All of the above covers the main agent only. A child agent never asks anyone, so\n" +
+					"none of its records is a prompt. The report ends with one group per child agent,\n" +
+					"named by its invocation id, provider and model: its non-prompted decisions,\n" +
+					"allowed or denied, by the same sources; its refusals before approval; how many\n" +
+					"requests were denied because a child agent cannot ask; the tools it was refused,\n" +
+					"counted by tool and reason (not_available, read_only_child); and the nested child\n" +
+					"agents it failed to start, counted by reason. A nested start with the reason denied\n" +
+					"is usually also counted among its non-prompted decisions. With --json these are\n" +
+					"agents, which is absent when the session has no child agents.\n\n" +
+					"This is a historical read of the session file and its child agent files, never a\n" +
+					"live authorization decision. Pass --json for the same facts machine-readably. The\n" +
+					"report prints session content verbatim, so its output is as sensitive as the\n" +
+					"session file itself.",
 				Flags: []ucli.Flag{
 					&ucli.BoolFlag{Name: "json", Usage: "emit a machine-readable JSON report"},
 				},
@@ -293,7 +319,7 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 			},
 			{
 				Name:      "summary",
-				Usage:     "report a session's execution records, permission path scopes, turns, and tokens, and its current execution capability",
+				Usage:     "report a session's models, tokens and cost per agent, execution records, permission path scopes, turns, and current execution capability",
 				UsageText: "codemeld sessions summary <session-id|path> [--json]",
 				ArgsUsage: "<session-id|path>",
 				Description: "Aggregate what a finished run recorded: which calls executed, which permission\n" +
@@ -309,6 +335,23 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 					"check ran them outside the sandbox with ordinary prompts. Sessions recorded before\n" +
 					"v0.4.13 ran build-mode commands outside the sandbox either way; from v0.4.13 build\n" +
 					"commands are sandboxed too when the check passed, still asking before each one.\n\n" +
+					"The agents section comes next: a root row for the session's own model calls, one\n" +
+					"row per child agent it recorded, and a combined total. A child agent started by\n" +
+					"another child agent is listed under it. A child row shows its caller, provider and\n" +
+					"model, the requests it started, the round trips in its file, how it ended (with\n" +
+					"http <status> when it ended on an HTTP failure), its tokens and cost, and the path\n" +
+					"and status of its own session file; read that transcript with 'codemeld sessions\n" +
+					"show <path>'. A child agent recorded without a caller is shown as caller=root,\n" +
+					"including nested ones from sessions that did not record callers.\n\n" +
+					"Each agent is counted once in combined, and a child agent's usage is never part\n" +
+					"of its caller's row. A child's usage comes from one source, named by usage_source:\n" +
+					"the model_response in its file, else the round trips in that file, or, only when\n" +
+					"the file is missing or unreadable, its child_agent_end record in the main file.\n" +
+					"An unknown cost or token count is unavailable, never zero. A known one with any\n" +
+					"part missing or partial is a lower bound, shown as ≥, and it is exact only when\n" +
+					"every part is exact. A child agent file with no child_agent_start record is noted\n" +
+					"and left out of combined, which is then a lower bound. With --json these are root,\n" +
+					"agents, and combined.\n\n" +
 					"Execution is reported as two separately labelled classes, because the file keeps\n" +
 					"two distinct durable lifecycles. tool_exec_end covers shell and vcs execution and\n" +
 					"ends in an exit code, so its rows count invocations, non-zero-exit failures, and\n" +
@@ -338,7 +381,10 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 					"neither and contributes only its duration and provider/model pair. Provider/model\n" +
 					"pairs are the de-duplicated union of provider_round_trip and model_response, so a\n" +
 					"session recorded before round trips existed still shows what it ran on.\n\n" +
-					"Input and output tokens are summed from model_response. Cached input tokens are\n" +
+					"Totals cover the main session file only, not child agents. Input and output tokens\n" +
+					"are summed from model_response, plus the round trips of a turn that ended without\n" +
+					"one, such as a killed turn; each of those round trips counts as a partial response,\n" +
+					"or as one that did not report the value. Cached input tokens are\n" +
 					"reported as availability, not as a bare number: an absent cached_input_tokens\n" +
 					"means the provider did not report it, so the total is exact only when every\n" +
 					"contributing response reported a non-partial value, a lower bound when any\n" +
@@ -359,8 +405,10 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 					"report omits the permission-prompt wait line; that means no wait was recorded,\n" +
 					"not that none happened.\n\n" +
 					"A session with no execution records, no rounds, or no model responses reports\n" +
-					"zeroes and exits 0. This is a read-only historical read of one file: it writes,\n" +
-					"locks, and repairs nothing. It prints stored subjects and path scopes verbatim,\n" +
+					"zeroes and exits 0. This is a read-only historical read of the session file and\n" +
+					"the child agent files in the .children folder beside it: it writes, locks, and\n" +
+					"repairs nothing, and a child file that is missing or unreadable is named in its\n" +
+					"row without failing the report. It prints stored subjects and path scopes verbatim,\n" +
 					"so its output is as sensitive as the session file itself.\n\n" +
 					"Pass --json for the same facts as one machine-readable document.",
 				Flags: []ucli.Flag{

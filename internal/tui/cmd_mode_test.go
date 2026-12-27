@@ -219,6 +219,27 @@ func TestCycleMode_ShiftTabCyclesAndNotifies(t *testing.T) {
 	}
 }
 
+func TestCycleMode_RefusedSwitchShowsTheErrorAndKeepsTheMode(t *testing.T) {
+	for _, current := range []string{"plan", "build", "auto_edits"} {
+		t.Run(current, func(t *testing.T) {
+			sw := &fakeModeSwitcher{current: current, applyErr: errors.New("mode is locked")}
+			notified := 0
+			a := New(nil)
+			a.SetModeDeps(ModeDeps{Switcher: sw, Notify: func(string) { notified++ }})
+
+			if ev := a.handleGlobalKey(tcell.NewEventKey(tcell.KeyBacktab, 0, tcell.ModNone)); ev != nil {
+				t.Errorf("shift+tab returned %v, want nil (consumed)", ev)
+			}
+			if got := a.NoticeText(); got != "mode is locked" {
+				t.Errorf("notice = %q, want the refusal", got)
+			}
+			if sw.current != current || notified != 0 {
+				t.Errorf("mode = %q with %d mode-row updates, want %q and none", sw.current, notified, current)
+			}
+		})
+	}
+}
+
 // TestCycleMode_NoOpWhileOverlayOpen covers parity: shift+tab is consumed but
 // changes no mode while an overlay holds the screen.
 func TestCycleMode_NoOpWhileOverlayOpen(t *testing.T) {

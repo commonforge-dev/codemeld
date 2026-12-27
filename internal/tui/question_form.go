@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -31,7 +30,7 @@ func (f *questionForm) build() (tview.Primitive, tview.Primitive) {
 	f.clarify = f.button(clarifyLabel, func() { f.toggleClarify() })
 	f.submit = f.button("Submit", func() { f.app.submitQuestionForm() })
 	f.cancel = f.button("Cancel", func() { f.app.cancelQuestionForm() })
-	f.clarifyField = f.buildClarifyField()
+	f.clarifyField = f.newField(maxClarificationRunes, func() { f.app.submitQuestionForm() })
 
 	f.stage.AddItem(f.stage.counter, 1, 0, false)
 	f.stage.AddItem(f.stage.slot, 0, 0, false)
@@ -71,13 +70,16 @@ func (f *questionForm) build() (tview.Primitive, tview.Primitive) {
 	return &questionOverlay{Flex: f.body, form: f}, f.active
 }
 
+const replyRuleItem = 1
+
 // fillBody rebuilds the form's rows because a tview.Flex can only append, and the context
 // section has to sit above the stage when it is shown and be out of the flex when it is not.
 func (f *questionForm) fillBody() {
 	f.body.Clear()
-	f.contextWidth, f.contextHeight = 0, 0
+	f.contextWidth, f.contextHeight, f.sectionRows = 0, 0, 0
 	if f.reply != nil {
 		f.body.AddItem(f.replyRow, 1, 0, false)
+		f.body.AddItem(newPromptDivider(), 1, 0, false)
 	}
 	if f.contextShown {
 		f.body.AddItem(f.contextRow, 1, 0, false)
@@ -203,6 +205,7 @@ func (f *questionForm) sizeContext(width, height int) {
 	}
 	f.contextRow.ResizeItem(f.context, viewWidth, 0)
 	f.body.ResizeItem(f.contextRow, rows, 0)
+	f.sectionRows = rows + 1
 }
 
 // questionFormFixedRows is every row besides the reply and context sections: Ask clarification,
@@ -211,8 +214,8 @@ func (f *questionForm) sizeContext(width, height int) {
 const questionFormFixedRows = 7
 
 // sizeSections shares what the fixed rows leave, at most half the form, between the reply and
-// the question's context. The reply keeps a row even when nothing is left, the context comes
-// next, and the blank row under them is the first thing given up.
+// the question's context. The reply keeps a row even when nothing is left, the rule under it and
+// then the context come next, and the blank row under them is the first thing given up.
 func (f *questionForm) sizeSections(width, height int) {
 	if width <= 0 || (width == f.contextWidth && height == f.contextHeight) {
 		return
@@ -231,6 +234,8 @@ func (f *questionForm) sizeSections(width, height int) {
 	}
 	replyRows, contextRows := 1, 0
 	avail--
+	ruleRows := min(avail, 1)
+	avail -= ruleRows
 	if contextWant > 0 && avail > 0 {
 		contextRows = 1
 		avail--
@@ -248,41 +253,52 @@ func (f *questionForm) sizeSections(width, height int) {
 	gapRows := min(avail, 1)
 	f.replyRow.ResizeItem(f.reply, viewWidth, 0)
 	f.body.ResizeItem(f.replyRow, replyRows, 0)
+	f.body.ResizeItem(f.body.GetItem(replyRuleItem), ruleRows, 0)
 	if f.contextShown {
 		f.contextRow.ResizeItem(f.context, viewWidth, 0)
 		f.body.ResizeItem(f.contextRow, contextRows, 0)
 	}
 	f.body.ResizeItem(f.gap, gapRows, 0)
+	f.sectionRows = replyRows + ruleRows + contextRows + gapRows
 }
 
-func (f *questionForm) buildClarifyField() *tview.InputField {
-	field := tview.NewInputField()
-	field.SetLabel("› ")
-	field.SetLabelStyle(tcell.StyleDefault.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault))
-	field.SetAcceptanceFunc(func(text string, _ rune) bool {
-		return utf8.RuneCountInString(text) <= maxClarificationRunes
-	})
-	field.SetFocusFunc(func() { f.trackFocus(field) })
-	field.SetDoneFunc(func(key tcell.Key) {
-		if key == tcell.KeyEnter {
-			f.app.submitQuestionForm()
+func (f *questionForm) sizeFields(width, height int) {
+	if width <= 0 {
+		return
+	}
+	b := f.focused
+	customWant, clarifyWant := 0, 0
+	if b.customOn {
+		customWant = b.field.wantRows(width)
+	}
+	if f.clarifyOn {
+		clarifyWant = f.clarifyField.wantRows(width)
+	}
+	if b.options.width != width {
+		b.options.render(width)
+	}
+	customRows, clarifyRows := min(customWant, 1), min(clarifyWant, 1)
+	controls := questionFormFixedRows - 2
+	free := height - f.sectionRows - controls - b.options.contentHeight() - customRows - clarifyRows
+	for free > 0 && (customRows < customWant || clarifyRows < clarifyWant) {
+		if customRows < customWant {
+			customRows++
+			free--
 		}
-	})
-	field.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
-		switch ev.Key() {
-		case tcell.KeyCtrlS:
-			f.app.submitQuestionForm()
-			return nil
-		case tcell.KeyUp:
-			f.focusPrev(field)
-			return nil
-		case tcell.KeyDown, tcell.KeyTab:
-			f.focusNext(field)
-			return nil
+		if free > 0 && clarifyRows < clarifyWant {
+			clarifyRows++
+			free--
 		}
-		return ev
-	})
-	return field
+	}
+	f.clarifyField.layout(width-f.clarifyField.GetLabelWidth(), clarifyRows)
+	f.body.ResizeItem(f.clarifyField, clarifyRows, 0)
+	if b.customOn {
+		b.field.layout(width-b.field.GetLabelWidth(), customRows)
+	}
+	if customRows != b.customRows {
+		b.customRows = customRows
+		f.stage.invalidate()
+	}
 }
 
 func (f *questionForm) toggleClarify() {
@@ -318,6 +334,7 @@ type questionOverlay struct {
 func (o *questionOverlay) Draw(screen tcell.Screen) {
 	_, _, width, height := o.GetInnerRect()
 	o.form.sizeContext(width, height)
+	o.form.sizeFields(width, height)
 	o.Flex.Draw(screen)
 }
 

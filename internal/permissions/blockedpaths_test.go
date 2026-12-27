@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -898,5 +899,47 @@ func TestBlockedPaths_DelayedDeliveryKeepsTransitionsThroughRemoval(t *testing.T
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the delayed delivery never ran")
+	}
+}
+
+func TestUnderProc(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc is refused on Linux only")
+	}
+	dir := blockedTempDir(t)
+	file := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	environLink := filepath.Join(dir, "environ-link")
+	selfLink := filepath.Join(dir, "self-link")
+	for link, target := range map[string]string{environLink: "/proc/self/environ", selfLink: "/proc/self"} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+	}
+	for path, want := range map[string]bool{
+		"/proc":                     true,
+		"/proc/self/environ":        true,
+		"/proc/thread-self/environ": true,
+		"/proc/" + strconv.Itoa(os.Getpid()) + "/environ": true,
+		"/dev/fd":                          true,
+		environLink:                        true,
+		filepath.Join(selfLink, "environ"): true,
+		file:                               false,
+		"/procfoo":                         false,
+	} {
+		if got := UnderProc(path); got != want {
+			t.Errorf("UnderProc(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestBuildProcDenyEnvelope_CapsTheTarget(t *testing.T) {
+	const suffix = " is under /proc, which codemeld's read, search and list tools do not open on Linux"
+	got := BuildProcDenyEnvelope("/proc/" + strings.Repeat("a", 600))
+	want := `{"denied_by":"guard","reason":"/proc/` + strings.Repeat("a", 512-len(suffix)-len("/proc/")-len("…")) + "…" + suffix + `"}`
+	if got != want {
+		t.Fatalf("envelope = %s, want %s", got, want)
 	}
 }

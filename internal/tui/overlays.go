@@ -93,6 +93,9 @@ func (a *App) overlays() []overlay {
 				if a.dismissIgnoredProjectsPage() {
 					return
 				}
+				if a.dismissSkillModelsPage() {
+					return
+				}
 				a.dismissSettingsPicker()
 			},
 		},
@@ -131,6 +134,11 @@ func (a *App) overlays() []overlay {
 			name:    "prompt",
 			isOpen:  func() bool { return a.promptOpen },
 			dismiss: func() { a.dismissPrompt() },
+		},
+		{
+			name:    "childModel",
+			isOpen:  func() bool { return a.child.open },
+			dismiss: a.closeChildModelConfirm,
 		},
 		{
 			// handleGlobalKey returns ESC to the focused resume list instead of calling

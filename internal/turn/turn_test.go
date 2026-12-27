@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2273,6 +2274,45 @@ func TestRun_CancelledRoundRecordsCancelledTerminal(t *testing.T) {
 	if got.FailurePhase != "" {
 		t.Fatalf("failure_phase = %q, want empty: a cancellation is not a provider failure", got.FailurePhase)
 	}
+	if round := cancelledRoundTrip(t, store, got); round.Chunks != 1 {
+		t.Fatalf("provider_round_trip chunks = %d, want the 1 received before the cancel", round.Chunks)
+	}
+}
+
+func cancelledRoundTrip(t *testing.T, store *sessions.Store, terminal events.TurnTerminal) events.ProviderRoundTrip {
+	t.Helper()
+	recs := diskRecords(t, store)
+	rounds := providerRoundTripEvents(t, recs)
+	if len(rounds) != 1 || rounds[0].TurnID != terminal.TurnID || rounds[0].RoundID != terminal.RoundID {
+		t.Fatalf("provider_round_trip = %+v, want exactly one for round %s", rounds, terminal.RoundID)
+	}
+	kinds := eventKinds(recs)
+	if n := len(kinds); n < 2 || kinds[n-2] != events.KindProviderRoundTrip || kinds[n-1] != events.KindTurnTerminal {
+		t.Fatalf("kinds = %v, want the round trip right before the final turn_terminal", kinds)
+	}
+	return rounds[0]
+}
+
+func TestRun_CancelBeforeTheRequestRecordsNoRoundTrip(t *testing.T) {
+	store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	runner := New(Deps{
+		Active: selectedState("openai", "gpt-x", model.EffortDefault),
+		Store:  store,
+		Client: &fakeClient{fn: func(ctx context.Context, _ provider.Request) (provider.Response, error) {
+			return provider.Response{}, ctx.Err()
+		}},
+	})
+	if err := runner.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if got := onlyTerminal(t, store); got.Outcome != events.TurnOutcomeCancelled {
+		t.Fatalf("outcome = %q, want %q", got.Outcome, events.TurnOutcomeCancelled)
+	}
+	if hasKind(diskRecords(t, store), events.KindProviderRoundTrip) {
+		t.Fatal("provider_round_trip recorded although no request was sent")
+	}
 }
 
 func TestRun_CancelledInitialRequestRecordsCancelledTerminal(t *testing.T) {
@@ -2298,9 +2338,11 @@ func TestRun_CancelledInitialRequestRecordsCancelledTerminal(t *testing.T) {
 		t.Fatalf("Run() error = %v, want context.Canceled", err)
 	}
 
-	if got := onlyTerminal(t, store); got.Outcome != events.TurnOutcomeCancelled {
+	got := onlyTerminal(t, store)
+	if got.Outcome != events.TurnOutcomeCancelled {
 		t.Fatalf("outcome = %q, want %q", got.Outcome, events.TurnOutcomeCancelled)
 	}
+	cancelledRoundTrip(t, store, got)
 }
 
 func TestRun_ProviderFailureRecordsTerminalWithPhase(t *testing.T) {
@@ -2926,6 +2968,7 @@ func TestRun_LateReadAfterNoOutputTimeoutIsDrained(t *testing.T) {
 	cases := map[string][]byte{
 		"content":   []byte(deltaChunk(`{"content":"late","reasoning":"çé"}`)),
 		"tool call": toolCallChunk(),
+		"usage":     costUsageChunk(70, 7, "0.5"),
 	}
 	for name, late := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2970,6 +3013,11 @@ func TestRun_LateReadAfterNoOutputTimeoutIsDrained(t *testing.T) {
 			if rounds := providerRoundTripEvents(t, recs); len(rounds) != 1 || rounds[0].Chunks != 2 || rounds[0].ReasoningChars != wantReasoning {
 				t.Fatalf("provider_round_trip = %+v, want chunks 2 and reasoning_chars %d", rounds, wantReasoning)
 			}
+			wantUsage := `{}`
+			if name == "usage" {
+				wantUsage = `{"input_tokens":70,"output_tokens":7,"cost_usd":0.5}`
+			}
+			wantRoundUsage(t, providerRoundTripEvents(t, recs)[0], wantUsage)
 		})
 	}
 }
@@ -3254,3 +3302,76 @@ func TestRun_RequestUsageUnknownForMissingOrMalformedCounts(t *testing.T) {
 		})
 	}
 }
+
+func wantRoundUsage(t *testing.T, round events.ProviderRoundTrip, want string) {
+	t.Helper()
+	raw, err := json.Marshal(round)
+	if err != nil {
+		t.Fatalf("marshal round: %v", err)
+	}
+	var fields, wanted map[string]any
+	if err := errors.Join(json.Unmarshal(raw, &fields), json.Unmarshal([]byte(want), &wanted)); err != nil {
+		t.Fatalf("decode round usage: %v", err)
+	}
+	got := map[string]any{}
+	for _, name := range []string{"input_tokens", "output_tokens", "cached_input_tokens", "cost_usd"} {
+		if v, ok := fields[name]; ok {
+			got[name] = v
+		}
+	}
+	if !maps.Equal(got, wanted) {
+		t.Fatalf("round usage = %v, want %v", got, wanted)
+	}
+}
+
+func TestRun_RoundRecordsTheUsageItReceivedHoweverItEnds(t *testing.T) {
+	stream := func(err error, chunks ...[]byte) provider.Response {
+		return provider.Response{Stream: ssestream.NewStream[openai.ChatCompletionChunk](&errDecoder{sliceDecoder{events: chunks}, err}, nil)}
+	}
+	reported := costUsageChunk(300, 30, "0.25")
+	const wantReported = `{"input_tokens":300,"output_tokens":30,"cost_usd":0.25}`
+	for _, tc := range []struct {
+		name string
+		resp provider.Response
+		want string
+	}{
+		{"final answer", stream(nil, contentChunk("hi"), finishChunk("stop"), reported), wantReported},
+		{"tool call", stream(nil, toolCallChunk(), reported), wantReported},
+		{"text tool call", stream(nil, contentChunk(`{"name":"do","arguments":{}}`), finishChunk("stop"), reported), wantReported},
+		{"dropped", stream(io.ErrUnexpectedEOF, contentChunk("hi"), reported), wantReported},
+		{"cancelled", stream(context.Canceled, contentChunk("hi"), reported), wantReported},
+		{"empty reply", stream(nil, finishChunk("stop"), reported), wantReported},
+		{"reported zero", stream(nil, contentChunk("hi"), finishChunk("stop"), costUsageChunk(0, 0, "0")), `{"input_tokens":0,"output_tokens":0,"cost_usd":0}`},
+		{"dropped before usage", stream(io.ErrUnexpectedEOF, contentChunk("hi")), `{}`},
+		{"output count left out", stream(nil, contentChunk("hi"), finishChunk("stop"),
+			[]byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":300}}`)), `{"input_tokens":300}`},
+		{"input count left out", stream(nil, contentChunk("hi"), finishChunk("stop"),
+			[]byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"completion_tokens":30}}`)), `{"output_tokens":30}`},
+		{"input zero with output left out", stream(nil, contentChunk("hi"), finishChunk("stop"),
+			[]byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":0}}`)), `{"input_tokens":0}`},
+		{"output zero with input left out", stream(nil, contentChunk("hi"), finishChunk("stop"),
+			[]byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"completion_tokens":0}}`)), `{"output_tokens":0}`},
+		{"input zero with a negative output", stream(nil, contentChunk("hi"), finishChunk("stop"),
+			[]byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":0,"completion_tokens":-1}}`)), `{"input_tokens":0}`},
+		{"output zero with a null input", stream(nil, contentChunk("hi"), finishChunk("stop"),
+			[]byte(`{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":null,"completion_tokens":0}}`)), `{"output_tokens":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeAt(filepath.Join(t.TempDir(), "session.json"))
+			client := &fakeClient{fn: func(context.Context, provider.Request) (provider.Response, error) { return tc.resp, nil }}
+			_ = New(noOutputDeps(store, client, RetryPolicy{})).Run(context.Background())
+			rounds := providerRoundTripEvents(t, diskRecords(t, store))
+			if len(rounds) != 1 {
+				t.Fatalf("round trips on disk = %d, want 1", len(rounds))
+			}
+			wantRoundUsage(t, rounds[0], tc.want)
+		})
+	}
+}
+
+type errDecoder struct {
+	sliceDecoder
+	err error
+}
+
+func (d *errDecoder) Err() error { return d.err }

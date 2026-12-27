@@ -735,6 +735,45 @@ func TestDefaultResumeSteps_InitMode_DurableResumeReadback(t *testing.T) {
 	}
 }
 
+func TestRunResume_LocalModeDefaultSeedsTheResumeMode(t *testing.T) {
+	for _, tc := range localModeLaunchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []string
+			_, home, projectRoot := localLayerFixture(t, &order, tc.trusted, tc.files)
+			writeGlobalSettings(t, home, tc.global, 0o600)
+			production := DefaultResumeSteps(strings.NewReader(""), io.Discard, io.Discard)
+			steps := recordingResumeSteps(&order)
+			steps.LoadGlobalSettings = production.LoadGlobalSettings
+			steps.ResolveProjectRoot = production.ResolveProjectRoot
+			steps.GateTrust = production.GateTrust
+			steps.ComposeConfig = production.ComposeConfig
+			steps.InitMode = production.InitMode
+			path := filepath.Join(t.TempDir(), "session.json")
+			steps.ResolveResume = func(string, string, string) (string, *sessions.Session, error) {
+				return path, &sessions.Session{Metadata: sessions.Metadata{
+					ID:            "01890000-0000-7000-8000-000000000753",
+					Folder:        projectRoot,
+					StartedAt:     testStart,
+					UpdatedAt:     testStart,
+					SchemaVersion: sessions.CurrentSchemaVersion,
+				}}, nil
+			}
+
+			res, err := runResumeWithID(context.Background(), home, projectRoot, "the-id", steps)
+			if err != nil {
+				t.Fatalf("runResumeWithID: %v", err)
+			}
+			if res.TrustDecision.Trusted != tc.trusted {
+				t.Fatalf("decision = %#v, want trusted = %v", res.TrustDecision, tc.trusted)
+			}
+			im := diskInteractionMode(t, readSessionFile(t, path))
+			if len(im) != 1 || im[0].Mode != tc.wantMode || im[0].Source != tc.wantSource || im[0].Trigger != "resume" {
+				t.Fatalf("durable interaction_mode = %+v, want one {%s, %s, resume}", im, tc.wantMode, tc.wantSource)
+			}
+		})
+	}
+}
+
 // TestDefaultResumeSteps_StartTUI_IsRealNotNoOp proves the resume production
 // default runs the real step-8 event-loop assembly, not a no-op: with the
 // runApp seam swapped, invoking the default StartTUI must reach App.Run. A no-op

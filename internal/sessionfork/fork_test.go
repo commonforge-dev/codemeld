@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1169,4 +1170,95 @@ func TestCreateOwnedChild_FinalizationFailureRunsRollbackOnce(t *testing.T) {
 	}
 	assertOriginalUntouchedAndOpen(t, parentStore, before)
 	assertSidecarReacquirable(t, soleLockFile(t, dir))
+}
+
+func TestCreateOwnedChild_PostLaunchReplayIsOneTransactionWithTheParent(t *testing.T) {
+	first := events.AgentInstructionsLoaded{Path: "/home/u/.codemeld/global/AGENTS.md", Layer: "global", LoadOrder: 1}
+	second := events.AgentInstructionsLoaded{Path: "/proj/AGENTS.md", Layer: "walked", LoadOrder: 2}
+	unrecordable := events.AgentInstructionsLoaded{Path: "AGENTS.md", Layer: "walked", LoadOrder: 2}
+	forced := errors.New("forced parent finalization failure")
+
+	for _, tc := range []struct {
+		name          string
+		replay        []events.AgentInstructionsLoaded
+		failParent    bool
+		wantErr       string
+		wantChildDisk []string
+	}{
+		{"success", []events.AgentInstructionsLoaded{first, second}, false, "",
+			[]string{"launch_began", "agent_instructions_loaded " + first.Path, "agent_instructions_loaded " + second.Path}},
+		{"replay failure", []events.AgentInstructionsLoaded{first, unrecordable}, false, "agent_instructions_loaded.path",
+			[]string{"launch_began"}},
+		{"parent finalization failure", []events.AgentInstructionsLoaded{first, second}, true, forced.Error(),
+			[]string{"launch_began", "agent_instructions_loaded " + first.Path, "agent_instructions_loaded " + second.Path}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, folder, parentDir := t.TempDir(), "/proj/replay", t.TempDir()
+			parent := originalSession(folder)
+			parentStore := sessions.New(filepath.Join(parentDir, "original.json"), parent)
+			before := len(parentStore.Records())
+			if tc.failParent {
+				defer fsutil.SetSyncDirForTest(func(f *os.File) error {
+					if f.Name() == parentDir {
+						return forced
+					}
+					return f.Sync()
+				})()
+			}
+			hook := func(child *sessions.Store) (func() error, error) {
+				if got := len(parentStore.Records()); got != before {
+					t.Errorf("parent records at replay time = %d, want the unfinalized %d", got, before)
+				}
+				for _, payload := range tc.replay {
+					if _, err := events.Append(child, payload); err != nil {
+						return nil, err
+					}
+				}
+				_, _, err := child.Flush(context.Background())
+				return nil, err
+			}
+
+			owned, err := CreateOwnedChild(context.Background(), home, snapshotOf(parent), parentStore,
+				Child{Records: preparedChild()}, nil, hook, failOnChildWriteFailure(t))
+
+			childPath := soleSessionFile(t, home, folder)
+			var disk []string
+			for _, rec := range readSession(t, childPath).Records {
+				ev, ok := rec.(sessions.Event)
+				if !ok {
+					continue
+				}
+				line := ev.Kind
+				if ev.Kind == "agent_instructions_loaded" {
+					var p events.AgentInstructionsLoaded
+					if err := json.Unmarshal(ev.Payload, &p); err != nil {
+						t.Fatalf("decode %s: %v", ev.Kind, err)
+					}
+					line += " " + p.Path
+				}
+				disk = append(disk, line)
+			}
+			if !slices.Equal(disk, tc.wantChildDisk) {
+				t.Errorf("child events on disk = %v, want %v", disk, tc.wantChildDisk)
+			}
+			lockPath := sessions.ResumeLockPath(childPath)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("CreateOwnedChild error = %v", err)
+				}
+				assertSidecarHeld(t, lockPath)
+				owned.Release()
+				records := readSession(t, parentStore.Path()).Records
+				if ev, ok := records[len(records)-1].(sessions.Event); !ok || ev.Kind != events.KindSessionForked {
+					t.Errorf("parent's last record on disk = %+v, want session_forked", records[len(records)-1])
+				}
+				return
+			}
+			if owned != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("CreateOwnedChild = (%+v, %v), want no child and an error containing %q", owned, err, tc.wantErr)
+			}
+			assertOriginalUntouchedAndOpen(t, parentStore, before)
+			assertSidecarReacquirable(t, lockPath)
+		})
+	}
 }

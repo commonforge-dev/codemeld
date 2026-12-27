@@ -86,11 +86,15 @@ least, secrets below, program code below.
 |---|---|---|---|---|---|
 | `openrouter:typesafe/jev-1.13` | 0.9 / 0.3 / 0.2 | 151 (one run) | 0 | 17 | $0.037 |
 | `venice:jev-latest` | 0.9 / 0.3 / 0.2 | not evaluated | not evaluated | not evaluated | not measured |
-| `openrouter:liquid/d1` | 0.8 / 0.3 / 0.2 | 161 / 160 | 0 / 0 | 37 | $0.011 |
 
 `venice:jev-latest` is the Jev model as Venice serves it; every Jev test ran on OpenRouter.
 
 Not listed:
+- **Liquid d1** (`openrouter:liquid/d1`) passed the 2026-10-22 evaluation, but OpenRouter stopped
+  serving it: requests got a 404 error on 2026-12-24. A settings file that still names it loads
+  (`system_one`, `schemas/settings.schema.json`), but no check runs and nothing is recorded
+  (`systemOneCheck.check`, `internal/bootstrap/systemonecheck.go`). `/systemone` says to choose
+  another model or `off`.
 - **Upstage Solar Decide** took about 8 seconds per command, over the 5-second limit.
 - **Inception Mercury Decide** was considered and left out over a security concern found during
   testing.
@@ -108,12 +112,12 @@ Not listed:
 - **A command can try to talk the model round.** Command text can carry words written to make the
   model answer "read-only". codemeld's own checks do not read that text; the model does.
 - **Answers vary between runs.** The same command may run without asking once and ask the next
-  time. This is most visible with Liquid d1 (37 flipped decisions, against 17 for Jev).
+  time. Between two full evaluation runs of Jev, 17 decisions flipped.
 - **The sandbox matters.** Where shell commands are not sandboxed, an allowed command runs with your
   account's full authority. Where they are, it still runs in the sandbox and blocked paths stay
   blocked (`confinedRunner`, `internal/bootstrap/confinedrunner.go`).
-- **Some model names are not pinned.** `venice:jev-latest` and `openrouter:liquid/d1` name no fixed
-  version, so the provider can change the model behind them without notice.
+- **Some model names are not pinned.** `venice:jev-latest` names no fixed version, so the provider
+  can change the model behind it without notice.
 - **Checks are billed by the provider.** The costs above are OpenRouter measurements; Venice's cost
   was not measured.
 - **Some failures pause the check.** Running out of credits or an authentication failure pauses the
@@ -127,7 +131,9 @@ Not listed:
 - In the terminal UI, `/systemone` opens a picker listing `off` and each listed model, with the
   current setting selected and a model whose provider has no API key marked `no API key`. Its header
   shows the current setting, the provider, model and API-key state when a model is selected, that
-  the check applies only in Plan and Auto edits, and any pause. Choosing a different value saves it;
+  the check applies only in Plan and Auto edits, and any pause. If the saved setting names a model
+  that is no longer offered, the header says it is no longer available, so no check runs, and to
+  choose another model or `off`; the `off` row is then selected. Choosing a different value saves it;
   a model with no API key is refused. Choosing the current value, or pressing Esc, closes the picker
   without saving. `/systemone <setting value>` turns it on with that model (it refuses a provider
   with no API key), and `/systemone off` turns it off (`internal/tui/cmd_systemone.go`). The choice

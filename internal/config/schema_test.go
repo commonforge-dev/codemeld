@@ -11,6 +11,8 @@ import (
 	"codemeld.dev/codemeld/internal/provider"
 )
 
+var skillSHA = strings.Repeat("0a", 32)
+
 func TestValidate_Accepts(t *testing.T) {
 	tests := []struct {
 		name string
@@ -186,6 +188,15 @@ func TestValidate_Accepts(t *testing.T) {
 `,
 		},
 		{
+			"global host permission for web_search at the Exa host",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: mcp.exa.ai
+    grant_kind: global
+`,
+		},
+		{
 			"project host permission for web_fetch alongside a path entry",
 			`permissions:
   - kind: direct
@@ -331,7 +342,10 @@ func TestValidate_Accepts(t *testing.T) {
 		{"system_one off", `system_one: "off"`},
 		{"system_one jev on openrouter", `system_one: openrouter:typesafe/jev-1.13`},
 		{"system_one jev on venice", `system_one: venice:jev-latest`},
-		{"system_one liquid d1", `system_one: openrouter:liquid/d1`},
+		{"system_one liquid d1, retired but still loads", `system_one: openrouter:liquid/d1`},
+		{"skill_child_models empty list", `skill_child_models: []`},
+		{"skill_child_models one entry", "skill_child_models:\n  - {skill: review-code, sha256: " + skillSHA + ", provider: openai, id: gpt-x, effort: high}\n"},
+		{"skill_child_models id with a slash", "skill_child_models:\n  - {skill: docs, sha256: " + skillSHA + ", provider: openrouter, id: vendor/model, effort: low}\n"},
 		{"empty web_research map", `web_research: {}`},
 		{
 			"web_research enabled only",
@@ -368,6 +382,8 @@ func TestValidate_Accepts(t *testing.T) {
   timeout_seconds: 120
 `,
 		},
+		{"mode.locked true", "mode:\n  locked: true\n"},
+		{"mode.locked false beside mode.default", "mode:\n  default: plan\n  locked: false\n"},
 		{"mcp server id of 24 characters", "mcp_servers:\n  - {name: docs, id: 0" + strings.Repeat("a-", 11) + "b, command: tool}\n"},
 	}
 	for _, tt := range tests {
@@ -391,9 +407,20 @@ func TestValidate_Rejects(t *testing.T) {
 `,
 			"attribution",
 		},
+		{"string mode.locked", "mode:\n  locked: \"yes\"\n", "mode.locked"},
+		{"numeric mode.locked", "mode:\n  locked: 1\n", "mode.locked"},
+		{"unknown mode subkey beside locked", "mode:\n  locked: true\n  force: plan\n", "mode.force"},
 		{"system_one bare provider", "system_one: openrouter\n", "system_one"},
 		{"system_one unlisted model", "system_one: openrouter:typesafe/jev-1.12\n", "system_one"},
 		{"system_one non-string", "system_one: true\n", "system_one"},
+		{"skill_child_models missing sha256", "skill_child_models: [{skill: docs, provider: openai, id: gpt-x, effort: low}]\n", "skill_child_models.0"},
+		{"skill_child_models upper-case sha256", "skill_child_models: [{skill: docs, sha256: " + strings.ToUpper(skillSHA) + ", provider: openai, id: gpt-x, effort: low}]\n", "skill_child_models.0.sha256"},
+		{"skill_child_models short sha256", "skill_child_models: [{skill: docs, sha256: " + skillSHA[1:] + ", provider: openai, id: gpt-x, effort: low}]\n", "skill_child_models.0.sha256"},
+		{"skill_child_models bad skill name", "skill_child_models: [{skill: Bad_Name, sha256: " + skillSHA + ", provider: openai, id: gpt-x, effort: low}]\n", "skill_child_models.0.skill"},
+		{"skill_child_models empty effort", "skill_child_models: [{skill: docs, sha256: " + skillSHA + ", provider: openai, id: gpt-x, effort: \"\"}]\n", "skill_child_models.0.effort"},
+		{"skill_child_models extra key", "skill_child_models: [{skill: docs, sha256: " + skillSHA + ", provider: openai, id: gpt-x, effort: low, layer: global}]\n", "skill_child_models.0.layer"},
+		{"skill_child_models string entry", "skill_child_models: [docs]\n", "skill_child_models.0"},
+		{"skill_child_models non-list", "skill_child_models: {skill: docs}\n", "skill_child_models"},
 		{
 			"wrong-type agent.max_concurrency",
 			`agent:
@@ -642,6 +669,87 @@ func TestValidate_Rejects(t *testing.T) {
     argument_hash: ` + strings.Repeat("a", 64) + `
 `,
 			"permissions.0.argument_hash",
+		},
+		{
+			"global host grant for web_fetch at the Exa host",
+			`permissions:
+  - kind: tool
+    subject: web_fetch
+    host_scope: mcp.exa.ai
+    grant_kind: global
+`,
+			"permissions.0.subject",
+		},
+		{
+			"global host grant for web_search at another host",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: docs.example.com
+    grant_kind: global
+`,
+			"permissions.0.host_scope",
+		},
+		{
+			"global host grant with a wildcard host",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: "*"
+    grant_kind: global
+`,
+			"permissions.0.host_scope",
+		},
+		{
+			"global host grant with an uppercase host",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: MCP.exa.ai
+    grant_kind: global
+`,
+			"permissions.0.host_scope",
+		},
+		{
+			"global host grant with a trailing-dot host",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: mcp.exa.ai.
+    grant_kind: global
+`,
+			"permissions.0.host_scope",
+		},
+		{
+			"global host grant with a path_scope",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: mcp.exa.ai
+    grant_kind: global
+    path_scope: "*"
+`,
+			"permissions.0.path_scope",
+		},
+		{
+			"global host grant with an argument_hash",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    host_scope: mcp.exa.ai
+    grant_kind: global
+    argument_hash: ` + strings.Repeat("a", 64) + `
+`,
+			"permissions.0.argument_hash",
+		},
+		{
+			"global web_search grant without host_scope",
+			`permissions:
+  - kind: tool
+    subject: web_search
+    grant_kind: global
+`,
+			"permissions.0",
 		},
 		{
 			"network subject scoped by path instead of host",

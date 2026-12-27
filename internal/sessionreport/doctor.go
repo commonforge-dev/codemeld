@@ -2,14 +2,19 @@
 package sessionreport
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/fserrors"
+	"codemeld.dev/codemeld/internal/ids"
+	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/sessions"
 )
 
@@ -19,7 +24,15 @@ const (
 	sevInfo    = "info"
 )
 
-const reasonIncompleteRound = "incomplete_round"
+const (
+	reasonIncompleteRound = "incomplete_round"
+	reasonNoEndRecord     = "no_end_record"
+	reasonNoStartRecord   = "no_start_record"
+	reasonRepeatedStart   = "repeated_invocation_id"
+	reasonNotRolledBack   = "rollback_unrecovered"
+
+	findingChildFile = "child_agent_file"
+)
 
 const (
 	subjectKindDirect = "direct"
@@ -36,6 +49,9 @@ type finding struct {
 	Kind             string   `json:"kind"`
 	Severity         string   `json:"severity"`
 	Timestamp        string   `json:"timestamp"`
+	Agent            string   `json:"agent"`
+	Provider         string   `json:"provider,omitempty"`
+	ModelID          string   `json:"model_id,omitempty"`
 	Phase            string   `json:"phase,omitempty"`
 	Reason           string   `json:"reason,omitempty"`
 	Path             string   `json:"path,omitempty"`
@@ -63,9 +79,18 @@ type finding struct {
 	ErrorDetail      string   `json:"error_detail,omitempty"`
 }
 
+type failedAgent struct {
+	Agent        string  `json:"agent"`
+	Provider     string  `json:"provider,omitempty"`
+	ModelID      string  `json:"model_id,omitempty"`
+	HTTPStatuses []int64 `json:"http_statuses,omitempty"`
+	Errors       int     `json:"errors"`
+}
+
 type doctorReport struct {
 	Session  string        `json:"session"`
 	Folder   string        `json:"folder"`
+	Agents   []failedAgent `json:"agents"`
 	Findings []finding     `json:"findings"`
 	Summary  summaryCounts `json:"summary"`
 }
@@ -177,16 +202,48 @@ type RoundKey struct {
 }
 
 func BuildDoctorReport(path string, sess *sessions.Session) doctorReport {
-	r := doctorReport{Session: path, Folder: sess.Metadata.Folder, Findings: []finding{}}
-	terminated := TerminatedRounds(sess)
-	for _, rec := range sess.Records {
-		ev, ok := rec.(sessions.Event)
-		if !ok {
-			continue
+	r, _ := BuildCheckedDoctorReport(path, sess, func(string, string) error { return nil })
+	return r
+}
+
+func BuildCheckedDoctorReport(path string, sess *sessions.Session, check func(folder, file string) error) (doctorReport, error) {
+	children, err := readChildAgents(path, sess, check)
+	if err != nil {
+		return doctorReport{}, err
+	}
+	var inChildFiles []finding
+	started := len(children.rows)
+	for _, file := range children.unmatchedFiles {
+		if err := check(sess.Metadata.Folder, file); err != nil {
+			return doctorReport{}, err
 		}
-		f, isFinding := findingFor(ev, terminated)
-		if !isFinding {
-			continue
+		agent := filepath.Base(file)
+		if id := strings.TrimSuffix(agent, ".json"); ids.IsValidV7(id) {
+			agent = id
+		}
+		children.rows = append(children.rows, agentRow{InvocationID: agent, File: file})
+		inChildFiles = append(inChildFiles, finding{Kind: findingChildFile, Severity: sevInfo, Agent: agentRoot, Reason: reasonNoStartRecord, Path: file})
+	}
+	rows := map[string]*agentRow{}
+	for i := range children.rows {
+		row := &children.rows[i]
+		// A running child can have changed its file since readChildAgents read it.
+		records, status, err := readChildFile(row.File, check)
+		if err != nil {
+			return doctorReport{}, err
+		}
+		row.FileStatus = status
+		rows[row.InvocationID] = row
+		if i >= started && status != childFileOK {
+			inChildFiles = append(inChildFiles, finding{Kind: findingChildFile, Severity: sevWarning, Agent: row.InvocationID, Reason: status, Path: row.File})
+		}
+		inChildFiles = append(inChildFiles, streamFindings(&sessions.Session{Records: records}, row.InvocationID)...)
+	}
+	found := slices.Concat(streamFindings(sess, agentRoot), childRecordFindings(sess, rows), inChildFiles)
+	r := doctorReport{Session: path, Folder: sess.Metadata.Folder, Findings: []finding{}}
+	for _, f := range found {
+		if row := rows[f.Agent]; row != nil {
+			f.Provider, f.ModelID = row.Provider, row.ModelID
 		}
 		r.Findings = append(r.Findings, f)
 		switch f.Severity {
@@ -198,7 +255,102 @@ func BuildDoctorReport(path string, sess *sessions.Session) doctorReport {
 			r.Summary.Info++
 		}
 	}
-	return r
+	r.Agents = failedAgents(r.Findings)
+	return r, nil
+}
+
+func streamFindings(sess *sessions.Session, agent string) []finding {
+	var found []finding
+	terminated := TerminatedRounds(sess)
+	for _, rec := range sess.Records {
+		ev, ok := rec.(sessions.Event)
+		if !ok {
+			continue
+		}
+		if f, isFinding := findingFor(ev, terminated); isFinding {
+			f.Agent = cmp.Or(childInvocationID(ev), agent)
+			found = append(found, f)
+		}
+	}
+	return found
+}
+
+func childInvocationID(ev sessions.Event) string {
+	var p struct {
+		ChildInvocationID string `json:"child_invocation_id"`
+	}
+	_ = json.Unmarshal(ev.Payload, &p)
+	return p.ChildInvocationID
+}
+
+func childRecordFindings(sess *sessions.Session, rows map[string]*agentRow) []finding {
+	var found []finding
+	started := map[string]bool{}
+	for _, rec := range sess.Records {
+		ev, ok := rec.(sessions.Event)
+		if !ok {
+			continue
+		}
+		add := func(kind, severity, agent, reason string) *finding {
+			found = append(found, finding{Kind: kind, Severity: severity, Timestamp: formatTimestamp(ev.Timestamp), Agent: agent, Reason: reason})
+			return &found[len(found)-1]
+		}
+		switch ev.Kind {
+		case events.KindChildAgentStart:
+			start, _ := childAgentStart(rec)
+			row := rows[start.InvocationID]
+			if row == nil {
+				continue
+			}
+			if started[row.InvocationID] {
+				add(ev.Kind, sevInfo, row.InvocationID, reasonRepeatedStart)
+				continue
+			}
+			started[row.InvocationID] = true
+			if row.Outcome == outcomeNoEndRecord {
+				add(ev.Kind, sevError, row.InvocationID, reasonNoEndRecord)
+			}
+			if row.FileStatus != childFileOK {
+				f := add(findingChildFile, sevWarning, row.InvocationID, row.FileStatus)
+				f.Path, f.FailurePhase, f.HTTPStatus = row.File, row.FailurePhase, row.HTTPStatus
+			}
+		case events.KindChildAgentEnd:
+			var p events.ChildAgentEnd
+			if json.Unmarshal(ev.Payload, &p) == nil && p.RollbackOutcome == events.ChildRollbackUnrecovered {
+				add(ev.Kind, sevError, p.InvocationID, reasonNotRolledBack)
+			}
+		case events.KindChildAgentStartFailed:
+			var p events.ChildAgentStartFailed
+			if json.Unmarshal(ev.Payload, &p) == nil {
+				add(ev.Kind, sevWarning, p.CallerInvocationID, p.Reason)
+			}
+		}
+	}
+	return found
+}
+
+func failedAgents(findings []finding) []failedAgent {
+	agents := []failedAgent{}
+	for _, f := range findings {
+		if f.Severity != sevError && f.HTTPStatus == nil {
+			continue
+		}
+		i := slices.IndexFunc(agents, func(a failedAgent) bool { return a.Agent == f.Agent })
+		if i < 0 {
+			i = len(agents)
+			agents = append(agents, failedAgent{Agent: f.Agent, Provider: f.Provider, ModelID: f.ModelID})
+		}
+		if f.Severity == sevError {
+			agents[i].Errors++
+		}
+		if f.HTTPStatus != nil && !slices.Contains(agents[i].HTTPStatuses, *f.HTTPStatus) {
+			agents[i].HTTPStatuses = append(agents[i].HTTPStatuses, *f.HTTPStatus)
+		}
+	}
+	slices.SortStableFunc(agents, func(a, b failedAgent) int {
+		return min(len(b.HTTPStatuses), 1) - min(len(a.HTTPStatuses), 1)
+	})
+	return agents
 }
 
 func findingFor(ev sessions.Event, terminated map[RoundKey]bool) (finding, bool) {
@@ -323,10 +475,25 @@ func RenderDoctorHuman(w io.Writer, r doctorReport) {
 		_, _ = fmt.Fprintln(w, "no errors, failures, or anomalies found")
 		return
 	}
+	if len(r.Agents) > 0 {
+		_, _ = fmt.Fprintln(w, "agents with failures:")
+		for _, a := range r.Agents {
+			parts := make([]string, 0, len(a.HTTPStatuses)+1)
+			for _, status := range a.HTTPStatuses {
+				parts = append(parts, fmt.Sprintf("HTTP %d", status))
+			}
+			parts = append(parts, fmt.Sprintf("errors=%d", a.Errors))
+			_, _ = fmt.Fprintf(w, "  %s: %s\n", agentLabel(a.Agent, a.Provider, a.ModelID), strings.Join(parts, ", "))
+		}
+	}
 	_, _ = fmt.Fprintf(w, "findings: %d (error: %d, warning: %d, info: %d)\n\n",
 		len(r.Findings), r.Summary.Error, r.Summary.Warning, r.Summary.Info)
 	for _, f := range r.Findings {
-		line := fmt.Sprintf("  [%s] %s  %s", f.Severity, f.Kind, f.Timestamp)
+		line := fmt.Sprintf("  [%s] %s", f.Severity, f.Kind)
+		if f.Timestamp != "" {
+			line += "  " + f.Timestamp
+		}
+		line += "  " + agentLabel(f.Agent, f.Provider, f.ModelID)
 		if detail := findingDetail(f); detail != "" {
 			line += "  " + detail
 		}
@@ -344,7 +511,7 @@ func findingDetail(f finding) string {
 	add("prediction", f.Prediction)
 	add("phase", f.Phase)
 	add("reason", f.Reason)
-	add("path", f.Path)
+	add("path", permissions.SingleLineControlEscape(f.Path))
 	add("folder", f.Folder)
 	add("variable", f.Variable)
 	add("detection_point", f.DetectionPoint)

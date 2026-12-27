@@ -275,12 +275,20 @@ func TestRun_PostPlanDispatchFailure_SafeStderrAndNonZeroExit(t *testing.T) {
 		Tool:      "bash",
 		SessionID: sessionID,
 	}
+	unsavedSearch := &turn.DispatchFailure{
+		Err:       fmt.Errorf("permissions: web_search approval was not saved: %w", underlying),
+		Reason:    events.DispatchReasonToolDispatchFailed,
+		Tool:      "web_search",
+		SessionID: sessionID,
+	}
 	for _, tc := range []struct {
 		name string
 		err  error
+		tool string
 	}{
-		{"returned as itself", failure},
-		{"wrapped alongside a flush failure", fmt.Errorf("%w; tool-call failure flush: %w", failure, errors.New("session write failed"))},
+		{"returned as itself", failure, "bash"},
+		{"wrapped alongside a flush failure", fmt.Errorf("%w; tool-call failure flush: %w", failure, errors.New("session write failed")), "bash"},
+		{"web_search approval not saved", unsavedSearch, "web_search"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stubHeadlessBootstrap(t, func(context.Context, string, bootstrap.FreshSteps, *bootstrap.HeadlessDriver) ([]bootstrap.DeniedCall, error) {
@@ -291,7 +299,10 @@ func TestRun_PostPlanDispatchFailure_SafeStderrAndNonZeroExit(t *testing.T) {
 				t.Fatalf("exit = %d, want 1 (stderr=%q)", code, stderr.String())
 			}
 			out := stderr.String()
-			for _, want := range []string{"bash", events.DispatchReasonToolDispatchFailed, "codemeld sessions doctor " + sessionID} {
+			if n := strings.Count(out, "could not complete the "+tc.tool+" tool call"); n != 1 {
+				t.Fatalf("the error is printed %d times, want once:\n%s", n, out)
+			}
+			for _, want := range []string{tc.tool, events.DispatchReasonToolDispatchFailed, "codemeld sessions doctor " + sessionID} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("stderr missing %q:\n%s", want, out)
 				}
@@ -701,6 +712,48 @@ func TestRun_RefusalRepeatRule_HelpDocuments(t *testing.T) {
 	}
 }
 
+func TestRun_PromptForApproval_HelpExplainsWebSearch(t *testing.T) {
+	for _, form := range [][]string{{"codemeld", "run", "--help"}, {"codemeld", "help", "run"}} {
+		t.Run(strings.Join(form, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := Run(context.Background(), form, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+			out := strings.Join(strings.Fields(stdout.String()), " ")
+			body, flags, ok := strings.Cut(out, "OPTIONS:")
+			if !ok {
+				t.Fatalf("run help has no options section:\n%s", out)
+			}
+			for _, want := range []string{
+				"For anything but web_search every run offers",
+				"A web_search request offers only two choices, in this order: Deny and Allow across all projects.",
+				"To allow it, type the line Allow across all projects exactly, with the same capital letters, and press Enter; any other answer denies that one request.",
+				"Allowing saves web_search at mcp.exa.ai permanently in your global settings, for later runs in every approved project.",
+				"It is the only approval a headless run can save globally.",
+				"An unapproved project blocks web_search without asking, even if you allowed it elsewhere.",
+				"If saving fails, the run ends with an error: nothing is searched, and no temporary or project approval is used instead.",
+			} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("run description missing %q:\n%s", want, body)
+				}
+			}
+			for _, want := range []string{
+				"web_search offers only Deny or Allow across all projects: the second must be typed exactly (case-sensitive) and is saved in your global settings, the only global approval a run can save;",
+				"an unapproved project blocks web_search even after that approval, and if saving fails the run ends with an error and nothing is searched",
+			} {
+				if !strings.Contains(flags, want) {
+					t.Fatalf("run flag usage missing %q:\n%s", want, flags)
+				}
+			}
+			for _, stale := range []string{"never grants globally", "never offered here", "machine-wide permission", "the same tool on the same web host"} {
+				if strings.Contains(out, stale) {
+					t.Fatalf("run help still says %q:\n%s", stale, out)
+				}
+			}
+		})
+	}
+}
+
 func TestRun_PromptForApproval_HelpDocuments(t *testing.T) {
 	for _, form := range [][]string{
 		{"codemeld", "run", "-h"},
@@ -716,14 +769,13 @@ func TestRun_PromptForApproval_HelpDocuments(t *testing.T) {
 			for _, want := range []string{
 				"--prompt-for-approval",
 				"allow in this folder for this run (run this call; the same tool or command in the same",
-				"or the same tool on the same web host, offered as allow this host for this run,",
+				"or web_fetch on the same web host, offered as allow this host for this run,",
 				"A delete or move instead offers",
 				"allow this once and asks every time.",
 				"deny",
 				"allow for this session",
 				"allow in this project",
 				".codemeld/settings.local.yaml",
-				"The 'allow globally' option is never offered here",
 				"requires an interactive terminal on stdin",
 				"Without the flag the run stays fail-closed and writes no grant",
 				"allow-in-this-project",

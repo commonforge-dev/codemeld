@@ -6,6 +6,7 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,7 @@ import (
 	"codemeld.dev/codemeld/internal/sessionfailures"
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/sessionturn"
+	"codemeld.dev/codemeld/internal/skills"
 	"codemeld.dev/codemeld/internal/subagenttool"
 	"codemeld.dev/codemeld/internal/systemone"
 	"codemeld.dev/codemeld/internal/tools"
@@ -65,7 +67,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.5.4"
+var codemeldVersion = "Beta 0.5.5"
 
 func Version() string { return codemeldVersion }
 
@@ -330,7 +332,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	resumeDeps := newResumeDeps(ctx, app, result, resumeLock, cache, active, recorder, conf)
 	effortDeps := newEffortDeps(ctx, app, cache, active, result.Home)
 	modelDeps := newModelDeps(ctx, app, cache, active, result.Home)
-	modeDeps := newModeDeps(ctx, app, modeActive)
+	modeDeps := newModeDeps(ctx, app, modeActive, cache.ModeLocked())
 	exit := newExitController(ctx, app, stdout, resumeLock, turnCtl, mcpApprovals.unsaved.retry, func() {
 		stopBlockedDelivery()
 		mcpManager.Close()
@@ -358,7 +360,19 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	// path-4 picker can open or the event loop starts accepting prompts, so
 	// the banner is always the first lines a user sees. It re-presents statusState's
 	// version, selection, and launch dir — the same single source /status reads.
-	skillCommands, skillCommandWarnings := tui.SkillCommands(result.Skills.Loaded, tui.SkillDeps{Submit: app.SubmitLiteral, ReplaceEcho: app.ReplaceNextEcho})
+	skillCommands, skillCommandWarnings := tui.SkillCommands(result.Skills.Loaded, tui.SkillDeps{
+		Submit:      app.SubmitLiteral,
+		ReplaceEcho: app.ReplaceNextEcho,
+		ChildModel: func(skill, sum string) (tui.ChildModel, bool) {
+			saved, err := config.LoadSkillChildModels(SettingsPath(result.Home))
+			if err != nil {
+				return tui.ChildModel{}, false
+			}
+			e, ok := findSkillChildModel(saved, skill, sum)
+			return tui.ChildModel{Provider: e.Provider, ID: e.ID, Effort: e.Effort}, ok
+		},
+		SubmitChild: app.SubmitLiteralChild,
+	})
 	app.AppendBanner(bannerLines(status)...)
 	for _, line := range bigBlockedEntryWarnings(result.Home, blockedEntries, guard.Blocked.FoldCase()) {
 		app.Append(line)
@@ -434,7 +448,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		}
 		return entry(input, imageParts...)
 	})
-	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations))
+	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations), result.Skills.Loaded)
 	permissionRows := settingsDeps.Rows
 	settingsDeps.Rows = func() []tui.PermissionRow { return withMCPServerNames(permissionRows(), mcpManager.Snapshot()) }
 	mcpSettingsPage := newMCPPage(result.Home, cache, result.TrustDecision.Trusted, mcpManager)
@@ -449,13 +463,13 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		"context":    tui.NewContextHandler(contextSt),
 		"effort":     tui.NewEffortHandler(effortDeps),
 		"model":      tui.NewModelHandler(modelDeps),
-		"mode":       tui.NewModeHandler(modeDeps),
+		"mode":       newLockedModeHandler(modeDeps, cache.ModeLocked()),
 		"exit":       tui.NewExitHandler(exit),
 		"clear":      tui.NewClearHandler(clearDeps),
 		"resume":     tui.NewResumeHandler(resumeDeps),
 		"rename":     renameHandler,
-		"fork":       tui.NewForkHandler(newForkDeps(ctx, app, result.Home, resumeLock, turnCtl, status, recorder, conf)),
-		"compact":    tui.NewCompactHandler(newCompactDeps(ctx, app, cache, active, result.Home, resumeLock, turnCtl, status, compact, recorder, conf)),
+		"fork":       tui.NewForkHandler(newForkDeps(ctx, app, result.Home, result.AgentInstructions, resumeLock, turnCtl, status, recorder, conf)),
+		"compact":    tui.NewCompactHandler(newCompactDeps(ctx, app, cache, active, result.Home, result.AgentInstructions, resumeLock, turnCtl, status, compact, recorder, conf)),
 		"connect":    tui.NewConnectHandler(newConnectDeps(app, result.Home, cache)),
 		"settings":   tui.NewSettingsHandler(settingsDeps),
 		"openrouter": tui.NewOpenRouterHandler(settingsDeps),
@@ -481,6 +495,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	// the live command set the submit adapter dispatches through; without this
 	// App.registry stays nil and Tab is inert in production.
 	app.SetRegistry(reg)
+	app.SetChildModelCatalog(cache.SelectableCatalog)
 	submit := tui.NewSubmitFunc(reg, app, entry)
 	app.SetSubmit(func(input string, imageParts ...sessions.ContentPart) bool {
 		estimate.submitted()
@@ -752,7 +767,7 @@ func newSystemOneDeps(cache *config.Cache, status func() string) tui.SystemOneDe
 	}
 }
 
-var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders) tui.SettingsDeps {
+var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
 	outside := writable.outsideCommands()
 	launchHide, launchShow := cache.HiddenEnv()
 	return tui.SettingsDeps{
@@ -836,6 +851,7 @@ var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.Acti
 				return cache.SetAgentMaxConcurrency(n, target)
 			},
 			IgnoredProjects: ignoredProjectSettings(writable.home, writable.projectRoot),
+			SkillModels:     skillModelSettings(SettingsPath(writable.home), cache, loaded),
 		}),
 		Rows: authorizer.grants.LayeredPermissions,
 		// The /settings confirm runs on the event-loop goroutine, so revoke notices must
@@ -877,6 +893,74 @@ func ignoredProjectSettings(home, projectRoot string) tui.IgnoredProjectSettings
 				line += ". This is the current project: its settings stay ignored until you restart codemeld here and approve it."
 			}
 			return fserrors.CollapseControls(line)
+		},
+	}
+}
+
+func findSkillChildModel(saved []config.SkillChildModel, skill, sum string) (config.SkillChildModel, bool) {
+	for _, e := range saved {
+		if e.Skill == skill && e.SHA256 == sum {
+			return e, true
+		}
+	}
+	return config.SkillChildModel{}, false
+}
+
+func skillModelSettings(settingsPath string, cache *config.Cache, loaded []skills.Skill) tui.SkillModelSettings {
+	sums := map[string]string{}
+	for _, s := range loaded {
+		if s.Layer == skills.Global {
+			sums[s.Name] = fmt.Sprintf("%x", sha256.Sum256([]byte(s.Body)))
+		}
+	}
+	modelText := func(e config.SkillChildModel) string { return e.Provider + "/" + e.ID + " at " + e.Effort }
+	return tui.SkillModelSettings{
+		List: func() ([]tui.SkillModelRow, string) {
+			saved, err := config.LoadSkillChildModels(settingsPath)
+			if err != nil {
+				return nil, settingsPath + " cannot be read: " + err.Error()
+			}
+			var rows []tui.SkillModelRow
+			for name, sum := range sums {
+				row := tui.SkillModelRow{Skill: name, Installed: true}
+				if e, ok := findSkillChildModel(saved, name, sum); ok {
+					row.Model = modelText(e)
+				} else if i := slices.IndexFunc(saved, func(e config.SkillChildModel) bool { return e.Skill == name }); i >= 0 {
+					row.Model, row.Stale = modelText(saved[i]), true
+				}
+				rows = append(rows, row)
+			}
+			for _, e := range saved {
+				if _, ok := sums[e.Skill]; !ok {
+					rows = append(rows, tui.SkillModelRow{Skill: e.Skill, Model: modelText(e)})
+				}
+			}
+			return rows, ""
+		},
+		Set: func(skill, text string) string {
+			fields := strings.Fields(text)
+			malformed := "child agent model for " + skill + " must be written provider/id effort"
+			if len(fields) != 2 {
+				return malformed
+			}
+			providerID, id, _ := strings.Cut(fields[0], "/")
+			if providerID == "" || id == "" {
+				return malformed
+			}
+			e := config.SkillChildModel{Skill: skill, SHA256: sums[skill], Provider: providerID, ID: id, Effort: fields[1]}
+			if err := model.Validate(&model.Selection{Provider: e.Provider, ID: e.ID, Effort: e.Effort}, cache); err != nil {
+				return modelText(e) + " is not a model and effort codemeld lists"
+			}
+			if _, _, err := config.SetSkillChildModel(settingsPath, e); err != nil {
+				return "child agent model for " + skill + " not saved: " + err.Error()
+			}
+			return "child agents of /" + skill + " run on " + modelText(e)
+		},
+		Clear: func(skill string) string {
+			if _, _, err := config.ClearSkillChildModel(settingsPath, skill); err != nil {
+				return "child agent model for " + skill + " not saved: " + err.Error()
+			}
+			return "child agents of /" + skill + " run on the main model"
 		},
 	}
 }
@@ -1198,8 +1282,8 @@ func newClearDeps(ctx context.Context, app *tui.App, result *BootstrapResult, ac
 	}
 }
 
-func newForkDeps(ctx context.Context, app *tui.App, home string, resumeLock *resumeLockHolder, turnCtl *turnController, status statusState, recorder *capabilityRecorder, conf *confinement) tui.ForkDeps {
-	lifecycle := newChildLifecycle(ctx, app, home, resumeLock, status, recorder, conf)
+func newForkDeps(ctx context.Context, app *tui.App, home string, agents []agentinstr.LoadEntry, resumeLock *resumeLockHolder, turnCtl *turnController, status statusState, recorder *capabilityRecorder, conf *confinement) tui.ForkDeps {
+	lifecycle := newChildLifecycle(ctx, app, home, agents, resumeLock, status, recorder, conf)
 	return tui.ForkDeps{
 		TurnActive:        turnUnavailable(app, turnCtl),
 		FlushParent:       newStrictParentFlush(ctx, app),
@@ -1207,10 +1291,11 @@ func newForkDeps(ctx context.Context, app *tui.App, home string, resumeLock *res
 	}
 }
 
-func newChildLifecycle(ctx context.Context, app *tui.App, home string, resumeLock *resumeLockHolder, status statusState, recorder *capabilityRecorder, conf *confinement) preparedChildLifecycle {
+func newChildLifecycle(ctx context.Context, app *tui.App, home string, agents []agentinstr.LoadEntry, resumeLock *resumeLockHolder, status statusState, recorder *capabilityRecorder, conf *confinement) preparedChildLifecycle {
 	return preparedChildLifecycle{
 		ctx:      ctx,
 		home:     home,
+		agents:   agents,
 		app:      app,
 		holder:   resumeLock,
 		banner:   func() []string { return bannerLines(status) },
@@ -1291,8 +1376,8 @@ func (l *compactLease) acquire() (func(), bool) {
 	return func() { l.inFlight.Store(false) }, true
 }
 
-func newCompactDeps(ctx context.Context, app *tui.App, cache *config.Cache, active *model.ActiveState, home string, resumeLock *resumeLockHolder, turnCtl *turnController, status statusState, lease *compactLease, recorder *capabilityRecorder, conf *confinement) tui.CompactDeps {
-	lifecycle := newChildLifecycle(ctx, app, home, resumeLock, status, recorder, conf)
+func newCompactDeps(ctx context.Context, app *tui.App, cache *config.Cache, active *model.ActiveState, home string, agents []agentinstr.LoadEntry, resumeLock *resumeLockHolder, turnCtl *turnController, status statusState, lease *compactLease, recorder *capabilityRecorder, conf *confinement) tui.CompactDeps {
+	lifecycle := newChildLifecycle(ctx, app, home, agents, resumeLock, status, recorder, conf)
 	return tui.CompactDeps{
 		Context:    ctx,
 		TurnActive: turnUnavailable(app, turnCtl),
@@ -1831,8 +1916,9 @@ func newPromptEntrypoint(ctx context.Context, app *tui.App, ctl *turnController)
 		if store == nil {
 			return false
 		}
+		choice, ok := app.ChildModelChoice()
 		if turnUnavailable(app, ctl)() {
-			if !app.HasQueuedPrompt() {
+			if !ok && !app.HasQueuedPrompt() {
 				if receipt := ctl.addUserMessage(input, imageParts); receipt != nil {
 					app.SendingPrompt(receipt, input, imageParts...)
 					return true
@@ -1845,7 +1931,11 @@ func newPromptEntrypoint(ctx context.Context, app *tui.App, ctl *turnController)
 			persister = sessionturn.New(store, app)
 			bound = store
 		}
-		return persister.PersistUserInputThenIssue(ctx, input, imageParts, func(submitStart time.Time) error { return ctl.dispatch(store, submitStart) }) == nil
+		var child *model.Selection
+		if ok {
+			child = &model.Selection{Provider: choice.Provider, ID: choice.ID, Effort: choice.Effort}
+		}
+		return persister.PersistUserInputThenIssue(ctx, input, imageParts, func(submitStart time.Time) error { return ctl.dispatchTurn(store, submitStart, child) }) == nil
 	}
 }
 

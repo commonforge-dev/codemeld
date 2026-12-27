@@ -5,18 +5,104 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"codemeld.dev/codemeld/internal/permissions"
 )
 
 func RenderSummaryHuman(w io.Writer, r summaryReport) {
 	_, _ = fmt.Fprintf(w, "session: %s\n", r.Session)
 	_, _ = fmt.Fprintf(w, "folder: %s\n", r.Folder)
 	_, _ = fmt.Fprintf(w, "Execution: %s\n", formatExecution(r.Execution))
+	renderAgents(w, r)
 	renderShellExec(w, r.ShellExec)
 	renderStructuredReads(w, r.StructuredReads)
 	_, _ = fmt.Fprintln(w, "\nother structured tool calls record no durable start/end pair, so they are absent from both")
 	_, _ = fmt.Fprintln(w, "tables rather than counted as zero.")
 	renderPathScopes(w, r.PathScopes)
 	renderSummaryTotals(w, r.Totals)
+}
+
+func renderAgents(w io.Writer, r summaryReport) {
+	esc := permissions.SingleLineControlEscape
+	_, _ = fmt.Fprintln(w, "\nagents:")
+	_, _ = fmt.Fprintf(w, "  root  %s  %s\n", esc(formatProviderModels(r.Totals.ProviderModels)), formatAgentUsage(r.Root))
+	children := map[string][]agentRow{}
+	listed := map[string]bool{}
+	for _, row := range r.Agents {
+		// A caller starts before the child it calls, so an unlisted or later caller is no parent.
+		parent := ""
+		if listed[row.CallerInvocationID] {
+			parent = row.CallerInvocationID
+		}
+		children[parent] = append(children[parent], row)
+		listed[row.InvocationID] = true
+	}
+	renderChildAgents(w, children, "", "    ")
+	_, _ = fmt.Fprintf(w, "  combined  %s\n", formatAgentUsage(r.Combined))
+	for _, id := range r.DuplicateInvocationIDs {
+		_, _ = fmt.Fprintf(w, "  note: child agent %s has more than one child_agent_start record; it is counted once.\n", id)
+	}
+	for _, file := range r.ChildFilesWithoutStart {
+		_, _ = fmt.Fprintf(w, "  note: child agent file %s has no child_agent_start record; its usage is not in combined.\n", esc(file))
+	}
+}
+
+func renderChildAgents(w io.Writer, children map[string][]agentRow, parent, indent string) {
+	esc := permissions.SingleLineControlEscape
+	for _, row := range children[parent] {
+		line := fmt.Sprintf("%schild %s  %s/%s", indent, row.InvocationID, esc(row.Provider), esc(row.ModelID))
+		if row.Effort != "" {
+			line += "  effort=" + esc(row.Effort)
+		}
+		if row.ModelChosen {
+			line += "  model_chosen=true"
+		}
+		caller, requests, roundTrips := "root", "unknown", "unknown"
+		if row.CallerInvocationID != "" {
+			caller = row.CallerInvocationID
+		}
+		if row.RequestsStarted != nil {
+			requests = strconv.FormatInt(*row.RequestsStarted, 10)
+		}
+		if row.RoundTrips != nil {
+			roundTrips = strconv.Itoa(*row.RoundTrips)
+		}
+		line += fmt.Sprintf("  caller=%s  requests=%s  round_trips=%s  %s", caller, requests, roundTrips, row.Outcome)
+		if row.FailurePhase == "http" && row.HTTPStatus != nil {
+			line += fmt.Sprintf("  http %d", *row.HTTPStatus)
+		} else if row.FailurePhase != "" {
+			line += "  failure_phase=" + row.FailurePhase
+		}
+		if row.UpstreamProvider != "" {
+			line += "  upstream=" + esc(row.UpstreamProvider)
+		}
+		_, _ = fmt.Fprintf(w, "%s  %s  usage_source=%q  file=%s (%s)\n",
+			line, formatAgentUsage(row.agentUsage), row.UsageSource, esc(row.File), row.FileStatus)
+		renderChildAgents(w, children, row.InvocationID, indent+"  ")
+	}
+}
+
+func formatAgentUsage(u agentUsage) string {
+	cost := "unavailable"
+	if u.CostUSD.USD != nil {
+		cost = lowerBoundMark(u.CostUSD.Availability) + "$" + strconv.FormatFloat(*u.CostUSD.USD, 'g', 12, 64)
+	}
+	return fmt.Sprintf("input=%s  output=%s  cached=%s  cost=%s",
+		formatTokens(u.InputTokens), formatTokens(u.OutputTokens), formatTokens(u.CachedInputTokens), cost)
+}
+
+func formatTokens(t tokenAmount) string {
+	if t.Tokens == nil {
+		return "unavailable"
+	}
+	return lowerBoundMark(t.Availability) + strconv.FormatInt(*t.Tokens, 10)
+}
+
+func lowerBoundMark(availability string) string {
+	if availability == cachedLowerBound {
+		return "≥ "
+	}
+	return ""
 }
 
 func formatExecution(e *executionRow) string {

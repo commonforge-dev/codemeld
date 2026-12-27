@@ -47,3 +47,25 @@ func TestModeSwitcher_ApplyMutatesStateAndEmitsUserCommandEvent(t *testing.T) {
 		t.Fatalf("durable interaction_mode = %+v, want one {plan, user_command, user_command}", im)
 	}
 }
+
+func TestModeSwitcher_LockedApplyChangesAndRecordsNothing(t *testing.T) {
+	app := tui.New(nil)
+	store := mkStore(t)
+	app.SetActiveStore(store)
+	active := mode.NewActiveState(mode.Build, mode.SourceConfig)
+	deps := newModeDeps(context.Background(), app, active, true)
+
+	for _, key := range []string{"plan", "build", "auto_edits"} {
+		err := deps.Switcher.Apply(key)
+		if err == nil {
+			t.Fatalf("Apply(%q) = nil, want the lock refusal", key)
+		}
+		assertModeLockNotice(t, err.Error())
+		if m, src := active.Current(); m != mode.Build || src != mode.SourceConfig {
+			t.Fatalf("after Apply(%q) Current() = (%q, %q), want (build, config)", key, m, src)
+		}
+	}
+	if recs := store.Records(); len(recs) != 0 {
+		t.Fatalf("records = %+v, want none from a refused switch", recs)
+	}
+}

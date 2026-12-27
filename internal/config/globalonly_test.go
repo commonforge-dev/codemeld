@@ -154,6 +154,16 @@ func TestEnforceGlobalOnly_Rejects(t *testing.T) {
 			"system_one",
 		},
 		{
+			"skill_child_models list",
+			map[string]any{"skill_child_models": []any{map[string]any{"skill": "docs"}}},
+			"skill_child_models",
+		},
+		{
+			"empty skill_child_models list",
+			map[string]any{"skill_child_models": []any{}},
+			"skill_child_models",
+		},
+		{
 			"attribution outranks confinement",
 			map[string]any{"attribution": true, "confinement": map[string]any{"program_lookup": "strict"}},
 			"attribution",

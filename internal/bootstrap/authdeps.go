@@ -185,6 +185,9 @@ func newProductionAuthorizer(app *tui.App, cache *config.Cache, turn *permission
 // this method overlays the run-scoped active mode and the project root before handing
 // it to permissions.Authorize, so Plan/Build posture is decided centrally with a complete context.
 func (a *productionAuthorizer) Authorize(ctx context.Context, req permissions.MatchRequest, disp dispatch.PromptDisplay, modeCtx permissions.ModeContext) (permissions.Decision, error) {
+	if a.display.projectUntrusted && isWebSearchRequest(req) {
+		return untrustedSearchDenial(), nil
+	}
 	release, err := a.inflight.acquire(ctx, inflightKeyOf(req))
 	if err != nil {
 		return permissions.Decision{}, err
@@ -251,6 +254,21 @@ func (a *productionAuthorizer) Authorize(ctx context.Context, req permissions.Ma
 		EmitPromptWait: promptWaitEmitter(store),
 	}
 	return permissions.Authorize(ctx, req, modeCtx, deps)
+}
+
+// A direct or literal request with this subject is a shell command of the same name, not a search.
+func isWebSearchRequest(req permissions.MatchRequest) bool {
+	return req.Subject == webSearchToolName && req.Kind != matchKindDirect && req.Kind != matchKindLiteral
+}
+
+const untrustedSearchReason = "web_search is blocked because this project is not trusted; no approval or saved grant can allow it here"
+
+func untrustedSearchDenial() permissions.Decision {
+	return permissions.Decision{
+		Outcome:      "deny",
+		DenyEnvelope: permissions.BuildModeDenyEnvelope(untrustedSearchReason),
+		DenyReason:   untrustedSearchReason,
+	}
 }
 
 // AuthorizeBatch drives one production authorization for a whole direct pipeline through the
