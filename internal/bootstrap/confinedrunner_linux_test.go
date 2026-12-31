@@ -3768,7 +3768,7 @@ func TestConfinedShell_FileRefusalsThroughTheRealHelper(t *testing.T) {
 				return dispatchedStderr(t, res.Content)
 			}
 			refused := filepath.Join(outside, "new")
-			line := "codemeld: sandbox likely refused write: " + refused + " (mkdir; to allow, add the writable folder " + outside + " in /settings, settings tab, writable folders, key a)"
+			line := "codemeld: sandbox likely refused write: " + refused + " (mkdir; to allow, add the writable folder " + outside + " in /settings, permissions tab, writable folders, key a)"
 			closing := wantFileRefusalsClosing
 			if name == "plan" {
 				line = "codemeld: sandbox probably refused write: " + refused + " (mkdir)"
@@ -3785,6 +3785,46 @@ func TestConfinedShell_FileRefusalsThroughTheRealHelper(t *testing.T) {
 			}
 			if got, want := stderr("unlink "+filepath.Join(outside, "dir")), "\ncodemeld: 1 file calls could not be judged\n"+closing+"\n"+confinedFailureNote; !strings.HasSuffix(got, want) {
 				t.Errorf("unlink of a folder stderr:\n got %q\nwant it to end with %q", got, want)
+			}
+		})
+	}
+}
+
+func TestConfinedShell_BlockedPathRefusalsThroughTheRealHelper(t *testing.T) {
+	conf, project, _, bin := brokerConfinement(t)
+	blocked := filepath.Join(filepath.Dir(project), "home", ".codemeld")
+	existing, created := filepath.Join(blocked, "existing"), filepath.Join(blocked, "created")
+	if err := os.WriteFile(existing, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := newProductionToolDispatcher(tools.NewRegistry(), &helperForwardingRunner{bin: bin}, &recordingAuthorizer{decision: allow()},
+		filepath.Dir(blocked), project, nil, 1<<16, securitystate.Policy{})
+	d.confinement = conf
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	writeLine := "codemeld: sandbox probably refused write: " + created + " (sh; not grantable: blocked path)"
+	if folder := hostSystemTempFolder(created); folder != "" {
+		writeLine = "codemeld: sandbox refused write to " + created + "; instead of " + folder + " use $TMPDIR during this session"
+	}
+	for _, tc := range []struct{ name, script, lines string }{
+		{"read", "cat " + existing, blockedReadLine(blocked) + "\n" + wantBlockedReadsClosing},
+		{"write", "echo x > " + created, writeLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := d.Dispatch(ctx, bashCall("c1", "sh -c '"+tc.script+"'"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stderr := dispatchedStderr(t, res.Content)
+			_, notes, _ := strings.Cut(stderr, "Permission denied\n")
+			var got []string
+			for line := range strings.SplitSeq(notes, "\n") {
+				if strings.Contains(line, "refused") || line == wantBlockedReadsClosing {
+					got = append(got, line)
+				}
+			}
+			if strings.Join(got, "\n") != tc.lines {
+				t.Fatalf("stderr = %q, want its refusal lines to be %q", stderr, tc.lines)
 			}
 		})
 	}
@@ -3839,8 +3879,8 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 			t.Fatalf("notice = %q, want %q exited 1, its stderr, then %q", got, command, want)
 		}
 	}
-	cacheNotice := "sandbox likely blocked writes to " + cache + " (TOOL_CACHE); commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
-	otherNotice := "sandbox likely blocked writes to " + other + "; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	cacheNotice := "sandbox likely blocked writes to " + cache + " (TOOL_CACHE); commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a"
+	otherNotice := "sandbox likely blocked writes to " + other + "; commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a"
 	swapper := &clearSessionSwapper{app: app, ctx: context.Background(), home: t.TempDir(), recorder: fixedRecorder(injectedResolution), conf: conf}
 	factory := &toolRegistryFactory{active: &ActiveVCS{Template: productVettedGitTemplate(t), RepoRoot: project}}
 	reg, err := realizeToolRegistry(factory, emptyCache(t, project), app.ActiveStore, t.TempDir(), project, securitystate.Policy{}, generalAgentBinding{notices: &recordingNotices{}, confinement: conf})
@@ -3860,7 +3900,7 @@ func TestConfinedShellAndVCS_WriteRefusalsNotifyOncePerFolderPerSessionThroughTh
 			t.Fatalf("vcs_status writing %s: %v", dir, err)
 		}
 	}
-	vcsNotice := "sandbox likely blocked writes to " + vcsDir + "; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	vcsNotice := "sandbox likely blocked writes to " + vcsDir + "; commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a"
 
 	run("mkdir", filepath.Join(cache, "a", "x"))
 	requireNotice("mkdir "+filepath.Join(cache, "a", "x"), cacheNotice)
@@ -3937,14 +3977,14 @@ func TestConfinedShell_OneProgramsRefusedWritesMergeIntoTheirSharedFolderThrough
 		t.Fatal(err)
 	}
 	stderr := dispatchedStderr(t, res.Content)
-	want := "codemeld: sandbox likely refused 3 writes under " + cache + " (mkdir; e.g. " + first + "; to allow, add the writable folder " + cache + " in /settings, settings tab, writable folders, key a)"
+	want := "codemeld: sandbox likely refused 3 writes under " + cache + " (mkdir; e.g. " + first + "; to allow, add the writable folder " + cache + " in /settings, permissions tab, writable folders, key a)"
 	if folder := hostSystemTempFolder(cache); folder != "" {
 		want = "codemeld: sandbox refused 3 writes under " + folder + " (e.g. " + first + "); instead of " + folder + " use $TMPDIR during this session"
 	}
 	if got := strings.Count(stderr, "refused"); !strings.Contains(stderr, want+"\n") || got != 1 {
 		t.Errorf("stderr = %q, want exactly one refusal line %q", stderr, want)
 	}
-	suffix := " — sandbox likely blocked writes to " + cache + "; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	suffix := " — sandbox likely blocked writes to " + cache + "; commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a"
 	if len(notices) != 1 || !strings.HasSuffix(notices[0], suffix) {
 		t.Errorf("notices = %q, want one ending %q", notices, suffix)
 	}
@@ -4000,7 +4040,7 @@ func TestConfinedShell_OpeningTheControllingTerminalIsNotAWriteRefusal(t *testin
 	if _, err := d.Dispatch(ctx, bashCall("c2", "mkdir "+refused)); err != nil {
 		t.Fatal(err)
 	}
-	prefix, suffix := "mkdir "+refused+" exited 1: ", " — sandbox likely blocked writes to "+outside+"; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	prefix, suffix := "mkdir "+refused+" exited 1: ", " — sandbox likely blocked writes to "+outside+"; commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a"
 	if len(notices) != 1 || !strings.HasPrefix(notices[0], prefix) || !strings.HasSuffix(notices[0], suffix) {
 		t.Errorf("notices after mkdir = %q, want one starting %q and ending %q", notices, prefix, suffix)
 	}
@@ -4016,7 +4056,7 @@ func TestConfinedFailure_FileRefusalLinesAreEscapedAndFitTheRoom(t *testing.T) {
 		f.files = appendNew(f.files, fileRefusalLine(r, "/tmp/codemeld-session"))
 	}
 	lines := []string{
-		"codemeld: sandbox likely refused write: /a\\x0Ab\\x1B[2J� (go; to allow, add the writable folder /a in /settings, settings tab, writable folders, key a)",
+		"codemeld: sandbox likely refused write: /a\\x0Ab\\x1B[2J� (go; to allow, add the writable folder /a in /settings, permissions tab, writable folders, key a)",
 		"codemeld: sandbox probably refused write: /blocked/x (sh; not grantable: blocked path)",
 		"codemeld: 1 more file refusals omitted.",
 		"codemeld: 2 file calls could not be judged",
@@ -4048,10 +4088,10 @@ func TestConfinedFailure_RefusedWritesMergePerProgramIntoTheirDeepestSuitableSha
 		return refusal{File: true, Path: path, Process: process, Candidate: filepath.Dir(path)}
 	}
 	single := func(path, process, folder string) string {
-		return "codemeld: sandbox likely refused write: " + path + " (" + process + "; to allow, add the writable folder " + folder + " in /settings, settings tab, writable folders, key a)"
+		return "codemeld: sandbox likely refused write: " + path + " (" + process + "; to allow, add the writable folder " + folder + " in /settings, permissions tab, writable folders, key a)"
 	}
 	merged := func(n int, under, process, example, folder string) string {
-		return fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)", n, under, process, example, folder)
+		return fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, permissions tab, writable folders, key a)", n, under, process, example, folder)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -4126,17 +4166,17 @@ func TestConfinedFailure_RefusedWritesUnderTheSystemTempFoldersPointAtTMPDIR(t *
 		{"escaped", single("/tmp/a\nb", "/tmp"), session,
 			"codemeld: sandbox refused write to /tmp/a\\x0Ab; instead of /tmp use $TMPDIR during this session"},
 		{"merged past /var/tmp", merged(2, "/var", "/var/tmp/x"), session,
-			"codemeld: sandbox likely refused 2 writes under /var (lint; e.g. /var/tmp/x; to allow, add the writable folder /var in /settings, settings tab, writable folders, key a)"},
+			"codemeld: sandbox likely refused 2 writes under /var (lint; e.g. /var/tmp/x; to allow, add the writable folder /var in /settings, permissions tab, writable folders, key a)"},
 		{"inside the session temp folder", single(session+"/f", session), session,
-			"codemeld: sandbox likely refused write: /tmp/codemeld-session/f (pdftoppm; to allow, add the writable folder /tmp/codemeld-session in /settings, settings tab, writable folders, key a)"},
+			"codemeld: sandbox likely refused write: /tmp/codemeld-session/f (pdftoppm; to allow, add the writable folder /tmp/codemeld-session in /settings, permissions tab, writable folders, key a)"},
 		{"outside the temp folders", single("/srv/data/out.txt", "/srv/data"), session,
-			"codemeld: sandbox likely refused write: /srv/data/out.txt (pdftoppm; to allow, add the writable folder /srv/data in /settings, settings tab, writable folders, key a)"},
+			"codemeld: sandbox likely refused write: /srv/data/out.txt (pdftoppm; to allow, add the writable folder /srv/data in /settings, permissions tab, writable folders, key a)"},
 		{"lookalike /tmp prefix", single("/tmpdata/x", "/tmpdata"), session,
-			"codemeld: sandbox likely refused write: /tmpdata/x (pdftoppm; to allow, add the writable folder /tmpdata in /settings, settings tab, writable folders, key a)"},
+			"codemeld: sandbox likely refused write: /tmpdata/x (pdftoppm; to allow, add the writable folder /tmpdata in /settings, permissions tab, writable folders, key a)"},
 		{"lookalike /var/tmp prefix", notGrantable("/var/tmpfoo/x"), session,
 			"codemeld: sandbox probably refused write: /var/tmpfoo/x (sh; not grantable: blocked path)"},
 		{"no session temp folder", single("/tmp/out.png", "/tmp"), "",
-			"codemeld: sandbox likely refused write: /tmp/out.png (pdftoppm; to allow, add the writable folder /tmp in /settings, settings tab, writable folders, key a)"},
+			"codemeld: sandbox likely refused write: /tmp/out.png (pdftoppm; to allow, add the writable folder /tmp in /settings, permissions tab, writable folders, key a)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := fileRefusalLine(tc.refusal, tc.session); got != tc.want {
@@ -4156,7 +4196,7 @@ func TestConfinedFailure_TMPDIRAdviceFollowsTheBuildRunsEffectiveTMPDIR(t *testi
 		want string
 	}{
 		{"user's own TMPDIR kept", []string{"TMPDIR=/srv/scratch"},
-			"codemeld: sandbox likely refused write: /tmp/out.png (pdftoppm; to allow, add the writable folder /tmp in /settings, settings tab, writable folders, key a)"},
+			"codemeld: sandbox likely refused write: /tmp/out.png (pdftoppm; to allow, add the writable folder /tmp in /settings, permissions tab, writable folders, key a)"},
 		{"session TMPDIR added", []string{"LANG=C"},
 			"codemeld: sandbox refused write to /tmp/out.png; instead of /tmp use $TMPDIR during this session"},
 	} {

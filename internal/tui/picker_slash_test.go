@@ -340,7 +340,7 @@ func liveClickSettled(t *testing.T, h *appHarness, x, y int) {
 
 func TestSlashPicker_RowWiderThanTheBoxWrapsWhole(t *testing.T) {
 	a := New(nil)
-	desc := "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"
+	desc := "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa"
 	a.SetRegistry(MustNewRegistry([]Command{{Name: "wide", Description: desc, Phase: PhaseOne, Handler: noopSlashHandler}}))
 	focusedSlashField(t, a)
 
@@ -365,6 +365,15 @@ func TestSlashPicker_RowWiderThanTheBoxWrapsWhole(t *testing.T) {
 	}
 	if flat := strings.Join(strings.Fields(b.String()), " "); !strings.Contains(flat, want) {
 		t.Errorf("list shows %q, want the whole row %q", flat, want)
+	}
+}
+
+func TestSlashPicker_FillsA60ColumnTerminal(t *testing.T) {
+	a := New(nil)
+	a.SetRegistry(MustNewRegistry([]Command{{Name: "alpha", Description: "first", Phase: PhaseOne, Handler: noopSlashHandler}}))
+	focusedSlashField(t, a)
+	if got := titledBoxWidth(t, drawPrimitive(t, a.pages, 60, 24), " slash command "); got != 60 {
+		t.Errorf("slash list width = %d, want 60", got)
 	}
 }
 

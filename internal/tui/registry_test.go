@@ -114,7 +114,7 @@ func TestRegistry_SkillsIsANoArgumentPhaseOneBuiltin(t *testing.T) {
 	if !ok || cmd.Name != "skills" || cmd.ArgSig != ArgNone || cmd.Phase != PhaseOne {
 		t.Fatalf("skills resolved to (%+v, %v), want a no-argument PhaseOne built-in", cmd, ok)
 	}
-	if out := RenderHelp(r); !strings.Contains(out, "/skills — List loaded skills and the ones not loaded, with the reason") {
+	if out := RenderHelp(r); !strings.Contains(out, "/skills — Manage skills: inspect, install, rescan, pause, resume or permanently uninstall") {
 		t.Fatalf("help output = %q, want the /skills row", out)
 	}
 	clash, _ := SkillCommands([]skills.Skill{{Name: "skills", Description: "Mine", Body: "b"}}, SkillDeps{})

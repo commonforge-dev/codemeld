@@ -2,10 +2,7 @@
 // posture to run without prompting.
 package permissions
 
-import (
-	"fmt"
-	"path/filepath"
-)
+import "fmt"
 
 type DeclaredCommand struct {
 	Subject string
@@ -35,8 +32,7 @@ func ParseDeclaredCommands(raw any) (entries []DeclaredCommand, notices []string
 }
 
 // Every entry is already a prefix, so spelling the trailing `:*` is the confirm-gated
-// program-scope grant wearing a config file as a disguise; a bare program name is the same
-// grant for any program the destructive classifier flags.
+// program-scope grant wearing a config file as a disguise.
 func parseDeclaredCommand(text string) (entry DeclaredCommand, rejectReason string, ok bool) {
 	tokens, err := tokenizeShell(text)
 	if err != nil {
@@ -52,12 +48,6 @@ func parseDeclaredCommand(text string) (entry DeclaredCommand, rejectReason stri
 	args := make([]string, len(tokens)-1)
 	for i, t := range tokens[1:] {
 		args[i] = t.Value
-	}
-	// IsDestructiveProgram matches a canonical bare program token and derives no base name, so a
-	// path spelling reaches it only once this call site strips the path: a bare entry is
-	// program-wide over whatever it names, and `/tmp/probe/bin/hg` is as program-wide as `hg`.
-	if len(args) == 0 && IsDestructiveProgram(filepath.Base(program)) {
-		return DeclaredCommand{}, fmt.Sprintf("bare program %q is destructive-classified; declare it with the flags that scope it", program), false
 	}
 	return DeclaredCommand{Subject: PrefixSubject(program, args)}, "", true
 }

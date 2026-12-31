@@ -24,19 +24,9 @@ const scopeRecommendedSuffix = " [recommended]"
 // program grant authorizes any invocation of the program with any arguments
 // within the chosen path scope, which is why it is marked advanced and gated
 // behind an explicit inline confirm.
-const scopeProgramWarning = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
+const scopeProgramWarning = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
 
-// scopeDestructiveProgramWarning is the stronger advisory shown above the standard
-// breadth warning when the program being granted program-wide is classified
-// destructive. A `<program> :*` grant authorizes every subcommand of the
-// program, so for a destructive program it also authorizes the ones that delete data
-// or rewrite history. It is advisory only: it never blocks the grant or changes the
-// stored subject — it only sharpens the caution.
-const scopeDestructiveProgramWarning = "WARNING - Edit capable program: this grant authorizes EVERY subcommand, including ones that permanently delete data or rewrite history."
-
-const outsideProgramWarning = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project."
-
-const outsideDestructiveProgramWarning = "WARNING - Edit capable program: this matches EVERY subcommand, including ones that permanently delete data or rewrite history."
+const outsideProgramWarning = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project, including ones that change or permanently delete files."
 
 const scopePrefixNotice = "A choice ending in :* matches any command that starts with the words before :*.\nExample: go test :* matches go test -v, but not go build."
 
@@ -65,19 +55,11 @@ func scopeChooserHelp(opts []scopeOption, outside bool) string {
 	return help + "\n\n" + scopeProgramWarning
 }
 
-// programConfirmWarning returns the advisory text for the Program-scope confirm step.
-// It is always the standard breadth warning; for a destructive program the stronger
-// destructive advisory is prepended. The destructive line never replaces the breadth
-// warning — both are shown — so a destructive confirm carries strictly more caution.
-func programConfirmWarning(destructive, outside bool) string {
-	breadth, edit := scopeProgramWarning, scopeDestructiveProgramWarning
+func programConfirmWarning(outside bool) string {
 	if outside {
-		breadth, edit = outsideProgramWarning, outsideDestructiveProgramWarning
+		return outsideProgramWarning
 	}
-	if destructive {
-		return edit + "\n\n" + breadth
-	}
-	return breadth
+	return scopeProgramWarning
 }
 
 // scopeOption is one selectable subject-scope row in the chooser: its
@@ -200,12 +182,11 @@ func (sc *scopeChooser) adjust(step int) (string, bool) {
 // generalized subject. Command is the stage's canonical command text for display;
 // Options are the selectable rows (reusing scopeOption so Label stays display-only
 // and Subject stays the canonical stored-subject string); DefaultIdx is the row a
-// stage opens on; NoWiden records that the stage program is destructive.
+// stage opens on.
 type compoundStageScope struct {
 	Command    string
 	Options    []scopeOption
 	DefaultIdx int
-	NoWiden    bool
 }
 
 // buildCompoundStageScopeOptions builds the per-stage scope choices for a
@@ -213,12 +194,8 @@ type compoundStageScope struct {
 // and the rest are argument tokens; rows are derived through the shared
 // scopeOptionRows path so no second subject-encoding exists. Every stage defaults
 // to the narrowest (Exact) scope rather than Subcommand, because widening any one
-// stage of a compound is the riskier choice. A destructive stage (its program
-// classified by permissions.IsDestructiveProgram) is exact-only with NoWiden set:
-// its Subcommand and Program rows are suppressed, because the backend refuses a
-// generalized compound subject containing a destructive program, so the chooser must
-// never offer to widen it. A nil/empty (non-simple) Stages list yields no stage
-// options, leaving the caller on the byte-exact literal path.
+// stage of a compound is the riskier choice. A nil/empty (non-simple)
+// Stages list yields no stage options, leaving the caller on the byte-exact literal path.
 func buildCompoundStageScopeOptions(sc permissions.SimpleCompound) []compoundStageScope {
 	if len(sc.Stages) == 0 {
 		return nil
@@ -238,12 +215,6 @@ func buildCompoundStageScopeOptions(sc permissions.SimpleCompound) []compoundSta
 			Command:    permissions.ExactSubject(program, args),
 			Options:    scopeOptionRows(program, args),
 			DefaultIdx: 0, // every compound stage opens on the narrowest (Exact) scope
-		}
-		if permissions.IsDestructiveProgram(program) {
-			// Keep only the Exact row; the Subcommand/Program widening rows must
-			// not be offered for a destructive stage.
-			cs.Options = cs.Options[:1]
-			cs.NoWiden = true
 		}
 		for j := range cs.Options {
 			subject, err := permissions.CompoundStageScopeSubject(sc, i, cs.Options[j].Subject)

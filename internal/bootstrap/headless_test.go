@@ -2667,6 +2667,47 @@ func TestRunHeadless_DiscoveredChatGPTEffortReachesProviderRequest(t *testing.T)
 	}
 }
 
+func TestRunHeadless_ChatGPTDefaultVerbosityReachesHTTPBody(t *testing.T) {
+	home := t.TempDir()
+	writeChatGPTSession(t, home, "stored-access", "stored-acct")
+	seedChatGPTVerbosity(t, SettingsPath(home), "gpt-6.3-astra", "low")
+
+	capture := &chatGPTBodyCapture{}
+	defer capture.install()()
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client {
+		t.Fatal("OpenAI Platform client built for an openai-chatgpt headless turn (silent provider switch)")
+		return nil
+	})()
+
+	dir := t.TempDir()
+	result := &BootstrapResult{
+		Home:             home,
+		LaunchDir:        dir,
+		ProjectRoot:      dir,
+		Session:          storeAt(t, filepath.Join(t.TempDir(), "session.json"), "01890000-0000-7000-8000-0000000000f0", dir),
+		Model:            model.NewActiveState(&model.Selection{Provider: "openai-chatgpt", ID: "gpt-6.3-astra", Effort: model.EffortNoReasoning}, model.SourceProject),
+		Config:           map[string]any{},
+		ConfigLayerPaths: []string{SettingsPath(home)},
+		Mode:             mode.NewActiveState(mode.Build, mode.SourceDefault),
+		ToolRegistry:     &toolRegistryFactory{active: nil},
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := NewHeadlessDriver("hello", &stdout, &stderr).Run(context.Background(), result); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+
+	got := capture.verbosities(t)
+	if len(got) == 0 {
+		t.Fatalf("no HTTP request reached ChatGPT (stderr: %s)", stderr.String())
+	}
+	for i, v := range got {
+		if v != "low" {
+			t.Fatalf("request %d text.verbosity = %q, want low", i, v)
+		}
+	}
+}
+
 func TestRunHeadless_PromptApprovalPersistsDirectTokens(t *testing.T) {
 	dir := t.TempDir()
 	notes := filepath.Join(dir, "my notes.txt")
@@ -4995,15 +5036,12 @@ func TestRunHeadless_PromptApprovalFolderProgramScopePersistsAndDiscloses(t *tes
 				"applies to: " + fact(dir) + " and its descendants",
 				"canonical command: rm one.txt",
 				"subject kind: direct-command",
-				scopeDestructiveProgramWarning,
+				scopeProgramWarning,
 				"effective grant: rm :* (direct command)",
 			} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("terminal disclosure missing %q:\n%s", want, out)
 				}
-			}
-			if strings.Index(out, scopeDestructiveProgramWarning) > strings.LastIndex(out, scopeProgramWarning) {
-				t.Fatalf("destructive advisory is not above the breadth warning:\n%s", out)
 			}
 		})
 	}
@@ -7147,6 +7185,40 @@ func TestRunHeadless_AuthorizerCarriesTheSelfTestResult(t *testing.T) {
 	}
 }
 
+func TestRunHeadless_AutoEditsRunsASavedCommandOutsideUnattended(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	prependFixturePrograms(t, "mise", "touch")
+	swapResolveExecutionCapability(t, constrainedResolution)
+	project := declaredScopeDir(t)
+	writeLocalProjectSettings(t, project, "outside_sandbox_commands: [mise run check]\n")
+	result := headlessResult(t, project, mode.NewActiveState(mode.AutoEdits, mode.SourceDefault))
+	result.TrustDecision = trust.Decision{Trusted: true, Reason: trust.ReasonTrusted, Root: mustCanonical(t, project)}
+	inner := &confineInner{}
+
+	d := runHeadlessShell(t, result, inner, "mise run check; touch x")
+
+	if len(inner.execs) != 1 || strings.Join(inner.execs[0].Argv, " ") != "mise run check" {
+		t.Fatalf("outside runs = %+v, want only the saved command", inner.execs)
+	}
+	if len(inner.bounded) != 1 || inner.bounded[0].Argv[0] != "/proc/self/exe" || filepath.Base(inner.bounded[0].Argv[2]) != "touch" {
+		t.Fatalf("sandboxed runs = %+v, want only touch", inner.bounded)
+	}
+	if denied := d.authorizer.(*headlessAuthorizer).deniedSubjects(); len(denied) != 0 {
+		t.Fatalf("denied = %+v, want none", denied)
+	}
+	reloaded := reloadStore(t, result.Session)
+	var records []string
+	for _, m := range decodeStoreEvents[events.PermissionMatched](t, reloaded, events.KindPermissionMatched) {
+		records = append(records, m.Subject+" "+m.OutcomeSource)
+	}
+	if want := []string{"mise run check mode_auto", "touch x confined"}; !slices.Equal(records, want) {
+		t.Fatalf("permission records = %q, want %q", records, want)
+	}
+	if shown := kindEvents(t, reloaded, events.KindPermissionPromptShown); len(shown) != 0 {
+		t.Fatalf("prompts = %+v, want none", shown)
+	}
+}
+
 func TestRunHeadless_BuildShellUnderConstrainedLaunchKeepsTheGrantPath(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	dir := t.TempDir()
@@ -7189,7 +7261,7 @@ func TestRunHeadless_BuildShellUnderConstrainedLaunchKeepsTheGrantPath(t *testin
 	}
 }
 
-func runHeadlessOutside(t *testing.T, approvals io.Reader, calls int) (*confineInner, []string, string) {
+func runHeadlessOutside(t *testing.T, m mode.Mode, approvals io.Reader, calls int) (*confineInner, []string, string) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("the refusal report needs the linux connect broker")
@@ -7200,7 +7272,7 @@ func runHeadlessOutside(t *testing.T, approvals io.Reader, calls int) (*confineI
 	swapResolveExecutionCapability(t, resolution)
 	swapInvocationRefusals(t, []refusal{{File: true, Path: "/srv/data/out.txt", Process: "touch", Candidate: "/srv/data"}})
 	dir := t.TempDir()
-	result := headlessResult(t, dir, mode.NewActiveState(mode.Build, mode.SourceDefault))
+	result := headlessResult(t, dir, mode.NewActiveState(m, mode.SourceDefault))
 	result.Config["permissions"] = []any{map[string]any{
 		"kind": "direct", "subject": "touch :*", "path_scope": dir, "grant_kind": "folder",
 	}}
@@ -7230,8 +7302,15 @@ func runHeadlessOutside(t *testing.T, approvals io.Reader, calls int) (*confineI
 	return inner, tool, stderr.String()
 }
 
-func TestRunHeadless_BuildOutsideRunWithAnApproverRunsOnlyTheApprovedInvocationUnconfined(t *testing.T) {
-	inner, tool, stderr := runHeadlessOutside(t, strings.NewReader("1\n"), 2)
+func TestRunHeadless_OutsideRunWithAnApproverRunsOnlyTheApprovedInvocationUnconfined(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+		t.Run(string(m), func(t *testing.T) { testHeadlessOutsideRunWithAnApprover(t, m) })
+	}
+}
+
+func testHeadlessOutsideRunWithAnApprover(t *testing.T, m mode.Mode) {
+	t.Helper()
+	inner, tool, stderr := runHeadlessOutside(t, m, strings.NewReader("1\n"), 2)
 	if len(tool) != 2 || !strings.Contains(tool[0], strings.TrimSuffix(wantOutsideRetriedLine, "\n")) ||
 		strings.Contains(tool[0]+tool[1], staleOutsideRunText) {
 		t.Fatalf("tool messages = %q, want two, the first the outside run's result in the same call", tool)
@@ -7260,7 +7339,7 @@ func TestRunHeadless_BuildOutsideRunWithAnApproverRunsOnlyTheApprovedInvocationU
 }
 
 func TestRunHeadless_BuildOutsidePromptShowsWhatTheSandboxRefusedInsteadOfTheSummary(t *testing.T) {
-	_, _, stderr := runHeadlessOutside(t, strings.NewReader("2\n"), 2)
+	_, _, stderr := runHeadlessOutside(t, mode.Build, strings.NewReader("2\n"), 2)
 	want := "  Last run: the sandbox probably refused:\n  sandbox likely refused write: /srv/data/out.txt (touch; to allow, add the writable folder /srv/data in /settings"
 	if !strings.Contains(stderr, want) {
 		t.Fatalf("stderr missing %q:\n%s", want, stderr)
@@ -7272,8 +7351,15 @@ func TestRunHeadless_BuildOutsidePromptShowsWhatTheSandboxRefusedInsteadOfTheSum
 	}
 }
 
-func TestRunHeadless_BuildOutsideFailureWithoutAnApproverIsNotRunAgain(t *testing.T) {
-	inner, tool, _ := runHeadlessOutside(t, nil, 1)
+func TestRunHeadless_OutsideFailureWithoutAnApproverIsNotRunAgain(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+		t.Run(string(m), func(t *testing.T) { testHeadlessOutsideFailureWithoutAnApprover(t, m) })
+	}
+}
+
+func testHeadlessOutsideFailureWithoutAnApprover(t *testing.T, m mode.Mode) {
+	t.Helper()
+	inner, tool, _ := runHeadlessOutside(t, m, nil, 1)
 	if len(inner.execs) != 0 || len(inner.bounded) != 1 {
 		t.Fatalf("unconfined/confined runs = %d/%d, want 0/1", len(inner.execs), len(inner.bounded))
 	}
@@ -8638,6 +8724,242 @@ func TestHeadlessAuthorizer_TerminalDeniedExceptionalRecordsApprover(t *testing.
 			if len(denied) != 1 || !denied[0].Exceptional || !denied[0].TerminalApprover {
 				t.Fatalf("denied = %+v, want one exceptional record with a terminal approver", denied)
 			}
+		})
+	}
+}
+
+func requireOneDenialCase(t *testing.T, denied []DeniedCall, subject string, want DenialCase) {
+	t.Helper()
+	if len(denied) != 1 || denied[0].Subject != subject || denied[0].Case != want || denied[0].Exceptional {
+		t.Fatalf("denied = %+v, want one unexceptional %q with case %q", denied, subject, want)
+	}
+}
+
+func denialCaseAuthorizer(t *testing.T, cache *config.Cache, m mode.Mode, terminal *terminalPrompter) *headlessAuthorizer {
+	t.Helper()
+	store := mkStore(t)
+	return newHeadlessAuthorizer(cache, func() *sessions.Store { return store },
+		mode.NewActiveState(m, mode.SourceDefault), terminal, &recordingNotices{})
+}
+
+func TestHeadlessAuthorizer_DenialCaseSeparatesASearchFromCommandsNamedLikeIt(t *testing.T) {
+	home := t.TempDir()
+	project := recordedProject(t, home)
+	searchReq, searchDisp, searchCtx := webSearchHostRequest("web_search", "mcp.exa.ai")
+	shellDisp := dispatch.PromptDisplay{Action: dispatch.ActionRunCommand, Subject: "web_search"}
+	for _, tc := range []struct {
+		name    string
+		req     permissions.MatchRequest
+		disp    dispatch.PromptDisplay
+		modeCtx permissions.ModeContext
+		want    DenialCase
+	}{
+		{"search", searchReq, searchDisp, searchCtx, DenialWebSearch},
+		{"direct command", directRequest(project, "web_search"), shellDisp,
+			permissions.ModeContext{Class: permissions.ClassMutating, Stages: []permissions.StageNormalization{{Tokens: []string{"web_search"}, Source: "web_search"}}}, ""},
+		{"literal command", permissions.MatchRequest{Kind: matchKindLiteral, Subject: "web_search", PathScope: project}, shellDisp,
+			permissions.ModeContext{Class: permissions.ClassMutating, LiteralRoute: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth, _, _ := headlessSearchAuthorizer(t, home, project, nil)
+			dec, err := auth.Authorize(context.Background(), tc.req, tc.disp, tc.modeCtx)
+			if err != nil || dec.Outcome != "deny" {
+				t.Fatalf("Authorize = %+v, %v; want a refusal", dec, err)
+			}
+			requireOneDenialCase(t, auth.deniedSubjects(), "web_search", tc.want)
+		})
+	}
+}
+
+func TestRunHeadless_UnapprovedSearchIsReportedWithItsDenialCase(t *testing.T) {
+	backend := &stubSearchBackend{candidates: searchCandidates("https://source.test/page")}
+	defer swapSearchBackend(fixedSearchBackend(backend))()
+	client := toolThenContentClient(nil, webSearchToolName, `{"query":"release notes"}`, "ok")
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	driver := NewHeadlessDriver("research this", io.Discard, io.Discard)
+	if err := driver.Run(context.Background(), webResearchHeadlessResult(t, t.TempDir())); err != nil {
+		t.Fatalf("driver.Run: %v", err)
+	}
+	requireOneDenialCase(t, driver.DeniedSubjects(), "web_search", DenialWebSearch)
+	if got := backend.calls(); len(got) != 0 {
+		t.Fatalf("backend queries = %v, want none for a refused search", got)
+	}
+}
+
+func TestHeadlessAuthorizer_DenialCaseMarksAFetchNeedingFreshConfirmation(t *testing.T) {
+	const host = "docs.example.com"
+	for _, tc := range []struct {
+		name           string
+		fresh, granted bool
+		want           DenialCase
+	}{
+		{"fresh", true, false, DenialFreshFetch},
+		{"fresh with a project grant", true, true, DenialFreshFetch},
+		{"ordinary", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, project := t.TempDir(), t.TempDir()
+			if tc.granted {
+				seedGrantFile(t, config.LocalSettingsPath(project), projectHostGrant(webFetchToolName, host))
+			}
+			auth := denialCaseAuthorizer(t, settingsCacheFromDisk(t, home, project), mode.Build, nil)
+			fetch := func(fresh bool) permissions.Decision {
+				t.Helper()
+				dec, err := auth.Authorize(context.Background(),
+					permissions.MatchRequest{Kind: matchKindHost, Subject: webFetchToolName, Host: host, FreshConfirmation: fresh},
+					dispatch.PromptDisplay{HostRequest: "https://" + host + ":8443/"},
+					permissions.ModeContext{Class: permissions.ClassMutating, ToolName: webFetchToolName, NetworkEgress: true})
+				if err != nil {
+					t.Fatalf("Authorize: %v", err)
+				}
+				return dec
+			}
+			if tc.granted {
+				if dec := fetch(false); dec.Outcome != "project_grant" {
+					t.Fatalf("fetch without fresh confirmation = %+v, want the saved grant to allow it", dec)
+				}
+			}
+			if dec := fetch(tc.fresh); dec.Outcome != "deny" {
+				t.Fatalf("fetch = %+v, want a refusal", dec)
+			}
+			requireOneDenialCase(t, auth.deniedSubjects(), webFetchToolName, tc.want)
+		})
+	}
+}
+
+func TestHeadlessAuthorizer_DenialCaseMarksAHistoryStoreEditInAutoEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    mode.Mode
+		outside bool
+		want    DenialCase
+	}{
+		{"auto edits", mode.AutoEdits, false, DenialHistoryStore},
+		{"build", mode.Build, false, ""},
+		{"auto edits outside the project", mode.AutoEdits, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := declaredScopeDir(t)
+			mustMkdir(t, filepath.Join(project, ".git"))
+			target := filepath.Join(project, ".git", "hooks", "pre-commit")
+			if tc.outside {
+				target = filepath.Join(declaredScopeDir(t), "notes.txt")
+			}
+			auth := denialCaseAuthorizer(t, emptyCache(t, project), tc.mode, nil)
+			if dec, err := editAuthorize(context.Background(), auth, target); err != nil || dec.Outcome != "deny" {
+				t.Fatalf("Authorize = %+v, %v; want a refusal", dec, err)
+			}
+			requireOneDenialCase(t, auth.deniedSubjects(), filetools.EditToolName, tc.want)
+		})
+	}
+}
+
+func TestHeadlessAuthorizer_DenialCaseKeepsTheHistoryStoreRemovedDuringThePrompt(t *testing.T) {
+	project := declaredScopeDir(t)
+	git := filepath.Join(project, ".git")
+	mustMkdir(t, git)
+	answer := strings.NewReader("2\n")
+	stdin := readerFunc(func(p []byte) (int, error) {
+		if err := os.RemoveAll(git); err != nil {
+			return 0, err
+		}
+		return answer.Read(p)
+	})
+	auth := denialCaseAuthorizer(t, emptyCache(t, project), mode.AutoEdits, newTerminalPrompter(stdin, io.Discard))
+
+	dec, err := editAuthorize(context.Background(), auth, filepath.Join(git, "hooks", "pre-commit"))
+	if err != nil || dec.Outcome != "deny" {
+		t.Fatalf("Authorize = %+v, %v; want the terminal refusal", dec, err)
+	}
+	mustNotExist(t, git, "the prompt's reader removes it before answering")
+	requireOneDenialCase(t, auth.deniedSubjects(), filetools.EditToolName, DenialHistoryStore)
+}
+
+func TestHeadlessAuthorizer_AllowedHistoryStoreEditIsNotAHistoryStoreDenial(t *testing.T) {
+	project := declaredScopeDir(t)
+	mustMkdir(t, filepath.Join(project, ".git"))
+	auth := denialCaseAuthorizer(t, emptyCache(t, project), mode.AutoEdits, newTerminalPrompter(strings.NewReader("1\n"), io.Discard))
+
+	dec, err := editAuthorize(context.Background(), auth, filepath.Join(project, ".git", "config"))
+	if err != nil || dec.Outcome != "once" || dec.HistoryStoreDenied {
+		t.Fatalf("Authorize = %+v, %v; want an allow without HistoryStoreDenied", dec, err)
+	}
+}
+
+func TestHeadlessAuthorizer_DenialCaseMarksASandboxedCommandUnderBrokenSettings(t *testing.T) {
+	for _, tc := range []struct {
+		mode mode.Mode
+		want DenialCase
+	}{
+		{mode.Plan, DenialBrokenSettings},
+		{mode.AutoEdits, DenialBrokenSettings},
+		{mode.Build, ""},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			f := newRereadFixture(t)
+			f.writeGlobal(t, "a")
+			auth := denialCaseAuthorizer(t, emptyCache(t, f.project), tc.mode, nil)
+			auth.executionConstrained = true
+			auth.blocked = f.blocked(t, true)
+			rewriteSettings(t, f.global, brokenSettings)
+
+			req := directShellAuthRequest("touch x", f.project)
+			for call, wantCached := range []int{0, 1} {
+				auth.denied, auth.seen = nil, map[DeniedCall]bool{}
+				dec, err := auth.Authorize(context.Background(), req.Req, req.Display, req.ModeCtx)
+				if err != nil || dec.Outcome != "deny" {
+					t.Fatalf("call %d = %+v, %v; want a refusal", call+1, dec, err)
+				}
+				cached := 0
+				for _, m := range decodePermissionMatched(t, auth.activeStore()) {
+					if m.OutcomeSource == "cache" {
+						cached++
+					}
+				}
+				if cached != wantCached {
+					t.Fatalf("turn-cache answers after call %d = %d, want %d", call+1, cached, wantCached)
+				}
+				requireOneDenialCase(t, auth.deniedSubjects(), "touch x", tc.want)
+			}
+		})
+	}
+}
+
+func TestRunHeadless_DenialCaseFollowsTheProjectApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		trusted     bool
+		reason      trust.Reason
+		historyEdit bool
+		want        DenialCase
+	}{
+		{"no record", false, trust.ReasonNoRecord, false, DenialUnapprovedProject},
+		{"nothing covered", true, trust.ReasonNothingCovered, false, DenialUnapprovedProject},
+		{"approved", true, trust.ReasonTrusted, false, ""},
+		{"history store edit with no record", false, trust.ReasonNoRecord, true, DenialHistoryStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := declaredScopeDir(t)
+			m, subject := mode.Build, "rm notes.txt"
+			call := declaredToolCall{name: "bash", args: `{"command":"rm notes.txt"}`}
+			if tc.historyEdit {
+				hooks := filepath.Join(dir, ".git", "hooks")
+				if err := os.MkdirAll(hooks, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				hook := filepath.Join(hooks, "pre-commit")
+				if err := os.WriteFile(hook, []byte("old\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				m, subject = mode.AutoEdits, hook
+				call = writableEditCall(t, hook, "old", "new")
+			}
+			result := headlessResult(t, dir, mode.NewActiveState(m, mode.SourceDefault))
+			result.TrustDecision.Trusted, result.TrustDecision.Reason = tc.trusted, tc.reason
+
+			driver, _ := runWritableHeadless(t, result, declaredScopeClient(call))
+			requireOneDenialCase(t, driver.DeniedSubjects(), subject, tc.want)
 		})
 	}
 }

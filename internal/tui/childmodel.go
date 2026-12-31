@@ -24,6 +24,7 @@ type ChildModel struct {
 type childModelState struct {
 	catalog func() provider.Catalog
 	choice  *ChildModel
+	notice  string
 	open    bool
 }
 
@@ -109,10 +110,19 @@ func (a *App) submitWithChildModel(p outgoingPrompt, m *ChildModel) bool {
 	return a.submit(p.text, p.parts...)
 }
 
-func (a *App) SubmitLiteralChild(text string, child ChildModel) bool {
-	a.child.choice = &child
-	defer func() { a.child.choice = nil }()
-	return a.SubmitLiteral(text)
+func (a *App) SubmitLiteralChild(text string, child ChildModel, notice string) bool {
+	return a.submitWithNotice(&child, notice, func() bool { return a.SubmitLiteral(text) })
+}
+
+func (a *App) submitWithNotice(child *ChildModel, notice string, submit func() bool) bool {
+	a.child.choice, a.child.notice = child, notice
+	defer func() { a.child.choice, a.child.notice = nil, "" }()
+	held := len(a.queued)
+	accepted := submit()
+	if accepted && notice != "" && len(a.queued) <= held {
+		a.Notice(notice)
+	}
+	return accepted
 }
 
 func (a *App) ConfirmChildModelForTest(use bool) bool {

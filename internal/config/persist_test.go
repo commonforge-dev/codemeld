@@ -4,6 +4,7 @@ package config
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -2366,5 +2367,70 @@ func TestPersist_MCPGrantWritesAndReadsBack(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPersist_Mode_CreatesTheFileWithOnlyTheChosenKey(t *testing.T) {
+	for _, tc := range []struct {
+		key   string
+		value any
+		want  string
+	}{
+		{KeyModeDefault, "plan", "mode:\n  default: plan\n"},
+		{KeyModeDefault, "build", "mode:\n  default: build\n"},
+		{KeyModeDefault, "auto_edits", "mode:\n  default: auto_edits\n"},
+		{KeyModeLocked, true, "mode:\n  locked: true\n"},
+		{KeyModeLocked, false, "mode:\n  locked: false\n"},
+	} {
+		t.Run(fmt.Sprintf("%s %v", tc.key, tc.value), func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), ".codemeld", "settings.yaml")
+			if reason, _, err := Persist(target, tc.key, tc.value); reason != ReasonNone || err != nil {
+				t.Fatalf("Persist = (%q, %v), want success", reason, err)
+			}
+			if got := readAt(t, target); got != tc.want {
+				t.Fatalf("created file = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPersist_Mode_RefusalsWriteNothing(t *testing.T) {
+	const plain = "mode:\n  default: plan\n  locked: true\n"
+	for _, tc := range []struct {
+		name, key, seed string
+		value           any
+	}{
+		{"unknown mode", KeyModeDefault, plain, "turbo"},
+		{"mode as displayed", KeyModeDefault, plain, "auto-edits"},
+		{"empty mode", KeyModeDefault, plain, ""},
+		{"bool mode", KeyModeDefault, plain, true},
+		{"nil mode", KeyModeDefault, plain, nil},
+		{"string lock", KeyModeLocked, plain, "true"},
+		{"number lock", KeyModeLocked, plain, 1},
+		{"nil lock", KeyModeLocked, plain, nil},
+		{"block scalar on disk", KeyModeDefault, "mode:\n  default: |-\n    plan\n", "build"},
+		{"quoted value over two lines", KeyModeDefault, "mode:\n  default: \"pl\\\n    an\"\n  locked: true\n", "build"},
+		{"last quoted value over two lines", KeyModeDefault, "mode:\n  default: \"pl\\\n    an\"", "build"},
+		{"tagged quoted value over two lines", KeyModeDefault, "mode:\n  default: !!str \"pl\\\n    an\"\n", "build"},
+		{"quoted value over two CRLF lines", KeyModeDefault, "mode:\r\n  default: \"pl\\\r\n    an\"\r\n", "build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "settings.yaml")
+			writeAt(t, target, tc.seed)
+			if reason, _, err := Persist(target, tc.key, tc.value); reason == ReasonNone || err == nil {
+				t.Fatalf("Persist accepted %#v", tc.value)
+			}
+			if got := readAt(t, target); got != tc.seed {
+				t.Fatalf("refused write changed the file to %q", got)
+			}
+			absent := filepath.Join(dir, "absent.yaml")
+			if tc.seed == plain {
+				_, _, _ = Persist(absent, tc.key, tc.value)
+				if _, err := os.Stat(absent); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("refused write created the file (stat err %v)", err)
+				}
+			}
+		})
 	}
 }

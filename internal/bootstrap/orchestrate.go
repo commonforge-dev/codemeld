@@ -553,8 +553,12 @@ func loadAgentInstructions(ctx context.Context, session *sessions.Store, home, l
 	return entries, nil
 }
 
+var scanSkills = func(result *BootstrapResult, maxFileBytes int) skills.Set {
+	return skills.Load(result.Home, result.ProjectRoot, builtinCommandNames(), maxFileBytes)
+}
+
 func loadSkills(result *BootstrapResult, maxFileBytes int) []string {
-	result.Skills = skills.Load(result.Home, result.ProjectRoot, builtinCommandNames(), maxFileBytes)
+	result.Skills = scanSkills(result, maxFileBytes)
 	if f, ok := result.ToolRegistry.(*toolRegistryFactory); ok && f != nil {
 		f.skills = result.Skills
 	}
@@ -578,13 +582,26 @@ func builtinCommandNames() map[string]bool {
 }
 
 var skillSkipExplanations = map[skills.Reason]string{
-	skills.BadName:            "name is not a valid skill name",
-	skills.MissingDescription: "description is missing or blank",
-	skills.TooLarge:           "SKILL.md exceeds the configured byte limit",
-	skills.Unreadable:         "SKILL.md could not be read",
-	skills.BadFrontMatter:     "SKILL.md front matter is invalid",
-	skills.OutsideFolder:      "skill folder or SKILL.md resolves outside its skills folder",
-	skills.NameMismatch:       "declared name differs from folder name; rename the folder or the name so they match",
+	skills.BadName:              "name is not a valid skill name",
+	skills.MissingDescription:   "description is missing or blank",
+	skills.TooLarge:             "SKILL.md exceeds the configured byte limit",
+	skills.Unreadable:           "SKILL.md could not be read",
+	skills.BadFrontMatter:       "SKILL.md front matter is invalid",
+	skills.OutsideFolder:        "skill folder or SKILL.md resolves outside its skills folder",
+	skills.NameMismatch:         "declared name differs from folder name; rename the folder or the name so they match",
+	skills.PauseStateUnreadable: "the skill pause file could not be read; no skills are loaded until it is fixed or removed",
+	skills.PauseStateInvalid:    "the skill pause file is not valid; no skills are loaded until it is fixed or removed",
+}
+
+func isPauseFailure(s skills.Skipped) bool {
+	return s.Reason == skills.PauseStateUnreadable || s.Reason == skills.PauseStateInvalid
+}
+
+func pauseFailure(set skills.Set) string {
+	if i := slices.IndexFunc(set.Skipped, isPauseFailure); i >= 0 {
+		return skillSkipExplanations[set.Skipped[i].Reason]
+	}
+	return ""
 }
 
 func skillSkipReason(s skills.Skipped, globalRoot, projectRoot string) string {
@@ -609,6 +626,9 @@ func skillSkipReason(s skills.Skipped, globalRoot, projectRoot string) string {
 func skillWarnings(skipped []skills.Skipped, globalRoot, projectRoot string) []string {
 	warnings := make([]string, 0, len(skipped))
 	for _, s := range skipped {
+		if isPauseFailure(s) {
+			continue
+		}
 		reason := skillSkipReason(s, globalRoot, projectRoot)
 		name := singleLine(filepath.Base(s.Path))
 		switch s.Reason {
@@ -625,13 +645,9 @@ func skillWarnings(skipped []skills.Skipped, globalRoot, projectRoot string) []s
 
 func skillsView(result *BootstrapResult) tui.SkillsView {
 	global, project := skillRoots(result)
-	view := tui.SkillsView{GlobalRoot: singleLine(global), ProjectRoot: singleLine(project)}
-	for _, s := range result.Skills.Loaded {
-		s.Name, s.Description, s.Folder = singleLine(s.Name), singleLine(s.Description), singleLine(s.Folder)
-		view.Loaded = append(view.Loaded, s)
-	}
+	view := tui.SkillsView{GlobalRoot: global, ProjectRoot: project}
 	for _, s := range result.Skills.Skipped {
-		view.Skipped = append(view.Skipped, tui.SkippedSkill{Path: singleLine(s.Path), Reason: skillSkipReason(s, global, project)})
+		view.Skipped = append(view.Skipped, tui.SkippedSkill{Path: s.Path, Reason: skillSkipReason(s, global, project)})
 	}
 	return view
 }

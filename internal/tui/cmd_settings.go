@@ -111,7 +111,7 @@ func NewSettingsHandler(deps SettingsDeps) HandlerFunc {
 }
 
 func NewOpenRouterHandler(deps SettingsDeps) HandlerFunc {
-	deps.tab = permTabIndexOpenRouter
+	deps.tab = permTabIndexSettings
 	return NewSettingsHandler(deps)
 }
 

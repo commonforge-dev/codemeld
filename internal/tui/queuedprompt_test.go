@@ -1384,7 +1384,7 @@ func TestUserMessageAdded_ReturnsWhenTheEventLoopStops(t *testing.T) {
 	})
 }
 
-const childModelRow = "queued: launch subagents using model openai/gpt-6 at effort xhigh [child agents: openai/gpt-6 at xhigh]"
+const childModelRow = "queued: [agents: OA/gpt-6 xhigh] launch subagents using model openai/gpt-6 at effort xhigh"
 
 type childQueueFixture struct {
 	*queueFixture
@@ -1559,5 +1559,177 @@ func TestTurnEnded_InterruptedDiscardsAChildModelPrompt(t *testing.T) {
 	want := []events.QueuedPromptDiscarded{{Text: childModelPrompt, Reason: "interrupted"}}
 	if got := f.discardedEvents(); !slices.Equal(got, want) {
 		t.Fatalf("discard records = %+v, want %+v", got, want)
+	}
+	if got, want := f.a.TranscriptText(), "not sent: [agents: OA/gpt-6 xhigh] launch subagents using model openai/gpt-6 at effort xhigh"; got != want {
+		t.Fatalf("transcript = %q, want %q", got, want)
+	}
+}
+
+const longChildPrompt = "launch one child agent per package, then compare what each of them found and list the differences"
+
+func holdWithChildModel(a *App, m ChildModel) {
+	a.child.choice = &m
+	a.EnqueuePrompt(longChildPrompt)
+	a.child.choice = nil
+}
+
+func (h *appHarness) queueScreenRow() string {
+	h.t.Helper()
+	_, band := queueBandRects(h)
+	if band.height != 1 {
+		h.t.Fatalf("queued row band = %d rows, want 1", band.height)
+	}
+	var row strings.Builder
+	h.a.app.QueueUpdate(func() {
+		cells, width, _ := h.screen.GetContents()
+		for _, c := range cells[band.y*width : (band.y+1)*width] {
+			row.WriteString(string(c.Runes))
+		}
+	})
+	return row.String()
+}
+
+func TestQueuedPromptRows_ChildModelNoteFitsTheTerminal(t *testing.T) {
+	small := ChildModel{"openrouter", "mistralai/mistral-small-3.2-24b-instruct", "medium"}
+	for _, tc := range []struct {
+		width int
+		child ChildModel
+		want  string
+	}{
+		{60, ChildModel{"openrouter", "mistralai/ministral-14b-2512", "medium"}, "queued: [agents: OR/mistralai/ministral-14b-2512 medium]"},
+		{60, ChildModel{"openrouter", "mistralai/ministral-14b-2512", "no-reasoning"}, "queued: [agents: OR/mistralai/ministral-14b-2… no-reasoning]"},
+		{60, small, "queued: [agents: OR/mistralai/mistral-small-3.2-24b… medium]"},
+		{60, ChildModel{"local-llama", "gpt-6", "medium"}, "queued: [agents: local-llama/gpt-6 medium]"},
+		{30, small, "queued: [agents: OR/m… medium]"},
+		{29, small, "queued: [agents: medium]"},
+	} {
+		t.Run(fmt.Sprintf("%d %s %s", tc.width, tc.child.ID, tc.child.Effort), func(t *testing.T) {
+			h := newAppHarness(t, tc.width, 24)
+			defer h.stop()
+			h.runDraw(func() { holdWithChildModel(h.a, tc.child) })
+			if got := h.queueScreenRow(); !strings.HasPrefix(got, tc.want) {
+				t.Errorf("row = %q, want it to start with %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQueuedPromptRows_ChildModelNoteFollowsAResize(t *testing.T) {
+	h := newAppHarness(t, 68, 24)
+	defer h.stop()
+	h.runDraw(func() {
+		holdWithChildModel(h.a, ChildModel{"openrouter", "mistralai/mistral-small-3.2-24b-instruct", "medium"})
+	})
+	for _, step := range []struct {
+		width int
+		want  string
+	}{
+		{68, "queued: [agents: OR/mistralai/mistral-small-3.2-24b-instruct medium]"},
+		{60, "queued: [agents: OR/mistralai/mistral-small-3.2-24b… medium]"},
+		{68, "queued: [agents: OR/mistralai/mistral-small-3.2-24b-instruct medium]"},
+	} {
+		h.screen.SetSize(step.width, 24)
+		h.runDraw(func() {})
+		if got := h.queueScreenRow(); !strings.HasPrefix(got, step.want) {
+			t.Errorf("row at %d columns = %q, want it to start with %q", step.width, got, step.want)
+		}
+	}
+}
+
+func TestDiscardQueued_KeepsALongChildModelWhole(t *testing.T) {
+	h := newAppHarness(t, 60, 24)
+	defer h.stop()
+	h.a.SetActiveStore(queueTestStore(filepath.Join(t.TempDir(), "session.json")))
+	h.runDraw(func() {
+		holdWithChildModel(h.a, ChildModel{"openrouter", "mistralai/mistral-small-3.2-24b-instruct", "medium"})
+	})
+	h.runDraw(func() { h.a.turnEnded("interrupted") })
+	want := "not sent: [agents: OR/mistralai/mistral-small-3.2-24b-instruct medium] " + longChildPrompt
+	if got := h.a.TranscriptText(); !strings.Contains(got, want) {
+		t.Fatalf("transcript = %q, want it to hold %q", got, want)
+	}
+}
+
+const heldSkillNotice = "/review: child agents run on gpt-6"
+
+func holdSkill(t *testing.T) *childQueueFixture {
+	t.Helper()
+	f := newChildQueueFixture(t)
+	f.a.SetLiteralPrompt(f.entry)
+	if !f.a.SubmitLiteralChild("review body", ChildModel{"openai", "gpt-6", "xhigh"}, heldSkillNotice) {
+		t.Fatal("the held skill was rejected")
+	}
+	wantChildNotices(t, f.a, 0, "")
+	return f
+}
+
+func TestHeldSkillNotice_ShowsOnceWhenItsReleaseIsAccepted(t *testing.T) {
+	release := func(f *childQueueFixture) { f.a.TurnEnded("completed") }
+	t.Run("accepted", func(t *testing.T) {
+		f := holdSkill(t)
+		f.enterText("then summarize")
+		f.busy = false
+		release(f)
+		wantChildNotices(t, f.a, 1, heldSkillNotice)
+		release(f)
+		if len(f.a.queued) != 0 {
+			t.Fatalf("queued = %+v, want both prompts released", f.a.queued)
+		}
+		wantChildNotices(t, f.a, 1, heldSkillNotice)
+	})
+	t.Run("refused then accepted", func(t *testing.T) {
+		f := holdSkill(t)
+		f.busy, f.accept = false, false
+		release(f)
+		wantChildNotices(t, f.a, 0, "")
+		f.accept = true
+		release(f)
+		wantChildNotices(t, f.a, 1, heldSkillNotice)
+	})
+	t.Run("held again", func(t *testing.T) {
+		f := holdSkill(t)
+		release(f)
+		wantChildNotices(t, f.a, 0, "")
+		f.busy = false
+		release(f)
+		wantChildNotices(t, f.a, 1, heldSkillNotice)
+	})
+	t.Run("panic", func(t *testing.T) {
+		f := holdSkill(t)
+		f.a.SetLiteralPrompt(func(string, ...sessions.ContentPart) bool { panic("entrypoint") })
+		func() {
+			defer func() { _ = recover() }()
+			release(f)
+			t.Error("the entrypoint did not panic")
+		}()
+		wantChildNotices(t, f.a, 0, "")
+	})
+}
+
+func TestHeldSkillNotice_GoesWithAWithdrawnOrDiscardedPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		drop func(f *childQueueFixture)
+	}{
+		{"taken back", func(f *childQueueFixture) {
+			f.pressKey(tcell.KeyUp)
+			f.a.input.SetText("")
+		}},
+		{"discarded", func(f *childQueueFixture) { f.a.TurnEnded("interrupted") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := holdSkill(t)
+			tc.drop(f)
+			if len(f.a.queued) != 0 {
+				t.Fatalf("queued = %+v, want the skill prompt gone", f.a.queued)
+			}
+			f.enterText("then summarize")
+			f.busy = false
+			f.a.TurnEnded("completed")
+			if len(f.a.queued) != 0 {
+				t.Fatalf("queued = %+v, want the later prompt released", f.a.queued)
+			}
+			wantChildNotices(t, f.a, 0, "")
+		})
 	}
 }

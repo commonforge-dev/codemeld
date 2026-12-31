@@ -58,6 +58,9 @@ A mode sets how much the agent may do before it stops to ask. It never replaces 
 | **Auto edits** | Continuous work with fewer interruptions. | Makes routine file changes inside your project, and folders you declared, without asking, and asks about the rest. |
 
 - Switch with `/mode <plan|build|auto-edits>`, or press shift+tab to cycle through them.
+- A project can choose the mode codemeld starts in with `mode.default` (`plan`, `build` or `auto_edits`), and lock it with `mode.locked: true`, so `/mode` and shift+tab refuse to switch. Put them in the project's `.codemeld/settings.yaml` to share them with everyone who approves the project, or in `.codemeld/settings.local.yaml` for yourself. Your local file wins key by key, so `mode.locked: false` there unlocks the mode for you.
+- To set them in the app, open `/settings`, go to the settings tab and open `default mode and lock`: `a` saves to the shared file after you confirm, `l` saves to your local file. Changes apply at the next launch.
+- `codemeld run --mode <mode>` overrides both for that run.
 - Shell commands follow their own rules, and on supported Linux hosts they run inside a boundary: see [Confined shell commands (Linux)](#confined-shell-commands-linux).
 - The exact rules for each mode: [docs/approvals.md](docs/approvals.md#modes).
 
@@ -68,10 +71,12 @@ A mode sets how much the agent may do before it stops to ask. It never replaces 
 On Linux amd64 and arm64 hosts with Landlock ABI 3 or newer (kernel 6.2+) that pass codemeld's startup self-test, Plan and Auto edits shell commands run inside a fixed boundary.
 
 - **Plan:** commands never change your files, and reach the network only through codemeld's proxy, which asks per destination.
-- **Auto edits:** commands run without asking and can write inside the project and the folders you declared, and reach the network through codemeld's [proxy](docs/approvals.md#sandboxed-network), which asks per destination, or through [direct connections](docs/approvals.md#connect-grants).
-- **Build:** normally inside the same boundary as Auto edits, with ordinary permission rules; after the sandbox refuses a command, you can approve one run of it outside the sandbox ([details](docs/approvals.md#outside-the-sandbox)).
+- **Auto edits:** commands run without asking and can write inside the project and the folders you declared, and reach the network through codemeld's [proxy](docs/approvals.md#sandboxed-network), which asks per destination, or through [direct connections](docs/approvals.md#connect-grants); a command you saved to always run outside the sandbox does so without asking ([details](docs/approvals.md#outside-sandbox-commands)).
+- **Build:** normally inside the same boundary as Auto edits, with ordinary permission rules.
 
-The status bar shows `sandbox: on` when the session can sandbox commands, and `sandbox: unavailable` when the self-test failed, the host is unsupported, or a settings file is broken ([the broken-settings case](SECURITY.md#broken-settings)); `/status` shows the reason. The exact rules for shell commands: [docs/approvals.md](docs/approvals.md#shell-commands). How the boundary works: [docs/architecture.md](docs/architecture.md#execution-capability).
+In Auto edits and Build, after the sandbox refuses a command, you can approve one run of it outside the sandbox ([details and exceptions](docs/approvals.md#outside-the-sandbox)).
+
+The status bar shows `sandbox: on` when the session can sandbox commands, and `sandbox: unavailable` when the self-test failed, the host is unsupported, or a settings file is broken ([the broken-settings case](SECURITY.md#broken-settings)); `/status` shows the reason. When the terminal is too narrow for the whole status bar, it shortens the folder and shows the provider as `CG` (ChatGPT), `OA` (OpenAI Platform), `OR` (OpenRouter) or `VE` (Venice), then leaves out `sandbox: on`; `/status` always shows the full values. The exact rules for shell commands: [docs/approvals.md](docs/approvals.md#shell-commands). How the boundary works: [docs/architecture.md](docs/architecture.md#execution-capability).
 
 ---
 
@@ -169,7 +174,7 @@ When you press Enter, codemeld asks whether to run this turn's child agents on t
 
 codemeld asks only when the message names one model and one effort that model supports, or `no-reasoning`. Write the model exactly: the provider's id, such as `openrouter` or `openai-chatgpt`, then `/` and the model id as the model picker shows it. Otherwise no question appears and the message is sent as usual.
 
-If a turn is already running, the confirmed message waits for it to end and then starts its own turn; the running turn does not change. The waiting row shows the choice, such as `[child agents: openrouter/somemodel at medium]`. Taking the message back with ↑ drops the choice, and so does codemeld discarding it because the running turn was interrupted or failed.
+If a turn is already running, the confirmed message waits for it to end and then starts its own turn; the running turn does not change. The waiting row shows the choice, such as `[agents: OR/somemodel medium]`. Taking the message back with ↑ drops the choice, and so does codemeld discarding it because the running turn was interrupted or failed.
 
 If the chosen model or effort is no longer available when a child agent starts, that child does not start. codemeld does not use the main model instead.
 

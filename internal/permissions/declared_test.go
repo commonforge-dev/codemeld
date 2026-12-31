@@ -40,12 +40,6 @@ func TestParseDeclaredCommands_RejectionTable(t *testing.T) {
 		name  string
 		entry string
 	}{
-		{"bare hg", "hg"},
-		{"bare git", "git"},
-		{"bare rm", "rm"},
-		{"bare rmdir", "rmdir"},
-		{"absolute path spelling of a destructive program", "/tmp/probe/bin/hg"},
-		{"relative path spelling of a destructive program", "./rm"},
 		{"program wildcard spelling", "make :*"},
 		{"empty entry", ""},
 		{"whitespace-only entry", "   "},
@@ -67,39 +61,36 @@ func TestParseDeclaredCommands_RejectionTable(t *testing.T) {
 	}
 }
 
-func TestParseDeclaredCommands_BareNonDestructiveProgramAccepted(t *testing.T) {
-	// Risk-regression case: the destructive classifier is advisory and incomplete, so a
-	// bare program absent from it is still accepted — this is not a safety verdict.
-	entries, notices, err := ParseDeclaredCommands([]any{"bash"})
-	if err != nil {
-		t.Fatalf("ParseDeclaredCommands() error = %v, want nil", err)
+func TestParseDeclaredCommands_BareProgramAccepted(t *testing.T) {
+	cases := []struct {
+		entry string
+		want  string
+	}{
+		{"bash", "bash :*"},
+		{"scripts/work.sh", "scripts/work.sh :*"},
+		{"rm", "rm :*"},
+		{"rmdir", "rmdir :*"},
+		{"git", "git :*"},
+		{"/usr/bin/hg", "/usr/bin/hg :*"},
+		{"./rm", "./rm :*"},
 	}
-	if len(notices) != 0 {
-		t.Fatalf("notices = %v, want none", notices)
-	}
-	if len(entries) != 1 || entries[0].Subject != "bash :*" {
-		t.Fatalf("entries = %v, want one entry with subject %q", entries, "bash :*")
-	}
-}
-
-func TestParseDeclaredCommands_BarePathSpelledProgramAccepted(t *testing.T) {
-	// Only the base name is classified, so a path-spelled project script the classifier does not
-	// flag stays accepted — that spelling is the declared list's main use.
-	entries, notices, err := ParseDeclaredCommands([]any{"scripts/work.sh"})
-	if err != nil {
-		t.Fatalf("ParseDeclaredCommands() error = %v, want nil", err)
-	}
-	if len(notices) != 0 {
-		t.Fatalf("notices = %v, want none", notices)
-	}
-	if len(entries) != 1 || entries[0].Subject != "scripts/work.sh :*" {
-		t.Fatalf("entries = %v, want one entry with subject %q", entries, "scripts/work.sh :*")
+	for _, tc := range cases {
+		t.Run(tc.entry, func(t *testing.T) {
+			entries, notices, err := ParseDeclaredCommands([]any{tc.entry})
+			if err != nil {
+				t.Fatalf("ParseDeclaredCommands(%q) error = %v, want nil", tc.entry, err)
+			}
+			if len(notices) != 0 {
+				t.Fatalf("notices = %v, want none", notices)
+			}
+			if len(entries) != 1 || entries[0].Subject != tc.want {
+				t.Fatalf("entries = %v, want one entry with subject %q", entries, tc.want)
+			}
+		})
 	}
 }
 
 func TestParseDeclaredCommands_DestructiveProgramWithFlagsAccepted(t *testing.T) {
-	// The restriction is on the bare (flagless) form only: pinned flags are the user's judgment
-	// call the ADR defers to.
 	entries, notices, err := ParseDeclaredCommands([]any{"rm -rf ./build"})
 	if err != nil {
 		t.Fatalf("ParseDeclaredCommands() error = %v, want nil", err)
@@ -113,7 +104,7 @@ func TestParseDeclaredCommands_DestructiveProgramWithFlagsAccepted(t *testing.T)
 }
 
 func TestParseDeclaredCommands_OneInvalidEntryDoesNotBlockOthers(t *testing.T) {
-	entries, notices, err := ParseDeclaredCommands([]any{"rm", "ls", "hg"})
+	entries, notices, err := ParseDeclaredCommands([]any{"make :*", "ls", ""})
 	if err != nil {
 		t.Fatalf("ParseDeclaredCommands() error = %v, want nil", err)
 	}
@@ -121,7 +112,7 @@ func TestParseDeclaredCommands_OneInvalidEntryDoesNotBlockOthers(t *testing.T) {
 		t.Fatalf("entries = %v, want only the accepted ls entry", entries)
 	}
 	if len(notices) != 2 {
-		t.Fatalf("notices = %v, want exactly two (rm, hg)", notices)
+		t.Fatalf("notices = %v, want exactly two (make :*, empty)", notices)
 	}
 }
 

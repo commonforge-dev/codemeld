@@ -227,6 +227,7 @@ type ModeContext struct {
 	ExternalRead        bool
 	ShellPathAsk        bool
 	WildcardOnlyAsk     bool
+	OutsideEntry        bool
 	NetworkEgress       bool
 	// ExecutionConstrained is the launch self-test result, not the displayed capability label.
 	ExecutionConstrained bool
@@ -255,7 +256,8 @@ type Decision struct {
 	PersistErr    error
 	// WrapUp is never set by Authorize: a caller's authorizer sets it on a refusal after which the
 	// turn must end with one tool-less answer round.
-	WrapUp bool
+	WrapUp             bool
+	HistoryStoreDenied bool
 }
 
 // CacheIdentity returns the comparable key under which the turn cache records req's outcome.
@@ -270,6 +272,11 @@ func grantsFor(req MatchRequest, deps AuthorizeDeps) []PermissionEntry {
 	return deps.Grants.Permissions()
 }
 
+func mustAsk(req MatchRequest, mc ModeContext, deps AuthorizeDeps) bool {
+	g, ok := deps.Grants.(interface{ MustAsk(MatchRequest) bool })
+	return ok && mc.Mode == modeAutoEdits && g.MustAsk(req)
+}
+
 func Authorize(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps AuthorizeDeps) (Decision, error) {
 	if err := ctx.Err(); err != nil {
 		return Decision{}, err
@@ -281,13 +288,18 @@ func Authorize(ctx context.Context, req MatchRequest, modeCtx ModeContext, deps 
 		return Decision{}, err
 	}
 
+	var inHistoryStore bool
 	if !req.FreshConfirmation {
-		if dec, resolved, err := resolveWithoutPrompt(ctx, req, modeCtx, deps); resolved {
+		dec, resolved, err := resolveWithoutPrompt(ctx, req, modeCtx, deps)
+		if resolved {
 			return dec, err
 		}
+		inHistoryStore = dec.HistoryStoreDenied
 	}
 
-	return promptFlow(ctx, req, modeCtx, deps)
+	dec, err := promptFlow(ctx, req, modeCtx, deps)
+	dec.HistoryStoreDenied = inHistoryStore && err == nil && dec.Outcome == outcomeDeny
+	return dec, err
 }
 
 func isMCPRequest(req MatchRequest) bool {
@@ -332,7 +344,7 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 		return Decision{Outcome: outcomeOnce}, true, nil
 	}
 
-	if settingsBrokenConfinedShell(req, modeCtx) {
+	if SettingsBrokenConfinedShell(req, modeCtx) {
 		if outcome, hit := deps.Cache.Lookup(req); hit && outcome == outcomeDeny {
 			dec, err := cacheHit(req, outcome, deps)
 			return dec, true, err
@@ -341,11 +353,13 @@ func resolveWithoutPrompt(ctx context.Context, req MatchRequest, modeCtx ModeCon
 	}
 
 	modeCtx.inHistoryStore = historyStoreWrite(req, modeCtx)
-	if dec, handled, err := modePosture(ctx, req, modeCtx, deps); handled {
-		return dec, true, err
+	if !mustAsk(req, modeCtx, deps) {
+		if dec, handled, err := modePosture(ctx, req, modeCtx, deps); handled {
+			return dec, true, err
+		}
 	}
 	if modeCtx.inHistoryStore {
-		return Decision{}, false, nil
+		return Decision{HistoryStoreDenied: true}, false, nil
 	}
 
 	if dec, matched, err := matchGrant(req, grantsFor(req, deps), deps); matched {
@@ -544,7 +558,7 @@ func emitPromptsShown(prompts []BatchPromptRequest, deps AuthorizeDeps) error {
 }
 
 func prePromptEligible(req MatchRequest, mc ModeContext, deps AuthorizeDeps) bool {
-	if deps.PrePromptCheck == nil || (req.Kind != subjectKindDirect && req.Kind != subjectKindLiteral) {
+	if deps.PrePromptCheck == nil || (req.Kind != subjectKindDirect && req.Kind != subjectKindLiteral) || mustAsk(req, mc, deps) {
 		return false
 	}
 	if (mc.Mode != modePlan && mc.Mode != modeAutoEdits) || mc.NetworkEgress || mc.ExternalRead {
@@ -714,7 +728,7 @@ func IsCacheableOutcome(req MatchRequest) bool {
 
 // allowOnceNotKept must stay in step with the cache bypasses in resolveWithoutPrompt.
 func allowOnceNotKept(req MatchRequest, mc ModeContext) bool {
-	return !IsCacheableOutcome(req) || settingsBrokenConfinedShell(req, mc) || historyStoreWrite(req, mc)
+	return !IsCacheableOutcome(req) || SettingsBrokenConfinedShell(req, mc) || historyStoreWrite(req, mc)
 }
 
 func allowOnce(req MatchRequest, deps AuthorizeDeps) (Decision, error) {
@@ -1167,6 +1181,13 @@ func autoEditsPosture(req MatchRequest, mc ModeContext, deps AuthorizeDeps) (Dec
 		}
 		return Decision{Outcome: outcomeOnce, WithoutAsking: true}, true, nil
 	}
+	if mc.OutsideEntry && confinedShell(req, mc) {
+		if err := emitModeAuto(req, deps, outcomeOnce); err != nil {
+			return Decision{}, true, err
+		}
+		readOnly := planOperationClass(req, mc) == ClassReadOnly
+		return Decision{Outcome: outcomeOnce, ReadOnlyAuto: readOnly, WithoutAsking: readOnly}, true, nil
+	}
 	if confinedShell(req, mc) {
 		if err := emitConfined(req, deps); err != nil {
 			return Decision{}, true, err
@@ -1298,7 +1319,7 @@ func confinedShell(req MatchRequest, mc ModeContext) bool {
 	return mc.ExecutionConstrained && (req.Kind == subjectKindDirect || req.Kind == subjectKindLiteral)
 }
 
-func settingsBrokenConfinedShell(req MatchRequest, mc ModeContext) bool {
+func SettingsBrokenConfinedShell(req MatchRequest, mc ModeContext) bool {
 	return mc.SettingsBroken && confinedShell(req, mc) && (mc.Mode == modePlan || mc.Mode == modeAutoEdits)
 }
 

@@ -2741,6 +2741,30 @@ func TestRewriteKey_AgentMaxConcurrency_RejectsBadPayload(t *testing.T) {
 	}
 }
 
+func TestRewriteKey_Mode_KeepsOtherBytes(t *testing.T) {
+	for _, tc := range []rewriteCase{
+		{name: "default beside a lock", key: KeyModeDefault, value: "auto_edits",
+			input: "# top\nmode: # ours\n  # team rule\n  locked: true # keep\nvcs: {}\n",
+			want:  "# top\nmode: # ours\n  # team rule\n  locked: true # keep\n  default: auto_edits\nvcs: {}\n"},
+		{name: "default replaced", key: KeyModeDefault, value: "build",
+			input: "mode:\n  default: plan # start here\n  locked: true\n",
+			want:  "mode:\n  default: build # start here\n  locked: true\n"},
+		{name: "lock replaced", key: KeyModeLocked, value: false,
+			input: "mode:\n  default: plan\n  locked: true # why\n\n# tail\nvcs: {}\n",
+			want:  "mode:\n  default: plan\n  locked: false # why\n\n# tail\nvcs: {}\n"},
+		{name: "lock in a flow map", key: KeyModeLocked, value: true,
+			input: "mode: {default: plan} # one line\n",
+			want:  "mode: {default: plan, locked: true} # one line\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.run(t)
+			if _, cat, err := ValidateProjectSettingsBytes([]byte(tc.want), "settings.yaml"); err != nil {
+				t.Fatalf("written settings do not validate: (%q, %v)", cat, err)
+			}
+		})
+	}
+}
+
 func favoritesOnDisk(t *testing.T, path string) []Favorite {
 	t.Helper()
 	var raw map[string]any

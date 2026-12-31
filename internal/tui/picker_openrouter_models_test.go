@@ -91,7 +91,7 @@ func assertTableState(t *testing.T, a *App, rows []string, selected string) {
 	if slices.Contains(rows, openRouterModelsEmptyRow) {
 		count = 0
 	}
-	if got, want := permissionsRowsOnTab(a)[settingsRowModels], "models: "+strconv.Itoa(count)+" configured"; got != want {
+	if got, want := permissionsRowsOnTab(a)[settingsRowModels], "openrouter models            "+strconv.Itoa(count)+" configured ›"; got != want {
 		t.Errorf("settings models row = %q, want %q", got, want)
 	}
 	if got := a.settingsPicker.list.GetCurrentItem(); got != settingsRowModels {
@@ -242,7 +242,7 @@ func TestOpenRouterModels_EditSaveChangesCapsAndKeepsSelection(t *testing.T) {
 		t.Fatalf("editor = %q/%q, want the stored caps", ed.prompt.GetText(), ed.completion.GetText())
 	}
 	sendFieldKey(a, ed.prompt, tcell.KeyTab)
-	if a.settingsPicker.activeTab != permTabIndexOpenRouter || a.app.GetFocus() != ed.completion {
+	if a.settingsPicker.activeTab != permTabIndexSettings || a.app.GetFocus() != ed.completion {
 		t.Fatal("Tab in the editor did not stay inside it")
 	}
 	ed.prompt.SetText("1")
@@ -455,7 +455,7 @@ func TestOpenRouterModels_NestedEscClosesOneLayerAtATime(t *testing.T) {
 	if ev := a.handleGlobalKey(keyEv(tcell.KeyTab)); ev != nil {
 		a.app.GetFocus().InputHandler()(ev, func(p tview.Primitive) { a.app.SetFocus(p) })
 	}
-	if a.settingsPicker.activeTab != permTabIndexOpenRouter || !a.pages.HasPage(openRouterModelsAddPage) {
+	if a.settingsPicker.activeTab != permTabIndexSettings || !a.pages.HasPage(openRouterModelsAddPage) {
 		t.Fatal("Tab in the add picker switched the settings tab or closed the picker")
 	}
 	globalEsc(t, a)
@@ -465,8 +465,8 @@ func TestOpenRouterModels_NestedEscClosesOneLayerAtATime(t *testing.T) {
 	if a.pages.HasPage(openRouterModelsPage) || a.settingsPicker.models != nil {
 		t.Fatal("ESC left the models table open")
 	}
-	if !a.settingsPickerOpen || a.settingsPicker.activeTab != permTabIndexOpenRouter {
-		t.Fatal("ESC from the table did not return to the OpenRouter tab")
+	if !a.settingsPickerOpen || a.settingsPicker.activeTab != permTabIndexSettings {
+		t.Fatal("ESC from the table did not return to the settings tab")
 	}
 	if a.app.GetFocus() != a.settingsPicker.list || a.settingsPicker.list.GetCurrentItem() != settingsRowModels {
 		t.Error("ESC from the table did not focus the models row")
@@ -485,7 +485,7 @@ func TestOpenRouterModels_TabOnTheTableKeepsTheSettingsTab(t *testing.T) {
 	if ev := a.handleGlobalKey(keyEv(tcell.KeyTab)); ev != nil {
 		tableKey(a, ev)
 	}
-	if a.settingsPicker.activeTab != permTabIndexOpenRouter || a.app.GetFocus() != a.settingsPicker.models.table {
+	if a.settingsPicker.activeTab != permTabIndexSettings || a.app.GetFocus() != a.settingsPicker.models.table {
 		t.Error("Tab on the models table left it")
 	}
 }
@@ -994,6 +994,15 @@ func TestOpenRouterModels_AddPageSwallowsClicksOnTheTableBehind(t *testing.T) {
 	a.app.QueueUpdate(func() { selected, focus = selectedTableModel(a), a.app.GetFocus() })
 	if selected != maxPriceModelID || focus != field {
 		t.Errorf("after a click on a table row: selected %q, focus %T; want %q and the add filter", selected, focus, maxPriceModelID)
+	}
+}
+
+func TestOpenRouterModels_AddPageFillsA60ColumnTerminal(t *testing.T) {
+	a := New(nil)
+	openModelsTable(t, a, maxPriceSettings(capsFixture()))
+	tableKey(a, runeKey('a'))
+	if got := titledBoxWidth(t, drawPrimitive(t, a.pages, 60, 24), " add openrouter model "); got != 60 {
+		t.Errorf("add page width = %d, want 60", got)
 	}
 }
 

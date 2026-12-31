@@ -3120,6 +3120,151 @@ func TestTurnController_ChatGPTReactiveRefreshRetriesOnceOn401(t *testing.T) {
 	}
 }
 
+type chatGPTBodyCapture struct {
+	statuses []int
+	mu       sync.Mutex
+	bodies   [][]byte
+}
+
+func (c *chatGPTBodyCapture) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	status := http.StatusOK
+	if n := len(c.bodies); n < len(c.statuses) {
+		status = c.statuses[n]
+	}
+	c.bodies = append(c.bodies, body)
+	c.mu.Unlock()
+	reply := `{"error":{"message":"rejected"}}`
+	if status == http.StatusOK {
+		reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(reply)),
+		Request:    req,
+	}, nil
+}
+
+func (c *chatGPTBodyCapture) install() func() {
+	return swapChatGPTProviderClient(func(cfg provider.ChatGPTClientConfig) provider.Client {
+		cfg.HTTPClient = &http.Client{Transport: c}
+		return provider.NewChatGPTClient(cfg)
+	})
+}
+
+func (c *chatGPTBodyCapture) verbosities(t *testing.T) []string {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.bodies))
+	for _, raw := range c.bodies {
+		var body struct {
+			Text struct {
+				Verbosity string `json:"verbosity"`
+			} `json:"text"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("decode ChatGPT request body: %v\nbody=%s", err, raw)
+		}
+		out = append(out, body.Text.Verbosity)
+	}
+	return out
+}
+
+func seedChatGPTVerbosity(t *testing.T, globalSettingsPath, slug, verbosity string) {
+	t.Helper()
+	if err := config.UpdateDiscoveredModelsProvider(
+		config.DiscoveredModelsPath(globalSettingsPath), "openai-chatgpt",
+		config.DiscoveredProvider{Models: []config.DiscoveredModel{{
+			ID:           slug,
+			Capabilities: map[string]any{"support_verbosity": true, "default_verbosity": verbosity},
+		}}},
+	); err != nil {
+		t.Fatalf("seed discovered ChatGPT verbosity: %v", err)
+	}
+}
+
+func TestTurnController_ChatGPTVerbositySentOnFirstAttemptAndRetry(t *testing.T) {
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	capture := &chatGPTBodyCapture{statuses: []int{http.StatusUnauthorized}}
+	defer capture.install()()
+
+	settingsPath := SettingsPath(t.TempDir())
+	seedChatGPTVerbosity(t, settingsPath, "gpt-6.3-astra", "low")
+	cache, err := config.NewCache(map[string]any{}, t.TempDir(), []string{settingsPath})
+	if err != nil {
+		t.Fatalf("config.NewCache: %v", err)
+	}
+	auth := &fakeChatGPTAuth{
+		ensure: func(context.Context, string) (authstate.Session, error) {
+			return authstate.Session{AccessToken: "stale", AccountID: "acct"}, nil
+		},
+		refresh: func(context.Context, string) (authstate.Session, error) {
+			return authstate.Session{AccessToken: "rotated", AccountID: "acct"}, nil
+		},
+	}
+	surface := &recordingSurface{}
+	ctl := newTurnController(context.Background(), surface, cache, turnSelection("openai-chatgpt", "gpt-6.3-astra", model.EffortNoReasoning), nil, nil)
+	ctl.setChatGPTAuth(auth, settingsPath)
+
+	if err := ctl.dispatch(titledStore(t), time.Time{}); err != nil {
+		t.Fatalf("dispatch error = %v, want nil", err)
+	}
+	turns.Wait()
+
+	if auth.refreshCount() != 1 || surface.deltaText() != "ok" {
+		t.Fatalf("refreshes = %d, streamed text = %q, want one refresh and the retried reply", auth.refreshCount(), surface.deltaText())
+	}
+	if got := capture.verbosities(t); !slices.Equal(got, []string{"low", "low"}) {
+		t.Fatalf("text.verbosity per request = %q, want low on the first attempt and the retry", got)
+	}
+}
+
+func TestBuildTurnClient_ChatGPTVerbosityFollowsCatalogReload(t *testing.T) {
+	capture := &chatGPTBodyCapture{}
+	defer capture.install()()
+
+	settingsPath := SettingsPath(t.TempDir())
+	seedChatGPTVerbosity(t, settingsPath, "gpt-6.3-astra", "low")
+	cache, err := config.NewCache(map[string]any{}, t.TempDir(), []string{settingsPath})
+	if err != nil {
+		t.Fatalf("config.NewCache: %v", err)
+	}
+	auth := &fakeChatGPTAuth{ensure: func(context.Context, string) (authstate.Session, error) {
+		return authstate.Session{AccessToken: "token", AccountID: "acct"}, nil
+	}}
+	client, ok := buildTurnClient("openai-chatgpt", provider.AuthKindChatGPTSession, cache, auth, settingsPath)
+	if !ok {
+		t.Fatal("buildTurnClient(openai-chatgpt) ok = false, want a client")
+	}
+	send := func() {
+		t.Helper()
+		resp, err := client.ChatCompletion(context.Background(), provider.Request{
+			Model: "gpt-6.3-astra", Stream: true, Messages: []provider.Message{{Role: "user", Content: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletion: %v", err)
+		}
+		_ = resp.Stream.Close()
+	}
+
+	send()
+	seedChatGPTVerbosity(t, settingsPath, "gpt-6.3-astra", "high")
+	cache.ReloadDiscoveredCatalog()
+	send()
+
+	if got := capture.verbosities(t); !slices.Equal(got, []string{"low", "high"}) {
+		t.Fatalf("text.verbosity per request = %q, want low, then high after the reload", got)
+	}
+}
+
 // A reactive refresh that itself fails surfaces the safe, credential-free
 // refresh-failure notice (no token leaked) and makes no second retry — the still
 // one-shot budget. Pins Done-when 5's "surfaces a safe error if still rejected".

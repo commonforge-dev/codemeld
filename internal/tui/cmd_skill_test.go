@@ -580,8 +580,9 @@ type childSkillRun struct {
 }
 
 type childSubmit struct {
-	text  string
-	child ChildModel
+	text   string
+	child  ChildModel
+	notice string
 }
 
 type childSkillContext struct {
@@ -603,8 +604,8 @@ func runChildSkill(t *testing.T, layer skills.Layer, found, accept bool, edit fu
 			r.lookups = append(r.lookups, [2]string{skill, sha256})
 			return ChildModel{"openai", "gpt-6", "xhigh"}, found
 		},
-		SubmitChild: func(text string, child ChildModel) bool {
-			r.children = append(r.children, childSubmit{text, child})
+		SubmitChild: func(text string, child ChildModel, notice string) bool {
+			r.children = append(r.children, childSubmit{text, child, notice})
 			return accept
 		},
 	}
@@ -626,14 +627,14 @@ func TestSkillCommand_GlobalSkillSettingSubmitsWithItsChildModel(t *testing.T) {
 	if want := [][2]string{{"my-skill", "d93a95a0946d6233fedec409b0d26fa2608c9719858d84790fedc0e7be174a7a"}}; !slices.Equal(r.lookups, want) {
 		t.Errorf("setting lookups = %q, want %q", r.lookups, want)
 	}
-	if want := []childSubmit{{"Do it", ChildModel{"openai", "gpt-6", "xhigh"}}}; !slices.Equal(r.children, want) {
+	if want := []childSubmit{{"Do it", ChildModel{"openai", "gpt-6", "xhigh"}, "/my-skill: child agents this turn run on openai/gpt-6 at xhigh (skill setting)"}}; !slices.Equal(r.children, want) {
 		t.Errorf("child submits = %+v, want %+v", r.children, want)
 	}
 	if len(r.submitted) != 0 {
 		t.Errorf("plain submits = %q, want none", r.submitted)
 	}
-	if want := []string{"/my-skill: child agents this turn run on openai/gpt-6 at xhigh (skill setting)"}; !slices.Equal(r.ctx.notices, want) {
-		t.Errorf("notices = %q, want %q", r.ctx.notices, want)
+	if len(r.ctx.notices) != 0 {
+		t.Errorf("notices = %q, want the handler to show none itself", r.ctx.notices)
 	}
 	if r.ctx.retained {
 		t.Error("input kept after an accepted skill")

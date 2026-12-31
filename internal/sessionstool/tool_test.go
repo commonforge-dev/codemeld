@@ -227,6 +227,83 @@ func TestTool_RefusesSessionsOfABlockedFolder(t *testing.T) {
 	}
 }
 
+func TestTool_FailedOpensNameOnlyTheSessionID(t *testing.T) {
+	const (
+		current    = "/work/running"
+		project    = "/work/a/codename-heron"
+		second     = "/work/b/codename-heron"
+		stored     = "99887766554433"
+		unreadable = "codemeld: session <id> cannot be read; in a terminal, look for <id>.json under ~/.codemeld/sessions\n"
+		ambiguous  = "codemeld: session <id> is in more than one session folder, refusing to choose; in a terminal, look for <id>.json under ~/.codemeld/sessions\n"
+		version    = "codemeld: session <id> has a format version this build cannot read; run 'codemeld sessions doctor <id>' in a terminal for the reason\n"
+		damaged    = "codemeld: session <id> is damaged and cannot be loaded; run 'codemeld sessions doctor <id>' in a terminal for the reason\n"
+	)
+	asDirectory := func(t *testing.T, path string) {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withContent := func(schemaVersion, record string) func(*testing.T, string) {
+		return func(t *testing.T, path string) {
+			content := `{"type":"metadata","metadata":{"id":"` + strings.TrimSuffix(filepath.Base(path), ".json") + `","folder":"` + project +
+				`","started_at":"2026-05-25T12:00:00.000Z","updated_at":"2026-05-25T12:00:00.000Z","schema_version":` + schemaVersion + "}}\n" + record
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	recordHead := `"id":"` + ids.NewV7() + `","timestamp":"2026-05-25T12:00:00.000Z",`
+
+	for _, tc := range []struct {
+		name    string
+		current string
+		folders []string
+		store   func(t *testing.T, path string)
+		want    string
+	}{
+		{"read failure in the current folder", project, []string{project}, asDirectory, unreadable},
+		{"read failure in another folder", current, []string{project}, asDirectory, unreadable},
+		{"several other folders", current, []string{project, second}, withContent("1", ""), ambiguous},
+		{"newer version", current, []string{project}, withContent(stored, ""), version},
+		{"unparseable version", current, []string{project}, withContent(`"`+stored+`"`, ""), version},
+		{"parse failure", current, []string{project}, withContent("1", `{"type":"`+stored+`"}`+"\n"), damaged},
+		{"record stream failure", current, []string{project}, withContent("1", `{"type":"message",`+recordHead+
+			`"role":"assistant","content":"","tool_calls":[{"id":"`+stored+`","type":"function","function":{"name":"bash","arguments":"{}"}}]}`+"\n"), damaged},
+		{"event payload failure", current, []string{project}, withContent("1", `{"type":"event",`+recordHead+
+			`"kind":"stream_interrupted","payload":{"source":"`+stored+`","content_chars":1}}`+"\n"), damaged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, id := t.TempDir(), ids.NewV7()
+			var entries []permissions.BlockedEntry
+			for _, folder := range tc.folders {
+				dir := filepath.Join(home, ".codemeld", "sessions", sessions.FolderDirName(folder))
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				tc.store(t, filepath.Join(dir, id+".json"))
+				entries = append(entries, permissions.BlockedEntry{Path: folder, Source: "/etc/codemeld-test/settings.yaml"})
+			}
+			running := sessions.New(filepath.Join(t.TempDir(), "running.json"), &sessions.Session{Metadata: sessions.Metadata{ID: ids.NewV7(), Folder: tc.current}})
+			tool := sessionstool.New(home, func() *sessions.Store { return running })
+			want := strings.ReplaceAll(tc.want, "<id>", id)
+			for _, blocked := range [][]permissions.BlockedEntry{entries, nil} {
+				tool.SetBlockedPaths(permissions.NewBlockedPaths(home, blocked))
+				for _, report := range byIDReports {
+					stdout, stderr, code := invoke(t, tool, byID(report, id))
+					for _, private := range []string{"codename-heron", stored} {
+						if strings.Contains(stdout+stderr, private) {
+							t.Errorf("%s with %d blocked folders shows %q: stdout %q, stderr %q", report, len(blocked), private, stdout, stderr)
+						}
+					}
+					if code != 1 || stdout != "" || stderr != want {
+						t.Errorf("%s with %d blocked folders = (exit %d, stdout %q, stderr %q), want exit 1 and only stderr %q", report, len(blocked), code, stdout, stderr, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func symlinkPair(t *testing.T, base string) string {
 	t.Helper()
 	real, link := filepath.Join(base, "real"), filepath.Join(base, "link")

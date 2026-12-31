@@ -12,6 +12,22 @@
 ## Ongoing
 
 ## Completed
+- **0.5.6 Beta:**
+  - Approving a whole program works the same for every program and always shows the same clear warning
+  - Auto edits: when the sandbox stops a command, codemeld can ask to run it outside the sandbox, and commands you saved for that run there without asking
+  - Bottom bar and selection boxes fit narrow terminals
+  - ChatGPT models are asked for the answer length OpenAI sets as their default, for shorter replies
+  - Question forms always let you type your own answer
+  - Security fix: errors from past-session reports no longer show a stored session's path or contents
+  - Set a project's launch mode, or lock it, from settings
+  - Settings: fewer tabs and a searchable list
+  - Skills
+    - Install skills from a folder or a public GitHub repository, after reviewing what will be copied
+    - Pause, resume and uninstall skills
+    - See the skills in both folders, with the reason any was skipped, and load changes without restarting
+  - System One: Liquid D1.3 can be chosen for the read-only check
+  - The agent can work on the file of an image you attach, not only look at it
+  - When the sandbox stops a command from reading a blocked path, codemeld says so and offers to run it outside the sandbox
 - **0.5.5 Beta — December 2026:**
   - A project can set its own launch mode for you alone, or lock the mode so it can't be switched during a session
   - Choose the model and effort for one message's child agents by naming them in the message and confirming, or save a choice for each of your own skills in settings

@@ -413,7 +413,7 @@ func renderEvent(w io.Writer, n int, e sessions.Event) {
 	}
 }
 
-const sandboxWriteFix = "/settings, settings tab, writable folders, press a"
+const sandboxWriteFix = "/settings, permissions tab, writable folders, press a"
 
 func sandboxWriteRefusedText(p events.SandboxWriteRefused) string {
 	esc := permissions.SingleLineControlEscape

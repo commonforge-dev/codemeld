@@ -37,7 +37,13 @@ safely.
   - **Self-test passed (Linux amd64/arm64 only).** Plan and Auto edits shell
     commands, including those of the version-control tools and child agents,
     run inside a mandatory boundary with no ordinary prompt, and no setting
-    turns it off. Plan never changes your files: it may write only `/dev/null`
+    turns it off. Two exceptions, in Auto edits with valid settings, let a
+    command change anything your account can: a command you saved in
+    `outside_sandbox_commands` runs
+    [outside the sandbox](docs/approvals.md#outside-sandbox-commands), also
+    without asking; and after the sandbox refuses a command, codemeld can ask you
+    to approve one run of it
+    [outside the sandbox](docs/approvals.md#outside-the-sandbox). Plan never changes your files: it may write only `/dev/null`
     and a private temp folder for the session, and reaches the network only
     through codemeld's session proxy (below). A headless
     run attempts to remove that folder when it returns and reports a failure;
@@ -49,7 +55,7 @@ safely.
     removal leaves the folder behind. Auto
     edits may write the project's top-level files and folders (not
     `.codemeld`), a private temp folder for the session, and each folder
-    declared in `writable_folders`. There, every command runs confined
+    declared in `writable_folders`. There, every other command runs confined
     without asking, including file deletion such as `rm` and history
     rewrites such as `git rebase`. In Plan and Auto edits a command reaches
     the network through codemeld's session proxy, which asks per
@@ -203,9 +209,10 @@ further than described here are still welcome.
   config can run a program there (confined when the sandbox is on, unconfined
   when it is off).
 
-Outside the boundary — any host where the self-test did not pass, or a Build
-command you approved to run once
-[outside the sandbox](docs/approvals.md#outside-the-sandbox) — a shell
+Outside the boundary — any host where the self-test did not pass, or a Build or
+Auto edits command you approved to run once
+[outside the sandbox](docs/approvals.md#outside-the-sandbox) or saved to
+[always run there](docs/approvals.md#outside-sandbox-commands) — a shell
 command has your account's full authority once it is allowed to run.
 
 ### Network destinations

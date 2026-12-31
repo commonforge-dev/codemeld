@@ -3827,43 +3827,21 @@ func TestSkillSkipReason_WarningsAndPanelShareWording(t *testing.T) {
 	}
 }
 
-func TestSkillsView_CollapsesControlsWithoutExtraRows(t *testing.T) {
-	panel := func(result *BootstrapResult) string {
-		t.Helper()
-		host := &recordingHost{store: mkStore(t)}
-		tui.BuildRegistry(map[string]tui.HandlerFunc{"skills": tui.NewSkillsHandler(skillsView(result))}).DispatchSlashInput("/skills", host)
-		if len(host.panels) != 1 {
-			t.Fatalf("/skills opened %d panels, want 1", len(host.panels))
-		}
-		return host.panels[0]
+func TestSkillsView_KeepsRawRootsAndPathsWithSingleLineReasons(t *testing.T) {
+	result := &BootstrapResult{Home: "/h\x1b[red]", ProjectRoot: "/p\n\x1bq", Skills: skills.Set{Skipped: []skills.Skipped{
+		{Path: "/h\x1b[red]/.codemeld/skills/a\tb\n[red]", Reason: skills.BuiltinClash},
+		{Path: "/p\n\x1bq/.codemeld/skills", Reason: skills.Unreadable},
+	}}}
+	want := tui.SkillsView{
+		GlobalRoot:  "/h\x1b[red]/.codemeld/skills",
+		ProjectRoot: "/p\n\x1bq/.codemeld/skills",
+		Skipped: []tui.SkippedSkill{
+			{Path: "/h\x1b[red]/.codemeld/skills/a\tb\n[red]", Reason: "/a b [red] is a built-in command; rename the skill folder and its name"},
+			{Path: "/p\n\x1bq/.codemeld/skills", Reason: "the skills folder could not be read"},
+		},
 	}
-
-	loaded := &BootstrapResult{Home: "/h", ProjectRoot: "/p", Skills: skills.Set{
-		Loaded:  []skills.Skill{{Name: "tab\tname", Description: "line\none\x1b[31m red", Layer: skills.Global, Folder: "/h/.codemeld/skills/f\tx\ny", ModelInvocable: true}},
-		Skipped: []skills.Skipped{{Path: "/h/.codemeld/skills/bad\x1b\ndir", Reason: skills.BadName}},
-	}}
-	want := "Loaded\n" +
-		"  tab name (global)\n" +
-		"    line one [31m red\n" +
-		"    /h/.codemeld/skills/f x y/SKILL.md\n" +
-		"\nNot loaded\n" +
-		"  /h/.codemeld/skills/bad dir\n" +
-		"    name is not a valid skill name\n"
-	if got := panel(loaded); got != want {
-		t.Fatalf("panel =\n%q\nwant\n%q", got, want)
-	}
-
-	empty := &BootstrapResult{Home: "/h", ProjectRoot: "/p\n\x1bq", Skills: skills.Set{
-		Skipped: []skills.Skipped{{Path: "/p\n\x1bq/.codemeld/skills", Reason: skills.Unreadable}},
-	}}
-	want = "No skills are loaded. Skills live in ~/.codemeld/skills (every project) and .codemeld/skills (this project):\n" +
-		"  /h/.codemeld/skills\n" +
-		"  /p q/.codemeld/skills\n" +
-		"\nNot loaded\n" +
-		"  /p q/.codemeld/skills\n" +
-		"    the skills folder could not be read\n"
-	if got := panel(empty); got != want {
-		t.Fatalf("panel =\n%q\nwant\n%q", got, want)
+	if got := skillsView(result); !reflect.DeepEqual(got, want) {
+		t.Fatalf("skillsView =\n%q\nwant\n%q", got, want)
 	}
 }
 

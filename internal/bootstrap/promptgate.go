@@ -142,7 +142,7 @@ func markExceptional(disp dispatch.PromptDisplay, req permissions.MatchRequest, 
 const outsideSandboxAuthority = "running outside the sandbox"
 
 func markOutside(disp dispatch.PromptDisplay, req permissions.MatchRequest, mc permissions.ModeContext, outside *outsideSubjects) dispatch.PromptDisplay {
-	if mc.Mode == string(mode.Build) && (req.Kind == matchKindDirect || req.Kind == matchKindLiteral) && outside.has(req.Subject) {
+	if (mc.Mode == string(mode.Build) || mc.Mode == string(mode.AutoEdits)) && (req.Kind == matchKindDirect || req.Kind == matchKindLiteral) && outside.has(req.Subject) {
 		disp.Action = exceptionalAction(outsideSandboxAuthority)
 		disp.ExceptionalAuthority = outsideSandboxAuthority
 	}
@@ -161,9 +161,13 @@ type outsideGrants struct {
 	reqs []permissions.MatchRequest
 }
 
+func (g outsideGrants) MustAsk(req permissions.MatchRequest) bool {
+	return slices.ContainsFunc(g.reqs, func(r permissions.MatchRequest) bool { return inflightKeyOf(r) == inflightKeyOf(req) })
+}
+
 func (g outsideGrants) PermissionsFor(req permissions.MatchRequest) []permissions.PermissionEntry {
 	entries := g.Permissions()
-	if !slices.ContainsFunc(g.reqs, func(r permissions.MatchRequest) bool { return inflightKeyOf(r) == inflightKeyOf(req) }) {
+	if !g.MustAsk(req) {
 		return entries
 	}
 	return slices.DeleteFunc(slices.Clone(entries), func(e permissions.PermissionEntry) bool {
@@ -576,9 +580,7 @@ func buildPromptRequest(req permissions.MatchRequest, display PromptDisplay, esc
 	// stage/operator decomposition so the prompt can open the per-stage scope
 	// chooser; an ordinary literal leaves Compound nil and keeps the byte-exact no-chooser
 	// path. Only the backend recognizer builds the decomposition — bootstrap never parses
-	// the command itself. Recognition does not widen: a compound with a destructive stage
-	// is still recognized here (its stages are shown, locked to exact), and the downstream
-	// EncodeCompoundSubject refuses to generalize it, so its grant stays byte-exact.
+	// the command itself.
 	if kind == tui.SubjectLiteralCommand {
 		if sc, ok := permissions.RecognizeSimpleCompoundForGrant(req.Subject); ok {
 			pr.Compound = &sc
@@ -624,7 +626,7 @@ func subjectKindForRequest(kind string) (tui.SubjectKind, bool) {
 // scope choice, the generalized simple-compound subject, or the tool
 // capability subject (write/read*). It is empty on the decision for allow-once, deny, and
 // subjects whose grant stores the concrete request subject (an ordinary literal, or a
-// compound the backend refused to generalize, e.g. a destructive stage). An unrecognized
+// compound the backend refused to generalize). An unrecognized
 // option is a wiring bug surfaced as an error.
 func mapOutcome(d tui.PromptDecision) (permissions.PromptOutcome, error) {
 	choice, ok := optionToChoice(d.Option)

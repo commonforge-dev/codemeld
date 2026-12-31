@@ -4267,7 +4267,7 @@ func TestSessionsHelp(t *testing.T) {
 				"A security_state_halted finding names the protected settings file and the point",
 				"halt has no turn or round to close, so it is reported on its own",
 				"A sandbox_write_refused finding (a warning) names a write the sandbox likely",
-				"that names it, and the fix (/settings, settings tab, writable folders,",
+				"that names it, and the fix (/settings, permissions tab, writable folders,",
 				"press a). A refusal no folder can fix gives its reason instead.",
 				"and those of its child agents, HTTP failures first",
 				"own file in the .children folder beside the session file",
@@ -5256,7 +5256,7 @@ func TestSessionsDoctor_SandboxWriteRefusedFindings(t *testing.T) {
 	for _, want := range []string{
 		"findings: 2 (error: 0, warning: 2, info: 0)",
 		"[warning] sandbox_write_refused",
-		`prediction=likely path=/ssdtmp/go-build/e3/x-a folder=/ssdtmp/go-build variable=GOCACHE fix="/settings, settings tab, writable folders, press a"`,
+		`prediction=likely path=/ssdtmp/go-build/e3/x-a folder=/ssdtmp/go-build variable=GOCACHE fix="/settings, permissions tab, writable folders, press a"`,
 		"prediction=likely reason=blocked path path=/etc/x",
 	} {
 		if !strings.Contains(out, want) {
@@ -5274,7 +5274,7 @@ func TestSessionsDoctor_SandboxWriteRefusedFindings(t *testing.T) {
 
 	show := runShow(t, path, "--kind", "sandbox_write_refused")
 	for _, want := range []string{
-		"    sandbox likely refused write: /ssdtmp/go-build/e3/x-a (go)\n    to allow it, add the writable folder /ssdtmp/go-build (GOCACHE): /settings, settings tab, writable folders, press a\n",
+		"    sandbox likely refused write: /ssdtmp/go-build/e3/x-a (go)\n    to allow it, add the writable folder /ssdtmp/go-build (GOCACHE): /settings, permissions tab, writable folders, press a\n",
 		"    sandbox likely refused write: /etc/x (sh)\n    not grantable: blocked path\n",
 	} {
 		if !strings.Contains(show, want) {

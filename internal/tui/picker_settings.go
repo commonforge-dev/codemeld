@@ -28,39 +28,35 @@ const (
 
 // permGlobalScope is the path_scope value a global (non-folder) grant carries; the
 // permissions package enforces path_scope == "*" iff grant_kind == "global", so it also
-// splits the two tabs. permKindTool is the subject-kind discriminator for structured-tool
-// grants (capability or legacy concrete tool). Both mirror the permissions package's
-// on-disk vocabulary, which does not export them.
+// tells folder grants from global ones. permKindTool is the subject-kind discriminator for
+// structured-tool grants (capability or legacy concrete tool). Both mirror the permissions
+// package's on-disk vocabulary, which does not export them.
 const (
 	permGlobalScope = "*"
 	permKindTool    = "tool"
 )
 
 const (
-	permTabGlobal          = "commands / tool grants"
-	permTabFolders         = "folders"
-	permTabHosts           = "project hosts"
-	permTabOpenRouter      = "openrouter"
-	permTabSettings        = "settings"
-	permTabIndexFolders    = 1
-	permTabIndexHosts      = 2
-	permTabIndexOpenRouter = 3
-	permTabIndexSettings   = 4
-	permTabCount           = 5
+	permTabPermissions   = "permissions"
+	permTabSettings      = "settings"
+	permTabIndexSettings = 1
+	permTabCount         = 2
 )
 
 // settingsFooterHint is the one-row key legend below the list.
 const (
-	settingsFooterHint      = "tab switch   revoke r   toggle enter   esc close"
-	settingsShareFooterHint = "tab switch   revoke r   share s   toggle enter   esc close"
+	settingsFooterHint       = "revoke r   toggle enter   esc back"
+	settingsShareFooterHint  = "revoke r   share s   toggle enter   esc back"
+	settingsTabFooterHint    = "tab switch   search /   change enter   esc close"
+	permissionsTabFooterHint = "tab switch   open enter   esc close"
 )
 
 const (
-	writableInfoLine = "sandboxed commands may write here; folder grants cover file tools only"
+	writableInfoLine = "sandboxed commands may write here; the folders page covers file tools only"
 	writableAddLine  = "+ add writable folder (a: settings.yaml, l: settings.local.yaml)"
 	writableFooter   = "add a   add local l   remove r   esc back"
 	writableEmptyRow = "(no writable folders)"
-	outsideHeaderRow = "run outside the sandbox (Build): these commands skip the sandbox; each still needs its approval"
+	outsideHeaderRow = "run outside the sandbox: these commands skip the sandbox; Build still asks, Auto edits does not"
 )
 
 const discoveryLaunchDirOnly = "launch-dir-only"
@@ -76,6 +72,7 @@ const (
 	writableRowLabel       = "writable folders"
 	mcpRowLabel            = "MCP servers"
 	concurrencyRowLabel    = "agent max concurrency"
+	projectModeRowLabel    = "default mode and lock"
 )
 
 const (
@@ -84,13 +81,29 @@ const (
 	settingsRowSort
 	settingsRowModels
 	settingsRowRetention
-	settingsRowWritable
 	settingsRowMCP
 	settingsRowHiddenEnv
 	settingsRowConcurrency
 	settingsRowIgnoredProjects
 	settingsRowSkillModels
+	settingsRowProjectMode
+	settingsRowCount
 )
+
+const (
+	permissionsRowCommands = settingsRowCount + iota
+	permissionsRowFolders
+	permissionsRowHosts
+	permissionsRowWritable
+)
+
+const noPermissionsArea = 0
+
+var permissionsAreaLabels = map[int]string{
+	permissionsRowCommands: "commands and tools",
+	permissionsRowFolders:  "folders",
+	permissionsRowHosts:    "project hosts",
+}
 
 const (
 	dataCollectionAllow = "allow"
@@ -98,16 +111,21 @@ const (
 	sortBestValue       = "best_value"
 )
 
-// settingsEmptyRow is the placeholder row shown when a tab has no grants.
 const settingsEmptyRow = "(no grants)"
+
+const settingsNoMatchRow = "(no matching settings)"
 
 type settingsPickerSession struct {
 	global       []PermissionRow
 	folders      []PermissionRow
 	hosts        []PermissionRow
 	activeTab    int
+	area         int
 	tabBar       *tview.TextView
+	body         *tview.Flex
+	search       *tview.InputField
 	list         *wrapList
+	shown        []int
 	help         *tview.TextView
 	footer       *tview.TextView
 	deps         SettingsDeps
@@ -170,6 +188,16 @@ type SessionSettings struct {
 	SetAgentMaxConcurrency func(n int, project bool) (shadowed bool, err error)
 	IgnoredProjects        IgnoredProjectSettings
 	SkillModels            SkillModelSettings
+	ProjectMode            ProjectModeSettings
+}
+
+type ProjectModeSettings struct {
+	Default, DefaultSource  string
+	Locked                  bool
+	LockedSource            string
+	DefaultFile, LockedFile string
+	SetDefault              func(mode string, local bool) string
+	SetLocked               func(locked, local bool) string
 }
 
 type settingsPicker struct {
@@ -180,6 +208,15 @@ type settingsPicker struct {
 
 func NewSettingsPicker(app *App, settings OpenRouterSettings, session SessionSettings) SettingsPicker {
 	return settingsPicker{app: app, settings: settings, session: session}
+}
+
+func WithProjectMode(picker SettingsPicker, mode ProjectModeSettings) SettingsPicker {
+	p, ok := picker.(settingsPicker)
+	if !ok {
+		return picker
+	}
+	p.session.ProjectMode = mode
+	return p
 }
 
 func (p settingsPicker) Present(rows []PermissionRow, deps SettingsDeps) {
@@ -209,16 +246,22 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 		a.updateRowHelp(i)
 	})
 
+	pp.search = tview.NewInputField()
+	pp.search.SetLabel(modelFilterLabel)
+	pp.search.SetLabelStyle(tcell.StyleDefault.Foreground(tcell.ColorDefault).Background(tcell.ColorDefault))
+	pp.search.SetChangedFunc(func(string) { a.renderSettingsTab() })
+	pp.search.SetInputCapture(a.settingsSearchKeys)
+
 	pp.help = tview.NewTextView()
 
 	pp.footer = tview.NewTextView()
 	pp.footer.SetDynamicColors(false)
-	pp.footer.SetText(settingsFooterHint)
 
 	body := tview.NewFlex().
 		SetDirection(tview.FlexRow).
 		AddItem(pp.tabBar, 1, 0, false).
 		AddItem(tview.NewBox(), 1, 0, false).
+		AddItem(pp.search, 0, 0, false).
 		AddItem(pp.list, 0, 1, true).
 		AddItem(pp.help, 1, 0, false).
 		AddItem(pp.footer, 1, 0, false)
@@ -232,6 +275,7 @@ func (a *App) openSettingsPicker(rows []PermissionRow, deps SettingsDeps, sessio
 		return action, event
 	})
 
+	pp.body = body
 	pp.activeTab = deps.tab
 	a.renderSettingsTab()
 	a.pages.AddPage(settingsPickerPage, wrapOverlayPage(body), true, true)
@@ -251,8 +295,8 @@ func (a *App) settingsPickerKeys(ev *tcell.EventKey) *tcell.EventKey {
 		a.stepSettingsTab(-1)
 		return nil
 	case tcell.KeyEnter:
-		if pp := a.settingsPicker; pp != nil && (pp.activeTab == permTabIndexOpenRouter || pp.activeTab == permTabIndexSettings) {
-			if id, ok := pp.rowID(pp.activeTab, pp.list.GetCurrentItem()); ok {
+		if pp := a.settingsPicker; pp != nil && pp.area == noPermissionsArea {
+			if id, ok := pp.shownRow(pp.list.GetCurrentItem()); ok {
 				a.actOnSettingsRow(id)
 			}
 			return nil
@@ -265,9 +309,47 @@ func (a *App) settingsPickerKeys(ev *tcell.EventKey) *tcell.EventKey {
 		case 's':
 			a.showSettingsShare()
 			return nil
+		case '/':
+			if pp := a.settingsPicker; pp != nil && pp.activeTab == permTabIndexSettings {
+				a.app.SetFocus(pp.search)
+			}
+			return nil
 		}
 	}
 	return ev
+}
+
+func (a *App) settingsSearchKeys(ev *tcell.EventKey) *tcell.EventKey {
+	pp := a.settingsPicker
+	if pp == nil {
+		return ev
+	}
+	switch ev.Key() {
+	case tcell.KeyUp, tcell.KeyDown, tcell.KeyPgUp, tcell.KeyPgDn:
+		pp.list.InputHandler()(ev, func(tview.Primitive) {})
+		return nil
+	case tcell.KeyEnter:
+		a.app.SetFocus(pp.list)
+		return nil
+	case tcell.KeyTab:
+		a.stepSettingsTab(1)
+		return nil
+	}
+	return ev
+}
+
+func (a *App) clearSettingsSearch() bool {
+	pp := a.settingsPicker
+	if pp == nil || pp.search.GetText() == "" {
+		return false
+	}
+	id, ok := pp.shownRow(pp.list.GetCurrentItem())
+	pp.search.SetText("")
+	if ok {
+		pp.selectSettingsRow(id)
+	}
+	a.app.SetFocus(pp.list)
+	return true
 }
 
 func (a *App) attributionOn() bool {
@@ -291,40 +373,98 @@ func (a *App) routingSort() string {
 	return a.openRouterSettings.Sort()
 }
 
-func (a *App) settingsTabRows(tab int) []string {
-	switch tab {
-	case permTabIndexOpenRouter:
-		return []string{
-			renderAttributionRow(a.attributionOn()),
-			renderSettingsRow(dataCollectionRowLabel, a.dataCollection()),
-			renderSettingsRow(sortRowLabel, renderSortValue(a.routingSort())),
-			a.modelsRow(),
-		}
-	case permTabIndexSettings:
-		rows := []string{renderSettingsRow(retentionRowLabel, a.retentionRowValue())}
-		pp := a.settingsPicker
-		if pp != nil && pp.deps.Writable.List != nil {
-			rows = append(rows, renderSettingsRow(writableRowLabel, writableRowValue(pp.deps.Writable.List())))
-		}
-		if pp != nil && pp.deps.MCP.View != nil {
-			rows = append(rows, renderSettingsRow(mcpRowLabel, strconv.Itoa(len(pp.deps.MCP.View().Rows))+" configured ›"))
-		}
-		if pp != nil && pp.session.HiddenEnv.Rows != nil {
-			rows = append(rows, renderSettingsRow(hiddenEnvRowLabel, hiddenEnvRowValue(pp.session.HiddenEnv.Rows())))
-		}
-		if pp != nil && pp.session.AgentMaxConcurrency != nil {
-			n, source := pp.session.AgentMaxConcurrency()
-			rows = append(rows, renderSettingsRow(concurrencyRowLabel, strconv.Itoa(n)+" ("+source+")"))
-		}
-		if pp != nil && pp.session.IgnoredProjects.List != nil {
-			rows = append(rows, renderSettingsRow(ignoredProjectsRowLabel, ignoredProjectsRowValue(pp.session.IgnoredProjects)))
-		}
-		if pp != nil && pp.session.SkillModels.List != nil {
-			rows = append(rows, renderSettingsRow(skillModelsRowLabel, skillModelsRowValue(pp.session.SkillModels)))
-		}
-		return rows
+type settingsRow struct {
+	id           int
+	label, value string
+}
+
+func (pp *settingsPickerSession) hasSettingsRow(id int) bool {
+	switch id {
+	case settingsRowMCP:
+		return pp.deps.MCP.View != nil
+	case settingsRowHiddenEnv:
+		return pp.session.HiddenEnv.Rows != nil
+	case settingsRowConcurrency:
+		return pp.session.AgentMaxConcurrency != nil
+	case settingsRowIgnoredProjects:
+		return pp.session.IgnoredProjects.List != nil
+	case settingsRowSkillModels:
+		return pp.session.SkillModels.List != nil
+	case settingsRowProjectMode:
+		return pp.session.ProjectMode.SetDefault != nil
 	}
-	return nil
+	return true
+}
+
+func (a *App) settingsTabRows() []settingsRow {
+	pp := a.settingsPicker
+	if pp == nil {
+		return nil
+	}
+	var rows []settingsRow
+	for id := range settingsRowCount {
+		if !pp.hasSettingsRow(id) {
+			continue
+		}
+		row := settingsRow{id: id}
+		switch id {
+		case settingsRowAttribution:
+			row.label, row.value = openRouterNoticePrefix+attributionRowLabel, "off"
+			if a.attributionOn() {
+				row.value = "on"
+			}
+		case settingsRowDataCollection:
+			row.label, row.value = openRouterNoticePrefix+dataCollectionRowLabel, a.dataCollection()
+		case settingsRowSort:
+			row.label, row.value = openRouterNoticePrefix+sortRowLabel, renderSortValue(a.routingSort())
+		case settingsRowModels:
+			row.label, row.value = openRouterNoticePrefix+modelsRowLabel, strconv.Itoa(len(a.openRouterModelRows()))+" configured ›"
+		case settingsRowRetention:
+			row.label, row.value = retentionRowLabel, a.retentionRowValue()
+		case settingsRowMCP:
+			row.label, row.value = mcpRowLabel, strconv.Itoa(len(pp.deps.MCP.View().Rows))+" configured ›"
+		case settingsRowHiddenEnv:
+			row.label, row.value = hiddenEnvRowLabel, hiddenEnvRowValue(pp.session.HiddenEnv.Rows())
+		case settingsRowConcurrency:
+			n, source := pp.session.AgentMaxConcurrency()
+			row.label, row.value = concurrencyRowLabel, strconv.Itoa(n)+" ("+source+")"
+		case settingsRowIgnoredProjects:
+			row.label, row.value = ignoredProjectsRowLabel, ignoredProjectsRowValue(pp.session.IgnoredProjects)
+		case settingsRowSkillModels:
+			row.label, row.value = skillModelsRowLabel, skillModelsRowValue(pp.session.SkillModels)+" ›"
+		case settingsRowProjectMode:
+			row.label, row.value = projectModeRowLabel, projectModeRowValue(pp.session.ProjectMode)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func (pp *settingsPickerSession) permissionsTabRows() []settingsRow {
+	grants := func(id int, rows []PermissionRow) settingsRow {
+		return settingsRow{id: id, label: permissionsAreaLabels[id], value: strconv.Itoa(len(rows)) + " grants ›"}
+	}
+	rows := []settingsRow{
+		grants(permissionsRowCommands, pp.global),
+		grants(permissionsRowFolders, pp.folders),
+		grants(permissionsRowHosts, pp.hosts),
+	}
+	if pp.deps.Writable.List != nil {
+		rows = append(rows, settingsRow{id: permissionsRowWritable, label: writableRowLabel, value: writableRowValue(pp.deps.Writable.List())})
+	}
+	return rows
+}
+
+func renderSettingsRows(rows []settingsRow) []string {
+	width := 0
+	for _, row := range rows {
+		width = max(width, len(row.label))
+	}
+	lines := make([]string, len(rows))
+	for i, row := range rows {
+		lines[i] = renderSettingsRow(fmt.Sprintf("%-*s", width, row.label), row.value)
+	}
+	return lines
 }
 
 func writableRowValue(v WritableFoldersView) string {
@@ -335,85 +475,29 @@ func writableRowValue(v WritableFoldersView) string {
 }
 
 func settingsRowPlace(deps SettingsDeps, id int) (tab, index int) {
-	switch id {
-	case settingsRowRetention:
-		return permTabIndexSettings, 0
-	case settingsRowWritable:
-		return permTabIndexSettings, 1
-	case settingsRowMCP:
-		if deps.Writable.List != nil {
-			return permTabIndexSettings, 2
-		}
-		return permTabIndexSettings, 1
-	case settingsRowHiddenEnv:
-		_, i := settingsRowPlace(deps, settingsRowMCP)
-		if deps.MCP.View != nil {
-			i++
-		}
-		return permTabIndexSettings, i
-	}
-	return permTabIndexOpenRouter, id
-}
-
-func settingsRowID(deps SettingsDeps, tab, index int) (int, bool) {
-	_, mcpIndex := settingsRowPlace(deps, settingsRowMCP)
-	_, hiddenEnvIndex := settingsRowPlace(deps, settingsRowHiddenEnv)
-	switch {
-	case tab == permTabIndexOpenRouter && index >= settingsRowAttribution && index <= settingsRowModels:
-		return index, true
-	case tab == permTabIndexSettings && index == 0:
-		return settingsRowRetention, true
-	case tab == permTabIndexSettings && index == 1 && deps.Writable.List != nil:
-		return settingsRowWritable, true
-	case tab == permTabIndexSettings && index == mcpIndex && deps.MCP.View != nil:
-		return settingsRowMCP, true
-	case tab == permTabIndexSettings && index == hiddenEnvIndex:
-		return settingsRowHiddenEnv, true
-	}
-	return 0, false
+	return (&settingsPickerSession{deps: deps}).rowPlace(id)
 }
 
 func (pp *settingsPickerSession) rowPlace(id int) (tab, index int) {
-	switch id {
-	case settingsRowConcurrency:
-		_, i := settingsRowPlace(pp.deps, settingsRowHiddenEnv)
-		if pp.session.HiddenEnv.Rows != nil {
-			i++
+	for other := range id {
+		if pp.hasSettingsRow(other) {
+			index++
 		}
-		return permTabIndexSettings, i
-	case settingsRowIgnoredProjects:
-		_, i := pp.rowPlace(settingsRowConcurrency)
-		if pp.session.AgentMaxConcurrency != nil {
-			i++
-		}
-		return permTabIndexSettings, i
-	case settingsRowSkillModels:
-		_, i := pp.rowPlace(settingsRowIgnoredProjects)
-		if pp.session.IgnoredProjects.List != nil {
-			i++
-		}
-		return permTabIndexSettings, i
 	}
-	return settingsRowPlace(pp.deps, id)
+	return permTabIndexSettings, index
 }
 
-func (pp *settingsPickerSession) rowID(tab, index int) (int, bool) {
-	if pp.session.SkillModels.List != nil {
-		if t, i := pp.rowPlace(settingsRowSkillModels); t == tab && i == index {
-			return settingsRowSkillModels, true
-		}
+func (pp *settingsPickerSession) shownRow(i int) (int, bool) {
+	if i < 0 || i >= len(pp.shown) {
+		return 0, false
 	}
-	if pp.session.IgnoredProjects.List != nil {
-		if t, i := pp.rowPlace(settingsRowIgnoredProjects); t == tab && i == index {
-			return settingsRowIgnoredProjects, true
-		}
+	return pp.shown[i], true
+}
+
+func (pp *settingsPickerSession) selectSettingsRow(id int) {
+	if i := slices.Index(pp.shown, id); i >= 0 {
+		pp.list.SetCurrentItem(i)
 	}
-	if pp.session.AgentMaxConcurrency != nil {
-		if t, i := pp.rowPlace(settingsRowConcurrency); t == tab && i == index {
-			return settingsRowConcurrency, true
-		}
-	}
-	return settingsRowID(pp.deps, tab, index)
 }
 
 func (a *App) retentionRowValue() string {
@@ -460,6 +544,10 @@ func priceText(v float64, set bool) string {
 // write leaves the row at its on-disk state. This runs on the event loop (the picker's
 // input capture), so the notice must go through App.Notice, not the background sink.
 func (a *App) actOnSettingsRow(row int) {
+	switch row {
+	case settingsRowModels, settingsRowMCP, settingsRowHiddenEnv, settingsRowIgnoredProjects, settingsRowSkillModels:
+		a.clearSettingsSearch()
+	}
 	s := a.openRouterSettings
 	var label string
 	var write func() error
@@ -489,7 +577,11 @@ func (a *App) actOnSettingsRow(row int) {
 	case settingsRowRetention:
 		a.showRetentionEditor()
 		return
-	case settingsRowWritable:
+	case permissionsRowCommands, permissionsRowFolders, permissionsRowHosts:
+		a.settingsPicker.area = row
+		a.renderSettingsTab()
+		return
+	case permissionsRowWritable:
 		a.openWritableFolders()
 		return
 	case settingsRowMCP:
@@ -507,6 +599,9 @@ func (a *App) actOnSettingsRow(row int) {
 	case settingsRowSkillModels:
 		a.openSkillModels()
 		return
+	case settingsRowProjectMode:
+		a.openProjectMode()
+		return
 	default:
 		return
 	}
@@ -519,10 +614,7 @@ func (a *App) writeSettingsRow(row int, label string, write func() error) {
 	}
 	a.renderSettingsTab()
 	if pp := a.settingsPicker; pp != nil {
-		if tab, i := pp.rowPlace(row); tab == pp.activeTab {
-			pp.list.SetCurrentItem(i)
-			a.updateRowHelp(i)
-		}
+		pp.selectSettingsRow(row)
 	}
 }
 
@@ -969,6 +1061,93 @@ func (a *App) submitConcurrency(text string, project bool) {
 	}
 }
 
+const (
+	projectModeInfoLine     = "changes apply at the next launch; settings.local.yaml wins over settings.yaml"
+	projectModeFooter       = "save shared a   save local l   esc back"
+	projectModeLocalFooter  = "save local l   esc back"
+	projectModeConfirmWhere = "It is written to the project's .codemeld/settings.yaml, for everyone who pulls and approves the repository, and applies at the next launch."
+)
+
+var projectModeChoices = []struct {
+	label, mode string
+	locked      bool
+}{
+	{label: "start in plan", mode: modeKeyPlan},
+	{label: "start in build", mode: modeKeyBuild},
+	{label: "start in auto-edits", mode: modeKeyAutoEdits},
+	{label: "lock the mode", locked: true},
+	{label: "do not lock the mode"},
+}
+
+func projectModeLockLabel(m ProjectModeSettings) string {
+	if m.Locked {
+		return "locked"
+	}
+	return "not locked"
+}
+
+func projectModeRowValue(m ProjectModeSettings) string {
+	return modeLabel(m.Default) + " (" + m.DefaultSource + "), " + projectModeLockLabel(m) + " (" + m.LockedSource + ") ›"
+}
+
+func projectModeSourcesText(m ProjectModeSettings) string {
+	line := func(value, source, file string) string {
+		if file == "" {
+			return value + ": " + source + ", set in no file"
+		}
+		return value + ": " + source + ", " + file
+	}
+	return "now " + line(modeLabel(m.Default), m.DefaultSource, m.DefaultFile) +
+		"\nnow " + line(projectModeLockLabel(m), m.LockedSource, m.LockedFile)
+}
+
+func (a *App) openProjectMode() {
+	pp := a.settingsPicker
+	list := newWrapList()
+	for _, c := range projectModeChoices {
+		list.AddItem(c.label, "", 0, nil)
+	}
+	list.SetInputCapture(func(ev *tcell.EventKey) *tcell.EventKey {
+		if ev.Key() != tcell.KeyRune {
+			return ev
+		}
+		choice := projectModeChoices[list.GetCurrentItem()]
+		save := func(local bool) {
+			if choice.mode != "" {
+				a.Notice(pp.session.ProjectMode.SetDefault(choice.mode, local))
+			} else {
+				a.Notice(pp.session.ProjectMode.SetLocked(choice.locked, local))
+			}
+			a.cancelSettingsDelete()
+		}
+		switch ev.Rune() {
+		case 'a':
+			if pp.deps.Approved {
+				a.showSettingsConfirm("Save for the team: "+choice.label+"?\n\n"+projectModeConfirmWhere, "Save", func() { save(false) })
+			}
+		case 'l':
+			save(true)
+		default:
+			return ev
+		}
+		return nil
+	})
+	footer := projectModeLocalFooter
+	if pp.deps.Approved {
+		footer = projectModeFooter
+	}
+	body := tview.NewFlex().
+		SetDirection(tview.FlexRow).
+		AddItem(tview.NewTextView().SetText(projectModeInfoLine), 1, 0, false).
+		AddItem(list, len(projectModeChoices)+1, 0, true).
+		AddItem(tview.NewTextView().SetText(projectModeSourcesText(pp.session.ProjectMode)), 0, 1, false).
+		AddItem(tview.NewTextView().SetText(footer), 1, 0, false)
+	body.SetBorder(true)
+	body.SetTitle(" " + projectModeRowLabel + " ")
+	a.pages.AddPage(settingsDeletePage, wrapOverlayPage(body), true, true)
+	a.app.SetFocus(list)
+}
+
 func retentionConfirmText(days int) string {
 	return "Sessions not updated in the last " + strconv.Itoa(days) + " days become eligible for automatic deletion at the next fresh interactive launch. Resuming a session does not start pruning."
 }
@@ -1020,7 +1199,7 @@ func (a *App) updateRowHelp(i int) {
 		return
 	}
 	text := ""
-	if id, ok := pp.rowID(pp.activeTab, i); ok {
+	if id, ok := pp.shownRow(i); ok {
 		text = a.settingsRowHelp(id)
 	}
 	pp.help.SetText(text)
@@ -1038,8 +1217,14 @@ func (a *App) settingsRowHelp(id int) string {
 		return "Price caps and quantizations, per OpenRouter model; Enter edits them"
 	case settingsRowRetention:
 		return "Idle days before auto-deletion; pruning runs at a fresh launch, not on resume"
-	case settingsRowWritable:
-		return "Folders outside the project that sandboxed commands may write; Enter manages them"
+	case permissionsRowCommands:
+		return "Allowed commands and tools, and commands run unsandboxed; Enter manages them"
+	case permissionsRowFolders:
+		return "Grants that apply to one folder and what is below it; Enter manages them"
+	case permissionsRowHosts:
+		return "Hosts you allowed network tools to reach; Enter manages them"
+	case permissionsRowWritable:
+		return "Extra folders that sandboxed commands may write to; Enter manages them"
 	case settingsRowMCP:
 		return "Servers this project declares, their state and tools; Enter opens the MCP page"
 	case settingsRowHiddenEnv:
@@ -1049,7 +1234,9 @@ func (a *App) settingsRowHelp(id int) string {
 	case settingsRowIgnoredProjects:
 		return "Projects you chose not to be asked about; Enter lists them"
 	case settingsRowSkillModels:
-		return "Enter picks the model and effort a skill's child agents use when you type its command"
+		return "Model and effort for a skill's child agents when you type its command"
+	case settingsRowProjectMode:
+		return "Mode codemeld starts in, and whether it is locked; Enter changes them"
 	}
 	return ""
 }
@@ -1060,27 +1247,46 @@ func renderSettingFailedNotice(label string, err error) string {
 
 func (a *App) stepSettingsTab(delta int) {
 	pp := a.settingsPicker
-	if pp == nil {
+	if pp == nil || pp.area != noPermissionsArea {
 		return
 	}
+	a.clearSettingsSearch()
 	pp.activeTab = ((pp.activeTab+delta)%permTabCount + permTabCount) % permTabCount
 	a.renderSettingsTab()
+	a.app.SetFocus(pp.list)
 }
 
-// renderSettingsTab repaints the tab bar (highlighting the active tab) and rebuilds the
-// list from the active tab's grants, showing the empty placeholder when the tab has none.
+func (a *App) closePermissionsArea() bool {
+	pp := a.settingsPicker
+	if pp == nil || pp.area == noPermissionsArea {
+		return false
+	}
+	row := pp.area
+	pp.area = noPermissionsArea
+	a.renderSettingsTab()
+	pp.selectSettingsRow(row)
+	return true
+}
+
 func (a *App) renderSettingsTab() {
 	pp := a.settingsPicker
 	if pp == nil {
 		return
 	}
-	pp.tabBar.SetText(settingsTabBar(pp.activeTab))
+	bar := settingsTabBar(pp.activeTab)
+	if pp.area != noPermissionsArea {
+		bar = settingsActiveTab(permTabPermissions + " › " + permissionsAreaLabels[pp.area])
+	}
+	pp.tabBar.SetText(bar)
 	pp.list.Clear()
+	pp.shown = nil
+	searchHeight := 0
 	switch rows := pp.activeRows(); {
-	case pp.activeTab == permTabIndexOpenRouter || pp.activeTab == permTabIndexSettings:
-		for _, row := range a.settingsTabRows(pp.activeTab) {
-			pp.list.AddItem(row, "", 0, nil)
-		}
+	case pp.activeTab == permTabIndexSettings:
+		searchHeight = 1
+		pp.addSettingsRows(a.settingsTabRows())
+	case pp.area == noPermissionsArea:
+		pp.addSettingsRows(pp.permissionsTabRows())
 	case len(rows) == 0:
 		pp.list.AddItem(settingsEmptyRow, "", 0, nil)
 	default:
@@ -1088,10 +1294,24 @@ func (a *App) renderSettingsTab() {
 			pp.list.AddItem(renderPermissionRow(row), "", 0, nil)
 		}
 	}
+	pp.body.ResizeItem(pp.search, searchHeight, 0)
 	if pp.outsideSection() {
 		pp.addOutsideRows()
 	}
 	a.updateRowHelp(pp.list.GetCurrentItem())
+}
+
+func (pp *settingsPickerSession) addSettingsRows(rows []settingsRow) {
+	text := strings.ToLower(pp.search.GetText())
+	for i, line := range renderSettingsRows(rows) {
+		if strings.Contains(strings.ToLower(rows[i].label), text) {
+			pp.shown = append(pp.shown, rows[i].id)
+			pp.list.AddItem(line, "", 0, nil)
+		}
+	}
+	if len(pp.shown) == 0 {
+		pp.list.AddItem(settingsNoMatchRow, "", 0, nil)
+	}
 }
 
 func (pp *settingsPickerSession) updateFooter(i int) {
@@ -1099,7 +1319,11 @@ func (pp *settingsPickerSession) updateFooter(i int) {
 		return
 	}
 	hint := settingsFooterHint
-	if row, ok := pp.rowAt(i); ok && pp.shareable(row) {
+	if pp.activeTab == permTabIndexSettings {
+		hint = settingsTabFooterHint
+	} else if pp.area == noPermissionsArea {
+		hint = permissionsTabFooterHint
+	} else if row, ok := pp.rowAt(i); ok && pp.shareable(row) {
 		hint = settingsShareFooterHint
 	}
 	pp.footer.SetText(hint)
@@ -1165,18 +1389,18 @@ func samePermissionRow(a, b PermissionRow) bool {
 	return a.Layer == b.Layer && a.Path == b.Path && a.Entry.DedupKey() == b.Entry.DedupKey()
 }
 
-// Returning no grants for the openrouter and settings tabs is what keeps revoke and cursor restore inert
-// there, without each of them re-testing the tab.
+// Returning no grants when no area is open is what keeps revoke and cursor restore inert
+// there, without each of them re-testing the area.
 func (pp *settingsPickerSession) activeRows() []PermissionRow {
-	switch pp.activeTab {
-	case permTabIndexFolders:
+	switch pp.area {
+	case permissionsRowCommands:
+		return pp.global
+	case permissionsRowFolders:
 		return pp.folders
-	case permTabIndexHosts:
+	case permissionsRowHosts:
 		return pp.hosts
-	case permTabIndexOpenRouter, permTabIndexSettings:
-		return nil
 	}
-	return pp.global
+	return nil
 }
 
 func (a *App) settingsList() (*settingsPickerSession, *wrapList) {
@@ -1187,8 +1411,6 @@ func (a *App) settingsList() (*settingsPickerSession, *wrapList) {
 	return pp, pp.list
 }
 
-// settingsHighlightedRow returns the grant under the list cursor on the active tab, or
-// ok=false when the tab is empty (the placeholder row backs no grant, so it cannot be revoked).
 func (a *App) settingsHighlightedRow() (PermissionRow, bool) {
 	pp, list := a.settingsList()
 	if pp == nil {
@@ -1209,7 +1431,7 @@ func (pp *settingsPickerSession) rowAt(i int) (PermissionRow, bool) {
 // grant: Revoke calls the injected seam then refreshes; Cancel leaves everything untouched.
 // ESC is not captured on the modal — the settingsPicker roster dismissal cancels the confirm
 // while the overlay stays open (see overlays.go). It is inert when no revoke seam is wired or
-// no grant is highlighted, so an empty tab's placeholder can never be revoked.
+// no grant is highlighted, so an empty area's placeholder can never be revoked.
 func (a *App) showSettingsDelete() {
 	pp := a.settingsPicker
 	if pp == nil {
@@ -1279,10 +1501,7 @@ func (a *App) dismissWritableFoldersPage() bool {
 	a.pages.RemovePage(settingsWritablePage)
 	pp.writableList = nil
 	a.renderSettingsTab()
-	if tab, i := settingsRowPlace(pp.deps, settingsRowWritable); tab == pp.activeTab {
-		pp.list.SetCurrentItem(i)
-		a.updateRowHelp(i)
-	}
+	pp.selectSettingsRow(permissionsRowWritable)
 	a.app.SetFocus(pp.list)
 	return true
 }
@@ -1390,7 +1609,7 @@ func (a *App) showWritableRemove(row WritableFolderRow) {
 }
 
 func (pp *settingsPickerSession) outsideSection() bool {
-	return pp.activeTab == 0 && pp.deps.Outside.List != nil
+	return pp.area == permissionsRowCommands && pp.deps.Outside.List != nil
 }
 
 func (pp *settingsPickerSession) outsideEntryAt(i int) (string, bool) {
@@ -1686,12 +1905,13 @@ func (a *App) SelectPermissionForTest(entry permissions.PermissionEntry) bool {
 	}
 	switch {
 	case permissionIsHostGrant(entry):
-		pp.activeTab = permTabIndexHosts
+		pp.area = permissionsRowHosts
 	case permissionIsFolderGrant(entry):
-		pp.activeTab = permTabIndexFolders
+		pp.area = permissionsRowFolders
 	default:
-		pp.activeTab = 0
+		pp.area = permissionsRowCommands
 	}
+	pp.activeTab = 0
 	a.renderSettingsTab()
 	for i, candidate := range pp.activeRows() {
 		if candidate.Entry.DedupKey() == entry.DedupKey() {
@@ -1715,19 +1935,11 @@ func (a *App) StepSortForTest() string {
 }
 
 func (a *App) ShowSettingsTabForTest() bool {
-	return a.showSettingsTabForTest(permTabIndexSettings)
-}
-
-func (a *App) ShowOpenRouterTabForTest() bool {
-	return a.showSettingsTabForTest(permTabIndexOpenRouter)
-}
-
-func (a *App) showSettingsTabForTest(tab int) bool {
 	pp := a.settingsPicker
 	if pp == nil {
 		return false
 	}
-	pp.activeTab = tab
+	pp.activeTab, pp.area = permTabIndexSettings, noPermissionsArea
 	a.renderSettingsTab()
 	return true
 }
@@ -1766,7 +1978,7 @@ func (a *App) pressEnterOnSettingsRowForTest(row int) string {
 		return ""
 	}
 	tab, i := pp.rowPlace(row)
-	pp.activeTab = tab
+	pp.activeTab, pp.area = tab, noPermissionsArea
 	a.renderSettingsTab()
 	pp.list.SetCurrentItem(i)
 	a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone))
@@ -1774,18 +1986,12 @@ func (a *App) pressEnterOnSettingsRowForTest(row int) string {
 }
 
 func (a *App) settingsRowTextForTest(row int) string {
-	tab, i := settingsRowPlace(SettingsDeps{}, row)
-	if pp := a.settingsPicker; pp != nil {
-		tab, i = pp.rowPlace(row)
+	pp := a.settingsPicker
+	if pp == nil {
+		return ""
 	}
-	return a.settingsTabRows(tab)[i]
-}
-
-func renderAttributionRow(on bool) string {
-	if on {
-		return renderSettingsRow(attributionRowLabel, "on")
-	}
-	return renderSettingsRow(attributionRowLabel, "off")
+	_, i := pp.rowPlace(row)
+	return renderSettingsRows(a.settingsTabRows())[i]
 }
 
 func renderSettingsRow(label, value string) string {
@@ -1793,7 +1999,7 @@ func renderSettingsRow(label, value string) string {
 }
 
 func settingsTabBar(activeTab int) string {
-	labels := []string{permTabGlobal, permTabFolders, permTabHosts, permTabOpenRouter, permTabSettings}
+	labels := []string{permTabPermissions, permTabSettings}
 	if activeTab < 0 || activeTab >= len(labels) {
 		activeTab = 0
 	}
@@ -1811,8 +2017,6 @@ func settingsActiveTab(label string) string {
 	return "[" + chromeOnFillText + ":" + accentTealHex + ":b]" + label + "[-:-:-]"
 }
 
-// permissionIsFolderGrant reports whether e is scoped to a specific folder (folders tab)
-// rather than granted globally (commands/tool grants tab).
 func permissionIsFolderGrant(e permissions.PermissionEntry) bool {
 	return e.PathScope != "" && e.PathScope != permGlobalScope
 }

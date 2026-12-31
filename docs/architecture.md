@@ -46,6 +46,7 @@ may still have per-OS code. The Windows column describes code paths only.
 | Config-file permission warning (mode broader than `0600`) | `runtime.GOOS == "windows"` check (`isWindows`) | ✅ warns | ✅ warns | ✅ warns | ⚪ suppressed | Windows lacks POSIX mode bits, so the code suppresses the warning there (`internal/config/load.go`). The warning names both provider API keys and ChatGPT session tokens, since the global settings file can hold both in plain text. |
 | OpenAI ChatGPT auth storage (login + `auth.openai-chatgpt` state) | Same global settings file and login flow on every target; no OS keychain | ✅ | ✅ | ✅ | — | Uniform, **no platform gate**: the session is stored in plain text under `auth.openai-chatgpt` in `~/.codemeld/global/settings.yaml` at mode `0600`. Browser login falls back to a device code when the local listener cannot bind, a host condition, not an OS gate. |
 | Path handling / case-sensitivity | `path/filepath`; ordinary OS lookups with no case folding | ✅ | ✅ | ✅ | — | Filesystem lookup follows OS behavior; blocked/writable matching folds case on macOS/Windows, and the scheduler conservatively folds write targets on every OS (`internal/permissions/writable_folders.go`, `internal/permissions/blockedpaths.go`). |
+| Installing and uninstalling skills in `/skills` | `openat2`, which opens files and folders without following links or crossing mounts (`openBeneathSyscall` in `internal/skills`) | ✅ | ⛔ refused | ⛔ refused | — | Outside Linux, `openBeneathSyscall` always returns an error ([`internal/skills/uninstall_other.go`](../internal/skills/uninstall_other.go)). Installing from a folder or from GitHub is refused at the review (`PreparePublish`): codemeld has already read or downloaded the source, but no skill can be selected. Uninstalling is refused before the confirm screen (`PrepareUninstall`). |
 | Sandbox opt-out or alternative backend | none, by design | ⚪ | ⚪ | ⚪ | ⚪ | The sandbox in the last row is mandatory: no setting, flag, or environment variable turns it off, there is no no-op backend, and no failure is ever shown as `constrained`. |
 | Escaped-descendant cleanup on command cancel or timeout | Process-group `SIGKILL`; on Linux also a `/proc` scan for same-user descendants by parent chain and by the runner-owned `CODEMELD_RUN_ID` environment marker | ✅ group kill, then escaped descendants found by parent chain or marker | ⚪ group kill only, no marker | ⚪ group kill only, no marker | — | Best-effort, not a containment boundary: a process that removed the marker and was already reparented, or whose `/proc/<pid>/environ` is unreadable, survives. Bounded output collection after the command's root exits is uniform and needs no row ([`internal/runner/descendants_linux.go`](../internal/runner/descendants_linux.go)). |
 | Confined shell execution (Plan and Auto edits) | Landlock ABI ≥ 3, seccomp, `no_new_privs`, and resource limits, applied by a re-exec helper and admitted only by the startup self-test | ✅ amd64 and arm64, when the self-test passes on that host | ⛔ `refused` | ⛔ `refused` | ⛔ `refused` | Any other Linux architecture, a Landlock ABI below 3 (kernels before 6.2), or a failed self-test leg also resolves `refused` with a reason. A `refused` host keeps ordinary unconfined permission behavior, including Plan's refusals. See [Execution capability](#execution-capability). |
@@ -114,7 +115,7 @@ environment), and gives automatically allowed `hg`, `jj` and `ps` their own envi
   carved out of every write root, and `/dev/shm` itself is never writable. codemeld adds no other temporary write grant: `/tmp` and the `$TMPDIR` codemeld
   was launched with are writable only when an effective declared `writable_folders` entry covers
   where they resolve, or when they resolve inside a granted top-level project entry.
-- **Version history.** In Auto edits, shell commands, a child agent's included, cannot write the
+- **Version history.** In Auto edits, sandboxed shell commands, a child agent's included, cannot write the
   history store of a repository at the project root or at a declared `writable_folders` root:
   its `.git` or `.hg` folder, the gitdir and `commondir` folders a `.git` pointer file names (a
   worktree or submodule), an hg share's `sharedpath` folder, the `.git` pointer file itself, and a
@@ -155,21 +156,27 @@ environment), and gives automatically allowed `hg`, `jj` and `ps` their own envi
 ### What the capability authorizes
 
 On a `constrained` host, the sandbox is the authorization for Plan and Auto edits shell commands:
-they run inside it with no ordinary prompt, and nothing is saved. The same boundary wraps the
+they run inside it with no ordinary prompt, and nothing is saved. One exception is a command the user
+saved in [`outside_sandbox_commands`](approvals.md#outside-sandbox-commands): in Auto edits with valid
+settings, the saved entry is the authorization and the command runs outside the sandbox with no prompt
+(`autoEditsPosture`, `confinement.honorsSavedOutside`). The same boundary wraps the
 commands of the version-control tools, which alone may write the history stores, and of child
 agents. Build commands run inside it too, with Auto edits' reach (`confinement.policy`), but keep the
 user's environment (`confinement.prepareBuild`) and still ask as without the sandbox
-(`confinedShellRunner.Confined`); after the sandbox refuses one, the user can approve one run of it
-[outside the sandbox](approvals.md#outside-the-sandbox) (`confinedShellRunner.Exec`).
+(`confinedShellRunner.Confined`). In Build and Auto edits, after the sandbox refuses a command, the user
+can approve one run of it [outside the sandbox](approvals.md#outside-the-sandbox), with the exceptions
+listed there (`confinedShellRunner.offersOutside`).
 
 | Startup self-test | Settings file | Recorded capability | Shell commands in Plan and Auto edits |
 |---|---|---|---|
-| passed | valid | `constrained` | sandboxed, no ordinary prompt; network goes through the session proxy and is approved per destination, never by the program's name; in Auto edits, file deletion, history rewrites and commands codemeld cannot split run without asking; a rewrite cannot write the history stores under **Version history** above, and a version-control tool write action from a product-authored template runs without asking (`sandboxedVCSWrite`), while customized templates get no routine-write auto-approval; a matching saved grant or turn approval can still cover them (`resolveWithoutPrompt`) |
+| passed | valid | `constrained` | sandboxed, no ordinary prompt, except that in Auto edits a command saved in `outside_sandbox_commands` runs outside the sandbox, also with no prompt; network goes through the session proxy and is approved per destination, never by the program's name; in Auto edits, file deletion, history rewrites and commands codemeld cannot split run without asking; a rewrite cannot write the history stores under **Version history** above, and a version-control tool write action from a product-authored template runs without asking (`sandboxedVCSWrite`), while customized templates get no routine-write auto-approval; a matching saved grant or turn approval can still cover them (`resolveWithoutPrompt`) |
 | passed | broken | `refused` (broken settings) | still sandboxed, every command asks |
 | failed or unsupported | any | `refused` with its reason | unsandboxed, ordinary prompts and Plan refusals |
 
-- Once the self-test has passed, every Plan and Auto edits command stays sandboxed for the rest of
-  the session; a broken settings file changes only the prompting.
+- Once the self-test has passed, every Plan command stays sandboxed for the rest of the session, and
+  so does every Auto edits command except one saved in `outside_sandbox_commands` and one run you
+  approve after a refusal. A broken settings file adds prompts, makes Auto edits ignore that list and
+  stops it offering that run, so its commands are then sandboxed too.
 - If the helper cannot set up the boundary for a command, that command fails with the helper's
   error and is never re-run unsandboxed. A sandboxed command that fails gets a note saying the
   failure may be a boundary denial.
@@ -200,9 +207,12 @@ codemeld itself connects only to:
   `internal/mcphost/remote.go`);
 - an MCP server's sign-in (OAuth) service, only once you start a sign-in for that server;
   refreshing a saved sign-in reaches it again (`discover` in `internal/mcphost/oauth.go`);
+- `api.github.com` and `codeload.github.com`, only to install skills from a public GitHub link, and
+  only after you approved that one download ([GitHub skill downloads](#github-skill-downloads));
 - for a sandboxed shell command, the host and port it asked for through the session proxy, once a
   prompt answer or a saved `domain_grants` entry approved it, and only at a public address that is
-  not this machine's. This limit applies only to the proxy, not to the other destinations in this list;
+  not this machine's. That address limit applies only to the proxy and to GitHub skill downloads, not
+  to the other destinations in this list;
 - for a sandboxed shell command in Auto edits and Build, the direct connections codemeld makes on
   its behalf: to a TCP endpoint or Unix socket a `connect_grants` entry or the connect prompt
   allowed, which can be on this machine or the local network, and to a loopback TCP endpoint or Unix
@@ -226,6 +236,42 @@ What codemeld stores, all on your machine:
   metadata. Written on provider connection, login, model-picker refresh, and a headless first-use
   model-list fetch.
 - `~/.codemeld/journals/`: copies of files a child agent declared, used to undo its changes.
+- `~/.codemeld/skills/` and `<project>/.codemeld/skills/`: installed skills. Installing also uses
+  temporary folders named `codemeld-skill-install-…`, in the system temp folder and beside the target
+  `skills` folder.
+- `~/.codemeld/skills-paused.json`: which skills you paused, at mode `0600`. It holds only names: one
+  list for global skills, and one list per project, under that project's real path after links are
+  resolved. codemeld locks `skills-paused.json.lock` beside it while it pauses, resumes, installs or
+  uninstalls a skill (`withPauses` in `internal/skills/pauses.go`).
+
+### GitHub skill downloads
+
+Listing, installing from a local folder, pausing and uninstalling skills work offline. Only
+**Install from GitHub** in `/skills` uses the network.
+
+Each download needs its own approval, with **Cancel** selected, before codemeld even looks up a host
+name. The question shows the repository, the requested branch, tag or commit with the folder, and the
+two hosts. An approval works once and only for that link (`GitHubConsent` in
+`internal/skills/github_fetch.go`). Installing what was downloaded is a second, separate question.
+
+- `api.github.com` gets requests for public information: whether the repository is public, and which
+  commit the link names. Because a branch name can contain `/`, these requests can reveal the
+  beginning of the folder path.
+- `codeload.github.com` gets one request, for the archive of that exact commit. GitHub sends the
+  whole repository even when the link names one folder.
+
+Requests go straight to these hosts over HTTPS on port 443 with the certificate checked. Every
+connection is made only to an address that was checked to be public and not this machine's
+(`dialPublic` in `internal/skills/github_transport.go`). codemeld sends no credentials or cookies,
+uses no proxy, and follows no redirects.
+
+One download is limited to 30 seconds in total, 32 API requests, 1 MiB per API reply, and one archive
+of at most 20 MiB compressed. An error, a GitHub rate limit, a cancellation or a reply over a limit
+installs nothing. What the unpacked files may hold is in [Skills](skills.md#limits).
+
+Managing skills gives the model no new tool and adds no permission, project approval, sandbox
+exception or telemetry. What you enter in `/skills` and what it answers are not sent to the model or
+written to the session.
 
 ### OpenAI authentication: two separate providers
 

@@ -37,11 +37,11 @@ func OpenByID(home, currentFolder, id string, validatePayload PayloadValidator) 
 	current := FolderDirName(currentFolder)
 	snap, err := snapshotInFolder(rootDir, current, name)
 	if err != nil {
-		return "", nil, fmt.Errorf("codemeld: session %s cannot be read: %w", filepath.Join(sessionsRoot, current, name), err)
+		return "", nil, unreadableSessionError(id)
 	}
 	folder := current
 	if !snap.Exists {
-		folder, snap, err = findInOtherFolders(rootDir, sessionsRoot, current, name)
+		folder, snap, err = findInOtherFolders(rootDir, sessionsRoot, current, id)
 		if err != nil {
 			return "", nil, err
 		}
@@ -52,23 +52,27 @@ func OpenByID(home, currentFolder, id string, validatePayload PayloadValidator) 
 
 	path = filepath.Join(sessionsRoot, folder, name)
 	sess, _, err = parseSession(path, snap.Data, ReaderSupportedVersion)
+	var ve *VersionError
+	if errors.As(err, &ve) {
+		return "", nil, fmt.Errorf("codemeld: session %s has a format version this build cannot read; run 'codemeld sessions doctor %s' in a terminal for the reason", id, id)
+	}
+	if err == nil {
+		err = ValidateRecordStream(sess.Records)
+	}
+	if err == nil {
+		err = ValidateEventPayloads(sess.Records, validatePayload)
+	}
 	if err != nil {
-		var ve *VersionError
-		if errors.As(err, &ve) {
-			return "", nil, ve
-		}
-		return "", nil, fmt.Errorf("codemeld: session %s cannot be parsed: %s", path, err)
-	}
-	if verr := ValidateRecordStream(sess.Records); verr != nil {
-		return "", nil, fmt.Errorf("codemeld: session %s cannot be loaded: %s", path, verr)
-	}
-	if perr := ValidateEventPayloads(sess.Records, validatePayload); perr != nil {
-		return "", nil, fmt.Errorf("codemeld: session %s cannot be loaded: %s", path, perr)
+		return "", nil, fmt.Errorf("codemeld: session %s is damaged and cannot be loaded; run 'codemeld sessions doctor %s' in a terminal for the reason", id, id)
 	}
 	return path, sess, nil
 }
 
-func findInOtherFolders(rootDir *os.File, sessionsRoot, current, name string) (string, fsutil.FileSnapshot, error) {
+func unreadableSessionError(id string) error {
+	return fmt.Errorf("codemeld: session %s cannot be read; in a terminal, look for %s.json under ~/.codemeld/sessions", id, id)
+}
+
+func findInOtherFolders(rootDir *os.File, sessionsRoot, current, id string) (string, fsutil.FileSnapshot, error) {
 	entries, err := readDirSorted(rootDir)
 	if err != nil {
 		return "", fsutil.FileSnapshot{}, fmt.Errorf("codemeld: cannot enumerate %s: %w", sessionsRoot, err)
@@ -83,10 +87,10 @@ func findInOtherFolders(rootDir *os.File, sessionsRoot, current, name string) (s
 		if derr != nil {
 			continue
 		}
-		snap, serr := fsutil.SnapshotFileAt(dir, name, math.MaxInt64)
+		snap, serr := fsutil.SnapshotFileAt(dir, id+".json", math.MaxInt64)
 		_ = dir.Close()
 		if serr != nil {
-			return "", fsutil.FileSnapshot{}, fmt.Errorf("codemeld: session %s cannot be read: %w", filepath.Join(sessionsRoot, e.Name(), name), serr)
+			return "", fsutil.FileSnapshot{}, unreadableSessionError(id)
 		}
 		if snap.Exists {
 			hits = append(hits, e.Name())
@@ -94,12 +98,7 @@ func findInOtherFolders(rootDir *os.File, sessionsRoot, current, name string) (s
 		}
 	}
 	if len(hits) > 1 {
-		dirs := make([]string, len(hits))
-		for i, h := range hits {
-			dirs[i] = filepath.Join(sessionsRoot, h)
-		}
-		return "", fsutil.FileSnapshot{}, fmt.Errorf("codemeld: session %s is in more than one session folder, refusing to choose: %s",
-			strings.TrimSuffix(name, ".json"), strings.Join(dirs, ", "))
+		return "", fsutil.FileSnapshot{}, fmt.Errorf("codemeld: session %s is in more than one session folder, refusing to choose; in a terminal, look for %s.json under ~/.codemeld/sessions", id, id)
 	}
 	if len(hits) == 0 {
 		return "", fsutil.FileSnapshot{}, nil

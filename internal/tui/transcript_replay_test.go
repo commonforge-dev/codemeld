@@ -109,10 +109,10 @@ func TestReplaySessionRecords_RendersImagePlaceholder(t *testing.T) {
 		userMsg("before"),
 		sessions.Message{Role: "user", Content: sessions.PartsContent([]sessions.ContentPart{
 			{Type: "text", Raw: []byte(`{"type":"text","text":"explain this"}`)},
-			imageURLContentPart(uri, "diagram.png"),
+			imageURLContentPart(uri, "diagram.png", ""),
 		})},
 		sessions.Message{Role: "user", Content: sessions.PartsContent([]sessions.ContentPart{
-			imageURLContentPart(uri, "solo.png"),
+			imageURLContentPart(uri, "solo.png", ""),
 		})},
 	}
 
@@ -132,7 +132,7 @@ func TestReplaySessionRecords_ClipboardImageNameIsImageN(t *testing.T) {
 	uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, 1024))
 	records := []sessions.Record{
 		sessions.Message{Role: "user", Content: sessions.PartsContent([]sessions.ContentPart{
-			imageURLContentPart(uri, "Image 1"),
+			imageURLContentPart(uri, "Image 1", ""),
 		})},
 	}
 
@@ -363,7 +363,7 @@ func TestUserBlock_ReflowPreservesImagePlaceholder(t *testing.T) {
 	a := New(nil)
 	a.ReplaySessionRecords([]sessions.Record{sessions.Message{Role: "user", Content: sessions.PartsContent([]sessions.ContentPart{
 		{Type: "text", Raw: []byte(`{"type":"text","text":"explain this"}`)},
-		imageURLContentPart(uri, "a-rather-long-diagram-name.png"),
+		imageURLContentPart(uri, "a-rather-long-diagram-name.png", ""),
 	})}})
 	want := a.TranscriptText()
 	for _, width := range []int{24, 40, 24} {
@@ -957,7 +957,6 @@ func TestReplaySessionRecords_RejectsAResultThatDoesNotMatchItsAskUserCall(t *te
 		{"no answer for the saved question", `{"answers":[]}`},
 		{"a selection the call never offered", `{"answers":[{"id":"storage","prompt":"` + storagePrompt + `","selected":["Mail them to me"]}]}`},
 		{"two selections on a single-select question", `{"answers":[{"id":"storage","prompt":"` + storagePrompt + `","selected":["Local disk","Object store"]}]}`},
-		{"custom text on a question that forbids it", `{"answers":[{"id":"storage","prompt":"` + storagePrompt + `","selected":[],"custom":"whatever I like"}]}`},
 		{"answers and a clarification at once", `{"answers":[` + storageAnswer + `],"clarification":"why?"}`},
 		{"a cancelled clarification", `{"clarification":"why?","cancelled":true}`},
 		{"a field the result shape has no room for", `{"answers":[` + storageAnswer + `],"note":"trust me"}`},
@@ -994,6 +993,51 @@ func TestReplaySessionRecords_RejectsAResultThatDoesNotMatchItsAskUserCall(t *te
 
 			if got := a.TranscriptText(); got != "" {
 				t.Errorf("replayed transcript = %q, want nothing for a result that does not match its call", got)
+			}
+		})
+	}
+}
+
+func TestReplaySessionRecords_HonorsTheSavedAllowCustomFlagPerQuestion(t *testing.T) {
+	const (
+		selected = `"selected":["Local disk"]`
+		typed    = `"selected":[],"custom":"tape"`
+		absent   = ``
+		on       = `,"allow_custom":true`
+		off      = `,"allow_custom":false`
+	)
+	for _, tc := range []struct {
+		name    string
+		flags   []string
+		answers []string
+		want    string
+	}{
+		{"selection with the flag absent", []string{absent}, []string{selected}, "Answered (ask_user):\n  Where 0? — Local disk"},
+		{"selection with the flag true", []string{on}, []string{selected}, "Answered (ask_user):\n  Where 0? — Local disk"},
+		{"selection with the flag false", []string{off}, []string{selected}, "Answered (ask_user):\n  Where 0? — Local disk"},
+		{"typed answer with the flag absent", []string{absent}, []string{typed}, "Answered (ask_user):\n  Where 0? — tape"},
+		{"typed answer with the flag true", []string{on}, []string{typed}, "Answered (ask_user):\n  Where 0? — tape"},
+		{"typed answer with the flag false", []string{off}, []string{typed}, ""},
+		{"mixed flags, each answer allowed", []string{off, on, absent}, []string{selected, typed, typed},
+			"Answered (ask_user):\n  Where 0? — Local disk\n  Where 1? — tape\n  Where 2? — tape"},
+		{"mixed flags, typed answer on the first question that forbids it", []string{off, on, absent}, []string{typed, typed, typed}, ""},
+		{"mixed flags, typed answer on a later question that forbids it", []string{on, absent, off}, []string{typed, typed, typed}, ""},
+		{"malformed flag on a later question", []string{on, `,"allow_custom":null`}, []string{typed, selected}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			questions, answers := make([]string, len(tc.flags)), make([]string, len(tc.answers))
+			for i, flag := range tc.flags {
+				questions[i] = fmt.Sprintf(`{"id":"q%d","prompt":"Where %d?","options":[{"label":"Local disk"}]%s}`, i, i, flag)
+				answers[i] = fmt.Sprintf(`{"id":"q%d","prompt":"Where %d?",%s}`, i, i, tc.answers[i])
+			}
+			a := New(nil)
+			a.ReplaySessionRecords([]sessions.Record{
+				assistantToolCallMsg("", askUserToolCall("c1", `{"questions":[`+strings.Join(questions, ",")+`]}`)),
+				toolResultMsg("c1", `{"answers":[`+strings.Join(answers, ",")+`]}`),
+			})
+
+			if got := a.TranscriptText(); got != tc.want {
+				t.Errorf("replayed transcript = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -1156,6 +1200,12 @@ func TestReplaySessionRecords_RejectsASavedCallDispatchWouldRefuse(t *testing.T)
 		{"over-long prompt", `{"questions":[{"id":"storage","prompt":"` + strings.Repeat("x", provider.MaxAskUserTextRunes+1) + `","options":[{"label":"Local disk"}]}]}`},
 		{"no options", `{"questions":[{"id":"storage","prompt":"Where?","options":[]}]}`},
 		{"non-boolean flag", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"multi_select":"yes"}]}`},
+		{"null allow_custom", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"allow_custom":null}]}`},
+		{"numeric allow_custom", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"allow_custom":1}]}`},
+		{"string allow_custom", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"allow_custom":"true"}]}`},
+		{"wrong-case allow_custom", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"Allow_Custom":true}]}`},
+		{"a repeated allow_custom member", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"allow_custom":true,"allow_custom":true}]}`},
+		{"an unknown field beside allow_custom", `{"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}],"allow_custom":true,"style":"grid"}]}`},
 		{"malformed Unicode prompt", `{"questions":[{"id":"storage","prompt":"\ud800","options":[{"label":"Local disk"}]}]}`},
 		{"trailing content", askUserStorageArgs + ` {"extra":true}`},
 		{"a repeated questions member", `{"questions":[],"questions":[{"id":"storage","prompt":"Where?","options":[{"label":"Local disk"}]}]}`},

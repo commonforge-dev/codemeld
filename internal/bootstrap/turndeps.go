@@ -79,6 +79,7 @@ type chatGPTTurnClient struct {
 	auth         chatGPTAuth
 	settingsPath string
 	newInner     func(provider.ChatGPTClientConfig) provider.Client
+	verbosity    func(modelID string) string
 }
 
 func (c *chatGPTTurnClient) ChatCompletion(ctx context.Context, req provider.Request) (provider.Response, error) {
@@ -90,7 +91,7 @@ func (c *chatGPTTurnClient) ChatCompletion(ctx context.Context, req provider.Req
 	if err != nil {
 		return provider.Response{}, c.credentialError(err)
 	}
-	resp, err := c.newInner(chatGPTConfig(sess)).ChatCompletion(ctx, req)
+	resp, err := c.send(ctx, sess, req)
 	if !reactiveRefreshWarranted(err) {
 		return resp, err
 	}
@@ -104,7 +105,13 @@ func (c *chatGPTTurnClient) ChatCompletion(ctx context.Context, req provider.Req
 	if rerr != nil {
 		return provider.Response{}, c.credentialError(rerr)
 	}
-	return c.newInner(chatGPTConfig(refreshed)).ChatCompletion(ctx, req)
+	return c.send(ctx, refreshed, req)
+}
+
+func (c *chatGPTTurnClient) send(ctx context.Context, sess authstate.Session, req provider.Request) (provider.Response, error) {
+	cfg := chatGPTConfig(sess)
+	cfg.Verbosity = c.verbosity(req.Model)
+	return c.newInner(cfg).ChatCompletion(ctx, req)
 }
 
 // credentialError maps a session-load or refresh failure onto the turn-surfacing
@@ -120,8 +127,6 @@ func (c *chatGPTTurnClient) credentialError(err error) error {
 	return &provider.CredentialUnavailableError{Surface: chatGPTCredentialSurface(err)}
 }
 
-// chatGPTConfig packs a resolved session into the ChatGPT adapter config. Only the
-// access token and account id are supplied; the adapter pins its own approved origin.
 func chatGPTConfig(s authstate.Session) provider.ChatGPTClientConfig {
 	return provider.ChatGPTClientConfig{AccessToken: s.AccessToken, AccountID: s.AccountID}
 }
@@ -570,6 +575,9 @@ func buildTurnClient(providerID string, kind provider.AuthKind, cache *config.Ca
 			auth:         chatgptAuth,
 			settingsPath: settingsPath,
 			newInner:     newChatGPTProviderClient,
+			verbosity: func(modelID string) string {
+				return cache.SelectableCatalog().ChatGPTVerbosity(modelID)
+			},
 		}, true
 	}
 	entry, ok := cache.Provider(providerID)

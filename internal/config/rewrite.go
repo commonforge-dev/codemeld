@@ -40,6 +40,8 @@ const (
 	KeySystemOne              = "system_one"
 	KeyRetentionDays          = "sessions.retention_days"
 	KeyAgentMaxConcurrency    = "agent.max_concurrency"
+	KeyModeDefault            = "mode.default"
+	KeyModeLocked             = "mode.locked"
 	KeyVCSUserConfig          = "confinement.vcs_user_config"
 	KeyHiddenEnvHide          = "confinement.hidden_env.hide"
 	KeyHiddenEnvShow          = "confinement.hidden_env.show"
@@ -282,6 +284,18 @@ func rewriteKey(r *settingsRewrite, key string, newValue any) (fsutil.AtomicWrit
 			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires an int >= 1, got %T %v", key, newValue, newValue)
 		}
 		return setNestedScalar(r, "agent", "max_concurrency", strconv.Itoa(n))
+	case KeyModeDefault:
+		v, ok := newValue.(string)
+		if !ok || (v != "plan" && v != "build" && v != "auto_edits") {
+			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires \"plan\", \"build\" or \"auto_edits\", got %T %v", key, newValue, newValue)
+		}
+		return setNestedScalar(r, "mode", "default", v)
+	case KeyModeLocked:
+		locked, ok := newValue.(bool)
+		if !ok {
+			return fsutil.LoadStep, "", fmt.Errorf("config.RewriteKey: %q requires a bool payload, got %T", key, newValue)
+		}
+		return setNestedScalar(r, "mode", "locked", strconv.FormatBool(locked))
 	case KeyVCSUserConfig:
 		v, ok := newValue.(string)
 		if !ok || (v != "allow" && v != "block") {
@@ -3300,6 +3314,9 @@ func setMappingScalar(data []byte, m yamlMapping, key, rendered string) ([]byte,
 		start = exactTokenOffset(data, tok)
 	}
 	end := nextLineBreak(data, start, len(data))
+	if subtreeEnd(data, value) > end {
+		return nil, fmt.Errorf("config.RewriteKey: %s is not a single-line scalar", key)
+	}
 	if c, _, ok := inlineKeyComment(data, start, end); ok {
 		end = c
 	}

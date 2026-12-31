@@ -1411,6 +1411,11 @@ func TestPrintDenialSummary_AdvicePerDenialClass(t *testing.T) {
 		ordinaryAdvice     = "    to authorize, grant the command/tool (a permission grant in .codemeld/settings.local.yaml) or run codemeld interactively."
 		unattendedAdvice   = "    to authorize this exceptional action in sandboxed Auto edits, run codemeld interactively or restart with --prompt-for-approval and explicitly allow it once; saved grants are not used for this action by the current implementation."
 		alreadyAskedAdvice = "    this exceptional action was denied; it requires explicit allow-once approval in sandboxed Auto edits, and saved grants are not used for it by the current implementation."
+		searchAdvice       = "    to authorize, run codemeld interactively or restart with --prompt-for-approval, and choose Allow across all projects; a permission grant in .codemeld/settings.local.yaml does not allow web_search."
+		freshFetchAdvice   = "    to authorize, run codemeld interactively or restart with --prompt-for-approval, and allow it once; saved grants are not used for a web_fetch to a non-default port or after a redirect that changes the scheme or port."
+		historyAdvice      = "    to authorize, run codemeld interactively or restart with --prompt-for-approval, and allow it once; in Auto edits, saved grants are not used for a change to a protected history store such as .git or .hg, or for any file change when codemeld cannot work out where that store is."
+		brokenAdvice       = "    to authorize, fix the broken settings file and start the run again; until it is fixed, saved grants are not used for sandboxed commands in Plan or Auto edits."
+		unapprovedAdvice   = "    to authorize, run codemeld interactively, or add a permission grant to .codemeld/settings.local.yaml, then start codemeld interactively in this project once and answer yes when it asks whether to trust the folder; until then, codemeld run ignores that file."
 	)
 	var stderr bytes.Buffer
 	printDenialSummary(&stderr, []bootstrap.DeniedCall{
@@ -1419,14 +1424,26 @@ func TestPrintDenialSummary_AdvicePerDenialClass(t *testing.T) {
 		{Subject: "curl https://example.com/a", Reason: "unattended", Exceptional: true},
 		{Subject: "sh -c 'curl https://example.com/a'", Reason: "asked", Exceptional: true, TerminalApprover: true},
 		{Subject: "git push", Reason: "asked ordinary", TerminalApprover: true},
+		{Subject: "web_search", Reason: "search", Case: bootstrap.DenialWebSearch},
+		{Subject: "web_fetch", Reason: "fetch", Case: bootstrap.DenialFreshFetch},
+		{Subject: ".git/hooks/pre-commit", Reason: "history", Case: bootstrap.DenialHistoryStore},
+		{Subject: "touch x", Reason: "broken", Case: bootstrap.DenialBrokenSettings},
+		{Subject: "make", Reason: "unapproved", Case: bootstrap.DenialUnapprovedProject},
+		{Subject: "curl https://example.com/b", Reason: "both", Exceptional: true, Case: bootstrap.DenialBrokenSettings},
 	})
 	want := strings.Join([]string{
-		"codemeld: 5 call(s) denied:",
+		"codemeld: 11 call(s) denied:",
 		"  - a.txt: declared", scopeAdvice,
 		"  - rm -rf build: ordinary", ordinaryAdvice,
 		"  - curl https://example.com/a: unattended", unattendedAdvice,
 		"  - sh -c 'curl https://example.com/a': asked", alreadyAskedAdvice,
 		"  - git push: asked ordinary", ordinaryAdvice,
+		"  - web_search: search", searchAdvice,
+		"  - web_fetch: fetch", freshFetchAdvice,
+		"  - .git/hooks/pre-commit: history", historyAdvice,
+		"  - touch x: broken", brokenAdvice,
+		"  - make: unapproved", unapprovedAdvice,
+		"  - curl https://example.com/b: both", unattendedAdvice,
 		"",
 	}, "\n")
 	if got := stderr.String(); got != want {

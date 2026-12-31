@@ -352,22 +352,37 @@ func TestChildModelConfirm_AcceptedFollowupStillAsks(t *testing.T) {
 	f.wantCalls(t, childModelCall{childModelPrompt, 0, ChildModel{"openai", "gpt-6", "xhigh"}, true})
 }
 
+func wantChildNotices(t *testing.T, a *App, shown uint64, text string) {
+	t.Helper()
+	if got := a.NoticeSeq(); got != shown || a.NoticeText() != text {
+		t.Errorf("notices shown = %d, last %q; want %d, last %q", got, a.NoticeText(), shown, text)
+	}
+	if a.child.choice != nil || a.child.notice != "" {
+		t.Errorf("child model state = %+v, %q after the call, want both cleared", a.child.choice, a.child.notice)
+	}
+}
+
 func TestSubmitLiteralChild_SetsTheChoiceForTheCallOnly(t *testing.T) {
-	for _, accept := range []bool{true, false} {
-		t.Run(fmt.Sprintf("accept=%v", accept), func(t *testing.T) {
+	for _, tc := range []struct {
+		accept bool
+		shown  uint64
+		notice string
+	}{
+		{true, 1, "runs on gpt-6"},
+		{false, 0, ""},
+	} {
+		t.Run(fmt.Sprintf("accept=%v", tc.accept), func(t *testing.T) {
 			f := newChildModelFixture()
-			f.accept = accept
+			f.accept = tc.accept
 			f.a.SetLiteralPrompt(PromptEntrypoint(f.a.submit))
 			f.a.SetSubmit(nil)
 
-			if got := f.a.SubmitLiteralChild("skill body", ChildModel{"openai", "gpt-6", "xhigh"}); got != accept {
-				t.Errorf("SubmitLiteralChild = %v, want %v", got, accept)
+			if got := f.a.SubmitLiteralChild("skill body", ChildModel{"openai", "gpt-6", "xhigh"}, "runs on gpt-6"); got != tc.accept {
+				t.Errorf("SubmitLiteralChild = %v, want %v", got, tc.accept)
 			}
 
 			f.wantCalls(t, childModelCall{"skill body", 0, ChildModel{"openai", "gpt-6", "xhigh"}, true})
-			if choice, ok := f.a.ChildModelChoice(); ok {
-				t.Errorf("ChildModelChoice() = %+v after the call, want none", choice)
-			}
+			wantChildNotices(t, f.a, tc.shown, tc.notice)
 		})
 	}
 }
@@ -379,10 +394,11 @@ func TestSubmitLiteralChild_HeldPromptKeepsTheChoiceUntilRelease(t *testing.T) {
 		f.a.EnqueuePrompt(text, parts...)
 		return true
 	})
-	if !f.a.SubmitLiteralChild("skill body", ChildModel{"openai", "gpt-6", "xhigh"}) {
+	if !f.a.SubmitLiteralChild("skill body", ChildModel{"openai", "gpt-6", "xhigh"}, "runs on gpt-6") {
 		t.Fatal("held skill body rejected")
 	}
 	f.wantCalls(t)
+	wantChildNotices(t, f.a, 0, "")
 
 	f.a.SetLiteralPrompt(entry)
 	f.a.SetSubmit(func(text string, _ ...sessions.ContentPart) bool {
@@ -392,7 +408,5 @@ func TestSubmitLiteralChild_HeldPromptKeepsTheChoiceUntilRelease(t *testing.T) {
 	f.a.TurnEnded(turnOutcomeCompleted)
 
 	f.wantCalls(t, childModelCall{"skill body", 0, ChildModel{"openai", "gpt-6", "xhigh"}, true})
-	if choice, ok := f.a.ChildModelChoice(); ok {
-		t.Errorf("ChildModelChoice() = %+v after the release, want none", choice)
-	}
+	wantChildNotices(t, f.a, 1, "runs on gpt-6")
 }

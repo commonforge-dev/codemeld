@@ -91,9 +91,6 @@ func (a *App) openModelPicker() {
 	overlay, _ := a.buildModelPicker(rows, initialRow, inMemEffort, cat.SettingsTarget(), cat)
 	a.modelPickerOpen = true
 	a.modelPickerPrev = a.app.GetFocus()
-	// Center the bordered body in a small dialog (~50% width / ~60% height) rather
-	// than letting it stretch edge to edge; the overlayBackground wrapper still paints
-	// the full-screen opaque backdrop, so the area around the box is blank.
 	a.pages.AddPage(modelPickerPage, wrapOverlayPage(centeredModal(overlay)), true, true)
 	// Focus the filter field (not the table): typing narrows the list while ↑/↓/←/→/
 	// Enter/Esc are routed from the field, mirroring the '@' file picker.
@@ -146,23 +143,22 @@ func (a *App) ModelPickerRows() []ProviderModel {
 	return cat.ProviderModels()
 }
 
-// centeredModal wraps inner in a small centered dialog: nested tview.Flex layers
-// with nil spacers give the inner primitive ~40% of the width (outer columns
-// 3:4:3) and ~60% of the height (inner rows 1:3:1), so the model picker no longer
-// claims the whole screen on a wide terminal. Focus delegates through both Flex
-// layers to inner (the middle column and middle row are the focused items), and the
-// surrounding overlayBackground wrapper still paints the full-screen opaque backdrop
-// around the box.
 func centeredModal(inner tview.Primitive) tview.Primitive {
-	return tview.NewFlex().
-		SetDirection(tview.FlexColumn).
-		AddItem(nil, 0, 3, false).
-		AddItem(tview.NewFlex().
-			SetDirection(tview.FlexRow).
-			AddItem(nil, 0, 1, false).
-			AddItem(inner, 0, 3, true).
-			AddItem(nil, 0, 1, false), 0, 4, true).
-		AddItem(nil, 0, 3, false)
+	column := tview.NewFlex().
+		SetDirection(tview.FlexRow).
+		AddItem(nil, 0, 1, false).
+		AddItem(inner, 0, 1, true).
+		AddItem(nil, 0, 1, false)
+	modal := tview.NewFlex().
+		AddItem(nil, 0, 1, false).
+		AddItem(column, 0, 1, true).
+		AddItem(nil, 0, 1, false)
+	modal.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		modal.ResizeItem(column, max(min(width, 80), (width*2+4)/5), 0)
+		column.ResizeItem(inner, max(min(height, 24), (height*3+4)/5), 0)
+		return x, y, width, height
+	})
+	return modal
 }
 
 func (a *App) buildModelPicker(rows []ProviderModel, initialRow int, inMemEffort string, target ModelSettingsTarget, cat ProviderModelCatalog) (tview.Primitive, *tview.Table) {
@@ -250,6 +246,11 @@ func (a *App) buildModelPicker(rows []ProviderModel, initialRow int, inMemEffort
 		AddItem(footer, 1, 0, false)
 	body.SetBorder(true)
 	body.SetTitle(" model picker ")
+	body.SetDrawFunc(func(_ tcell.Screen, x, y, width, height int) (int, int, int, int) {
+		innerWidth := max(0, width-2)
+		body.ResizeItem(footer, max(1, len(tview.WordWrap(modelPickerFooterHint, innerWidth))), 0)
+		return x + 1, y + 1, innerWidth, max(0, height-2)
+	})
 
 	if len(rows) > 0 {
 		a.requestProviderRefresh(rows[initialRow].Provider, false)
@@ -364,7 +365,6 @@ func applyPickerTableColors(t *tview.Table) {
 	t.SetSelectedStyle(tcell.StyleDefault.Reverse(true))
 }
 
-// modelPickerFooterHint is the one-row key legend below the picker.
 const modelPickerFooterHint = "Enter confirm · ↑/↓ model · ←/→ effort · Ctrl-F favorite · Ctrl-P view · Ctrl-R refresh · Esc cancel"
 
 // confirmModelSelection handles Enter on a picker row: it dismisses the overlay,

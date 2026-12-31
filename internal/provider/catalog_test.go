@@ -521,6 +521,35 @@ func TestChatGPTDiscoveredEffortsIgnoreUnrelatedCachedKeys(t *testing.T) {
 	}
 }
 
+func TestCatalog_ChatGPTVerbosity(t *testing.T) {
+	cases := []struct {
+		name string
+		caps map[string]any
+		want string
+	}{
+		{"low", map[string]any{"support_verbosity": true, "default_verbosity": "low"}, "low"},
+		{"medium", map[string]any{"support_verbosity": true, "default_verbosity": "medium"}, "medium"},
+		{"high", map[string]any{"support_verbosity": true, "default_verbosity": "high"}, "high"},
+		{"support false", map[string]any{"support_verbosity": false, "default_verbosity": "low"}, ""},
+		{"support missing", map[string]any{"default_verbosity": "low"}, ""},
+		{"support not a boolean", map[string]any{"support_verbosity": "true", "default_verbosity": "low"}, ""},
+		{"default missing", map[string]any{"support_verbosity": true}, ""},
+		{"unknown value", map[string]any{"support_verbosity": true, "default_verbosity": "Low"}, ""},
+		{"non-string value", map[string]any{"support_verbosity": true, "default_verbosity": 1}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cat := BuildCatalog(nil, []ChatGPTStoreModel{{ID: "gpt-6.3-astra", Capabilities: tc.caps}}, nil)
+			if got := cat.ChatGPTVerbosity("gpt-6.3-astra"); got != tc.want {
+				t.Fatalf("ChatGPTVerbosity(gpt-6.3-astra) = %q, want %q", got, tc.want)
+			}
+			if got := cat.ChatGPTVerbosity("gpt-unknown"); got != "" {
+				t.Fatalf("ChatGPTVerbosity(gpt-unknown) = %q, want empty", got)
+			}
+		})
+	}
+}
+
 func TestCatalogEffortIsCacheOnly(t *testing.T) {
 	cat := BuildCatalog(nil, []ChatGPTStoreModel{discoveredWithLevels("gpt-5.5", "low")}, nil)
 	if got := cat.SupportedEffort(ChatGPTProviderID, "gpt-5.5"); !reflect.DeepEqual(got, []string{EffortLow}) {

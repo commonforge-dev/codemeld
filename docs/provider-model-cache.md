@@ -104,6 +104,16 @@ malformed refresh leaves the prior options and the live catalog untouched. Until
 valid cached entry, its models offer only `no-reasoning` — codemeld invents no provider effort values
 to fill the gap.
 
+## ChatGPT verbosity
+
+A cached `openai-chatgpt` model can carry `support_verbosity` and `default_verbosity`. When
+`support_verbosity` is `true` and `default_verbosity` is `low`, `medium` or `high`, every model
+request codemeld sends to ChatGPT for that model carries that value as `text.verbosity`
+(`Catalog.ChatGPTVerbosity` in `internal/provider/catalog.go`, `buildResponsesRequest` in
+`internal/provider/openai_chatgpt_client.go`). When either field is missing or unusable, the request
+has no `text` field. The value is looked up for each request, so it follows a refresh during the
+session.
+
 ## Three-day freshness
 
 A provider entry is **stale** when its `refreshed_at` is missing, malformed, invalid, or older than

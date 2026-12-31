@@ -1,6 +1,8 @@
 package sessions
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -101,9 +103,8 @@ func TestOpenByID_RefusesUnsafeEntries(t *testing.T) {
 		home := t.TempDir()
 		settings := filepath.Join(mkdir(t, filepath.Join(home, ".codemeld", "global")), "settings.yaml")
 		writeFile(t, settings, sessionDoc(current, ""))
-		link := filepath.Join(inspectFolder(t, home, current), name)
-		symlink(t, settings, link)
-		wantRefusal(t, home, current, id, link)
+		symlink(t, settings, filepath.Join(inspectFolder(t, home, current), name))
+		wantRefusal(t, home, current, id)
 	})
 	t.Run("symlinked folder directory", func(t *testing.T) {
 		home := t.TempDir()
@@ -112,41 +113,63 @@ func TestOpenByID_RefusesUnsafeEntries(t *testing.T) {
 		writeFile(t, filepath.Join(outside, name), sessionDoc(current, ""))
 		root := mkdir(t, SessionRoot(home))
 		symlink(t, outside, filepath.Join(root, FolderDirName(current)))
-		wantRefusal(t, home, current, id, filepath.Join(root, FolderDirName(current), name))
+		wantRefusal(t, home, current, id)
 	})
 	t.Run("directory", func(t *testing.T) {
 		home := t.TempDir()
-		target := mkdir(t, filepath.Join(inspectFolder(t, home, current), name))
-		wantRefusal(t, home, current, id, target)
+		mkdir(t, filepath.Join(inspectFolder(t, home, current), name))
+		wantRefusal(t, home, current, id)
 	})
 	t.Run("FIFO", func(t *testing.T) {
 		home := t.TempDir()
-		target := filepath.Join(inspectFolder(t, home, current), name)
-		mkfifo(t, target)
-		wantRefusalErr(t, withinTimeout(t, func() error { _, _, err := OpenByID(home, current, id, nil); return err }), target)
+		mkfifo(t, filepath.Join(inspectFolder(t, home, current), name))
+		wantRefusalErr(t, withinTimeout(t, func() error { _, _, err := OpenByID(home, current, id, nil); return err }), id)
 	})
 	t.Run("FIFO in another folder", func(t *testing.T) {
 		home := t.TempDir()
 		inspectFolder(t, home, current)
-		target := filepath.Join(inspectFolder(t, home, "/proj/other"), name)
-		mkfifo(t, target)
-		wantRefusalErr(t, withinTimeout(t, func() error { _, _, err := OpenByID(home, current, id, nil); return err }), target)
+		mkfifo(t, filepath.Join(inspectFolder(t, home, "/proj/other"), name))
+		wantRefusalErr(t, withinTimeout(t, func() error { _, _, err := OpenByID(home, current, id, nil); return err }), id)
 	})
 }
 
-func wantRefusal(t *testing.T, home, current, id, path string) {
+func wantRefusal(t *testing.T, home, current, id string) {
 	t.Helper()
 	_, _, err := OpenByID(home, current, id, nil)
-	wantRefusalErr(t, err, path)
+	wantRefusalErr(t, err, id)
 }
 
-func wantRefusalErr(t *testing.T, err error, path string) {
+func wantRefusalErr(t *testing.T, err error, id string) {
 	t.Helper()
 	if err == nil {
 		t.Fatal("OpenByID succeeded, want a refusal")
 	}
-	if want := "codemeld: session " + path + " cannot be read"; !strings.HasPrefix(err.Error(), want) {
-		t.Fatalf("OpenByID error = %q, want it to start with %q", err, want)
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		t.Fatalf("OpenByID error wraps %#v", pathErr)
+	}
+	if want := "codemeld: session " + id + " cannot be read; in a terminal, look for " + id + ".json under ~/.codemeld/sessions"; err.Error() != want {
+		t.Fatalf("OpenByID error = %q, want %q", err, want)
+	}
+}
+
+func TestOpenByID_VersionRefusalCarriesNoVersionError(t *testing.T) {
+	const current = "/proj/current"
+	home := t.TempDir()
+	id := ids.NewV7()
+	doc := strings.Replace(sessionDoc(current, ""), `"schema_version":1`, `"schema_version":2`, 1)
+	writeFile(t, filepath.Join(inspectFolder(t, home, current), id+".json"), doc)
+
+	_, _, err := OpenByID(home, current, id, nil)
+	if err == nil {
+		t.Fatal("OpenByID of a newer version succeeded, want a refusal")
+	}
+	var versionErr *VersionError
+	if errors.As(err, &versionErr) {
+		t.Fatalf("OpenByID error wraps %#v", versionErr)
+	}
+	if want := "codemeld: session " + id + " has a format version this build cannot read; run 'codemeld sessions doctor " + id + "' in a terminal for the reason"; err.Error() != want {
+		t.Fatalf("OpenByID error = %q, want %q", err, want)
 	}
 }
 
@@ -179,10 +202,8 @@ func TestOpenByID_FindsTheSessionInTheCurrentOrOneOtherFolder(t *testing.T) {
 	if err == nil {
 		t.Fatal("OpenByID of an id in two other folders succeeded, want a refusal")
 	}
-	for _, folder := range []string{"/proj/a", "/proj/b"} {
-		if dir := filepath.Join(root, FolderDirName(folder)); !strings.Contains(err.Error(), dir) {
-			t.Fatalf("ambiguity error = %q, want it to name %s", err, dir)
-		}
+	if want := "codemeld: session " + twice + " is in more than one session folder, refusing to choose; in a terminal, look for " + twice + ".json under ~/.codemeld/sessions"; err.Error() != want {
+		t.Fatalf("ambiguity error = %q, want %q", err, want)
 	}
 
 	writeFile(t, filepath.Join(inspectFolder(t, home, current), twice+".json"), sessionDoc(current, ""))

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -86,6 +87,18 @@ func TestStartTUI_AttachedImageReachesProviderAndStore(t *testing.T) {
 	if !hasImageURLPart(userMsg.Parts) {
 		t.Fatalf("provider request user message parts = %+v, want an image_url data: URI part", userMsg.Parts)
 	}
+	realRoot, err := filepath.EvalSymlinks(projectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imagePath := filepath.Join(realRoot, "diagram.png")
+	imageAt := slices.IndexFunc(userMsg.Parts, func(p provider.ContentPart) bool { return p.Type == "image_url" })
+	if want := (provider.ContentPart{Type: "text", Text: `Attached image file: "` + imagePath + `"`}); imageAt == 0 || userMsg.Parts[imageAt-1] != want {
+		t.Fatalf("provider request user message parts = %+v, want %+v directly before the image", userMsg.Parts, want)
+	}
+	if got := ran.TranscriptText(); !strings.Contains(got, "[image: diagram.png (") || strings.Contains(got, imagePath) {
+		t.Fatalf("transcript = %q, want the image placeholder without the path %q", got, imagePath)
+	}
 
 	// The persisted record is a content-part user message with the data URI.
 	m := lastStoredUserMessage(t, store.Records())
@@ -94,6 +107,9 @@ func TestStartTUI_AttachedImageReachesProviderAndStore(t *testing.T) {
 	}
 	if !storedHasImageURL(m.Content.Parts()) {
 		t.Fatalf("persisted parts = %+v, want an image_url data URI part", m.Content.Parts())
+	}
+	if typed := m.Content.Parts()[0]; typed.Type != "text" || !strings.Contains(string(typed.Raw), "look at this") || strings.Contains(string(typed.Raw), imagePath) {
+		t.Fatalf("persisted typed text = %s, want the prompt without the image path", typed.Raw)
 	}
 }
 

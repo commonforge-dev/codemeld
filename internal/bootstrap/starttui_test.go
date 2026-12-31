@@ -3787,7 +3787,7 @@ func assertAskUserDefinition(t *testing.T, defs []provider.ToolDefinition) {
 const (
 	askUserQuestionsArgs = `{"questions":[` +
 		`{"id":"storage","prompt":"Where should sessions be stored?","options":[{"label":"Local disk","description":"Kept on this machine"},{"label":"Object store"}]},` +
-		`{"id":"name","prompt":"What should it be called?","context":"The name is the command users type.","options":[{"label":"run"},{"label":"go"}],"allow_custom":true}]}`
+		`{"id":"name","prompt":"What should it be called?","context":"The name is the command users type.","options":[{"label":"run"},{"label":"go"}]}]}`
 	askUserFinalAnswer = "stored on the object store"
 )
 
@@ -3967,6 +3967,89 @@ func TestStartTUI_AskUserDismissalContinuesTheSameTurn(t *testing.T) {
 	turn.assertContinuedWith(t, want)
 }
 
+func waitQuestionRows(t *testing.T, app *tui.App, screen tcell.SimulationScreen, position string, want ...string) {
+	t.Helper()
+	row := regexp.MustCompile(`^(?:\([ *]\)|\[[ x]\]) `)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var text string
+		onEventLoop(t, app, func() { text = simScreenText(screen) })
+		var got []string
+		for _, line := range strings.Split(text, "\n") {
+			if line = strings.Trim(line, " │║"); row.MatchString(line) {
+				got = append(got, line)
+			}
+		}
+		if strings.Contains(text, position) && slices.Equal(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("option rows = %q, want %q on %q:\n%s", got, want, position, text)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestStartTUI_AskUserOffersATypedAnswerAfterTheOptionsOfEveryQuestion(t *testing.T) {
+	const args = `{"questions":[` +
+		`{"id":"storage","prompt":"Where should sessions be stored?","options":[{"label":"Local disk"},{"label":"Object store"}]},` +
+		`{"id":"targets","prompt":"Which platforms?","options":[{"label":"Linux"},{"label":"macOS"}],"multi_select":true},` +
+		`{"id":"name","prompt":"What should it be called?","options":[{"label":"run"},{"label":"go"}]}]}`
+	var turns sync.WaitGroup
+	defer swapGoTurn(waitableGoTurn(&turns))()
+	client := toolThenContentClient(nil, provider.AskUserToolName, args, askUserFinalAnswer)
+	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
+
+	store := titledStore(t)
+	screen := tcell.NewSimulationScreen("UTF-8")
+	defer runLiveApp(t, screen, func(app *tui.App) {
+		press := func(keys ...tcell.Key) {
+			for _, key := range keys {
+				screen.InjectKey(key, 0, tcell.ModNone)
+			}
+		}
+		typeText := func(text string) {
+			for _, r := range text {
+				screen.InjectKey(tcell.KeyRune, r, tcell.ModNone)
+			}
+		}
+		if !submitOnEventLoop(t, app, "where should sessions live?") {
+			t.Fatal("wired submit rejected a plain prompt")
+		}
+
+		waitQuestionRows(t, app, screen, "Question 1 of 3", "( ) Local disk", "( ) Object store", "( ) Type your own answer")
+		press(tcell.KeyEnter)
+		waitQuestionRows(t, app, screen, "Question 1 of 3", "(*) Local disk", "( ) Object store", "( ) Type your own answer")
+		press(tcell.KeyDown, tcell.KeyDown, tcell.KeyEnter)
+		waitQuestionRows(t, app, screen, "Question 1 of 3", "( ) Local disk", "( ) Object store", "(*) Type your own answer")
+		typeText("tape")
+		press(tcell.KeyEnter)
+
+		waitQuestionRows(t, app, screen, "Question 2 of 3", "[ ] Linux", "[ ] macOS", "[ ] Type your own answer")
+		press(tcell.KeyEnter, tcell.KeyDown, tcell.KeyEnter, tcell.KeyDown, tcell.KeyEnter)
+		waitQuestionRows(t, app, screen, "Question 2 of 3", "[x] Linux", "[x] macOS", "[x] Type your own answer")
+		typeText("BSD")
+		press(tcell.KeyEnter)
+
+		waitQuestionRows(t, app, screen, "Question 3 of 3", "( ) run", "( ) go", "( ) Type your own answer")
+		press(tcell.KeyCtrlS)
+		waitScreen(t, app, screen, askUserFinalAnswer, true)
+		turns.Wait()
+	})()
+	if err := StartTUI(context.Background(), indicatorTurnResult(t, store), io.Discard); err != nil {
+		t.Fatalf("StartTUI error: %v", err)
+	}
+
+	want := `{"answers":[` +
+		`{"id":"storage","prompt":"Where should sessions be stored?","selected":[],"custom":"tape"},` +
+		`{"id":"targets","prompt":"Which platforms?","selected":["Linux","macOS"],"custom":"BSD"},` +
+		`{"id":"name","prompt":"What should it be called?","selected":[]}]}`
+	toolMsgs := messagesByRole(sessions.New(store.Path(), readSessionFile(t, store.Path())), "tool")
+	if len(toolMsgs) != 1 || toolMsgs[0].Content.Text() != want {
+		t.Fatalf("durable tool messages = %+v, want one\n%s", toolMsgs, want)
+	}
+}
+
 const (
 	askUserFirstContext  = "Sessions are replayed on /resume, so where they live decides what survives a restart."
 	askUserSecondContext = "An object store is a remote blob service; local disk keeps everything on this machine."
@@ -3978,7 +4061,7 @@ const (
 	askUserSecondArgs = `{"questions":[` +
 		`{"id":"storage","prompt":"Where should sessions be stored?","context":"` + askUserSecondContext + `",` +
 		`"options":[{"label":"Local disk","description":"Kept on this machine"},{"label":"Object store","description":"A remote blob service"}]},` +
-		`{"id":"name","prompt":"What should it be called?","context":"` + askUserNameContext + `","options":[{"label":"run"},{"label":"go"}],"allow_custom":true}]}`
+		`{"id":"name","prompt":"What should it be called?","context":"` + askUserNameContext + `","options":[{"label":"run"},{"label":"go"}]}]}`
 )
 
 func TestStartTUI_AskUserContextClarificationAndRecordSurviveTheWholeTurn(t *testing.T) {
@@ -5037,6 +5120,181 @@ func TestStartTUI_SkippedSkillsWarnAfterTheBannerOnEveryStart(t *testing.T) {
 	}
 }
 
+type skillsManagerRun struct {
+	t      *testing.T
+	app    *tui.App
+	screen tcell.SimulationScreen
+	store  *sessions.Store
+}
+
+func startSkillsManager(t *testing.T, home, project string) *skillsManagerRun {
+	t.Helper()
+	r := &skillsManagerRun{t: t, screen: tcell.NewSimulationScreen("UTF-8"), store: mkStore(t)}
+	result := indicatorTurnResult(t, r.store)
+	result.Home, result.LaunchDir, result.ProjectRoot = home, project, project
+	apps, finished := make(chan *tui.App, 1), make(chan error, 1)
+	t.Cleanup(swapRunApp(func(a *tui.App) error {
+		a.SetScreenFactoryForTest(func() (tcell.Screen, error) { return r.screen, nil })
+		apps <- a
+		return a.Run()
+	}))
+	go func() { finished <- StartTUI(context.Background(), result, io.Discard) }()
+	select {
+	case r.app = <-apps:
+	case err := <-finished:
+		t.Fatalf("StartTUI returned before running the app: %v", err)
+	}
+	t.Cleanup(func() {
+		r.app.Stop()
+		if err := <-finished; err != nil {
+			t.Errorf("StartTUI: %v", err)
+		}
+	})
+	onEventLoop(t, r.app, func() { r.screen.SetSize(300, 60) })
+	return r
+}
+
+func (r *skillsManagerRun) press(keys ...tcell.Key) {
+	for _, k := range keys {
+		r.screen.InjectKey(k, 0, tcell.ModNone)
+	}
+}
+
+func (r *skillsManagerRun) open() {
+	for _, c := range "/skills" {
+		r.screen.InjectKey(tcell.KeyRune, c, tcell.ModNone)
+	}
+	r.press(tcell.KeyEnter)
+}
+
+func (r *skillsManagerRun) awaitBox(title string, want ...string) {
+	r.t.Helper()
+	var text string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		onEventLoop(r.t, r.app, func() { text = simScreenText(r.screen) })
+		lines := strings.Split(text, "\n")
+		if !strings.Contains(lines[0], " "+title+" ") {
+			continue
+		}
+		var box []string
+		for _, line := range lines[1:] {
+			if row := strings.TrimRight(strings.Trim(line, "║"), " "); strings.HasPrefix(line, "║") && row != "" {
+				box = append(box, row)
+			}
+		}
+		if slices.Equal(box, want) {
+			return
+		}
+	}
+	r.t.Fatalf("screen =\n%s\nwant the %q box to hold\n%s", text, title, strings.Join(want, "\n"))
+}
+
+func TestStartTUISkillsManager(t *testing.T) {
+	t.Run("browse", func(t *testing.T) {
+		home, project := t.TempDir(), t.TempDir()
+		global, local := filepath.Join(home, ".codemeld", "skills"), filepath.Join(project, ".codemeld", "skills")
+		writeSkill(t, global, "deploy", "description: Global deploy\n")
+		writeSkill(t, global, "fallback", "description: Global fallback\n")
+		writeSkill(t, global, "mismatch", "name: other\ndescription: Mismatched\n")
+		writeSkill(t, global, "zeta", "description: Last\n")
+		writeSkill(t, local, "alpha", "description: First\ndisable-model-invocation: true\n")
+		writeSkill(t, local, "deploy", "description: Project deploy\n")
+		writeSkill(t, local, "fallback", "description: \" \"\n")
+		r := startSkillsManager(t, home, project)
+
+		if err := os.RemoveAll(filepath.Join(local, "deploy")); err != nil {
+			t.Fatalf("remove skill after startup: %v", err)
+		}
+		writeSkill(t, global, "zeta", "description: Edited after startup\n")
+		writeSkill(t, global, "late", "description: Added after startup\n")
+
+		list := []string{
+			"Global: " + global,
+			"Project: " + local,
+			"Install from folder",
+			"Install from GitHub",
+			"Rescan skills",
+			"alpha (project) - active",
+			"deploy (project) - active",
+			"deploy (global) - shadowed",
+			"fallback (global) - active",
+			"zeta (global) - active",
+			"Not loaded",
+			"  " + local + "/fallback",
+			"    description is missing or blank",
+			"  " + global + "/mismatch",
+			"    declared name differs from folder name; rename the folder or the name so they match",
+		}
+		r.open()
+		r.awaitBox("skills", list...)
+		if disk := diskSlashCommands(t, readSessionFile(t, r.store.Path())); len(disk) != 1 || disk[0].Name != "skills" || disk[0].Outcome != "success" || len(disk[0].Args) != 0 {
+			t.Fatalf("saved slash commands while the picker is open = %+v, want one bare /skills success", disk)
+		}
+
+		r.press(tcell.KeyEnter)
+		r.awaitBox("skill", "Name: alpha", "Scope: project", "Status: active", "Description: First",
+			"File: "+local+"/alpha/SKILL.md", "slash command only")
+		r.press(tcell.KeyEscape, tcell.KeyDown, tcell.KeyEnter)
+		r.awaitBox("skill", "Name: deploy", "Scope: project", "Status: active", "Description: Project deploy",
+			"File: "+local+"/deploy/SKILL.md")
+		r.press(tcell.KeyEscape, tcell.KeyDown, tcell.KeyEnter)
+		r.awaitBox("skill", "Name: deploy", "Scope: global", "Status: shadowed",
+			"Reason: the project has its own skill with that name. To use both, rename the folder ~/.codemeld/skills/deploy and its name line.",
+			"Description: Global deploy", "File: "+global+"/deploy/SKILL.md")
+		r.press(tcell.KeyEscape, tcell.KeyDown, tcell.KeyDown, tcell.KeyEnter)
+		r.awaitBox("skill", "Name: zeta", "Scope: global", "Status: active", "Description: Last", "File: "+global+"/zeta/SKILL.md")
+		r.press(tcell.KeyEscape)
+		r.awaitBox("skills", list...)
+
+		var transcript string
+		var records int
+		onEventLoop(t, r.app, func() { transcript, records = r.app.TranscriptText(), len(slashCmds(t, r.store)) })
+		if strings.Contains(transcript, "Global deploy") || strings.Contains(transcript, "shadowed") || records != 1 {
+			t.Fatalf("records = %d, transcript:\n%s\nwant one command record and no skill details", records, transcript)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		home, project := t.TempDir(), t.TempDir()
+		r := startSkillsManager(t, home, project)
+		r.open()
+		r.awaitBox("skills",
+			"Global: "+home+"/.codemeld/skills",
+			"Project: "+project+"/.codemeld/skills",
+			"No skills are installed. Skills live in ~/.codemeld/skills (every project) and .codemeld/skills (this project).",
+			"Install from folder",
+			"Install from GitHub",
+			"Rescan skills")
+	})
+
+	t.Run("fatal root", func(t *testing.T) {
+		home, project := t.TempDir(), t.TempDir()
+		global, local := filepath.Join(home, ".codemeld", "skills"), filepath.Join(project, ".codemeld", "skills")
+		if err := os.MkdirAll(filepath.Dir(global), 0o755); err != nil {
+			t.Fatalf("create state folder: %v", err)
+		}
+		if err := os.WriteFile(global, nil, 0o644); err != nil {
+			t.Fatalf("write skills file: %v", err)
+		}
+		writeSkill(t, local, "deploy", "description: Project deploy\n")
+		r := startSkillsManager(t, home, project)
+		r.open()
+		r.awaitBox("skills",
+			"Global: "+global,
+			"Project: "+local,
+			"No skills are active because a skills folder could not be loaded. See Not loaded.",
+			"Install from folder",
+			"Install from GitHub",
+			"Rescan skills",
+			"deploy (project)",
+			"Not loaded",
+			"  "+global,
+			"    the skills folder could not be read")
+		r.press(tcell.KeyEnter)
+		r.awaitBox("skill", "Name: deploy", "Scope: project", "Status: not active", "Description: Project deploy", "File: "+local+"/deploy/SKILL.md")
+	})
+}
+
 const (
 	toolLessModelID = "tencent/hy-mt2-30b-a3b"
 	toolfulModelID  = "openai/gpt-5.5"
@@ -5685,7 +5943,7 @@ func captureSettingsDeps(t *testing.T) *tui.SettingsDeps {
 	t.Helper()
 	var captured tui.SettingsDeps
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		captured = production(app, cache, active, authorizer, writable, loaded)
 		return captured
 	}
@@ -6628,6 +6886,39 @@ func TestStartTUI_SandboxPillFollowsModeSwitch(t *testing.T) {
 	}
 }
 
+func TestStartTUI_NarrowTerminalShortensTheStatusLine(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	swapResolveExecutionCapability(t, constrainedLaunch)
+	result := &BootstrapResult{
+		Home:      t.TempDir(),
+		LaunchDir: "/data/vcs/codemeld/main",
+		Session:   mkStore(t),
+		Model:     model.NewActiveState(&model.Selection{Provider: "openai-chatgpt", ID: "gpt-5.5", Effort: "medium"}, model.SourceResume),
+	}
+	screen := tcell.NewSimulationScreen("UTF-8")
+	defer runLiveApp(t, screen, func(app *tui.App) {
+		onEventLoop(t, app, func() { screen.SetSize(60, 25) })
+		const want = "  CG   gpt-5.5   medium   codemeld/main   sandbox: on"
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			var text string
+			onEventLoop(t, app, func() { text = simScreenText(screen) })
+			for line := range strings.SplitSeq(text, "\n") {
+				if strings.TrimRight(line, " ") == want {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no row reads %q\n%s", want, text)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})()
+	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
+		t.Fatalf("StartTUI error: %v", err)
+	}
+}
+
 func settingsFileLaunch(t *testing.T) (*BootstrapResult, rereadFixture) {
 	t.Helper()
 	t.Setenv("TMPDIR", t.TempDir())
@@ -6695,7 +6986,9 @@ func TestStartTUI_BrokenSettingsFileRefusesAndRecordsUntilFixed(t *testing.T) {
 	result, f := settingsFileLaunch(t)
 	recorded := swapRecordedCapabilities(t)
 
-	defer runLiveApp(t, tcell.NewSimulationScreen("UTF-8"), func(app *tui.App) {
+	screen := tcell.NewSimulationScreen("UTF-8")
+	defer runLiveApp(t, screen, func(app *tui.App) {
+		onEventLoop(t, app, func() { screen.SetSize(300, 25) })
 		requireRecordedCapability(t, recorded, enforce.Constrained)
 		waitForStatusLine(t, app, "sandbox: on")
 
@@ -6976,7 +7269,7 @@ func captureLiveBlocked(t *testing.T) func() *permissions.BlockedPaths {
 	t.Helper()
 	var blocked atomic.Pointer[permissions.BlockedPaths]
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		blocked.Store(a.blocked)
 		return production(app, cache, active, a, writable, loaded)
 	}
@@ -8005,58 +8298,6 @@ func TestStartTUI_SkillSlashCommandSendsExpandedBodyAsUserTurn(t *testing.T) {
 	}
 }
 
-func TestStartTUI_SkillsPanelShowsTheRunsSkillsWithoutRescanning(t *testing.T) {
-	store := mkStore(t)
-	result := skillTurnResult(t, store)
-	globalSkills := filepath.Join(result.Home, ".codemeld", "skills")
-	projectSkills := filepath.Join(result.ProjectRoot, ".codemeld", "skills")
-	writeSkillBody(t, globalSkills, "my-skill", "Global copy")
-
-	screen := tcell.NewSimulationScreen("UTF-8")
-	var rendered string
-	defer runLiveApp(t, screen, func(app *tui.App) {
-		onEventLoop(t, app, func() { screen.SetSize(300, 60) })
-		for _, dir := range []string{globalSkills, projectSkills} {
-			if err := os.RemoveAll(dir); err != nil {
-				t.Fatalf("remove %s: %v", dir, err)
-			}
-		}
-		if !submitOnEventLoop(t, app, "/skills") {
-			t.Fatal("installed submit rejected /skills")
-		}
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			onEventLoop(t, app, func() { rendered = simScreenText(screen) })
-			if strings.Contains(rendered, "Not loaded") {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("the skills panel never rendered\n%s", rendered)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	})()
-
-	if err := StartTUI(context.Background(), result, io.Discard); err != nil {
-		t.Fatalf("StartTUI error: %v", err)
-	}
-	for _, want := range []string{
-		"my-skill (project)",
-		filepath.Join(projectSkills, "my-skill", "SKILL.md"),
-		"slashy (project)",
-		"7zip (global)",
-		filepath.Join(globalSkills, "my-skill"),
-		"the project has its own skill with that name",
-	} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("skills panel lacks %q\n%s", want, rendered)
-		}
-	}
-	if cmds := slashCmds(t, store); len(cmds) != 1 || cmds[0].Name != "skills" || cmds[0].Outcome != "success" {
-		t.Fatalf("slash_command events = %+v, want one {skills, success}", cmds)
-	}
-}
-
 func TestStartTUI_SkillBodyHeldDuringBusyTurnDrainsLiterally(t *testing.T) {
 	var turns sync.WaitGroup
 	defer swapGoTurn(waitableGoTurn(&turns))()
@@ -9047,7 +9288,7 @@ func captureStartedAuthorizer(t *testing.T) **productionAuthorizer {
 	t.Helper()
 	var captured *productionAuthorizer
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		captured = authorizer
 		return production(app, cache, active, authorizer, writable, loaded)
 	}
@@ -9735,5 +9976,208 @@ func TestStartTUI_ClearDropsAHeldChildModelPrompt(t *testing.T) {
 	want := []events.QueuedPromptDiscarded{{Text: childModelPrompt, Reason: "interrupted"}}
 	if got := decodeStoreEvents[events.QueuedPromptDiscarded](t, prior, events.KindQueuedPromptDiscarded); !slices.Equal(got, want) {
 		t.Fatalf("prior discard events = %+v, want %+v", got, want)
+	}
+}
+
+func launchLocalLayer(t *testing.T, steps FreshSteps, root string) *BootstrapResult {
+	t.Helper()
+	store := mkStore(t)
+	steps.InitMode = DefaultFreshSteps(io.Discard, io.Discard).InitMode
+	steps.EnsureFreshSession = func(string, string) (*sessions.Store, error) { return store, nil }
+	res, err := RunFresh(context.Background(), root, steps)
+	if err != nil {
+		t.Fatalf("RunFresh: %v", err)
+	}
+	return res
+}
+
+func openProjectModeRow(t *testing.T, app *tui.App, screen tcell.SimulationScreen, row string, sources ...string) {
+	t.Helper()
+	if !submitOnEventLoop(t, app, "/settings") {
+		t.Fatal("/settings rejected")
+	}
+	onEventLoop(t, app, func() {
+		screen.SetSize(80, 24)
+		app.ShowSettingsTabForTest()
+	})
+	screen.InjectKey(tcell.KeyRune, '/', tcell.ModNone)
+	for _, r := range "default mode" {
+		screen.InjectKey(tcell.KeyRune, r, tcell.ModNone)
+	}
+	waitScreen(t, app, screen, "filter: default mode", true)
+	waitScreen(t, app, screen, "default mode and lock          "+row, true)
+	screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	waitScreen(t, app, screen, "save local l   esc back", true)
+	var text string
+	onEventLoop(t, app, func() { text = simScreenText(screen) })
+	unwrap := strings.NewReplacer("║", "", "│", "", " ", "", "\n", "")
+	for _, source := range sources {
+		if !strings.Contains(unwrap.Replace(text), unwrap.Replace(source)) {
+			t.Fatalf("the choices lack %q:\n%s", source, text)
+		}
+	}
+}
+
+func closeSettings(t *testing.T, app *tui.App) {
+	t.Helper()
+	onEventLoop(t, app, func() {
+		app.HandleEsc()
+		app.HandleEsc()
+	})
+}
+
+func fileText(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "(absent)"
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestStartTUI_ProjectModeRowWritesTheChosenFileForTheNextLaunch(t *testing.T) {
+	const local = "# mine\nmode: # start\n  default: plan # reading first\n"
+	var order []string
+	steps, _, root := localLayerFixture(t, &order, true, map[string]string{"settings.local.yaml": local})
+	sharedPath, localPath := filepath.Join(root, ".codemeld", "settings.yaml"), filepath.Join(root, ".codemeld", "settings.local.yaml")
+	const locked = "mode:\n  locked: true\n"
+	const unlockedLocal = local + "  locked: false\n"
+
+	t.Run("shared lock, created file", func(t *testing.T) {
+		res := launchLocalLayer(t, steps, root)
+		app, screen := startRunningOnScreen(t, res)
+		openProjectModeRow(t, app, screen, "plan (local), not locked (default) ›",
+			"now plan: local, "+localPath, "now not locked: default, set in no file")
+		for range 3 {
+			screen.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
+		}
+		screen.InjectKey(tcell.KeyRune, 'a', tcell.ModNone)
+		waitScreen(t, app, screen, "Save for the team: lock", true)
+		if got := fileText(t, sharedPath); got != "(absent)" {
+			t.Fatalf("shared file before the confirmation = %q", got)
+		}
+		screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+		waitScreen(t, app, screen, "Save for the team", false)
+		if got := fileText(t, sharedPath); got != locked {
+			t.Fatalf("shared file = %q, want %q", got, locked)
+		}
+		if got := fileText(t, localPath); got != local {
+			t.Fatalf("local file = %q, want it unchanged", got)
+		}
+		var notice string
+		onEventLoop(t, app, func() { notice = app.NoticeText() })
+		want := "mode.locked: true saved in " + sharedPath + "; it applies at the next launch, unless settings.local.yaml sets it too\n" +
+			"created " + sharedPath + " — this file will mark the launch directory as a project root if discovery.boundary is later set to project-root"
+		if notice != want {
+			t.Fatalf("notice = %q, want %q", notice, want)
+		}
+		waitScreen(t, app, screen, "plan (local), not locked (default) ›", true)
+		closeSettings(t, app)
+		if accepted, notice, _ := submitModeCommand(t, app, "/mode build"); !accepted {
+			t.Fatalf("/mode build refused with %q, want the lock to wait for the next launch", notice)
+		}
+	})
+
+	t.Run("local unlock", func(t *testing.T) {
+		app, screen := startRunningOnScreen(t, launchLocalLayer(t, steps, root))
+		openProjectModeRow(t, app, screen, "plan (local), locked (project) ›",
+			"now plan: local, "+localPath, "now locked: project, "+sharedPath)
+		for range 4 {
+			screen.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
+		}
+		screen.InjectKey(tcell.KeyRune, 'l', tcell.ModNone)
+		waitScreen(t, app, screen, "save local l   esc back", false)
+		if got := fileText(t, localPath); got != unlockedLocal {
+			t.Fatalf("local file = %q, want %q", got, unlockedLocal)
+		}
+		if got := fileText(t, sharedPath); got != locked {
+			t.Fatalf("shared file = %q, want it unchanged", got)
+		}
+		var notice string
+		onEventLoop(t, app, func() { notice = app.NoticeText() })
+		if want := "mode.locked: false saved in " + localPath + "; it applies at the next launch"; notice != want {
+			t.Fatalf("notice = %q, want %q", notice, want)
+		}
+		closeSettings(t, app)
+		assertModeCommandRefused(t, app, "/mode build")
+	})
+
+	t.Run("local start mode, shared lock overridden", func(t *testing.T) {
+		res := launchLocalLayer(t, steps, root)
+		app, screen := startRunningOnScreen(t, res)
+		openProjectModeRow(t, app, screen, "plan (local), not locked (local) ›",
+			"now plan: local, "+localPath, "now not locked: local, "+localPath)
+		screen.InjectKey(tcell.KeyDown, 0, tcell.ModNone)
+		screen.InjectKey(tcell.KeyRune, 'l', tcell.ModNone)
+		waitScreen(t, app, screen, "save local l   esc back", false)
+		if got, want := fileText(t, localPath), strings.Replace(unlockedLocal, "default: plan", "default: build", 1); got != want {
+			t.Fatalf("local file = %q, want %q", got, want)
+		}
+		if m, _ := res.Mode.(*mode.ActiveState).Current(); m != mode.Plan {
+			t.Fatalf("running mode = %q, want plan until the next launch", m)
+		}
+		closeSettings(t, app)
+		if accepted, notice, _ := submitModeCommand(t, app, "/mode auto-edits"); !accepted {
+			t.Fatalf("/mode refused with %q, want the local unlock to win", notice)
+		}
+	})
+
+	if m, _ := launchLocalLayer(t, steps, root).Mode.(*mode.ActiveState).Current(); m != mode.Build {
+		t.Fatalf("next launch starts in %q, want build", m)
+	}
+}
+
+func TestStartTUI_ProjectModeRowWritesNothingInAnUntrustedProject(t *testing.T) {
+	const shared = "mode:\n  default: plan\n  locked: true\n"
+	var order []string
+	steps, _, root := localLayerFixture(t, &order, false, map[string]string{"settings.yaml": shared})
+	app, screen := startRunningOnScreen(t, launchLocalLayer(t, steps, root))
+	openProjectModeRow(t, app, screen, "build (default), not locked (default) ›",
+		"now build: default, set in no file", "now not locked: default, set in no file")
+	screen.InjectKey(tcell.KeyRune, 'a', tcell.ModNone)
+	screen.InjectKey(tcell.KeyRune, 'l', tcell.ModNone)
+	waitScreen(t, app, screen, "save local l   esc back", false)
+	var notice string
+	onEventLoop(t, app, func() { notice = app.NoticeText() })
+	if want := "refused: project settings are not available for this launch (no approved project root); nothing written"; notice != want {
+		t.Fatalf("notice = %q, want %q", notice, want)
+	}
+	if got := fileText(t, filepath.Join(root, ".codemeld", "settings.yaml")); got != shared {
+		t.Fatalf("shared file = %q, want it unchanged", got)
+	}
+	if got := fileText(t, filepath.Join(root, ".codemeld", "settings.local.yaml")); got != "(absent)" {
+		t.Fatalf("local file = %q, want none", got)
+	}
+}
+
+func TestProjectModeSettings_SharedWriteNoticesUnderProjectRootDiscovery(t *testing.T) {
+	root := t.TempDir()
+	cache, err := config.NewCache(map[string]any{"discovery": map[string]any{"boundary": "project-root"}}, root, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".codemeld", "settings.yaml")
+	m := projectModeSettings(cache, root, true, nil)
+	saved := "mode.default: auto_edits saved in " + path + "; it applies at the next launch, unless settings.local.yaml sets it too"
+	marker := "\ncreated " + path + " — this file now marks the launch directory as a project root"
+	if got := m.SetDefault("auto_edits", false); got != saved+marker {
+		t.Fatalf("notice for the created file = %q, want %q", got, saved+marker)
+	}
+	if got := m.SetDefault("auto_edits", false); got != saved {
+		t.Fatalf("notice for the existing file = %q, want %q", got, saved)
+	}
+	const broken = "mode: [\n"
+	if err := os.WriteFile(path, []byte(broken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := m.SetLocked(true, false), "couldn't update "+path+": reread_parse_error"; got != want {
+		t.Fatalf("notice for an unreadable file = %q, want %q", got, want)
+	}
+	if got := fileText(t, path); got != broken {
+		t.Fatalf("failed write changed the file to %q", got)
 	}
 }

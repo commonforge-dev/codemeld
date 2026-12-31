@@ -139,7 +139,7 @@ func newSessionsCommand(stdout, stderr io.Writer) *ucli.Command {
 					"is reported with the security_halted turn_terminal that closed its round.\n\n" +
 					"A sandbox_write_refused finding (a warning) names a write the sandbox likely\n" +
 					"refused while a command failed: the folder to allow, the environment variable\n" +
-					"that names it, and the fix (/settings, settings tab, writable folders,\n" +
+					"that names it, and the fix (/settings, permissions tab, writable folders,\n" +
 					"press a). A refusal no folder can fix gives its reason instead.\n\n" +
 					"Two findings describe an incomplete agent turn. A turn_terminal recording any\n" +
 					"outcome other than completed or cancelled is an error, named by its turn and\n" +

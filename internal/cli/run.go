@@ -453,5 +453,17 @@ func denialAdvice(call bootstrap.DeniedCall) string {
 		}
 		return "to authorize this exceptional action in sandboxed Auto edits, run codemeld interactively or restart with --prompt-for-approval and explicitly allow it once; saved grants are not used for this action by the current implementation."
 	}
+	switch call.Case {
+	case bootstrap.DenialWebSearch:
+		return "to authorize, run codemeld interactively or restart with --prompt-for-approval, and choose Allow across all projects; a permission grant in .codemeld/settings.local.yaml does not allow web_search."
+	case bootstrap.DenialFreshFetch:
+		return "to authorize, run codemeld interactively or restart with --prompt-for-approval, and allow it once; saved grants are not used for a web_fetch to a non-default port or after a redirect that changes the scheme or port."
+	case bootstrap.DenialHistoryStore:
+		return "to authorize, run codemeld interactively or restart with --prompt-for-approval, and allow it once; in Auto edits, saved grants are not used for a change to a protected history store such as .git or .hg, or for any file change when codemeld cannot work out where that store is."
+	case bootstrap.DenialBrokenSettings:
+		return "to authorize, fix the broken settings file and start the run again; until it is fixed, saved grants are not used for sandboxed commands in Plan or Auto edits."
+	case bootstrap.DenialUnapprovedProject:
+		return "to authorize, run codemeld interactively, or add a permission grant to .codemeld/settings.local.yaml, then start codemeld interactively in this project once and answer yes when it asks whether to trust the folder; until then, codemeld run ignores that file."
+	}
 	return "to authorize, grant the command/tool (a permission grant in .codemeld/settings.local.yaml) or run codemeld interactively."
 }

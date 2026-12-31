@@ -2,8 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
+
+	"github.com/rivo/uniseg"
 
 	"codemeld.dev/codemeld/internal/events"
 	"codemeld.dev/codemeld/internal/sessions"
@@ -34,6 +37,7 @@ type queuedPrompt struct {
 	receipt         PendingReceipt
 	literal         bool
 	child           *ChildModel
+	notice          string
 }
 
 type PendingReceipt interface {
@@ -73,6 +77,7 @@ func (a *App) holdPrompt(text string, parts []sessions.ContentPart, receipt Pend
 		receipt: receipt,
 		literal: a.literalHold,
 		child:   child,
+		notice:  a.child.notice,
 	})
 	a.suppressNextEcho = true
 	a.renderQueue()
@@ -236,7 +241,7 @@ func (a *App) turnEnded(outcome string) {
 func (a *App) dispatchQueuedFront() {
 	n := len(a.queued)
 	for len(a.queued) > 0 && a.queued[0].discardAppended {
-		a.Append(neverSentPrefix + queuedPromptSummary(a.queued[0]))
+		a.Append(neverSentPrefix + queuedPromptSummary(a.queued[0], math.MaxInt))
 		a.queued = a.queued[1:]
 	}
 	if len(a.queued) < n {
@@ -265,12 +270,12 @@ func (a *App) dispatchQueuedFront() {
 }
 
 func (a *App) submitQueued(p queuedPrompt) bool {
-	a.child.choice = p.child
-	defer func() { a.child.choice = nil }()
-	if p.literal {
-		return a.SubmitLiteral(p.text)
-	}
-	return a.submit(p.text, p.parts...)
+	return a.submitWithNotice(p.child, p.notice, func() bool {
+		if p.literal {
+			return a.SubmitLiteral(p.text)
+		}
+		return a.submit(p.text, p.parts...)
+	})
 }
 
 func (a *App) discardQueued(reason string) {
@@ -295,7 +300,7 @@ func (a *App) discardQueued(reason string) {
 			break
 		}
 		a.queued = a.queued[1:]
-		a.Append(neverSentPrefix + queuedPromptSummary(p))
+		a.Append(neverSentPrefix + queuedPromptSummary(p, math.MaxInt))
 	}
 	a.renderQueue()
 }
@@ -321,16 +326,20 @@ func (a *App) recallQueuedPrompt() bool {
 	return true
 }
 
-func (a *App) renderQueue() {
+func (a *App) setQueueRows(width int) {
 	rows := make([]string, len(a.queued))
 	for i, p := range a.queued {
 		prefix := queuedRowPrefix
 		if p.sending {
 			prefix = sendingRowPrefix
 		}
-		rows[i] = prefix + queuedPromptSummary(p)
+		rows[i] = prefix + queuedPromptSummary(p, width-len(prefix))
 	}
 	a.queueRows.SetText(strings.Join(rows, "\n"))
+}
+
+func (a *App) renderQueue() {
+	a.setQueueRows(math.MaxInt)
 	a.root.ResizeItem(a.queueRows, len(a.queued), 0)
 	hint := ""
 	if a.newestQueued() >= 0 {
@@ -339,8 +348,11 @@ func (a *App) renderQueue() {
 	a.input.setQueueHint(hint)
 }
 
-func queuedPromptSummary(p queuedPrompt) string {
+func queuedPromptSummary(p queuedPrompt, width int) string {
 	var fields []string
+	if p.child != nil {
+		fields = append(fields, childModelNote(*p.child, width))
+	}
 	if text := strings.Join(strings.Fields(p.text), " "); text != "" {
 		fields = append(fields, text)
 	}
@@ -349,8 +361,17 @@ func queuedPromptSummary(p queuedPrompt) string {
 	} else if len(p.parts) > 1 {
 		fields = append(fields, fmt.Sprintf("[%d images]", len(p.parts)))
 	}
-	if p.child != nil {
-		fields = append(fields, fmt.Sprintf("[child agents: %s/%s at %s]", p.child.Provider, p.child.ID, p.child.Effort))
-	}
 	return strings.Join(fields, " ")
+}
+
+func childModelNote(m ChildModel, width int) string {
+	before, after := "[agents: "+providerCode(m.Provider)+"/", " "+m.Effort+"]"
+	room := width - uniseg.StringWidth(before+after)
+	if uniseg.StringWidth(m.ID) <= room {
+		return before + m.ID + after
+	}
+	if room < 2 {
+		return "[agents: " + m.Effort + "]"
+	}
+	return before + truncateCells(m.ID, room-1) + "…" + after
 }

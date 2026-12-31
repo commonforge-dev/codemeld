@@ -342,6 +342,7 @@ func TestValidate_Accepts(t *testing.T) {
 		{"system_one off", `system_one: "off"`},
 		{"system_one jev on openrouter", `system_one: openrouter:typesafe/jev-1.13`},
 		{"system_one jev on venice", `system_one: venice:jev-latest`},
+		{"system_one liquid d1.3 on openrouter", `system_one: openrouter:liquid/d1.3`},
 		{"system_one liquid d1, retired but still loads", `system_one: openrouter:liquid/d1`},
 		{"skill_child_models empty list", `skill_child_models: []`},
 		{"skill_child_models one entry", "skill_child_models:\n  - {skill: review-code, sha256: " + skillSHA + ", provider: openai, id: gpt-x, effort: high}\n"},

@@ -3931,7 +3931,7 @@ func askUserCall(args string) turn.AssembledToolCall {
 const askUserValidArgs = `{"questions":[` +
 	`{"id":"storage","prompt":"Where should sessions be stored?","context":"Sessions are replayed on /resume.\nWhere they live decides what survives a restart.",` +
 	`"options":[{"label":"Local disk","description":"Fast, lost with the machine"},{"label":"Object store"}]},` +
-	`{"id":"targets","prompt":"Which platforms?","options":[{"label":"Linux"},{"label":"macOS"}],"multi_select":true,"allow_custom":true}]}`
+	`{"id":"targets","prompt":"Which platforms?","options":[{"label":"Linux"},{"label":"macOS"}],"multi_select":true}]}`
 
 func TestProductionDispatcher_AskUserPlansAsAnOrdinarySerialCall(t *testing.T) {
 	d := dispatcherFor(t, tools.NewRegistry(), &fakeDispatchRunner{}, &recordingAuthorizer{decision: allow()})
@@ -9661,6 +9661,85 @@ func TestGeneralAgentBinding_ChildAuthorizerCarriesTheLaunchSelfTest(t *testing.
 	}
 	if auth, _ := child(t, nil, true); auth.executionConstrained {
 		t.Fatal("a child with no launch confinement was marked constrained")
+	}
+}
+
+func TestGeneralAgentBinding_ChildInAutoEditsRunsASavedCommandOutside(t *testing.T) {
+	for _, tc := range []struct {
+		child, parent      mode.Mode
+		outside, sandboxed []string
+	}{
+		{mode.AutoEdits, mode.Plan, []string{"mise run check"}, []string{"touch x"}},
+		{mode.Plan, mode.AutoEdits, nil, []string{"mise run check", "touch x"}},
+	} {
+		t.Run(string(tc.child), func(t *testing.T) {
+			conf := savedOutsideConfinement(t, tc.parent, "mise run check")
+			inner := &confineInner{}
+			prev := newChildToolRunner
+			newChildToolRunner = func() cmdrunner.Runner { return inner }
+			t.Cleanup(func() { newChildToolRunner = prev })
+			home, store := t.TempDir(), mkStore(t)
+			binding := generalAgentBinding{parent: &parentTurnHolder{}, notices: &recordingNotices{}, confinement: conf}
+			deps := binding.deps(tools.NewRegistry(), emptyCache(t, conf.projectRoot), func() *sessions.Store { return store }, home, conf.projectRoot,
+				mustProtectedStatePolicy(t, home, conf.projectRoot, nil))
+			child := deps.NewDispatcher(permissions.ModeContext{Mode: string(tc.child), ChildAgent: true, ChildInvocationID: ids.NewV7()})
+
+			res, err := child.Dispatch(context.Background(), bashCall("c1", "mise run check; touch x"))
+			if err != nil || res.Denied {
+				t.Fatalf("Dispatch = %+v, %v; want the call run", res, err)
+			}
+			var outside, sandboxed []string
+			for _, spec := range inner.execs {
+				outside = append(outside, strings.Join(spec.Argv, " "))
+			}
+			for _, spec := range inner.bounded {
+				sandboxed = append(sandboxed, strings.Join(append([]string{filepath.Base(spec.Argv[2])}, spec.Argv[3:]...), " "))
+			}
+			if len(inner.pipelines) != 0 || !slices.Equal(outside, tc.outside) || !slices.Equal(sandboxed, tc.sandboxed) {
+				t.Fatalf("pipelines %d, outside %q, sandboxed %q; want none, %q, %q", len(inner.pipelines), outside, sandboxed, tc.outside, tc.sandboxed)
+			}
+		})
+	}
+}
+
+func TestGeneralAgentBinding_ChildsRefusedCommandRunsOnceAndAsksNothing(t *testing.T) {
+	for _, m := range []mode.Mode{mode.AutoEdits, mode.Build} {
+		for _, parent := range []string{"interactive", "unattended"} {
+			t.Run(string(m)+"/"+parent, func(t *testing.T) {
+				conf := savedOutsideConfinement(t, m)
+				if parent == "unattended" {
+					conf.outside = nil
+				}
+				refused := []refusal{{Host: "a.test", Port: "80", Reason: "not approved (no one to ask)"}}
+				swapInvocationRefusals(t, refused, refused)
+				inner := &confineInner{exitCode: 1, stderr: []byte("boom")}
+				prev := newChildToolRunner
+				newChildToolRunner = func() cmdrunner.Runner { return inner }
+				t.Cleanup(func() { newChildToolRunner = prev })
+				home, store := t.TempDir(), mkStore(t)
+				cache := emptyCache(t, conf.projectRoot)
+				cache.AppendPermission(permissions.PermissionEntry{Kind: "direct", Subject: "touch :*", PathScope: conf.projectRoot, GrantKind: "folder"})
+				binding := generalAgentBinding{parent: &parentTurnHolder{}, notices: &recordingNotices{}, confinement: conf}
+				deps := binding.deps(tools.NewRegistry(), cache, func() *sessions.Store { return store }, home, conf.projectRoot,
+					mustProtectedStatePolicy(t, home, conf.projectRoot, nil))
+				child := deps.NewDispatcher(permissions.ModeContext{Mode: string(m), ChildAgent: true, ChildInvocationID: ids.NewV7()})
+
+				res, err := child.Dispatch(context.Background(), bashCall("c1", "touch a"))
+				if err != nil || res.Denied {
+					t.Fatalf("Dispatch = %+v, %v; want the sandboxed result", res, err)
+				}
+				if len(inner.bounded) != 1 || len(inner.execs)+len(inner.pipelines) != 0 {
+					t.Fatalf("sandboxed %d, outside %d; want one sandboxed run", len(inner.bounded), len(inner.execs)+len(inner.pipelines))
+				}
+				want := "boom\n" + refusedLine("a.test:80", "not approved (no one to ask)") + "\n" + confinedFailureNote
+				if got := dispatchedStderr(t, res.Content); got != want {
+					t.Fatalf("stderr = %q, want %q", got, want)
+				}
+				if shown := kindEvents(t, store, events.KindPermissionPromptShown); len(shown) != 0 {
+					t.Fatalf("prompts = %+v, want none", shown)
+				}
+			})
+		}
 	}
 }
 

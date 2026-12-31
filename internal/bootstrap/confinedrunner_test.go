@@ -39,6 +39,7 @@ import (
 	"codemeld.dev/codemeld/internal/sessions"
 	"codemeld.dev/codemeld/internal/testsupport"
 	"codemeld.dev/codemeld/internal/tools"
+	"codemeld.dev/codemeld/internal/tui"
 	"codemeld.dev/codemeld/internal/vcs"
 )
 
@@ -2253,7 +2254,7 @@ func TestRunHeadless_AutoEditsConfinedFailureThroughTheRealHelper(t *testing.T) 
 	client := toolThenContentClient(nil, bashToolName, toolArgs(t, map[string]any{"command": "sh -c 'echo hi > " + probe + "'"}), "ok")
 	defer swapTurnProviderClient(func(provider.ClientConfig) provider.Client { return client })()
 	driver := NewHeadlessDriver("run it", &bytes.Buffer{}, &bytes.Buffer{})
-	driver.EnablePromptForApproval(strings.NewReader("1\n"))
+	driver.EnablePromptForApproval(strings.NewReader("2\n"))
 	if err := driver.Run(context.Background(), result); err != nil {
 		t.Fatalf("driver.Run: %v", err)
 	}
@@ -3245,7 +3246,7 @@ const (
 
 func outsideConfinement(t *testing.T, projectRoot string, m mode.Mode) *confinement {
 	t.Helper()
-	conf := proxyRouteUnitConfinement(t, projectRoot, "ls")
+	conf := proxyRouteUnitConfinement(t, projectRoot, "ls", "touch")
 	conf.mode = fixedMode(string(m))
 	conf.outside = &outsideSubjects{}
 	return conf
@@ -3267,7 +3268,8 @@ func TestConfinedShell_BuildRefusalRunsAgainInTheSameCallUnlessReadOnly(t *testi
 		{"build refusals in two stages", mode.Build, "ls; ls", 1, [][]refusal{{network}, {file}}, true},
 		{"build failure without a refusal", mode.Build, "ls", 1, nil, false},
 		{"build success", mode.Build, "ls", 0, [][]refusal{{network}}, false},
-		{"auto edits refusal", mode.AutoEdits, "ls", 1, [][]refusal{{network}}, false},
+		{"auto edits refusal", mode.AutoEdits, "touch a", 1, [][]refusal{{network}}, true},
+		{"auto edits refusal of a read-only command", mode.AutoEdits, "ls", 1, [][]refusal{{network}}, false},
 		{"plan refusal", mode.Plan, "ls", 1, [][]refusal{{network}}, false},
 	} {
 		for _, readOnly := range []bool{false, true} {
@@ -3314,6 +3316,30 @@ func TestConfinement_OutsideMarkRunsOneInvocationUnconfinedAndForgetsTheSubject(
 	if len(inner.execs) != 1 || len(inner.bounded) != 1 || conf.outside.has("ls") {
 		t.Fatalf("unconfined/confined = %d/%d, remembered = %v; want the marked run unconfined, the next sandboxed, the subject forgotten",
 			len(inner.execs), len(inner.bounded), conf.outside.has("ls"))
+	}
+}
+
+func TestConfinement_AutoEditsHonorsTheOutsideMarkWhileSettingsAreBroken(t *testing.T) {
+	for _, tc := range []struct {
+		mode               mode.Mode
+		outside, sandboxed int
+	}{{mode.AutoEdits, 1, 1}, {mode.Plan, 0, 2}} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			conf := savedOutsideConfinement(t, tc.mode, "mise run check")
+			conf.blocked = brokenSettingsBlocked(t)
+			conf.outside.add("touch a", nil)
+			inner := &confineInner{}
+			if _, err := dispatch.DispatchShell(context.Background(), "touch a; mise run check", "", conf.projectRoot, &outsideAuthorizer{subject: "touch a"}, shellAdapter(conf, inner)); err != nil {
+				t.Fatal(err)
+			}
+			if len(inner.execs) != tc.outside || len(inner.bounded) != tc.sandboxed || conf.outside.has("touch a") != (tc.outside == 0) {
+				t.Fatalf("outside %d, sandboxed %d, remembered %v; want %d and %d, and the subject forgotten only by an outside run",
+					len(inner.execs), len(inner.bounded), conf.outside.has("touch a"), tc.outside, tc.sandboxed)
+			}
+			if tc.outside == 1 && !slices.Equal(inner.execs[0].Argv, []string{"touch", "a"}) {
+				t.Fatalf("outside argv = %q, want the marked command, not the saved one", inner.execs[0].Argv)
+			}
+		})
 	}
 }
 
@@ -3388,6 +3414,228 @@ func TestConfinedShell_BuildOutsideDeclinedLineSurvivesTheMinimumOutputLimit(t *
 				(tc.offered && strings.Count(stderr, tc.line+"\n") != 1) || len(d.confinement.outside.subjects) != 0 {
 				t.Fatalf("stderr = %q (%d bytes), asked %d times; want within %d, asked again and declined = %v with the refusal listed when asked",
 					stderr, len(stderr), auth.calls, cap, tc.offered)
+			}
+		})
+	}
+}
+
+const wantBlockedReadsClosing = "codemeld: blocked paths cannot be read in the sandbox; writable_folders does not change that."
+
+func blockedReadLine(path string) string {
+	return "codemeld: sandbox probably refused read of blocked path: " + path
+}
+
+func blockedList(home string, paths ...string) *permissions.BlockedPaths {
+	var entries []permissions.BlockedEntry
+	for _, path := range paths {
+		entries = append(entries, permissions.BlockedEntry{Path: path, Source: "/settings.yaml"})
+	}
+	return permissions.NewBlockedPaths(home, entries)
+}
+
+func TestBlockedReadsIn(t *testing.T) {
+	root := canonicalTempDir(t)
+	link, target := filepath.Join(root, "link"), filepath.Join(root, "real")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	list := blockedList("/h", "/h/.config/gh", "/h/.npmrc", "/h/.ssh")
+	const gh, npmrc, ssh = "/h/.config/gh", "/h/.npmrc", "/h/.ssh"
+	for _, tc := range []struct {
+		name, stdout, stderr string
+		list                 *permissions.BlockedPaths
+		want                 []string
+	}{
+		{"file inside a blocked folder", "", "open /h/.config/gh/config.yml: permission denied\n", list, []string{gh}},
+		{"blocked file", "", "cat: /h/.npmrc: Permission denied", list, []string{npmrc}},
+		{"home written as a tilde", "", "cat: ~/.config/gh/hosts.yml: Permission denied", list, []string{gh}},
+		{"EACCES", "", "Error: EACCES, open '/h/.npmrc'", list, []string{npmrc}},
+		{"lower-case eacces", "", "eacces '/h/.npmrc'", list, []string{npmrc}},
+		{"stdout", "PermissionError: [Errno 13] Permission denied: '/h/.ssh/id'\n", "", list, []string{ssh}},
+		{"codemeld's own folder", "", "open /h/.codemeld/sessions: permission denied", list, []string{"/h/.codemeld"}},
+		{"longer folder name", "", "cat: ~/.config/ghost: Permission denied", list, nil},
+		{"longer file name", "", "cat: ~/.npmrc.bak: Permission denied", list, nil},
+		{"under another folder", "", "cat: /mnt/h/.ssh/id: Permission denied", list, nil},
+		{"after a tilde", "", "cat: ~/h/.ssh/id: Permission denied; ~/h/.npmrc", list, nil},
+		{"no error text", "", "reading /h/.ssh/id\ncat: /x: Permission denied\n", list, nil},
+		{"error without a blocked path", "", "cat: /h/x: Permission denied", list, nil},
+		{"nil list", "", "cat: /h/.ssh/id: Permission denied", nil, nil},
+		{"degraded list", "", "", brokenSettingsBlocked(t), nil},
+		{"resolved target of a symlink", "", "cat: " + target + "/x: Permission denied", blockedList("/h", link), []string{link}},
+		{"overlapping entries", "", "cat: /h/a/b/x: Permission denied", blockedList("/h", "/h/a/b", "/h/a"), []string{"/h/a/b"}},
+		{"overlapping entries, wider first", "", "cat: /h/a/b/x: Permission denied", blockedList("/h", "/h/a", "/h/a/b"), []string{"/h/a"}},
+		{"wider entry of a longer name", "", "cat: /h/a/bc: Permission denied", blockedList("/h", "/h/a/b", "/h/a"), []string{"/h/a"}},
+		{"several", "eacces /h/.ssh/id\n", "permission denied: /h/.npmrc /h/.config/gh/x /h/.npmrc\npermission denied: /h/.codemeld /h/.ssh\n", list,
+			[]string{ssh, npmrc, gh, "/h/.codemeld"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "degraded list" {
+				tc.list = tc.list.Current()
+				tc.stderr = "cat: " + tc.list.Home() + "/.codemeld/x: Permission denied"
+				if !tc.list.Degraded() {
+					t.Fatal("the list is not degraded")
+				}
+			}
+			if got := blockedReadsIn([]byte(tc.stdout), []byte(tc.stderr), tc.list); !slices.Equal(got, tc.want) {
+				t.Fatalf("blocked reads = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLeadingPath(t *testing.T) {
+	const kelvin = "\u212a"
+	for _, tc := range []struct {
+		text, path  string
+		exact, fold int
+	}{
+		{"/h/.ssh/id", "/h/.ssh", 7, 7},
+		{"/H/.SSH/id", "/h/.ssh", 0, 7},
+		{"/h/k/file", "/h/" + kelvin, 0, 4},
+		{"/h/" + kelvin + "/file", "/h/k", 0, 6},
+		{"/h/" + kelvin + "/file", "/h/" + kelvin, 6, 6},
+		{"/h/k", "/h/" + kelvin, 0, 4},
+		{"/h/" + kelvin, "/h/k", 0, 6},
+		{"/h/kk/file", "/h/" + kelvin, 0, 0},
+		{"/h/" + kelvin + "k/file", "/h/k", 0, 0},
+		{"/h/" + kelvin + ".bak", "/h/k", 0, 0},
+		{"/h/", "/h/k", 0, 0},
+	} {
+		if got := leadingPath(tc.text, tc.path, false); got != tc.exact {
+			t.Errorf("leadingPath(%q, %q) = %d with letter case, want %d", tc.text, tc.path, got, tc.exact)
+		}
+		if got := leadingPath(tc.text, tc.path, true); got != tc.fold {
+			t.Errorf("leadingPath(%q, %q) = %d without letter case, want %d", tc.text, tc.path, got, tc.fold)
+		}
+	}
+}
+
+func TestConfinedFailure_BlockedReadsAreKeptApartFromRefusedWrites(t *testing.T) {
+	root := canonicalTempDir(t)
+	link, target := filepath.Join(root, "link"), filepath.Join(root, "real")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	res := cmdrunner.RunResult{ExitCode: 1, Stderr: []byte("permission denied: /h/.ssh/id " + link + "/new\n")}
+	written := refusal{File: true, Path: filepath.Join(target, "new"), Process: "sh", Reason: "blocked path"}
+
+	f := &confinedFailure{refused: []refusal{written}}
+	f.addBlockedReads(res, blockedList("/h", "/h/.ssh", link))
+	if !slices.Equal(f.blockedReads, []string{"/h/.ssh"}) || !slices.Equal(f.refused, []refusal{written}) {
+		t.Fatalf("reads = %q, refused = %+v; want only the path not already refused as a write, and the write alone", f.blockedReads, f.refused)
+	}
+	merged := &confinedFailure{blockedReads: []string{"/h/.npmrc", "/h/.ssh"}}
+	merged.merge(f)
+	merged.merge(&confinedFailure{blockedReads: []string{"/h/.config/gh"}})
+	if want := []string{"/h/.npmrc", "/h/.ssh", "/h/.config/gh"}; !slices.Equal(merged.blockedReads, want) || len(merged.refused) != 0 {
+		t.Fatalf("merged reads = %q, refused = %+v; want %q and none", merged.blockedReads, merged.refused, want)
+	}
+}
+
+func TestConfinedShell_BlockedReadsUseTheListTheCommandStartedWithAndRecordNoWrite(t *testing.T) {
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+		t.Run(string(m), func(t *testing.T) {
+			swapInvocationRefusals(t)
+			entry := func(path string) []permissions.BlockedEntry {
+				return []permissions.BlockedEntry{{Path: path, Source: "/settings.yaml"}}
+			}
+			entries := entry("/h/removed")
+			conf := outsideConfinement(t, t.TempDir(), m)
+			conf.blocked = permissions.NewLiveBlockedPaths("/h", conf.projectRoot, nil, func() permissions.BlockedReload {
+				return permissions.BlockedReload{Changed: true, Entries: entries}
+			})
+			conf.writes = &writeRefusalReports{}
+			store := mkStore(t)
+			inner := &confineInner{exitCode: 1, stderr: []byte("permission denied: /h/removed/x /h/added/x"),
+				onBounded: func(cmdrunner.RunSpec) { entries = entry("/h/added") }}
+			r := &confinedShellRunner{events: &shellEventRunner{inner: inner, active: func() *sessions.Store { return store }, cap: 4096}, conf: conf}
+			if _, err := r.Exec(context.Background(), confinedSpec(conf.projectRoot, "touch", "a")); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(r.failure.blockedReads, []string{"/h/removed"}) {
+				t.Fatalf("blocked reads = %q, want only the entry the command started with", r.failure.blockedReads)
+			}
+			if got := decodeStoreEvents[events.SandboxWriteRefused](t, reloadStore(t, store), "sandbox_write_refused"); len(got) != 0 {
+				t.Fatalf("sandbox_write_refused events = %+v, want none", got)
+			}
+		})
+	}
+}
+
+func TestConfinedShell_BlockedReadLinesAndTheOutputLimit(t *testing.T) {
+	const wantClosing = "codemeld: these are predictions and may be wrong; a listed refusal may not be what made the command fail, " +
+		"and more may appear after a folder is allowed. To allow a folder for later runs, add it to writable_folders."
+	write := refusal{File: true, Path: "/x/y", Process: "touch", Reason: "no-write path"}
+	read := func(path string) string { return blockedReadLine(path) + "\n" + wantBlockedReadsClosing + "\n" }
+	unfitting, escaped := "/h/"+strings.Repeat("d", 60), "/h/"+strings.Repeat("\x01", 80)
+	for _, tc := range []struct {
+		name    string
+		path    string
+		refused []refusal
+		cap     int
+		want    string
+		offered bool
+	}{
+		{"read alone", "/h/.ssh", nil, 4096, read("/h/.ssh") + wantProxyRouteNote + "\n" + confinedFailureNote, true},
+		{"read and write", "/h/.ssh", []refusal{write}, 4096,
+			read("/h/.ssh") + wantProxyRouteNote + "\ncodemeld: sandbox probably refused write: /x/y (touch; not grantable: no-write path)\n" + wantClosing + "\n" + confinedFailureNote, true},
+		{"read that fits the minimum limit", "/h/.ssh", nil, 256, read("/h/.ssh"), true},
+		{"read and explanation that do not fit together", unfitting, nil, 256, "", false},
+		{"escaped path larger than the limit", escaped, nil, 256, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			swapInvocationRefusals(t, tc.refused)
+			auth := &secondCallDenier{}
+			d := dispatcherFor(t, tools.NewRegistry(), &confineInner{exitCode: 1, stderr: []byte("permission denied: " + tc.path)}, auth)
+			d.outputCap = tc.cap
+			d.confinement = outsideConfinement(t, d.processCWD, mode.Build)
+			d.confinement.blocked = blockedList("/h", tc.path)
+			got, err := d.Dispatch(context.Background(), bashCall("c1", "touch a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stderr := dispatchedStderr(t, got.Content)
+			if len(stderr) > tc.cap || (auth.calls == 2) != tc.offered || strings.HasSuffix(stderr, "\n"+wantOutsideDeclinedLine) != tc.offered {
+				t.Fatalf("stderr = %q (%d bytes), asked %d times; want within %d and an outside offer = %v", stderr, len(stderr), auth.calls, tc.cap, tc.offered)
+			}
+			if tc.offered && !strings.Contains(stderr, "\n"+strings.TrimSuffix(tc.want, "\n")+"\n"+wantOutsideDeclinedLine) {
+				t.Fatalf("stderr = %q, want it to hold %q", stderr, tc.want)
+			}
+			if !tc.offered && strings.Contains(stderr, "refused read of blocked path") {
+				t.Fatalf("stderr = %q, want no read line", stderr)
+			}
+		})
+	}
+}
+
+func TestConfinedShell_BlockedReadsAreTheFirstReasons(t *testing.T) {
+	writes := []refusal{{File: true, Path: "/w/1"}, {File: true, Path: "/w/2"}, {File: true, Path: "/w/3"}, {File: true, Path: "/w/4"}}
+	const reason = "sandbox probably refused read of blocked path: "
+	for _, tc := range []struct {
+		name, stderr string
+		refused      []refusal
+		reads        []string
+	}{
+		{"four writes and one read", "permission denied: /h/.ssh/id", writes, []string{reason + "/h/.ssh"}},
+		{"three reads, a write and a connection", "permission denied: /h/.npmrc /h/.ssh /h/.config/gh/x",
+			[]refusal{writes[0], {Host: "a.test", Port: "80", Reason: "not approved (denied)"}}, []string{reason + "/h/.npmrc", reason + "/h/.ssh", reason + "/h/.config/gh"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			swapInvocationRefusals(t, tc.refused)
+			h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionDeny)
+			h.d.confinement.blocked = blockedList("/h", "/h/.config/gh", "/h/.npmrc", "/h/.ssh")
+			h.inner.stderr = []byte(tc.stderr)
+			h.run(t, "touch a")
+			h.wantOutsidePrompts(t, 1)
+			got := (*h.shown)[0].OutsideReasons
+			if len(got) != len(tc.reads)+len(tc.refused) || !slices.Equal(got[:len(tc.reads)], tc.reads) {
+				t.Fatalf("reasons = %q, want %q and then the %d other refusals", got, tc.reads, len(tc.refused))
 			}
 		})
 	}
@@ -3468,7 +3716,7 @@ func TestWriteRefusalNoticesOncePerFolderAndReason(t *testing.T) {
 
 func TestWriteRefusalNoticeNamesTheFailedCommandOnOneLine(t *testing.T) {
 	grantable := refusal{File: true, Path: "/p/x", Candidate: "/p"}
-	fix := " — sandbox likely blocked writes to /p; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a"
+	fix := " — sandbox likely blocked writes to /p; commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a"
 	for _, tc := range []struct {
 		name   string
 		argv   []string
@@ -3670,15 +3918,34 @@ func TestConfinedShell_SavedOutsideCommandsRunOutsideAsPipeHeadsOrWhenEveryStage
 	}
 }
 
+func brokenSettingsBlocked(t *testing.T) *permissions.BlockedPaths {
+	t.Helper()
+	f := newRereadFixture(t)
+	f.writeGlobal(t, "a")
+	guard := mustProtectedStatePolicy(t, f.home, f.project, f.layers(t, true))
+	rewriteSettings(t, f.global, brokenSettings)
+	return guard.Blocked
+}
+
 func TestConfinedShell_SavedOutsideCommandsKeepModesAndDenials(t *testing.T) {
-	for _, m := range []mode.Mode{mode.Plan, mode.AutoEdits} {
-		t.Run(string(m), func(t *testing.T) {
-			conf := savedOutsideConfinement(t, m, "mise run check")
+	for _, tc := range []struct {
+		name   string
+		mode   mode.Mode
+		broken bool
+	}{
+		{"plan", mode.Plan, false},
+		{"auto edits with broken settings", mode.AutoEdits, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := savedOutsideConfinement(t, tc.mode, "mise run check")
+			if tc.broken {
+				conf.blocked = brokenSettingsBlocked(t)
+			}
 			inner := &confineInner{}
 			_, err := dispatch.DispatchShell(context.Background(), "mise run check", "", conf.projectRoot, &capturingAuthorizer{decision: allow()}, shellAdapter(conf, inner))
 			requireSandboxedRuns(t, inner, err, 1)
-			if policy, _ := decodeFrame(t, inner.bounded[0].Stdin); policy.Mode != string(m) {
-				t.Fatalf("policy mode = %q, want %q", policy.Mode, m)
+			if policy, _ := decodeFrame(t, inner.bounded[0].Stdin); policy.Mode != string(tc.mode) {
+				t.Fatalf("policy mode = %q, want %q", policy.Mode, tc.mode)
 			}
 
 			inner = &confineInner{results: []cmdrunner.RunResult{{ExitCode: 3}, {}}}
@@ -3689,6 +3956,15 @@ func TestConfinedShell_SavedOutsideCommandsKeepModesAndDenials(t *testing.T) {
 			}
 		})
 	}
+	t.Run("build with broken settings", func(t *testing.T) {
+		conf := savedOutsideConfinement(t, mode.Build, "mise run check")
+		conf.blocked = brokenSettingsBlocked(t)
+		inner := &confineInner{}
+		_, err := dispatch.DispatchShell(context.Background(), "mise run check", "", conf.projectRoot, &capturingAuthorizer{decision: allow()}, shellAdapter(conf, inner))
+		if err != nil || len(inner.execs) != 1 || len(inner.bounded) != 0 {
+			t.Fatalf("err = %v, unconfined/confined = %d/%d; want Build to keep running it outside", err, len(inner.execs), len(inner.bounded))
+		}
+	})
 	t.Run("no sandbox", func(t *testing.T) {
 		conf := savedOutsideConfinement(t, mode.Build, "mise run check")
 		conf.constrained = false
@@ -3732,23 +4008,41 @@ func TestConfinedShell_SavedOutsideCommandRunsOutsideOnItsFirstRunAndIsNoted(t *
 	}
 }
 
-func TestConfinedShell_CommittedOutsideSandboxCommandStaysSandboxed(t *testing.T) {
-	project := t.TempDir()
-	conf := proxyRouteUnitConfinement(t, project, savedOutsidePrograms...)
-	conf.mode = fixedMode(string(mode.Build))
-	conf.outside = &outsideSubjects{}
-	writeProjectSettings(t, project, "outside_sandbox_commands: [\"mise run check\"]\n")
-	cache, err := config.NewCache(map[string]any{}, project, []string{projectSettingsPath(project)}, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache.SetLocalAdmitted(true)
-	conf.writable = newWritableFoldersReader(cache)
-	t.Setenv("PATH", conf.lookupPath+string(os.PathListSeparator)+os.Getenv("PATH"))
+func TestConfinedShell_CommittedOrUnapprovedOutsideSandboxCommandStaysSandboxed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		write    func(*testing.T, string, string)
+		approved bool
+	}{
+		{"committed", writeProjectSettings, true},
+		{"not approved at launch", writeLocalProjectSettings, false},
+	} {
+		for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+			t.Run(tc.name+"/"+string(m), func(t *testing.T) {
+				project := t.TempDir()
+				conf := proxyRouteUnitConfinement(t, project, savedOutsidePrograms...)
+				conf.mode = fixedMode(string(m))
+				conf.outside = &outsideSubjects{}
+				tc.write(t, project, "outside_sandbox_commands: [\"mise run check\"]\n")
+				cache, err := config.NewCache(map[string]any{}, project, []string{projectSettingsPath(project)}, t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cache.SetLocalAdmitted(tc.approved)
+				conf.writable = newWritableFoldersReader(cache)
+				t.Setenv("PATH", conf.lookupPath+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	inner := &confineInner{}
-	_, err = dispatch.DispatchShell(context.Background(), "mise run check", "", conf.projectRoot, &capturingAuthorizer{decision: allow()}, shellAdapter(conf, inner))
-	requireSandboxedRuns(t, inner, err, 1)
+				inner := &confineInner{}
+				r := shellAdapter(conf, inner)
+				_, err = dispatch.DispatchShell(context.Background(), "mise run check", "", conf.projectRoot, &capturingAuthorizer{decision: allow()}, r)
+				requireSandboxedRuns(t, inner, err, 1)
+				req := permissions.MatchRequest{Kind: "direct", Subject: "mise run check", SubjectTokens: []string{"mise", "run", "check"}}
+				if entry, ok := r.MatchOutsideEntry(context.Background(), req); ok {
+					t.Fatalf("entry = %q, want no match, so the run is recorded as sandboxed", entry)
+				}
+			})
+		}
+	}
 }
 
 func TestConfinedShell_SavedOutsidePipelineNotesEveryStage(t *testing.T) {
@@ -4117,10 +4411,11 @@ func TestConfinedShell_MergedStderrFormsStayLiteralWhereNoEntryApplies(t *testin
 			mode          mode.Mode
 			pinned        mode.Mode
 			unconstrained bool
+			broken        bool
 			entry         string
 		}{
 			{name: "plan", mode: mode.Plan, entry: "mise run check"},
-			{name: "auto edits", mode: mode.AutoEdits, entry: "mise run check"},
+			{name: "auto edits with broken settings", mode: mode.AutoEdits, broken: true, entry: "mise run check"},
 			{name: "no sandbox", mode: mode.Build, unconstrained: true, entry: "mise run check"},
 			{name: "no matching entry", mode: mode.Build, entry: "go test :*"},
 			{name: "a call pinned to plan", mode: mode.Build, pinned: mode.Plan, entry: "mise run check"},
@@ -4128,6 +4423,9 @@ func TestConfinedShell_MergedStderrFormsStayLiteralWhereNoEntryApplies(t *testin
 			t.Run(tc.name+"/"+command, func(t *testing.T) {
 				conf := savedOutsideConfinement(t, tc.mode, tc.entry)
 				conf.constrained = !tc.unconstrained
+				if tc.broken {
+					conf.blocked = brokenSettingsBlocked(t)
+				}
 				ctx := context.Background()
 				if tc.pinned != "" {
 					ctx = vcs.WithConfinementMode(ctx, string(tc.pinned))

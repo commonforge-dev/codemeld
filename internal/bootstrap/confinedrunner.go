@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unicode"
 	"unicode/utf8"
 
 	"codemeld.dev/codemeld/internal/dispatch"
@@ -119,7 +120,7 @@ func writeRefusalNotice(failed string, r refusal) string {
 	if r.Candidate == "" {
 		return permissions.SingleLineControlEscape(fmt.Sprintf("%s — sandbox likely blocked writes to %s: %s", failed, r.Path, cmp.Or(r.Reason, "not grantable")))
 	}
-	return permissions.SingleLineControlEscape(fmt.Sprintf("%s — sandbox likely blocked writes to %s; commands that write there fail. To allow it: /settings, settings tab, writable folders, press a", failed, suggestedFolder(r)))
+	return permissions.SingleLineControlEscape(fmt.Sprintf("%s — sandbox likely blocked writes to %s; commands that write there fail. To allow it: /settings, permissions tab, writable folders, press a", failed, suggestedFolder(r)))
 }
 
 var csiSequence = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
@@ -667,23 +668,25 @@ func (c *confinement) resolveOutside(ctx context.Context, spec runner.RunSpec) (
 	current = c.currentMode(ctx)
 	switch mode.Mode(current) {
 	case mode.Plan, mode.AutoEdits, mode.Build:
-		if mode.Mode(current) == mode.Build {
+		var entry string
+		var sameProgram bool
+		if c.honorsSavedOutside(current) {
 			if matched := c.savedOutside(ctx); matched != nil {
 				return current, "", false, matched, nil
 			}
-			entry, sameProgram := c.savedHead(ctx, spec)
-			once := dispatch.TakeRunOutside(ctx)
-			if sameProgram || (once && entry == "") {
-				subject := dispatch.ShellSubject(ctx)
-				if once {
-					c.outside.remove(subject)
-				}
-				if sameProgram {
-					dispatch.MarkPipeHeadOutside(ctx)
-					matched = map[string]string{subject: entry}
-				}
-				return current, "", false, matched, nil
+			entry, sameProgram = c.savedHead(ctx, spec)
+		}
+		once := mode.Mode(current) != mode.Plan && dispatch.TakeRunOutside(ctx)
+		if sameProgram || (once && entry == "") {
+			subject := dispatch.ShellSubject(ctx)
+			if once {
+				c.outside.remove(subject)
 			}
+			if sameProgram {
+				dispatch.MarkPipeHeadOutside(ctx)
+				matched = map[string]string{subject: entry}
+			}
+			return current, "", false, matched, nil
 		}
 		if c.tmpDir == "" {
 			return current, "", true, nil, fmt.Errorf("bootstrap: confined %s run has no private temporary folder", current)
@@ -691,6 +694,16 @@ func (c *confinement) resolveOutside(ctx context.Context, spec runner.RunSpec) (
 		return current, c.tmpDir, true, nil, nil
 	}
 	return current, "", true, nil, fmt.Errorf("bootstrap: confined run refused for unrecognized mode %q", current)
+}
+
+func (c *confinement) honorsSavedOutside(current string) bool {
+	switch mode.Mode(current) {
+	case mode.Build:
+		return true
+	case mode.AutoEdits:
+		return !c.blocked.Current().Degraded()
+	}
+	return false
 }
 
 func (c *confinement) currentMode(ctx context.Context) string {
@@ -934,7 +947,7 @@ func gitGlobalConfigBlocked(home string, blocked *permissions.BlockedPaths) bool
 	return global || xdg
 }
 
-func (c *confinement) confine(ctx context.Context, spec runner.RunSpec, current, tmpDir string, storesWritable bool) (runner.RunSpec, bool, error) {
+func (c *confinement) confine(ctx context.Context, spec runner.RunSpec, current, tmpDir string, storesWritable bool) (runner.RunSpec, bool, *permissions.BlockedPaths, error) {
 	// A child's VCS actions run through the parent's registered runner and confinement, so only the call can say it is a child's.
 	if (c.proxyAsker != nil || c.connectAsker != nil) && vcs.ChildInvocationID(ctx) != "" {
 		child := *c
@@ -944,17 +957,17 @@ func (c *confinement) confine(ctx context.Context, spec runner.RunSpec, current,
 	blocked := c.blocked.Current()
 	policy, err := c.policy(current, tmpDir, blocked, storesWritable)
 	if err != nil {
-		return runner.RunSpec{}, false, err
+		return runner.RunSpec{}, false, nil, err
 	}
 	proxyRoute := policy.Broker != enforce.BrokerNone
 	var proxyURL string
 	if proxyRoute {
 		if c.proxy == nil {
-			return runner.RunSpec{}, false, errors.New("codemeld confinement: no session network proxy for this run")
+			return runner.RunSpec{}, false, nil, errors.New("codemeld confinement: no session network proxy for this run")
 		}
 		endpoint, err := c.proxy.start()
 		if err != nil {
-			return runner.RunSpec{}, false, err
+			return runner.RunSpec{}, false, nil, err
 		}
 		proxyURL = "http://" + endpoint.String()
 	}
@@ -965,7 +978,7 @@ func (c *confinement) confine(ctx context.Context, spec runner.RunSpec, current,
 		prepared, err = c.prepare(spec, tmpDir, blocked, proxyURL, mode.Mode(current) == mode.Plan)
 	}
 	if err != nil {
-		return runner.RunSpec{}, false, err
+		return runner.RunSpec{}, false, nil, err
 	}
 	// The helper is this binary, whose package init resolves TERM through infocmp on the unconfined launch PATH; RunHelper restores TERM from the policy frame.
 	if i := slices.IndexFunc(prepared.Env, func(e string) bool { return strings.HasPrefix(e, "TERM=") }); i >= 0 {
@@ -975,16 +988,16 @@ func (c *confinement) confine(ctx context.Context, spec runner.RunSpec, current,
 	}
 	var frame bytes.Buffer
 	if err := enforce.WritePolicyFrame(&frame, policy); err != nil {
-		return runner.RunSpec{}, false, fmt.Errorf("codemeld confinement: policy frame: %w", err)
+		return runner.RunSpec{}, false, nil, fmt.Errorf("codemeld confinement: policy frame: %w", err)
 	}
 	prepared.Argv = append([]string{"/proc/self/exe", enforce.HelperCommand}, prepared.Argv...)
 	prepared.Stdin = append(frame.Bytes(), prepared.Stdin...)
 	if policy.Broker != enforce.BrokerNone {
 		if err := c.attachBroker(&prepared, policy); err != nil {
-			return runner.RunSpec{}, false, err
+			return runner.RunSpec{}, false, nil, err
 		}
 	}
-	return prepared, proxyRoute, nil
+	return prepared, proxyRoute, blocked, nil
 }
 
 func (c *confinement) policy(current, tmpDir string, blocked *permissions.BlockedPaths, storesWritable bool) (enforce.Policy, error) {
@@ -1199,7 +1212,7 @@ func (r *confinedRunner) Exec(ctx context.Context, spec runner.RunSpec) (runner.
 	if !confined {
 		return bounded.ExecBounded(ctx, spec, r.cap)
 	}
-	prepared, proxyRoute, err := r.conf.confine(ctx, spec, current, tmpDir, r.storesWritable)
+	prepared, proxyRoute, _, err := r.conf.confine(ctx, spec, current, tmpDir, r.storesWritable)
 	if err != nil {
 		return runner.RunResult{}, err
 	}
@@ -1233,18 +1246,20 @@ const (
 		"and more may appear after a folder is allowed. To allow a folder for later runs, add it to writable_folders."
 	planFileRefusalsClosing = "codemeld: these are predictions and may be wrong; a listed refusal may not be what made the command fail. " +
 		"Plan allows writes only in its temporary folder, and writable_folders does not change Plan."
+	blockedReadsClosing = "codemeld: blocked paths cannot be read in the sandbox; writable_folders does not change that."
 )
 
 type confinedFailure struct {
-	proxyRoute bool
-	lines      []string
-	files      []string
-	refused    []refusal
-	unjudged   int
-	plan       bool
-	outside    bool
-	remembered *outsideSubjects
-	subjects   []string
+	proxyRoute   bool
+	lines        []string
+	files        []string
+	refused      []refusal
+	blockedReads []string
+	unjudged     int
+	plan         bool
+	outside      bool
+	remembered   *outsideSubjects
+	subjects     []string
 }
 
 type refusal struct {
@@ -1325,17 +1340,101 @@ func fileRefusalLine(r refusal, sessionTmp string) string {
 	}
 	detail := cmp.Or(r.Process, "unknown process")
 	if r.count > 1 {
-		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)",
+		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused %d writes under %s (%s; e.g. %s; to allow, add the writable folder %s in /settings, permissions tab, writable folders, key a)",
 			r.count, r.Candidate, detail, r.Path, suggestedFolder(r)))
 	}
 	if r.Candidate != "" {
-		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused write: %s (%s; to allow, add the writable folder %s in /settings, settings tab, writable folders, key a)",
+		return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox likely refused write: %s (%s; to allow, add the writable folder %s in /settings, permissions tab, writable folders, key a)",
 			r.Path, detail, suggestedFolder(r)))
 	}
 	if r.Reason != "" {
 		detail += "; not grantable: " + r.Reason
 	}
 	return permissions.SingleLineControlEscape(fmt.Sprintf("codemeld: sandbox probably refused write: %s (%s)", r.Path, detail))
+}
+
+func (f *confinedFailure) addBlockedReads(res runner.RunResult, blocked *permissions.BlockedPaths) {
+	for _, path := range blockedReadsIn(res.Stdout, res.Stderr, blocked) {
+		if !slices.ContainsFunc(f.refused, func(r refusal) bool {
+			_, within := permissions.RelWithin(path, r.Path, blocked.FoldCase())
+			return within
+		}) {
+			f.blockedReads = append(f.blockedReads, path)
+		}
+	}
+}
+
+func (f *confinedFailure) blockedReadLines() []string {
+	var lines []string
+	for _, path := range f.blockedReads {
+		lines = append(lines, permissions.SingleLineControlEscape("codemeld: sandbox probably refused read of blocked path: "+path))
+	}
+	return lines
+}
+
+func blockedReadsIn(stdout, stderr []byte, blocked *permissions.BlockedPaths) []string {
+	if blocked.Degraded() {
+		return nil
+	}
+	type spelling struct{ text, form string }
+	var spellings []spelling
+	for _, form := range blocked.Forms() {
+		spellings = append(spellings, spelling{form, form})
+		if rel, ok := permissions.RelWithin(blocked.Home(), form, blocked.FoldCase()); ok {
+			spellings = append(spellings, spelling{strings.TrimSuffix("~/"+rel, "/"), form})
+		}
+	}
+	var found []string
+	for _, output := range [][]byte{stdout, stderr} {
+		for line := range strings.Lines(string(output)) {
+			lower := strings.ToLower(line)
+			if !strings.Contains(lower, "permission denied") && !strings.Contains(lower, "eacces") {
+				continue
+			}
+			for i := range line {
+				if prev, _ := utf8.DecodeLastRuneInString(line[:i]); pathNameRune(prev) || prev == '/' || prev == '~' {
+					continue
+				}
+				longest, form := 0, ""
+				for _, s := range spellings {
+					if n := leadingPath(line[i:], s.text, blocked.FoldCase()); n > longest {
+						longest, form = n, s.form
+					}
+				}
+				if longest == 0 {
+					continue
+				}
+				if entry, ok := blocked.Blocking(form); ok {
+					found = appendNew(found, entry.Path)
+				}
+			}
+		}
+	}
+	return found
+}
+
+// leadingPath returns how many bytes of text the path takes up, or 0. Letters that are equal without
+// case can differ in length, so that is not always len(path).
+func leadingPath(text, path string, foldCase bool) int {
+	rest, ok := strings.CutPrefix(text, path)
+	if !ok && foldCase {
+		rest, ok = text, true
+		for _, want := range path {
+			got, size := utf8.DecodeRuneInString(rest)
+			if size == 0 || !strings.EqualFold(string(got), string(want)) {
+				return 0
+			}
+			rest = rest[size:]
+		}
+	}
+	if next, _ := utf8.DecodeRuneInString(rest); !ok || pathNameRune(next) {
+		return 0
+	}
+	return len(text) - len(rest)
+}
+
+func pathNameRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("._-", r)
 }
 
 func appendNew(lines []string, line string) []string {
@@ -1360,16 +1459,22 @@ func (f *confinedFailure) merge(g *confinedFailure) {
 	for _, line := range g.files {
 		f.files = appendNew(f.files, line)
 	}
+	for _, path := range g.blockedReads {
+		f.blockedReads = appendNew(f.blockedReads, path)
+	}
 }
 
 func (f *confinedFailure) additions(room int) string {
 	var out string
+	if rest := room - len(blockedReadsClosing) - 1; len(f.blockedReads) > 0 && rest >= 0 {
+		out = linesWithin(f.blockedReadLines(), rest, "refused reads") + blockedReadsClosing + "\n"
+	}
 	if len(f.lines) == 0 {
-		if f.proxyRoute && len(proxyRouteNote)+1 <= room {
-			out = proxyRouteNote + "\n"
+		if f.proxyRoute && len(out)+len(proxyRouteNote)+1 <= room {
+			out += proxyRouteNote + "\n"
 		}
 	} else {
-		out = linesWithin(f.lines, room, "network refusals")
+		out += linesWithin(f.lines, room-len(out), "network refusals")
 	}
 	if len(f.files) == 0 && f.unjudged == 0 {
 		return out
@@ -1437,8 +1542,9 @@ func (f *confinedFailure) forget() {
 }
 
 func (f *confinedFailure) listsRefusal(add string) bool {
+	refusals := slices.Concat(f.blockedReadLines(), f.files, f.lines)
 	return slices.ContainsFunc(strings.Split(add, "\n"), func(line string) bool {
-		return slices.Contains(f.lines, line) || slices.Contains(f.files, line)
+		return slices.Contains(refusals, line)
 	})
 }
 
@@ -1545,7 +1651,7 @@ func (r *confinedShellRunner) Sandboxed(ctx context.Context) (bool, error) {
 
 func (r *confinedShellRunner) MatchOutsideEntry(ctx context.Context, req permissions.MatchRequest) (entry string, ok bool) {
 	c := r.conf
-	if c == nil || !c.constrained || mode.Mode(c.currentMode(ctx)) != mode.Build {
+	if c == nil || !c.constrained || !c.honorsSavedOutside(c.currentMode(ctx)) {
 		return "", false
 	}
 	result := permissions.Match(req, c.writable.outsideSandboxEntries())
@@ -1566,7 +1672,7 @@ func (r *confinedShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (ru
 		}
 		return r.events.Exec(withOutsideEntries(ctx, matched[dispatch.ShellSubject(ctx)]), spec)
 	}
-	prepared, proxyRoute, err := r.conf.confine(ctx, spec, current, tmpDir, false)
+	prepared, proxyRoute, blocked, err := r.conf.confine(ctx, spec, current, tmpDir, false)
 	if err != nil {
 		return runner.RunResult{}, err
 	}
@@ -1578,10 +1684,13 @@ func (r *confinedShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (ru
 	}
 	res, failure, err := r.events.execBoundedPrepared(ctx, spec, prepared, r.events.cap, func(res runner.RunResult) *confinedFailure {
 		f := confinedFailureOf(res, proxyRoute, prepared.Helper, r.conf.widen(prepared.Env, spec.Cwd), sessionTemp(prepared.Env, tmpDir))
-		if f != nil && mode.Mode(current) == mode.Build && len(f.lines)+len(f.files) > 0 {
+		if f != nil && mode.Mode(current) != mode.Plan {
+			f.addBlockedReads(res, blocked)
+		}
+		if f != nil && len(f.lines)+len(f.files)+len(f.blockedReads) > 0 && r.offersOutside(ctx, current) {
 			subject := dispatch.ShellSubject(ctx)
 			var reasons []string
-			for _, line := range slices.Concat(f.files, f.lines) {
+			for _, line := range slices.Concat(f.blockedReadLines(), f.files, f.lines) {
 				reasons = append(reasons, strings.TrimPrefix(line, "codemeld: "))
 			}
 			if f.outside = r.conf.outside.add(subject, reasons); f.outside {
@@ -1603,6 +1712,28 @@ func (r *confinedShellRunner) Exec(ctx context.Context, spec runner.RunSpec) (ru
 		err = errors.Join(err, recErr)
 	}
 	return res, err
+}
+
+func (r *confinedShellRunner) offersOutside(ctx context.Context, current string) bool {
+	return r.events.childInvocationID == "" && r.conf.honorsSavedOutside(current) &&
+		(mode.Mode(current) == mode.Build || !readOnlyShellSubject(ctx))
+}
+
+func readOnlyShellSubject(ctx context.Context) bool {
+	reqs := dispatch.ShellRequests(ctx)
+	i := slices.IndexFunc(reqs, func(req permissions.MatchRequest) bool { return req.Subject == dispatch.ShellSubject(ctx) })
+	if i < 0 {
+		return false
+	}
+	req := reqs[i]
+	if req.Kind == matchKindLiteral {
+		return permissions.ReadOnlyShell(req, permissions.ModeContext{
+			Mode: string(mode.Build), ExecutionConstrained: true, LiteralRoute: true, Stages: permissions.LiteralStages(req.Subject),
+		})
+	}
+	return permissions.ReadOnlyShell(req, permissions.ModeContext{Stages: []permissions.StageNormalization{{
+		Route: permissions.RouteDirect, Tokens: req.SubjectTokens, Assignments: req.Assignments, ClearEnvironment: req.ClearEnvironment,
+	}}})
 }
 
 func recordWriteRefusals(active func() *sessions.Store, refused []refusal) error {

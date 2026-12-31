@@ -8,6 +8,7 @@ package bootstrap
 import (
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 
@@ -92,6 +93,11 @@ func TestStartTUI_ClipboardImageReachesProviderAndStore(t *testing.T) {
 	userMsg := lastUserMessage(t, capturedReq.Messages)
 	if !hasImageURLPart(userMsg.Parts) {
 		t.Fatalf("provider request user message parts = %+v, want an image_url data: URI part", userMsg.Parts)
+	}
+	for _, p := range userMsg.Parts {
+		if strings.Contains(p.Text, "Attached image file:") {
+			t.Fatalf("provider request names a file for a clipboard image: %q", p.Text)
+		}
 	}
 
 	// The persisted record is a content-part user message with the data URI.

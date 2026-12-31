@@ -319,12 +319,19 @@ func TestSystemOneCheck_UnattendedHeadlessPlanAllowsAnUnclassifiedReadOnlyComman
 	}
 }
 
-func TestSystemOneCheck_EachEntrySendsItsOwnModel(t *testing.T) {
+func TestSystemOneCheck_EachEntryAppliesItsOwnThresholdsAndModel(t *testing.T) {
 	f := newS1Fixture(t, jevName)
 	f.server.setReply(func(string) s1Reply { return s1Reply{status: 200, body: s1Answer("snap", 0.85, 0.1, 0.05)} })
-	for _, tc := range []struct{ name, provider, modelID string }{
-		{jevName, "openrouter", "typesafe/jev-1.13"},
-		{"venice:jev-latest", "venice", "jev-latest"},
+	for _, tc := range []struct {
+		name, provider, modelID string
+		runs                    bool
+		prompts                 []string
+		outcome                 string
+		readOnly                float64
+	}{
+		{jevName, "openrouter", "typesafe/jev-1.13", false, []string{""}, "declined", 0.9},
+		{"venice:jev-latest", "venice", "jev-latest", false, []string{""}, "declined", 0.9},
+		{"openrouter:liquid/d1.3", "openrouter", "liquid/d1.3", true, nil, "allowed", 0.8},
 	} {
 		cfg := s1Config(f.server.URL, tc.name, "or-key")
 		cfg["provider"].(map[string]any)["venice"] = map[string]any{"base_url": f.server.URL, "api_key": "v-key"}
@@ -332,17 +339,21 @@ func TestSystemOneCheck_EachEntrySendsItsOwnModel(t *testing.T) {
 		store := mkStore(t)
 		auth, _, prompts := f.production(t, mode.AutoEdits, store)
 		sent := len(f.server.requests())
-		if ran, _ := f.shell(t, auth, "s1probe a.txt"); ran {
-			t.Fatalf("%s: command ran at read_only 0.85, want a prompt", tc.name)
+		if ran, _ := f.shell(t, auth, "s1probe a.txt"); ran != tc.runs {
+			t.Fatalf("%s: command ran = %v at read_only 0.85, want %v", tc.name, ran, tc.runs)
 		}
-		if got := prompts.shown(); len(got) != 1 || got[0] != "" {
-			t.Fatalf("%s: prompts = %q, want one with no note", tc.name, got)
+		if got := prompts.shown(); !slices.Equal(got, tc.prompts) {
+			t.Fatalf("%s: prompt notes = %q, want %q", tc.name, got, tc.prompts)
 		}
 		if reqs := f.server.requests()[sent:]; len(reqs) != 1 || reqs[0].Model != tc.modelID {
 			t.Fatalf("%s: requests = %+v, want one for model %q", tc.name, reqs, tc.modelID)
 		}
-		if recs := s1Records(t, store); len(recs) != 1 || recs[0].Outcome != "declined" || recs[0].Provider != tc.provider || recs[0].ModelID != "snap" {
-			t.Fatalf("%s: records = %+v, want one declined for %s", tc.name, recs, tc.provider)
+		recs := s1Records(t, store)
+		if len(recs) != 1 || recs[0].Outcome != tc.outcome || recs[0].Provider != tc.provider || recs[0].ModelID != "snap" {
+			t.Fatalf("%s: records = %+v, want one %s for %s", tc.name, recs, tc.outcome, tc.provider)
+		}
+		if got := recs[0].TReadOnly; got == nil || *got != tc.readOnly {
+			t.Fatalf("%s: recorded read-only threshold = %v, want %v", tc.name, got, tc.readOnly)
 		}
 	}
 }
@@ -1071,7 +1082,7 @@ func TestSystemOneCheck_TUILaunchSharesTheCheckWithTheStatusLine(t *testing.T) {
 	f.server.status(http.StatusPaymentRequired)
 	var auth *productionAuthorizer
 	prev := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		auth = a
 		return prev(app, cache, active, a, writable, loaded)
 	}

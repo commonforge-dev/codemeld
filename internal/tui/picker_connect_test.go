@@ -134,6 +134,14 @@ func TestConnectPicker_LongLabelWrapsWholeAt80x24(t *testing.T) {
 	}
 }
 
+func TestConnectPicker_FillsA60ColumnTerminal(t *testing.T) {
+	a := New(nil)
+	a.OpenConnectPicker([]ConnectProviderOption{{ID: "openai", Label: "OpenAI"}}, func(string) {})
+	if got := titledBoxWidth(t, drawPrimitive(t, a.pages, 60, 24), " connect provider "); got != 60 {
+		t.Errorf("connect picker width = %d, want 60", got)
+	}
+}
+
 func TestConnectPicker_ClickOnARowChoosesNothing(t *testing.T) {
 	a := New(nil)
 	selected := ""

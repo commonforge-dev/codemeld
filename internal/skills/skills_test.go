@@ -117,6 +117,10 @@ func projectSkill(l layout, name string) Skill {
 	return Skill{Name: name, Description: "d", Layer: Project, Folder: filepath.Join(l.p, name), Body: "b\n", ModelInvocable: true}
 }
 
+func active(s ...Skill) Set {
+	return Set{Installed: s, Loaded: s}
+}
+
 func TestLoadTable(t *testing.T) {
 	desc1024 := strings.Repeat("é", 1023) + "語"
 	name64 := strings.Repeat("a", 64)
@@ -129,33 +133,33 @@ func TestLoadTable(t *testing.T) {
 			name:  "valid global",
 			files: map[string]string{"g/pdf": "---\nname: pdf\ndescription: Fill PDF forms\n---\nUse pdftk.\n"},
 			want: func(l layout) Set {
-				return Set{Loaded: []Skill{{Name: "pdf", Description: "Fill PDF forms", Layer: Global, Folder: filepath.Join(l.g, "pdf"), Body: "Use pdftk.\n", ModelInvocable: true}}}
+				return active(Skill{Name: "pdf", Description: "Fill PDF forms", Layer: Global, Folder: filepath.Join(l.g, "pdf"), Body: "Use pdftk.\n", ModelInvocable: true})
 			},
 		},
 		{
 			name:  "valid project",
 			files: map[string]string{"p/pdf": valid("pdf")},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{projectSkill(l, "pdf")}} },
+			want:  func(l layout) Set { return active(projectSkill(l, "pdf")) },
 		},
 		{
 			name:  "missing name takes folder name",
 			files: map[string]string{"g/notes": "---\ndescription: d\n---\nb\n"},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, "notes")}} },
+			want:  func(l layout) Set { return active(globalSkill(l, "notes")) },
 		},
 		{
 			name:  "unknown keys ignored",
 			files: map[string]string{"g/lic": "---\nname: lic\nlicense: MIT\ndescription: d\n---\nb\n"},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, "lic")}} },
+			want:  func(l layout) Set { return active(globalSkill(l, "lic")) },
 		},
 		{
 			name:  "leading BOM stripped",
 			files: map[string]string{"g/bom": "\uFEFF" + valid("bom")},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, "bom")}} },
+			want:  func(l layout) Set { return active(globalSkill(l, "bom")) },
 		},
 		{
 			name:  "CRLF line ends",
 			files: map[string]string{"g/crlf": "---\r\nname: crlf\r\ndescription: d\r\n---\r\nb\r\n"},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, "crlf")}} },
+			want:  func(l layout) Set { return active(globalSkill(l, "crlf")) },
 		},
 		{
 			name:  "disable-model-invocation true",
@@ -163,13 +167,13 @@ func TestLoadTable(t *testing.T) {
 			want: func(l layout) Set {
 				s := globalSkill(l, "manual")
 				s.ModelInvocable = false
-				return Set{Loaded: []Skill{s}}
+				return active(s)
 			},
 		},
 		{
 			name:  "disable-model-invocation false",
 			files: map[string]string{"g/auto": "---\nname: auto\ndescription: d\ndisable-model-invocation: false\n---\nb\n"},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, "auto")}} },
+			want:  func(l layout) Set { return active(globalSkill(l, "auto")) },
 		},
 		{
 			name:  "empty body",
@@ -177,13 +181,13 @@ func TestLoadTable(t *testing.T) {
 			want: func(l layout) Set {
 				s := globalSkill(l, "empty")
 				s.Body = ""
-				return Set{Loaded: []Skill{s}}
+				return active(s)
 			},
 		},
 		{
 			name:  "64 character name",
 			files: map[string]string{"g/" + name64: valid(name64)},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, name64)}} },
+			want:  func(l layout) Set { return active(globalSkill(l, name64)) },
 		},
 		{
 			name:  "1024 code point trimmed multibyte description",
@@ -191,7 +195,7 @@ func TestLoadTable(t *testing.T) {
 			want: func(l layout) Set {
 				s := globalSkill(l, "long")
 				s.Description = desc1024
-				return Set{Loaded: []Skill{s}}
+				return active(s)
 			},
 		},
 		{
@@ -259,20 +263,20 @@ func TestLoadTable(t *testing.T) {
 			name:  "valid project overrides global",
 			files: map[string]string{"g/foo": valid("foo"), "p/foo": valid("foo")},
 			want: func(l layout) Set {
-				return Set{Loaded: []Skill{projectSkill(l, "foo")}, Skipped: []Skipped{{filepath.Join(l.g, "foo"), OverriddenByProject}}}
+				return Set{Installed: []Skill{projectSkill(l, "foo"), globalSkill(l, "foo")}, Loaded: []Skill{projectSkill(l, "foo")}, Skipped: []Skipped{{filepath.Join(l.g, "foo"), OverriddenByProject}}}
 			},
 		},
 		{
 			name:  "invalid project keeps global",
 			files: map[string]string{"g/foo": valid("foo"), "p/foo": "---\nname: foo\n---\n"},
 			want: func(l layout) Set {
-				return Set{Loaded: []Skill{globalSkill(l, "foo")}, Skipped: []Skipped{{filepath.Join(l.p, "foo"), MissingDescription}}}
+				return Set{Installed: []Skill{globalSkill(l, "foo")}, Loaded: []Skill{globalSkill(l, "foo")}, Skipped: []Skipped{{filepath.Join(l.p, "foo"), MissingDescription}}}
 			},
 		},
 		{
 			name:  "folder without SKILL.md and top-level file ignored",
 			files: map[string]string{"g/real": valid("real"), "g/nothing/README.md": "x", "g/./file.md": "x"},
-			want:  func(l layout) Set { return Set{Loaded: []Skill{globalSkill(l, "real")}} },
+			want:  func(l layout) Set { return active(globalSkill(l, "real")) },
 		},
 	}
 	for _, tc := range tests {
@@ -304,7 +308,7 @@ func TestLoadExactLimit(t *testing.T) {
 	l := newLayout(t)
 	content := valid("edge")
 	writeFile(t, filepath.Join(l.g, "edge", "SKILL.md"), content)
-	check(t, Load(l.home, l.project, nil, len(content)), Set{Loaded: []Skill{globalSkill(l, "edge")}})
+	check(t, Load(l.home, l.project, nil, len(content)), active(globalSkill(l, "edge")))
 	check(t, Load(l.home, l.project, nil, len(content)-1), Set{Skipped: []Skipped{{filepath.Join(l.g, "edge"), TooLarge}}})
 }
 
@@ -337,7 +341,8 @@ func TestLoadSymlinks(t *testing.T) {
 
 	reads := countReads(t)
 	check(t, l.load(t), Set{
-		Loaded: []Skill{globalSkill(l, "absfilelink"), globalSkill(l, "abslinked"), globalSkill(l, "filelink"), globalSkill(l, "linked")},
+		Installed: []Skill{globalSkill(l, "absfilelink"), globalSkill(l, "abslinked"), globalSkill(l, "filelink"), globalSkill(l, "linked")},
+		Loaded:    []Skill{globalSkill(l, "absfilelink"), globalSkill(l, "abslinked"), globalSkill(l, "filelink"), globalSkill(l, "linked")},
 		Skipped: []Skipped{
 			{filepath.Join(l.g, "absvia"), OutsideFolder},
 			{filepath.Join(l.g, "dirfile"), OutsideFolder},
@@ -407,7 +412,7 @@ func TestLoadRootSwapAfterAcquisitionReadsOpenedRoot(t *testing.T) {
 		symlink(t, outside, l.p)
 		return real(r, name, flag, perm)
 	})
-	check(t, l.load(t), Set{Loaded: []Skill{projectSkill(l, "kept")}})
+	check(t, l.load(t), active(projectSkill(l, "kept")))
 }
 
 func TestLoadNonRegularTargets(t *testing.T) {
@@ -491,18 +496,18 @@ func TestLoadRoots(t *testing.T) {
 	t.Run("root not a directory", func(t *testing.T) {
 		l := newLayout(t)
 		writeFile(t, l.p, "x")
-		check(t, l.load(t), Set{Skipped: []Skipped{{l.p, Unreadable}}})
+		check(t, l.load(t), Set{Fatal: true, Skipped: []Skipped{{l.p, Unreadable}}})
 	})
 	t.Run("project root equals home", func(t *testing.T) {
 		l := newLayout(t)
 		writeFile(t, filepath.Join(l.g, "one", "SKILL.md"), valid("one"))
-		check(t, Load(l.home, l.home, nil, testMax), Set{Loaded: []Skill{globalSkill(l, "one")}})
+		check(t, Load(l.home, l.home, nil, testMax), active(globalSkill(l, "one")))
 	})
 	t.Run("project root links to global root", func(t *testing.T) {
 		l := newLayout(t)
 		writeFile(t, filepath.Join(l.g, "one", "SKILL.md"), valid("one"))
 		symlink(t, l.g, l.p)
-		check(t, l.load(t), Set{Loaded: []Skill{globalSkill(l, "one")}})
+		check(t, l.load(t), active(globalSkill(l, "one")))
 	})
 	t.Run("safe symlinked roots", func(t *testing.T) {
 		l := newLayout(t)
@@ -511,14 +516,14 @@ func TestLoadRoots(t *testing.T) {
 		writeFile(t, filepath.Join(elsewhere, "p", "two", "SKILL.md"), valid("two"))
 		symlink(t, filepath.Join(elsewhere, "g"), l.g)
 		symlink(t, filepath.Join(elsewhere, "p"), l.p)
-		check(t, l.load(t), Set{Loaded: []Skill{globalSkill(l, "one"), projectSkill(l, "two")}})
+		check(t, l.load(t), active(globalSkill(l, "one"), projectSkill(l, "two")))
 	})
 	t.Run("symlinked state directory", func(t *testing.T) {
 		l := newLayout(t)
 		state := filepath.Join(l.base, "state")
 		writeFile(t, filepath.Join(state, "skills", "one", "SKILL.md"), valid("one"))
 		symlink(t, state, filepath.Join(l.home, ".codemeld"))
-		check(t, l.load(t), Set{Loaded: []Skill{globalSkill(l, "one")}})
+		check(t, l.load(t), active(globalSkill(l, "one")))
 	})
 
 	redirects := []struct {
@@ -545,7 +550,7 @@ func TestLoadRoots(t *testing.T) {
 			}
 			symlink(t, tc.target(l), root)
 			reads := countReads(t)
-			check(t, l.load(t), Set{Skipped: []Skipped{{root, OutsideFolder}}})
+			check(t, l.load(t), Set{Fatal: true, Skipped: []Skipped{{root, OutsideFolder}}})
 			if *reads != 0 {
 				t.Fatalf("reads = %d, want none", *reads)
 			}
@@ -579,11 +584,208 @@ func TestLoadRootReplacedBeforeAcquisition(t *testing.T) {
 				return real(name)
 			})
 			reads := countReads(t)
-			check(t, l.load(t), Set{Skipped: []Skipped{{l.p, OutsideFolder}}})
+			check(t, l.load(t), Set{Fatal: true, Skipped: []Skipped{{l.p, OutsideFolder}}})
 			if *reads != 0 {
 				t.Fatalf("reads = %d, want the replaced root refused before any read", *reads)
 			}
 		})
+	}
+}
+
+func TestLoadInstalled(t *testing.T) {
+	l := newLayout(t)
+	write := func(root, name, text string, manual bool) {
+		content := "---\nname: " + name + "\ndescription: " + text + " description\n"
+		if manual {
+			content += "disable-model-invocation: true\n"
+		}
+		writeFile(t, filepath.Join(root, name, "SKILL.md"), content+"---\n"+text+" body\n")
+	}
+	write(l.g, "shared", "global shared", true)
+	write(l.g, "mid", "global mid", false)
+	write(l.g, "7zip", "global 7zip", false)
+	write(l.p, "shared", "project shared", false)
+	write(l.p, "7zip", "project 7zip", true)
+	write(l.p, "alone", "project alone", false)
+
+	want := func(root, layer, name, text string, invocable bool) Skill {
+		return Skill{Name: name, Description: text + " description", Layer: Layer(layer), Folder: filepath.Join(root, name), Body: text + " body\n", ModelInvocable: invocable}
+	}
+	project7zip := want(l.p, "project", "7zip", "project 7zip", false)
+	alone := want(l.p, "project", "alone", "project alone", true)
+	mid := want(l.g, "global", "mid", "global mid", true)
+	projectShared := want(l.p, "project", "shared", "project shared", true)
+	check(t, l.load(t), Set{
+		Installed: []Skill{
+			project7zip,
+			want(l.g, "global", "7zip", "global 7zip", true),
+			alone,
+			mid,
+			projectShared,
+			want(l.g, "global", "shared", "global shared", false),
+		},
+		Loaded: []Skill{project7zip, alone, mid, projectShared},
+		Skipped: []Skipped{
+			{filepath.Join(l.g, "7zip"), "overridden_by_project"},
+			{filepath.Join(l.g, "shared"), "overridden_by_project"},
+		},
+	})
+}
+
+func TestLoadBadChildrenAreNotFatal(t *testing.T) {
+	for _, layer := range []string{"global", "project"} {
+		t.Run(layer, func(t *testing.T) {
+			l := newLayout(t)
+			root := map[string]string{"global": l.g, "project": l.p}[layer]
+			outside := filepath.Join(l.base, "outside")
+			for _, name := range []string{"escape", "swap"} {
+				writeFile(t, filepath.Join(outside, name, "SKILL.md"), valid(name))
+			}
+			for _, name := range []string{"7zip", "help", "swap", "wrap/nested", "zip"} {
+				writeFile(t, filepath.Join(root, name, "SKILL.md"), valid(filepath.Base(name)))
+			}
+			writeFile(t, filepath.Join(root, "broken", "SKILL.md"), "no front matter")
+			writeFile(t, filepath.Join(root, "large", "SKILL.md"), valid("large")+strings.Repeat("x", testMax))
+			mkdir(t, filepath.Join(root, "odd", "SKILL.md"))
+			symlink(t, filepath.Join(outside, "escape"), filepath.Join(root, "escape"))
+			real := openFile
+			stub(t, &openFile, func(r *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
+				if name == filepath.Join("swap", "SKILL.md") {
+					if err := os.Rename(filepath.Join(root, "swap"), filepath.Join(l.base, "moved")); err != nil {
+						t.Error(err)
+					}
+					if err := os.Symlink(filepath.Join(outside, "swap"), filepath.Join(root, "swap")); err != nil {
+						t.Error(err)
+					}
+				}
+				return real(r, name, flag, perm)
+			})
+
+			skill := func(name string) Skill {
+				return Skill{Name: name, Description: "d", Layer: Layer(layer), Folder: filepath.Join(root, name), Body: "b\n", ModelInvocable: true}
+			}
+			want := active(skill("7zip"), skill("zip"))
+			want.Skipped = []Skipped{
+				{filepath.Join(root, "broken"), "bad_front_matter"},
+				{filepath.Join(root, "escape"), "outside_folder"},
+				{filepath.Join(root, "help"), "builtin_clash"},
+				{filepath.Join(root, "large"), "too_large"},
+				{filepath.Join(root, "odd"), "unreadable"},
+				{filepath.Join(root, "swap"), "outside_folder"},
+			}
+			check(t, l.load(t), want)
+		})
+	}
+}
+
+func TestLoadFatalRoot(t *testing.T) {
+	removeAll := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.RemoveAll(path); err != nil {
+			t.Error(err)
+		}
+	}
+	chmod := func(t *testing.T, path string, perm os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(path, perm); err != nil {
+			t.Error(err)
+		}
+	}
+	replaceWithLink := func(t *testing.T, target, root string) {
+		t.Helper()
+		removeAll(t, root)
+		if err := os.Symlink(target, root); err != nil {
+			t.Error(err)
+		}
+	}
+	afterOpen := func(change func(t *testing.T, root string, opened *os.Root)) func(*testing.T, layout, string) {
+		return func(t *testing.T, _ layout, root string) {
+			real := openRoot
+			stub(t, &openRoot, func(name string) (*os.Root, error) {
+				opened, err := real(name)
+				if name == root && err == nil {
+					change(t, root, opened)
+				}
+				return opened, err
+			})
+		}
+	}
+	faults := []struct {
+		name        string
+		reason      Reason
+		permissions bool
+		apply       func(t *testing.T, l layout, root string)
+	}{
+		{name: "link loop", reason: "unreadable", apply: func(t *testing.T, _ layout, root string) {
+			replaceWithLink(t, root, root)
+		}},
+		{name: "not a directory", reason: "unreadable", apply: func(t *testing.T, _ layout, root string) {
+			removeAll(t, root)
+			writeFile(t, root, "x")
+		}},
+		{name: "rejected", reason: "outside_folder", apply: func(t *testing.T, l layout, root string) {
+			replaceWithLink(t, l.home, root)
+		}},
+		{name: "substituted before acquisition", reason: "outside_folder", apply: func(t *testing.T, l layout, root string) {
+			real := openRoot
+			stub(t, &openRoot, func(name string) (*os.Root, error) {
+				if name == root {
+					replaceWithLink(t, l.home, root)
+				}
+				return real(name)
+			})
+		}},
+		{name: "opened root cannot be checked", reason: "unreadable", apply: afterOpen(func(t *testing.T, _ string, opened *os.Root) {
+			if err := opened.Close(); err != nil {
+				t.Error(err)
+			}
+		})},
+		{name: "no permission", reason: "unreadable", permissions: true, apply: func(t *testing.T, _ layout, root string) {
+			chmod(t, root, 0)
+		}},
+		{name: "listing cannot be opened", reason: "unreadable", permissions: true, apply: afterOpen(func(t *testing.T, root string, _ *os.Root) {
+			chmod(t, root, 0o100)
+		})},
+		{name: "enumeration fails", reason: "unreadable", apply: afterOpen(func(t *testing.T, root string, _ *os.Root) {
+			removeAll(t, root)
+		})},
+	}
+	for _, layer := range []string{"global", "project"} {
+		for _, tc := range faults {
+			t.Run(layer+" "+tc.name, func(t *testing.T) {
+				if tc.permissions && os.Geteuid() == 0 {
+					t.Skip("root ignores directory permissions")
+				}
+				l := newLayout(t)
+				broken, sound, kept := l.g, l.p, projectSkill(l, "kept")
+				if layer == "project" {
+					broken, sound, kept = l.p, l.g, globalSkill(l, "kept")
+				}
+				writeFile(t, filepath.Join(broken, "lost", "SKILL.md"), valid("lost"))
+				writeFile(t, filepath.Join(sound, "kept", "SKILL.md"), valid("kept"))
+				writeFile(t, filepath.Join(sound, "zz-bad", "SKILL.md"), "no front matter")
+				bad := Skipped{filepath.Join(sound, "zz-bad"), "bad_front_matter"}
+
+				realOpen := openRoot
+				tc.apply(t, l, broken)
+				got := l.load(t)
+				openRoot = realOpen
+				if tc.permissions {
+					chmod(t, broken, 0o755)
+				}
+				check(t, got, Set{
+					Installed: []Skill{kept},
+					Skipped:   []Skipped{{broken, tc.reason}, bad},
+					Fatal:     true,
+				})
+
+				removeAll(t, broken)
+				mkdir(t, broken)
+				repaired := active(kept)
+				repaired.Skipped = []Skipped{bad}
+				check(t, l.load(t), repaired)
+			})
+		}
 	}
 }
 
@@ -597,7 +799,8 @@ func TestLoadSortOrder(t *testing.T) {
 		writeFile(t, filepath.Join(l.g, "tango", "SKILL.md"), valid("other"))
 		symlink(t, l.home, l.p)
 		check(t, l.load(t), Set{
-			Loaded: []Skill{globalSkill(l, "alpha"), globalSkill(l, "bravo"), globalSkill(l, "delta"), globalSkill(l, "mike"), globalSkill(l, "yankee")},
+			Fatal:     true,
+			Installed: []Skill{globalSkill(l, "alpha"), globalSkill(l, "bravo"), globalSkill(l, "delta"), globalSkill(l, "mike"), globalSkill(l, "yankee")},
 			Skipped: []Skipped{
 				{l.p, OutsideFolder},
 				{filepath.Join(l.g, "tango"), NameMismatch},
@@ -664,5 +867,33 @@ func TestRootAllowed(t *testing.T) {
 		if got := RootAllowed(link, tc.root); got != tc.want {
 			t.Errorf("RootAllowed(symlinked home, %q) = %v, want %v", tc.root, got, tc.want)
 		}
+	}
+}
+
+func TestLoadUnfinishedUninstall(t *testing.T) {
+	l := newLayout(t)
+	reads := countReads(t)
+	writeFile(t, filepath.Join(l.p, "lint", "SKILL.md.uninstalling"), "not read")
+	writeFile(t, filepath.Join(l.g, "lint", "SKILL.md"), valid("lint"))
+	writeFile(t, filepath.Join(l.g, "deploy", "SKILL.md.uninstalling"), valid("deploy"))
+	writeFile(t, l.pauseFile(), `{"global":["deploy"],"projects":{}}`)
+	writeFile(t, filepath.Join(l.g, "both", "SKILL.md"), valid("both"))
+	writeFile(t, filepath.Join(l.g, "both", "SKILL.md.uninstalling"), "old")
+	writeFile(t, filepath.Join(l.g, "Bad_Name", "SKILL.md.uninstalling"), valid("Bad_Name"))
+	mkdir(t, filepath.Join(l.g, "folder", "SKILL.md.uninstalling"))
+	symlink(t, "../lint/SKILL.md", filepath.Join(l.g, "link", "SKILL.md.uninstalling"))
+
+	both, lint := globalSkill(l, "both"), globalSkill(l, "lint")
+	check(t, l.load(t), Set{
+		Installed: []Skill{
+			both,
+			{Name: "deploy", Layer: "global", Folder: filepath.Join(l.g, "deploy"), Paused: true, Uninstalling: true},
+			{Name: "lint", Layer: "project", Folder: filepath.Join(l.p, "lint"), Uninstalling: true},
+			lint,
+		},
+		Loaded: []Skill{both, lint},
+	})
+	if *reads != 2 {
+		t.Fatalf("read %d files, want only the two SKILL.md files", *reads)
 	}
 }

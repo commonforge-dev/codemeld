@@ -678,21 +678,26 @@ func TestEntry_CompoundSubjectRoundTrips(t *testing.T) {
 	}
 }
 
-// TestParseEntry_RejectsHostileCompound proves a generalized subject that is well-formed-looking and
-// carries a correct argument_hash is still rejected at load when it fails the decoder — here a
-// compound that widens a destructive program (invariant 4). A valid hash is not enough: the decoder
-// is the fail-closed gate, so a hand-authored hostile widened grant never loads or matches.
-func TestParseEntry_RejectsHostileCompound(t *testing.T) {
-	hostile := "compound/v1 W gofmt :* && rm :*"
-	raw := map[string]any{
-		"kind":          "literal",
-		"subject":       hostile,
-		"path_scope":    "/home/u/proj",
-		"grant_kind":    "folder",
-		"argument_hash": literalHash(hostile), // a genuine SHA-256 of the subject
-	}
-	if _, err := ParseEntry(raw, "settings.yaml", 0); err == nil {
-		t.Fatalf("ParseEntry accepted a compound subject widening a destructive program, want rejection")
+func TestParseEntry_WidenedRemovalAndVCSCompoundLoadsAndMatches(t *testing.T) {
+	for _, tc := range []struct{ subject, request string }{
+		{"compound/v1 W gofmt :* && rm :*", `sh -c 'gofmt -w a.go && rm -rf build'`},
+		{"compound/v1 B go build :* && git :*", "go build ./... && git add ."},
+	} {
+		t.Run(tc.subject, func(t *testing.T) {
+			entry, err := ParseEntry(map[string]any{
+				"kind":          "literal",
+				"subject":       tc.subject,
+				"path_scope":    "/home/u/proj",
+				"grant_kind":    "folder",
+				"argument_hash": literalHash(tc.subject),
+			}, "settings.yaml", 0)
+			if err != nil {
+				t.Fatalf("ParseEntry(%q) = %v, want nil", tc.subject, err)
+			}
+			if !literalCompoundMatches(t, tc.request, entry.Subject) {
+				t.Fatalf("loaded grant %q does not match %q", entry.Subject, tc.request)
+			}
+		})
 	}
 }
 
@@ -765,7 +770,6 @@ func TestParseEntry_RejectsMalformedHomeStateCompound(t *testing.T) {
 	for _, subject := range []string{
 		"compound/v2 W cat x ; echo done",
 		"compound/v2 W " + ShellQuote(testHomeEnvelope(t, "cat '~/f'", []int{}, []int{})) + " ; echo done",
-		"compound/v2 W " + ShellQuote(testHomeEnvelope(t, "git '~/f'", []int{}, []int{1})) + " ; echo done",
 		"compound/v2 W cat '~/f' ; " + ShellQuote(testHomeEnvelope(t, "cat '$HOME'", []int{}, []int{1})),
 	} {
 		raw := map[string]any{

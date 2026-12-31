@@ -357,8 +357,7 @@ type PromptDecision struct {
 	// in PromptRequest.CapabilityStoredSubject for a structured-tool capability grant. It
 	// is empty for allow-once, deny, and any subject whose grant stores the concrete
 	// request subject (a non-capability tool, an ordinary literal command, or a compound
-	// the backend refuses to generalize, e.g. one with a destructive stage), so no folded
-	// subject is stored there.
+	// the backend refuses to generalize), so no folded subject is stored there.
 	StoredSubject string
 	// DenyEnvelope is the synthetic deny tool-error envelope, built by
 	// permissions.BuildDenyEnvelope with the default deny reason. Deny is
@@ -651,7 +650,7 @@ const outsideAllowOnceExplanation = "allow this once — runs the command again,
 
 const alwaysOutsideLabel = "always run outside the sandbox in this project"
 
-const alwaysOutsideExplanation = alwaysOutsideLabel + " — saves the command to .codemeld/settings.local.yaml; matching commands then run outside the sandbox. They still ask unless already allowed."
+const alwaysOutsideExplanation = alwaysOutsideLabel + " — saves the command to .codemeld/settings.local.yaml; matching commands then run outside the sandbox. Build still asks unless already allowed; Auto edits does not ask."
 
 // promptFactLines bounds every variable value it renders. Rows stay logical so the overlay can fit them to a physical-row budget.
 func promptFactLines(req PromptRequest) []string {
@@ -1553,16 +1552,8 @@ func (a *App) showProgramConfirm(req PromptRequest, opt PromptOption, subject st
 	a.app.SetFocus(list)
 }
 
-// buildProgramConfirm constructs the Program-scope confirm overlay and its
-// confirm/cancel list. The warning copy is the standard breadth warning, sharpened
-// with the destructive advisory when permissions.IsDestructiveProgram classifies the
-// canonical program token as destructive; the classification changes copy
-// only — confirm still finalizes the same `<program> :*` stored subject and cancel
-// still creates no grant. It returns the body primitive and the list to focus so the
-// rendered copy can be exercised directly through the real classifier path.
 func (a *App) buildProgramConfirm(req PromptRequest, opt PromptOption, subject string, decisionCh chan<- PromptDecision, scopeList tview.Primitive) (tview.Primitive, *wrapList) {
 	return a.buildProgramConfirmList(
-		req.CanonicalProgram,
 		programGrantEffect(req, opt, subject),
 		opt == OptionAlwaysOutside,
 		func() { a.finalizeScope(opt, subject, decisionCh) },
@@ -1587,7 +1578,7 @@ func programGrantEffect(req PromptRequest, opt PromptOption, subject string) str
 		lifetime = "permanent — saved globally"
 		coverage = "any folder (all paths)"
 	case OptionAlwaysOutside:
-		return "Saved to outside_sandbox_commands: " + subject + "\nEvery " + req.CanonicalProgram + " command then runs outside the sandbox here. It may still ask."
+		return "Saved to outside_sandbox_commands: " + subject + "\nEvery " + req.CanonicalProgram + " command then runs outside the sandbox here. Build still asks unless already allowed; Auto edits does not ask."
 	default:
 		return ""
 	}
@@ -1601,18 +1592,10 @@ func runFolderCoverage(req PromptRequest) string {
 	return req.RunFolder + " and its descendants"
 }
 
-// buildProgramConfirmList builds the shared Program-scope confirm widget: the
-// breadth warning (sharpened to the destructive advisory when
-// permissions.IsDestructiveProgram classifies the canonical program token as
-// destructive) above a two-item confirm/cancel list whose cursor opens on
-// confirm. The confirm and cancel actions are supplied by the caller so the one
-// widget serves both the direct-command finalize-or-cancel flow and the
-// simple-compound per-stage advance-or-return flow; the classification only sets the
-// copy and never decides what confirm or cancel do.
-func (a *App) buildProgramConfirmList(program, effect string, outside bool, onConfirm, onCancel func()) (tview.Primitive, *wrapList) {
+func (a *App) buildProgramConfirmList(effect string, outside bool, onConfirm, onCancel func()) (tview.Primitive, *wrapList) {
 	info := tview.NewTextView()
 	info.SetDynamicColors(false)
-	text := programConfirmWarning(permissions.IsDestructiveProgram(program), outside)
+	text := programConfirmWarning(outside)
 	if effect != "" {
 		text += "\n\n" + effect
 	}
@@ -1698,20 +1681,17 @@ func (a *App) showCompoundStage(req PromptRequest, opt PromptOption, stages []co
 // buildCompoundStage builds the modal overlay and focusable list for one stage's
 // subject-scope choice. The rows and their default come from
 // buildCompoundStageScopeOptions, so every stage opens on the narrowest (Exact)
-// scope and a destructive stage offers only Exact (no widening rows). Selecting Exact
+// scope. Selecting Exact
 // or Subcommand advances immediately; selecting Program routes through the shared
 // confirm step, which on confirm advances and on cancel returns to this
 // stage with no decision. Each row carries the canonical stored subject from the
 // shared subject helpers; the display labels never become stored subjects.
 func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []compoundStageScope, idx int, chosen []string, decisionCh chan<- PromptDecision) (tview.Primitive, *wrapList) {
 	stage := stages[idx]
-	// The bare program token (not the full stage command) classifies the confirm
-	// copy; req.Compound.Stages is parallel to stages, so index idx lines up.
-	program := req.Compound.Stages[idx][0]
 
 	info := tview.NewTextView()
 	info.SetDynamicColors(false)
-	info.SetText(compoundStageHeader(idx, len(stages), stage.Command) + "\n\n" + compoundStageScopeHelp(stage))
+	info.SetText(compoundStageHeader(idx, len(stages), stage.Command) + "\n\n" + scopeProgramWarning)
 
 	list := newWrapList()
 	for _, so := range stage.Options {
@@ -1726,7 +1706,7 @@ func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []c
 		copy(next, chosen)
 		next = append(next, so.Subject)
 		if so.Kind == ScopeProgram {
-			a.showCompoundProgramConfirm(program, func() {
+			a.showCompoundProgramConfirm(func() {
 				a.advanceCompoundStage(req, opt, stages, idx, next, decisionCh)
 			}, list)
 			return
@@ -1753,9 +1733,8 @@ func (a *App) buildCompoundStage(req PromptRequest, opt PromptOption, stages []c
 // runs onConfirm (which advances the compound flow); cancel removes only the step and
 // restores focus to the stage's list without sending any decision, so no grant is
 // created and the user can pick a different scope.
-func (a *App) showCompoundProgramConfirm(program string, onConfirm func(), stageList tview.Primitive) {
+func (a *App) showCompoundProgramConfirm(onConfirm func(), stageList tview.Primitive) {
 	body, list := a.buildProgramConfirmList(
-		program,
 		"",
 		false,
 		func() {
@@ -1787,10 +1766,8 @@ func (a *App) advanceCompoundStage(req PromptRequest, opt PromptOption, stages [
 // generalized compound subject and sends the grant decision. The stored subject comes
 // only from permissions.EncodeCompoundSubject over the canonical stage subjects and
 // the compound's pinned operators — never assembled from display labels. If the
-// backend refuses the shape (most notably a compound containing a destructive-program
-// stage, which is ineligible for widening), no alternative generalized subject is
-// synthesized: the grant falls back to the byte-exact concrete subject by leaving
-// StoredSubject empty.
+// backend refuses the shape, no alternative generalized subject is synthesized: the
+// grant falls back to the byte-exact command by leaving StoredSubject empty.
 func (a *App) finalizeCompound(opt PromptOption, sc permissions.SimpleCompound, stageSubjects []string, decisionCh chan<- PromptDecision) {
 	subject, err := permissions.EncodeCompoundSubject(sc.Wrapped, stageSubjects, sc.Operators)
 	if err != nil {
@@ -1803,26 +1780,6 @@ func (a *App) finalizeCompound(opt PromptOption, sc permissions.SimpleCompound, 
 // scope rows, naming which stage of how many is being scoped and its command.
 func compoundStageHeader(idx, total int, command string) string {
 	return fmt.Sprintf("Choose the subject scope for compound stage %d of %d:\n%s", idx+1, total, command)
-}
-
-// compoundExactOnlyNotice is the advisory shown for a compound stage that offers
-// only the Exact scope: a destructive stage suppresses its widening rows, so the
-// generic Program-scope warning would read as contradictory ("choose Program" when
-// Program is not on offer). This explains instead why broader scopes are withheld.
-const compoundExactOnlyNotice = "Exact scope only: broader (subcommand/program) scopes are withheld here for safety because this stage is destructive."
-
-// compoundStageScopeHelp picks the advisory shown below a compound stage's header
-// from the rows the stage actually offers, so the copy can never claim a scope the
-// chooser does not present. When a Program row is offered the standard breadth
-// warning applies; when it is not (a destructive, exact-only stage) the exact-only
-// notice explains why broader scopes are unavailable.
-func compoundStageScopeHelp(stage compoundStageScope) string {
-	for _, so := range stage.Options {
-		if so.Kind == ScopeProgram {
-			return scopeProgramWarning
-		}
-	}
-	return compoundExactOnlyNotice
 }
 
 // completePrompt sends the resolved prompt decision once. Normal option picks and

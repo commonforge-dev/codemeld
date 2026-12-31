@@ -813,11 +813,11 @@ func TestNewCache_DeclaredCommandsAccepted(t *testing.T) {
 }
 
 func TestNewCache_DeclaredCommandsRejectedEntryNoticedNotFatal(t *testing.T) {
-	composed := map[string]any{"declared_commands": []any{"rm", "ls"}}
+	composed := map[string]any{"declared_commands": []any{"make :*", "ls"}}
 	var c *Cache
 	out := testsupport.CaptureStderr(t, func() { c = newCacheOrFatal(t, composed, "/proj", nil) })
 	if !strings.Contains(out, "declared_commands.0") {
-		t.Fatalf("stderr = %q, want a notice naming the rejected bare rm entry", out)
+		t.Fatalf("stderr = %q, want a notice naming the rejected make :* entry", out)
 	}
 	got := c.DeclaredCommands()
 	if len(got) != 1 || got[0].Subject != "ls :*" {
@@ -1423,7 +1423,7 @@ func TestCacheSetAttribution_WriteFailureLeavesDiskAndSessionUnchanged(t *testin
 	}
 }
 
-var validatedSystemOneNames = []string{"openrouter:typesafe/jev-1.13", "venice:jev-latest"}
+var validatedSystemOneNames = []string{"openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1.3"}
 
 func systemOneOnDisk(t *testing.T, path string) any {
 	t.Helper()

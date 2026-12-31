@@ -68,9 +68,9 @@ func TestMCPPage_SettingsRowPlaceAndValue(t *testing.T) {
 		mcp      bool
 		want     []string
 	}{
-		{"with writable", true, true, []string{"session retention (days)   default", "writable folders   0 listed ›", "MCP servers   2 configured ›"}},
-		{"without writable", false, true, []string{"session retention (days)   default", "MCP servers   2 configured ›"}},
-		{"without MCP deps", true, false, []string{"session retention (days)   default", "writable folders   0 listed ›"}},
+		{"with writable", true, true, defaultSettingsRows(retentionDefaultRow, "MCP servers                  2 configured ›")},
+		{"without writable", false, true, defaultSettingsRows(retentionDefaultRow, "MCP servers                  2 configured ›")},
+		{"without MCP deps", true, false, defaultSettingsRows()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
@@ -86,13 +86,12 @@ func TestMCPPage_SettingsRowPlaceAndValue(t *testing.T) {
 			if !tc.mcp {
 				return
 			}
-			last := len(tc.want) - 1
-			a.settingsPicker.list.SetCurrentItem(last)
-			a.updateRowHelp(last)
+			a.settingsPicker.list.SetCurrentItem(5)
+			a.updateRowHelp(5)
 			if got := permissionsHelp(a); got != "Servers this project declares, their state and tools; Enter opens the MCP page" {
 				t.Fatalf("MCP row help = %q", got)
 			}
-			pressEnterOnRow(t, a, last)
+			pressEnterOnRow(t, a, 5)
 			if a.MCPPageTextForTest() == "" || a.pages.HasPage(settingsWritablePage) {
 				t.Fatal("Enter on the MCP row did not open the MCP page")
 			}
@@ -117,7 +116,7 @@ func TestMCPPage_EscReturnsToTheMCPRow(t *testing.T) {
 	if a.pages.HasPage(settingsMCPPage) || a.MCPPageTextForTest() != "" {
 		t.Fatal("Esc left the MCP page open")
 	}
-	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 2 || a.app.GetFocus() != pp.list {
+	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 5 || a.app.GetFocus() != pp.list {
 		t.Fatalf("after Esc: open=%v tab=%d cursor=%d, want the settings tab on the MCP row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
 	}
 }

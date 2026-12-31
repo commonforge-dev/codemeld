@@ -4,6 +4,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -234,34 +235,12 @@ func TestScopeChooserHelp_StatesPrefixContractOnlyWhenOffered(t *testing.T) {
 	}
 }
 
-// TestProgramConfirmWarning_DestructivePrependsAdvisory proves the destructive-program confirm
-// copy: a destructive program shows the stronger destructive advisory above the
-// standard breadth warning (both present), while a benign program shows only the
-// standard breadth warning and no destructive copy.
-func TestProgramConfirmWarning_DestructivePrependsAdvisory(t *testing.T) {
-	destructive := programConfirmWarning(true, false)
-	if !strings.Contains(destructive, scopeDestructiveProgramWarning) {
-		t.Errorf("destructive confirm copy missing the stronger destructive advisory:\n%q", destructive)
-	}
-	if !strings.Contains(destructive, scopeProgramWarning) {
-		t.Errorf("destructive confirm copy dropped the standard breadth warning:\n%q", destructive)
-	}
-
-	benign := programConfirmWarning(false, false)
-	if benign != scopeProgramWarning {
-		t.Errorf("benign confirm copy = %q, want only the standard breadth warning %q", benign, scopeProgramWarning)
-	}
-	if strings.Contains(benign, "Edit capable program") {
-		t.Errorf("benign confirm copy leaked destructive advisory:\n%q", benign)
-	}
-}
-
 func TestScopeChooserHelp_OutsideSaveHasItsOwnFirstLineAndWarning(t *testing.T) {
 	const (
 		grantFirst   = "Choose the subject scope this grant stores:"
-		grantWarn    = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
+		grantWarn    = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
 		outsideFirst = "Choose which commands always run outside the sandbox:"
-		outsideWarn  = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project."
+		outsideWarn  = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project, including ones that change or permanently delete files."
 	)
 	opts, _ := scopeOptionsFor(t, "git", []string{"log", "--oneline"}, "")
 	for _, tc := range []struct {
@@ -285,28 +264,24 @@ func TestScopeChooserHelp_OutsideSaveHasItsOwnFirstLineAndWarning(t *testing.T) 
 
 func TestProgramConfirmWarning_OutsideSaveHasItsOwnWarnings(t *testing.T) {
 	const (
-		grantWarn   = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
-		grantEdit   = "WARNING - Edit capable program: this grant authorizes EVERY subcommand, including ones that permanently delete data or rewrite history."
-		outsideWarn = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project."
-		outsideEdit = "WARNING - Edit capable program: this matches EVERY subcommand, including ones that permanently delete data or rewrite history."
+		grantWarn   = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
+		outsideWarn = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project, including ones that change or permanently delete files."
 	)
 	for _, tc := range []struct {
-		destructive, outside bool
-		want                 string
+		outside bool
+		want    string
 	}{
-		{false, false, grantWarn},
-		{true, false, grantEdit + "\n\n" + grantWarn},
-		{false, true, outsideWarn},
-		{true, true, outsideEdit + "\n\n" + outsideWarn},
+		{false, grantWarn},
+		{true, outsideWarn},
 	} {
-		if got := programConfirmWarning(tc.destructive, tc.outside); got != tc.want {
-			t.Errorf("programConfirmWarning(%v, %v) = %q, want %q", tc.destructive, tc.outside, got, tc.want)
+		if got := programConfirmWarning(tc.outside); got != tc.want {
+			t.Errorf("programConfirmWarning(%v) = %q, want %q", tc.outside, got, tc.want)
 		}
 	}
 }
 
 // TestBuildCompoundStageScopeOptions_TwoStageCompound proves a two-stage simple
-// compound of non-destructive programs yields one ordered entry per stage, each
+// compound yields one ordered entry per stage, each
 // with Exact/Subcommand/Program rows in narrow → wide order, each defaulting to
 // Exact (not Subcommand as the direct-command chooser does), with the recommended
 // marker on the Exact row only and the canonical per-stage stored subjects.
@@ -324,9 +299,6 @@ func TestBuildCompoundStageScopeOptions_TwoStageCompound(t *testing.T) {
 	for si, st := range stages {
 		if st.Command != wantCommands[si] {
 			t.Errorf("stage %d Command = %q, want %q", si, st.Command, wantCommands[si])
-		}
-		if st.NoWiden {
-			t.Errorf("stage %d NoWiden = true, want false for non-destructive program", si)
 		}
 		if st.DefaultIdx != 0 {
 			t.Errorf("stage %d DefaultIdx = %d, want 0 (Exact)", si, st.DefaultIdx)
@@ -385,64 +357,37 @@ func TestBuildCompoundStageScopeOptions_PrefixSubjectKeepsExactDefault(t *testin
 	}
 }
 
-// TestBuildCompoundStageScopeOptions_DestructiveStageExactOnly proves a destructive
-// stage is exact-only with NoWiden set and never exposes a Subcommand or Program
-// widening row, while a benign sibling stage in the same compound still widens.
-func TestBuildCompoundStageScopeOptions_DestructiveStageExactOnly(t *testing.T) {
-	sc := permissions.SimpleCompound{
-		Stages:    [][]string{{"rm", "-rf", "build"}, {"echo", "done"}},
-		Operators: []string{"&&"},
+func TestBuildCompoundStageScopeOptions_RemovalAndVCSStagesWiden(t *testing.T) {
+	type row struct {
+		kind    ScopeKind
+		subject string
 	}
-	stages := buildCompoundStageScopeOptions(sc)
-	if len(stages) != 2 {
-		t.Fatalf("len(stages) = %d, want 2 (%+v)", len(stages), stages)
-	}
-
-	destructive := stages[0]
-	if !destructive.NoWiden {
-		t.Errorf("destructive stage NoWiden = false, want true")
-	}
-	if len(destructive.Options) != 1 {
-		t.Fatalf("destructive stage offered %d rows, want exact-only: %+v", len(destructive.Options), destructive.Options)
-	}
-	if destructive.Options[0].Kind != ScopeExact {
-		t.Errorf("destructive stage row kind = %d, want Exact", destructive.Options[0].Kind)
-	}
-	if destructive.Options[0].Subject != "rm -rf build" {
-		t.Errorf("destructive stage exact subject = %q, want %q", destructive.Options[0].Subject, "rm -rf build")
-	}
-	for _, o := range destructive.Options {
-		if o.Kind == ScopeSubcommand || o.Kind == ScopeProgram {
-			t.Errorf("destructive stage exposed a widening row: %+v", o)
-		}
-	}
-
-	benign := stages[1]
-	if benign.NoWiden {
-		t.Errorf("benign stage NoWiden = true, want false")
-	}
-	hasProgram := false
-	for _, o := range benign.Options {
-		if o.Kind == ScopeProgram {
-			hasProgram = true
-		}
-	}
-	if !hasProgram {
-		t.Errorf("benign stage missing its Program widening row: %+v", benign.Options)
-	}
-
-	// Every program the backend classifies destructive is exact-only/no-widen.
-	for _, prog := range []string{"rm", "rmdir", "hg", "git"} {
-		st := buildCompoundStageScopeOptions(permissions.SimpleCompound{
-			Stages:    [][]string{{prog, "x"}, {"echo", "ok"}},
-			Operators: []string{"&&"},
+	for _, tc := range []struct {
+		stage []string
+		want  []row
+	}{
+		{[]string{"rm", "-rf", "build"}, []row{{ScopeExact, "rm -rf build"}, {ScopeSubcommand, "rm -rf build :*"}, {ScopeProgram, "rm :*"}}},
+		{[]string{"rm", "x"}, []row{{ScopeExact, "rm x"}, {ScopeSubcommand, "rm x :*"}, {ScopeProgram, "rm :*"}}},
+		{[]string{"rmdir", "x"}, []row{{ScopeExact, "rmdir x"}, {ScopeSubcommand, "rmdir x :*"}, {ScopeProgram, "rmdir :*"}}},
+		{[]string{"hg", "x"}, []row{{ScopeExact, "hg x"}, {ScopeSubcommand, "hg x :*"}, {ScopeProgram, "hg :*"}}},
+		{[]string{"git", "x"}, []row{{ScopeExact, "git x"}, {ScopeSubcommand, "git x :*"}, {ScopeProgram, "git :*"}}},
+	} {
+		t.Run(strings.Join(tc.stage, " "), func(t *testing.T) {
+			stages := buildCompoundStageScopeOptions(permissions.SimpleCompound{
+				Stages:    [][]string{tc.stage, {"echo", "done"}},
+				Operators: []string{"&&"},
+			})
+			if len(stages) != 2 {
+				t.Fatalf("len(stages) = %d, want 2 (%+v)", len(stages), stages)
+			}
+			var got []row
+			for _, o := range stages[0].Options {
+				got = append(got, row{o.Kind, o.Subject})
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("rows = %+v, want %+v", got, tc.want)
+			}
 		})
-		if len(st) == 0 {
-			t.Fatalf("%s compound produced no stages", prog)
-		}
-		if !st[0].NoWiden || len(st[0].Options) != 1 || st[0].Options[0].Kind != ScopeExact {
-			t.Errorf("%s stage not exact-only/no-widen: %+v", prog, st[0])
-		}
 	}
 }
 
@@ -477,26 +422,19 @@ func TestBuildCompoundStageScopeOptions_NoDirectPrefixRows(t *testing.T) {
 		t.Fatalf("len(stages) = %d, want 2", len(stages))
 	}
 
-	widenable := stages[0]
 	wantKinds := []ScopeKind{ScopeExact, ScopeSubcommand, ScopeProgram}
-	if len(widenable.Options) != len(wantKinds) {
-		t.Fatalf("stage 0 offered %d rows, want the unchanged %d-rung ladder: %+v", len(widenable.Options), len(wantKinds), widenable.Options)
-	}
-	for i, k := range wantKinds {
-		if widenable.Options[i].Kind != k {
-			t.Errorf("stage 0 row %d Kind = %d, want %d", i, widenable.Options[i].Kind, k)
-		}
-	}
-	if widenable.DefaultIdx != 0 {
-		t.Errorf("stage 0 DefaultIdx = %d, want 0 (Exact)", widenable.DefaultIdx)
-	}
-
-	destructive := stages[1]
-	if !destructive.NoWiden || len(destructive.Options) != 1 || destructive.Options[0].Kind != ScopeExact {
-		t.Errorf("destructive stage lost its exact-only no-widen rule: %+v", destructive)
-	}
-
 	for si, st := range stages {
+		if len(st.Options) != len(wantKinds) {
+			t.Fatalf("stage %d offered %d rows, want the unchanged %d-rung ladder: %+v", si, len(st.Options), len(wantKinds), st.Options)
+		}
+		for i, k := range wantKinds {
+			if st.Options[i].Kind != k {
+				t.Errorf("stage %d row %d Kind = %d, want %d", si, i, st.Options[i].Kind, k)
+			}
+		}
+		if st.DefaultIdx != 0 {
+			t.Errorf("stage %d DefaultIdx = %d, want 0 (Exact)", si, st.DefaultIdx)
+		}
 		for ri, so := range st.Options {
 			if so.Kind == ScopePrefix {
 				t.Errorf("stage %d row %d is a direct-only Prefix row: %+v", si, ri, so)

@@ -73,6 +73,12 @@ sessions. An entry that covers the sessions store (`~/.codemeld/sessions` or a f
 as `~`) refuses every report, `list` included. While the blocked-path list is broken, only the
 current folder's sessions are reported (`sessionBlock` in `internal/sessionstool/tool.go`).
 
+When a session cannot be opened, `session_report` gives only the session ID and a general reason,
+never the file's path or contents (`OpenByID` in `internal/sessions/inspect.go`). For a damaged
+session or a format version this build cannot read, `codemeld sessions doctor <id>` in a terminal
+shows the full reason. For a file that cannot be read or a session stored in several folders, look
+for `<id>.json` under `~/.codemeld/sessions`.
+
 Through the tool, `summary`, `doctor` and `permissions` also read the session's child agent files
 ([below](#child-agents-their-own-files-and-their-records)), so each of the three refuses the whole
 report when the `.children` folder, a child agent's file it would read, or the project folder
@@ -961,8 +967,13 @@ verbatim, so treat its output as carrying session content.
 ## Skill loads: what a `skill_loaded` record proves
 
 A `skill_loaded` record says that a skill's instructions, or one file from its folder, went to
-the model. `codemeld sessions show --kind skill_loaded <id|path>` lists only these records. A skill
-reaches the model in two ways, and `via` tells them apart:
+the model. `codemeld sessions show --kind skill_loaded <id|path>` lists only these records.
+
+Opening the skills manager is not a load. Typing `/skills` writes one `slash_command` record, like
+any built-in command, and nothing else: the paths and links entered there, the downloads, the
+installs, pauses and uninstalls, and their results are not recorded.
+
+A skill reaches the model in two ways, and `via` tells them apart:
 
 - **`slash`**: the user typed `/<skill>` in the TUI. The record is appended only once the message
   was actually submitted, before that command's `slash_command` record, and both are saved by one
@@ -970,21 +981,27 @@ reaches the model in two ways, and `via` tells them apart:
   records no load.
 - **`tool`**: the model called the `skill` tool. Each successful read appends one record: a read of
   the instructions, or a read of one file in the skill folder. A read that was refused or failed
-  (an unknown skill, bad arguments, automatic loading turned off, a blocked or missing file, a file
-  over the size limit) records nothing. The record goes to the session of the turn that made the
-  call, so a load in a turn started after `/clear` or `/resume` lands in the new session; if the
-  session was switched while that turn was still running, the closed session drops the record. It
+  (an unknown or paused skill, bad arguments, automatic loading turned off, a blocked or missing
+  file, a file over the size limit) records nothing. The record goes to the session of the turn that
+  made the call, so a load in a turn started after `/clear` or `/resume` lands in the new session; if
+  the session was switched while that turn was still running, the closed session drops the record. It
   is saved with the session's next write.
 
 **What is hashed.** `bytes` and `sha256` describe exactly what was loaded, never the skill text
 itself: the record holds the skill's name, its `layer` (`global` or `project`), a file path, a size,
-and a hash. When `file` is empty the subject is the skill's instructions as codemeld loaded them at
-startup: the `SKILL.md` text after its front matter. Both paths hash those same bytes, so a slash
-load and a tool load of the same skill carry the same hash. The tool's answer also contains the
-skill folder and a list of its other files, but neither is hashed, and an instructions read still
-records its load when that list is unavailable. A slash load hashes the instructions before the
-command's arguments are filled in. When `file` is set, the subject is the file's full contents as
-read.
+and a hash. When `file` is empty the subject is the skill's instructions as codemeld last loaded
+them, at startup or at the latest successful rescan: the `SKILL.md` text after its front matter. A
+rescan happens when the user chooses **Rescan skills** and after a change made in `/skills`; an edit
+on disk since then is not in the hash. Both paths hash those same bytes, so a slash load and a tool
+load of the same skill carry the same hash until a rescan picks up new instructions. The tool's
+answer also contains the skill folder and a list of its other files, but neither is hashed, and an
+instructions read still records its load when that list is unavailable. A slash load hashes the
+instructions before the command's arguments are filled in. When `file` is set, the subject is the
+file's full contents on disk at the time of the read. For `SKILL.md` that includes the front matter,
+and any edit the loaded instructions do not have yet, so its hash differs from an instructions load.
+
+**What later changes do to it.** Nothing. Rescanning, pausing or uninstalling a skill does not change
+or remove earlier records, or instructions already in the conversation.
 
 **The file path.** `file` is relative to the skill folder, uses `/` separators, and is written in
 its clean form: the tool accepts `./scripts//run.sh` and records `scripts/run.sh`. A slash load

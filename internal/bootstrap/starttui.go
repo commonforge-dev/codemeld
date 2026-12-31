@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"regexp"
@@ -67,7 +68,7 @@ func (l permissionsCacheLister) List() []permissions.PermissionEntry {
 // codemeldVersion is the build version the /status overlay and the launch banner
 // report (item 1). It is hard-coded and bumped by hand on each
 // release; a single source so the banner and /status never drift.
-var codemeldVersion = "Beta 0.5.5"
+var codemeldVersion = "Beta 0.5.6"
 
 func Version() string { return codemeldVersion }
 
@@ -333,7 +334,11 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	effortDeps := newEffortDeps(ctx, app, cache, active, result.Home)
 	modelDeps := newModelDeps(ctx, app, cache, active, result.Home)
 	modeDeps := newModeDeps(ctx, app, modeActive, cache.ModeLocked())
-	exit := newExitController(ctx, app, stdout, resumeLock, turnCtl, mcpApprovals.unsaved.retry, func() {
+	var refresh *skillRefresh
+	exit := newExitController(ctx, app, stdout, resumeLock, turnCtl, func(w io.Writer) {
+		refresh.quit(w)
+		mcpApprovals.unsaved.retry(w)
+	}, func() {
 		stopBlockedDelivery()
 		mcpManager.Close()
 	})
@@ -360,7 +365,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	// path-4 picker can open or the event loop starts accepting prompts, so
 	// the banner is always the first lines a user sees. It re-presents statusState's
 	// version, selection, and launch dir — the same single source /status reads.
-	skillCommands, skillCommandWarnings := tui.SkillCommands(result.Skills.Loaded, tui.SkillDeps{
+	skillDeps := tui.SkillDeps{
 		Submit:      app.SubmitLiteral,
 		ReplaceEcho: app.ReplaceNextEcho,
 		ChildModel: func(skill, sum string) (tui.ChildModel, bool) {
@@ -372,7 +377,8 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 			return tui.ChildModel{Provider: e.Provider, ID: e.ID, Effort: e.Effort}, ok
 		},
 		SubmitChild: app.SubmitLiteralChild,
-	})
+	}
+	skillCommands, skillCommandWarnings := tui.SkillCommands(result.Skills.Loaded, skillDeps)
 	app.AppendBanner(bannerLines(status)...)
 	for _, line := range bigBlockedEntryWarnings(result.Home, blockedEntries, guard.Blocked.FoldCase()) {
 		app.Append(line)
@@ -440,15 +446,25 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	compact := &compactLease{}
 	defer func() { retErr = errors.Join(retErr, compact.end()) }()
 	entry := newPromptEntrypoint(ctx, app, turnCtl)
-	app.SetLiteralPrompt(func(input string, imageParts ...sessions.ContentPart) bool {
+	var install *skillInstall
+	admit := func(exiting bool) bool {
 		estimate.submitted()
 		if compact.held() {
 			app.Notice("compaction is running; your input was kept")
 			return false
 		}
-		return entry(input, imageParts...)
+		if !exiting && refresh.reserved() {
+			app.Notice("skills are being updated; your input was kept")
+			return false
+		}
+		return true
+	}
+	app.SetLiteralPrompt(func(input string, imageParts ...sessions.ContentPart) bool {
+		return admit(false) && entry(input, imageParts...)
 	})
-	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations), result.Skills.Loaded)
+	settingsDeps := newSettingsDeps(app, cache, active, authorizer, newWritableFolders(result.Home, guard.Blocked.ProjectRoot(), projectBlockedDestinations),
+		func() []skills.Skill { return result.Skills.Loaded })
+	settingsDeps.Picker = tui.WithProjectMode(settingsDeps.Picker, projectModeSettings(cache, guard.Blocked.ProjectRoot(), projectBlockedDestinations, result.SettingsLayers))
 	permissionRows := settingsDeps.Rows
 	settingsDeps.Rows = func() []tui.PermissionRow { return withMCPServerNames(permissionRows(), mcpManager.Snapshot()) }
 	mcpSettingsPage := newMCPPage(result.Home, cache, result.TrustDecision.Trusted, mcpManager)
@@ -458,7 +474,7 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 	settingsDeps.MCP = mcpSettingsPage.deps()
 	app.SetMCPServerNames(connectedMCPServerNames(settingsDeps.MCP.View))
 	app.SetMCPRegisteredServerNames(registeredMCPServerNames(mcpManager))
-	reg := tui.MustNewRegistry(append(tui.BuildRegistry(map[string]tui.HandlerFunc{
+	builtins := tui.BuildRegistry(map[string]tui.HandlerFunc{
 		"status":     tui.NewStatusHandler(status),
 		"context":    tui.NewContextHandler(contextSt),
 		"effort":     tui.NewEffortHandler(effortDeps),
@@ -489,21 +505,25 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 			Destinations:               tui.NewBlockedDestinationPresenter(app),
 		}),
 		"systemone": tui.NewSystemOneHandler(systemOneDeps),
-		"skills":    tui.NewSkillsHandler(skillsView(result)),
-	}).Commands(), skillCommands...))
+		"skills": tui.NewSkillsHandler(func() (skills.Set, tui.SkillsView) {
+			return result.Skills, skillsView(result)
+		}, func(set skills.Set, view tui.SkillsView, reg *tui.Registry) {
+			app.OpenSkillsPicker(set, view, reg, refresh.failure, refresh.rescan, refresh.setPaused)
+			app.OfferSkillUninstall(refresh.reviewUninstall)
+			app.OfferSkillInstall(install.fromFolder)
+			app.OfferSkillDownload(install.fromGitHub)
+		}),
+	}).Commands()
+	refresh = newSkillRefresh(app, turnUnavailable(app, turnCtl), compact,
+		&skillRuntime{result: result, registry: registry, cache: cache, turnStore: toolEvents.Active, guard: guard}, builtins, skillDeps, entry)
+	install = &skillInstall{refresh: refresh}
 	// Install the same registry on the app so Tab name-completion matches
 	// the live command set the submit adapter dispatches through; without this
 	// App.registry stays nil and Tab is inert in production.
-	app.SetRegistry(reg)
+	refresh.install(tui.MustNewRegistry(slices.Concat(builtins, skillCommands)))
 	app.SetChildModelCatalog(cache.SelectableCatalog)
-	submit := tui.NewSubmitFunc(reg, app, entry)
 	app.SetSubmit(func(input string, imageParts ...sessions.ContentPart) bool {
-		estimate.submitted()
-		if compact.held() {
-			app.Notice("compaction is running; your input was kept")
-			return false
-		}
-		return submit(input, imageParts...)
+		return admit(isExitCommand(input)) && refresh.submit(input, imageParts...)
 	})
 
 	stopMCPApprovals := startMCPApprovals(ctx, app.AskMCPApproval, app.MCPApprovalNotice, mcpApprovals, mcpManager.Connect, cache.MCPServers(), cache.ProjectRoot(), result.Home, launchRows)
@@ -514,6 +534,12 @@ func StartTUI(ctx context.Context, result *BootstrapResult, stdout io.Writer) (r
 		return fmt.Errorf("bootstrap: TUI run failed: %w", err)
 	}
 	return nil
+}
+
+func isExitCommand(input string) bool {
+	parsed := tui.ParseSlashInput(input)
+	command := parsed.Invocation
+	return parsed.Kind == tui.KindBareExit || (command.Name == "exit" || command.Name == "quit") && len(command.Args) == 0
 }
 
 func connectedMCPServerNames(view func() tui.MCPPageView) func() []string {
@@ -767,7 +793,7 @@ func newSystemOneDeps(cache *config.Cache, status func() string) tui.SystemOneDe
 	}
 }
 
-var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 	outside := writable.outsideCommands()
 	launchHide, launchShow := cache.HiddenEnv()
 	return tui.SettingsDeps{
@@ -866,6 +892,58 @@ var newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.Acti
 	}
 }
 
+func projectModeSettings(cache *config.Cache, projectRoot string, allowed bool, layers []securitystate.LayerSnapshot) tui.ProjectModeSettings {
+	source := func(key string) (from, file string) {
+		from = "default"
+		for _, layer := range layers {
+			section, _ := layer.Raw["mode"].(map[string]any)
+			if _, sets := section[key]; sets && !layer.Ignored {
+				from, file = string(layer.Kind), fserrors.CollapseControls(layer.Path)
+			}
+		}
+		return from, file
+	}
+	save := func(key string, value any, local bool) string {
+		if !allowed || projectRoot == "" {
+			return blockedProjectUnavailable
+		}
+		target, unless, marker := config.LocalSettingsPath(projectRoot), "", ""
+		var reason config.PersistReason
+		var err error
+		if local {
+			_, reason, _, err = config.PersistLocal(projectRoot, key, value)
+		} else {
+			target, unless = projectSettingsPath(projectRoot), ", unless settings.local.yaml sets it too"
+			_, statErr := os.Stat(target)
+			reason, _, err = config.Persist(target, key, value)
+			if errors.Is(statErr, fs.ErrNotExist) {
+				render := tui.RenderProjectRootMarkerNotice
+				if cache.Discovery() == discoveryLaunchDirOnly {
+					render = tui.RenderCrossModeMarkerNotice
+				}
+				marker = "\n" + render(permissions.BoundPromptFact(target))
+			}
+		}
+		if err != nil {
+			return fmt.Sprintf("couldn't update %s: %s", fserrors.CollapseControls(target), reason)
+		}
+		return fmt.Sprintf("%s: %v saved in %s; it applies at the next launch%s%s", key, value, fserrors.CollapseControls(target), unless, marker)
+	}
+	start, _ := cache.ModeDefault()
+	startFrom, startFile := source("default")
+	lockFrom, lockFile := source("locked")
+	return tui.ProjectModeSettings{
+		Default:       start,
+		DefaultSource: startFrom,
+		DefaultFile:   startFile,
+		Locked:        cache.ModeLocked(),
+		LockedSource:  lockFrom,
+		LockedFile:    lockFile,
+		SetDefault:    func(mode string, local bool) string { return save(config.KeyModeDefault, mode, local) },
+		SetLocked:     func(locked, local bool) string { return save(config.KeyModeLocked, locked, local) },
+	}
+}
+
 func ignoredProjectSettings(home, projectRoot string) tui.IgnoredProjectSettings {
 	current := ""
 	if projectRoot != "" {
@@ -906,12 +984,15 @@ func findSkillChildModel(saved []config.SkillChildModel, skill, sum string) (con
 	return config.SkillChildModel{}, false
 }
 
-func skillModelSettings(settingsPath string, cache *config.Cache, loaded []skills.Skill) tui.SkillModelSettings {
-	sums := map[string]string{}
-	for _, s := range loaded {
-		if s.Layer == skills.Global {
-			sums[s.Name] = fmt.Sprintf("%x", sha256.Sum256([]byte(s.Body)))
+func skillModelSettings(settingsPath string, cache *config.Cache, loaded func() []skills.Skill) tui.SkillModelSettings {
+	globalSums := func() map[string]string {
+		sums := map[string]string{}
+		for _, s := range loaded() {
+			if s.Layer == skills.Global {
+				sums[s.Name] = fmt.Sprintf("%x", sha256.Sum256([]byte(s.Body)))
+			}
 		}
+		return sums
 	}
 	modelText := func(e config.SkillChildModel) string { return e.Provider + "/" + e.ID + " at " + e.Effort }
 	return tui.SkillModelSettings{
@@ -920,6 +1001,7 @@ func skillModelSettings(settingsPath string, cache *config.Cache, loaded []skill
 			if err != nil {
 				return nil, settingsPath + " cannot be read: " + err.Error()
 			}
+			sums := globalSums()
 			var rows []tui.SkillModelRow
 			for name, sum := range sums {
 				row := tui.SkillModelRow{Skill: name, Installed: true}
@@ -947,7 +1029,7 @@ func skillModelSettings(settingsPath string, cache *config.Cache, loaded []skill
 			if providerID == "" || id == "" {
 				return malformed
 			}
-			e := config.SkillChildModel{Skill: skill, SHA256: sums[skill], Provider: providerID, ID: id, Effort: fields[1]}
+			e := config.SkillChildModel{Skill: skill, SHA256: globalSums()[skill], Provider: providerID, ID: id, Effort: fields[1]}
 			if err := model.Validate(&model.Selection{Provider: e.Provider, ID: e.ID, Effort: e.Effort}, cache); err != nil {
 				return modelText(e) + " is not a model and effort codemeld lists"
 			}

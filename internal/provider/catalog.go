@@ -72,6 +72,7 @@ type Catalog struct {
 	byID             map[string]CatalogEntry
 	effortByModel    map[string]map[string][]string
 	toolsUnsupported map[string]map[string]bool
+	chatGPTVerbosity map[string]string
 }
 
 func (c *Catalog) addEffort(providerID, modelID string, efforts []string) {
@@ -92,6 +93,13 @@ func (c *Catalog) markToolsUnsupported(providerID, modelID string) {
 		c.toolsUnsupported[providerID] = map[string]bool{}
 	}
 	c.toolsUnsupported[providerID][modelID] = true
+}
+
+func (c *Catalog) addChatGPTVerbosity(modelID, verbosity string) {
+	if c.chatGPTVerbosity == nil {
+		c.chatGPTVerbosity = map[string]string{}
+	}
+	c.chatGPTVerbosity[modelID] = verbosity
 }
 
 func (c *Catalog) add(e CatalogEntry) {
@@ -136,6 +144,10 @@ func (c Catalog) SupportedEffort(providerID, modelID string) []string {
 
 func (c Catalog) SupportsTools(providerID, modelID string) bool {
 	return !c.toolsUnsupported[providerID][modelID]
+}
+
+func (c Catalog) ChatGPTVerbosity(modelID string) string {
+	return c.chatGPTVerbosity[modelID]
 }
 
 func BuildCatalog(configured map[string]ProviderEntry, chatGPTDiscovered []ChatGPTStoreModel, discoveredConfigured map[string][]DiscoveredConfiguredModel) Catalog {
@@ -212,8 +224,23 @@ func discoveredChatGPTModels(cat *Catalog, models []ChatGPTStoreModel) []string 
 		if len(levels) > 0 {
 			cat.addEffort(ChatGPTProviderID, m.ID, levels)
 		}
+		if verbosity := chatGPTDefaultVerbosity(m.Capabilities); verbosity != "" {
+			cat.addChatGPTVerbosity(m.ID, verbosity)
+		}
 	}
 	return ids
+}
+
+func chatGPTDefaultVerbosity(caps map[string]any) string {
+	if supported, _ := caps["support_verbosity"].(bool); !supported {
+		return ""
+	}
+	switch verbosity, _ := caps["default_verbosity"].(string); verbosity {
+	case "low", "medium", "high":
+		return verbosity
+	default:
+		return ""
+	}
 }
 
 // The model list also advertises Codex app modes such as ultra and persistent, which

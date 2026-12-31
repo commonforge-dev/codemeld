@@ -24,6 +24,7 @@ import (
 	"codemeld.dev/codemeld/internal/permissions"
 	"codemeld.dev/codemeld/internal/provider"
 	"codemeld.dev/codemeld/internal/sessions"
+	"codemeld.dev/codemeld/internal/skilltool"
 	"codemeld.dev/codemeld/internal/subagent"
 	"codemeld.dev/codemeld/internal/tools"
 	"codemeld.dev/codemeld/internal/turn"
@@ -758,6 +759,7 @@ var childToolNames = map[string]bool{
 	filetools.DeleteToolName:    true,
 	filetools.MkdirToolName:     true,
 	filetools.MoveToolName:      true,
+	skilltool.ToolName:          true,
 	ToolName:                    true,
 }
 

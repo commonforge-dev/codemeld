@@ -15,7 +15,7 @@ type SkillDeps struct {
 	Submit      func(text string) bool
 	ReplaceEcho func(text string)
 	ChildModel  func(skill, sha256 string) (ChildModel, bool)
-	SubmitChild func(text string, child ChildModel) bool
+	SubmitChild func(text string, child ChildModel, notice string) bool
 }
 
 func SkillCommands(loaded []skills.Skill, deps SkillDeps) ([]Command, []string) {
@@ -72,15 +72,12 @@ func newSkillHandler(s skills.Skill, deps SkillDeps) HandlerFunc {
 			child, chosen = deps.ChildModel(name, load.SHA256)
 		}
 		if chosen {
-			sent = deps.SubmitChild(message, child)
+			sent = deps.SubmitChild(message, child, fmt.Sprintf("/%s: child agents this turn run on %s/%s at %s (skill setting)", name, child.Provider, child.ID, child.Effort))
 		} else {
 			sent = deps.Submit(message)
 		}
 		if !sent {
 			return refuseSkill(ctx, fmt.Sprintf("/%s was not sent; your input was kept", name))
-		}
-		if chosen {
-			ctx.Notice(fmt.Sprintf("/%s: child agents this turn run on %s/%s at %s (skill setting)", name, child.Provider, child.ID, child.Effort))
 		}
 		deps.ReplaceEcho(message)
 		if err := events.AppendSkillLoaded(ctx.Store(), load); err != nil {

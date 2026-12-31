@@ -36,7 +36,7 @@ func openHiddenEnvPage(t *testing.T, a *App, rows []HiddenEnvRow) *hiddenEnvPage
 func openHiddenEnvSeamPage(t *testing.T, a *App, seam HiddenEnvSettings) *hiddenEnvPage {
 	t.Helper()
 	openHiddenEnvSeam(a, seam)
-	pressEnterOnRow(t, a, 1)
+	pressEnterOnRow(t, a, 5)
 	page := a.settingsPicker.hiddenEnv
 	if !a.pages.HasPage(settingsHiddenEnvPage) || page == nil {
 		t.Fatal("Enter on the hidden environment variables row opened no page")
@@ -58,12 +58,19 @@ func TestHiddenEnv_SettingsRowCountsHiddenAndOpensThePage(t *testing.T) {
 		{Name: "EDITOR"},
 		{Name: "B_KEY", Rule: "*KEY*", Hidden: true},
 	})
-	assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default", "hidden environment variables   2 hidden ›"})
-	a.settingsPicker.list.SetCurrentItem(1)
+	assertRows(t, a, permTabIndexSettings, []string{
+		"openrouter attribution         on",
+		"openrouter data collection     allow",
+		"openrouter sort                default",
+		"openrouter models              0 configured ›",
+		"session retention (days)       default",
+		"hidden environment variables   2 hidden ›",
+	})
+	a.settingsPicker.list.SetCurrentItem(5)
 	if got, want := a.settingsPicker.help.GetText(false), "Names codemeld hides from commands that run without asking; Enter lists them"; got != want {
 		t.Errorf("help on the row = %q, want %q", got, want)
 	}
-	pressEnterOnRow(t, a, 1)
+	pressEnterOnRow(t, a, 5)
 	if !a.pages.HasPage(settingsHiddenEnvPage) || a.settingsPicker.hiddenEnv == nil {
 		t.Fatal("Enter on the row opened no page")
 	}
@@ -161,7 +168,7 @@ func TestHiddenEnv_EscGoesBackToTheRowThenClosesSettings(t *testing.T) {
 	if a.pages.HasPage(settingsHiddenEnvPage) || pp.hiddenEnv != nil {
 		t.Fatal("Esc left the page open")
 	}
-	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 1 || a.app.GetFocus() != pp.list {
+	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 5 || a.app.GetFocus() != pp.list {
 		t.Fatalf("after Esc: open=%v tab=%d cursor=%d, want the settings tab with the cursor on the row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
 	}
 	a.HandleEsc()

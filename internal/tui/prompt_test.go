@@ -1468,7 +1468,7 @@ func TestPromptUser_ProgramConfirmUsesWholeScreenAt80x24(t *testing.T) {
 		}, s)
 	}
 	buttons := []string{"Confirm program-wide grant", "Cancel"}
-	grantOnly := []string{"matches ANY invocation", "this matches EVERY", "Save program-wide pattern"}
+	grantOnly := []string{"matches ANY invocation", "Save program-wide pattern"}
 	folder := fullPromptRequest()
 	sc := permissions.SimpleCompound{
 		Stages:    [][]string{{"go", "build", "./..."}, {"gofmt", "-w", "a.go"}},
@@ -1481,25 +1481,24 @@ func TestPromptUser_ProgramConfirmUsesWholeScreenAt80x24(t *testing.T) {
 		want   []string
 		absent []string
 	}{
-		{"destructive always outside", alwaysOutsideRequest(), func(h *promptHarness) {
+		{"always outside", alwaysOutsideRequest(), func(h *promptHarness) {
 			h.typeText("a")
 			h.waitPage(promptScopePage)
 			h.down(1)
 			h.key(tcell.KeyEnter)
 		}, []string{
-			"WARNING - Edit capable program: this matches EVERY subcommand, including ones that permanently delete data or rewrite history.",
-			"⚠ Program scope matches ANY invocation of this program with ANY arguments in this project.",
+			outsideProgramWarning,
 			"Saved to outside_sandbox_commands: git :*",
-			"Every git command then runs outside the sandbox here. It may still ask.",
+			"Every git command then runs outside the sandbox here. Build still asks unless already allowed; Auto edits does not ask.",
 			"Save program-wide pattern",
 			"Cancel",
 		}, []string{"authorizes", "Confirm program-wide grant"}},
-		{"destructive allow in folder", folder, func(h *promptHarness) {
+		{"allow in folder", folder, func(h *promptHarness) {
 			h.typeText("f")
 			h.waitPage(promptScopePage)
 			h.down(1)
 			h.key(tcell.KeyEnter)
-		}, slices.Concat([]string{scopeDestructiveProgramWarning, scopeProgramWarning}, strings.Split(programGrantEffect(folder, OptionAllowFolder, "git :*"), "\n"), buttons), grantOnly},
+		}, slices.Concat([]string{scopeProgramWarning}, strings.Split(programGrantEffect(folder, OptionAllowFolder, "git :*"), "\n"), buttons), grantOnly},
 		{"compound", compoundPromptRequest(sc), func(h *promptHarness) {
 			h.down(2)
 			h.key(tcell.KeyEnter)
@@ -1561,33 +1560,6 @@ func benignProgramRequest() PromptRequest {
 	req.CanonicalProgram = "ls"
 	req.CanonicalArgs = []string{"-la"}
 	return req
-}
-
-func TestProgramConfirm_DestructiveShowsStrongerWarning(t *testing.T) {
-	a := New(nil)
-	overlay, _ := a.buildProgramConfirm(fullPromptRequest(), OptionAllowGlobal, "git :*", make(chan PromptDecision, 1), tview.NewList())
-	out := screenText(drawPrimitive(t, overlay, 100, 20))
-	if !strings.Contains(out, "Edit capable program") {
-		t.Errorf("destructive program confirm missing the stronger destructive warning\n--- got ---\n%s", out)
-	}
-	if !strings.Contains(out, "authorizes ANY invocation") {
-		t.Errorf("destructive program confirm dropped the standard breadth warning\n--- got ---\n%s", out)
-	}
-}
-
-// TestProgramConfirm_BenignKeepsStandardWarningOnly proves a benign program's Program
-// confirm keeps the standard breadth warning and renders no destructive copy, drawing
-// the real confirm overlay through the production classifier.
-func TestProgramConfirm_BenignKeepsStandardWarningOnly(t *testing.T) {
-	a := New(nil)
-	overlay, _ := a.buildProgramConfirm(benignProgramRequest(), OptionAllowSession, "ls :*", make(chan PromptDecision, 1), tview.NewList())
-	out := screenText(drawPrimitive(t, overlay, 100, 20))
-	if !strings.Contains(out, "authorizes ANY invocation") {
-		t.Errorf("benign program confirm missing the standard breadth warning\n--- got ---\n%s", out)
-	}
-	if strings.Contains(out, "Edit capable program") {
-		t.Errorf("benign program confirm rendered destructive warning copy\n--- got ---\n%s", out)
-	}
 }
 
 func TestProgramConfirm_StatesEffectiveGrantScope(t *testing.T) {
@@ -1700,16 +1672,15 @@ func TestPromptUser_OutOfProjectShellFolderGrantReachable(t *testing.T) {
 	}
 }
 
-func TestPromptUser_ProgramConfirmDestructiveWiring(t *testing.T) {
+func TestPromptUser_ProgramConfirmWiring(t *testing.T) {
 	cases := []struct {
 		name        string
 		req         PromptRequest
 		wantSubject string
-		destructive bool
 		toProgram   int
 	}{
-		{"destructive git", fullPromptRequest(), "git :*", true, 1},
-		{"benign ls", benignProgramRequest(), "ls :*", false, 2},
+		{"git", fullPromptRequest(), "git :*", 1},
+		{"ls", benignProgramRequest(), "ls :*", 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1724,8 +1695,8 @@ func TestPromptUser_ProgramConfirmDestructiveWiring(t *testing.T) {
 			h.waitPage(promptScopeConfirmPage)
 
 			out := readScreenSync(t, h.a, h.screen)
-			if got := strings.Contains(out, "Edit capable program"); got != tc.destructive {
-				t.Errorf("destructive warning present = %v, want %v\n--- got ---\n%s", got, tc.destructive, out)
+			if !strings.Contains(unwrappedText(out), unwrappedText(scopeProgramWarning)) {
+				t.Errorf("program confirm missing %q\n--- got ---\n%s", scopeProgramWarning, out)
 			}
 
 			h.key(tcell.KeyEnter) // cursor opens on confirm: one keypress finalizes
@@ -1973,7 +1944,7 @@ func TestPromptUser_CompoundTwoStageDefaultsExact(t *testing.T) {
 	h.key(tcell.KeyEnter)
 	h.waitPage(promptCompoundPage)
 
-	// A non-destructive stage offers a Program row, so it keeps the generic
+	// The stage offers a Program row, so it shows the generic
 	// Program-scope breadth warning ("authorizes ANY invocation" survives wrapping).
 	if out := readScreenSync(t, h.a, h.screen); !strings.Contains(out, "authorizes ANY invocation") {
 		t.Fatalf("normal compound stage missing the Program-scope warning\n--- got ---\n%s", out)
@@ -2076,7 +2047,7 @@ func TestPromptUser_CompoundEscapeDismisses(t *testing.T) {
 }
 
 // TestPromptUser_CompoundProgramConfirmPerStage proves a Program choice for a
-// non-destructive stage reuses the inline confirm step, and that confirming each
+// stage reuses the inline confirm step, and that confirming each
 // stage records its Program subject: confirming Program on both stages stores the
 // backend-encoded compound built from the two `<program> :*` subjects.
 func TestPromptUser_CompoundProgramConfirmPerStage(t *testing.T) {
@@ -2194,14 +2165,7 @@ func TestPromptUser_CompoundProgramCancelReturnsToChooser(t *testing.T) {
 	}
 }
 
-// TestPromptUser_CompoundDestructiveStageExactOnly proves a compound stage whose
-// program is destructive exposes only Exact (no widening rows are reachable), and that
-// because the backend refuses to generalize a compound containing a destructive stage
-// the grant falls back to a byte-exact subject (empty StoredSubject) rather than the
-// UI synthesizing an alternative.
-func TestPromptUser_CompoundDestructiveStageExactOnly(t *testing.T) {
-	// The destructive stage is first so the synced page attach lands on it and its
-	// rendered rows can be read directly.
+func TestPromptUser_CompoundRmStageWidensToProgram(t *testing.T) {
 	sc := permissions.SimpleCompound{
 		Stages:    [][]string{{"rm", "-rf", "build"}, {"go", "build", "./..."}},
 		Operators: []string{"&&"},
@@ -2214,33 +2178,34 @@ func TestPromptUser_CompoundDestructiveStageExactOnly(t *testing.T) {
 	h.waitPage(promptCompoundPage)
 
 	out := readScreenSync(t, h.a, h.screen)
-	if !strings.Contains(out, "exact: rm -rf build") {
-		t.Fatalf("destructive stage missing its Exact row\n--- got ---\n%s", out)
+	for _, want := range []string{"exact: rm -rf build", "subcommand: rm -rf build :*", "ANY invocation of rm", "authorizes ANY invocation"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rm stage missing %q\n--- got ---\n%s", want, out)
+		}
 	}
-	if strings.Contains(out, "ANY invocation of rm") {
-		t.Fatalf("destructive stage offered a Program (widening) row\n--- got ---\n%s", out)
-	}
-	if strings.Contains(out, "any rm build") {
-		t.Fatalf("destructive stage offered a Subcommand (widening) row\n--- got ---\n%s", out)
-	}
-	// The generic Program-scope warning must be gone (it would read as contradictory
-	// when Program is not offered) and replaced by the exact-only safety explanation.
-	if strings.Contains(out, "authorizes ANY invocation") {
-		t.Fatalf("destructive exact-only stage still shows the generic Program-scope warning\n--- got ---\n%s", out)
-	}
-	if !strings.Contains(out, "Exact scope only") {
-		t.Fatalf("destructive exact-only stage missing the safety explanation for unavailable broader scopes\n--- got ---\n%s", out)
+	if strings.Contains(out, "Exact scope only") {
+		t.Fatalf("rm stage claims only the exact scope is available\n--- got ---\n%s", out)
 	}
 
-	h.key(tcell.KeyEnter) // only Exact is selectable for the destructive stage
+	h.down(2) // Program
+	h.key(tcell.KeyEnter)
+	h.waitPage(promptScopeConfirmPage)
+	if out := readScreenSync(t, h.a, h.screen); !strings.Contains(unwrappedText(out), unwrappedText(scopeProgramWarning)) {
+		t.Fatalf("rm program confirm missing %q\n--- got ---\n%s", scopeProgramWarning, out)
+	}
+	h.key(tcell.KeyEnter) // cursor opens on confirm
 	h.key(tcell.KeyEnter) // stage 2 default = Exact
 
 	d := h.await()
 	if d.Option != OptionAllowSession {
 		t.Fatalf("Option = %d, want OptionAllowSession (%d)", d.Option, OptionAllowSession)
 	}
-	if d.StoredSubject != "" {
-		t.Fatalf("StoredSubject = %q, want empty (a compound with a destructive stage is not generalized)", d.StoredSubject)
+	want, err := permissions.EncodeCompoundSubject(false, []string{"rm :*", "go build ./..."}, []string{"&&"})
+	if err != nil {
+		t.Fatalf("encode expected subject: %v", err)
+	}
+	if d.StoredSubject != want {
+		t.Fatalf("StoredSubject = %q, want %q", d.StoredSubject, want)
 	}
 }
 
@@ -2291,7 +2256,7 @@ func TestPromptUser_CompoundHomePinWithoutProofStoresConcreteLiteral(t *testing.
 }
 
 func TestFinalizeCompound_InvalidEncodingFallsBackToLiteral(t *testing.T) {
-	for _, stageSubjects := range [][]string{{"", "true"}, {"go build"}, {"go build", "rm -rf x"}} {
+	for _, stageSubjects := range [][]string{{"", "true"}, {"go build"}} {
 		ch := make(chan PromptDecision, 1)
 		New(nil).finalizeCompound(OptionAllowFolder, permissions.SimpleCompound{Operators: []string{"&&"}}, stageSubjects, ch)
 		d := <-ch
@@ -5679,7 +5644,7 @@ func TestPromptUser_AlwaysOutsideReturnsTheChosenScope(t *testing.T) {
 }
 
 func TestPromptFactLines_AlwaysOutsideAddsItsExplanation(t *testing.T) {
-	const explanation = "always run outside the sandbox in this project — saves the command to .codemeld/settings.local.yaml; matching commands then run outside the sandbox. They still ask unless already allowed."
+	const explanation = "always run outside the sandbox in this project — saves the command to .codemeld/settings.local.yaml; matching commands then run outside the sandbox. Build still asks unless already allowed; Auto edits does not ask."
 	offered := promptFactLines(alwaysOutsideRequest())
 	plainReq := alwaysOutsideRequest()
 	plainReq.OfferAlwaysOutside = false
@@ -5693,7 +5658,7 @@ func TestPromptFactLines_AlwaysOutsideAddsItsExplanation(t *testing.T) {
 }
 
 func TestProgramGrantEffect_AlwaysOutsideStatesTheProgramRunsOutside(t *testing.T) {
-	const want = "Saved to outside_sandbox_commands: git :*\nEvery git command then runs outside the sandbox here. It may still ask."
+	const want = "Saved to outside_sandbox_commands: git :*\nEvery git command then runs outside the sandbox here. Build still asks unless already allowed; Auto edits does not ask."
 	if got := programGrantEffect(alwaysOutsideRequest(), OptionAlwaysOutside, "git :*"); got != want {
 		t.Errorf("effect = %q, want %q", got, want)
 	}
@@ -5701,37 +5666,34 @@ func TestProgramGrantEffect_AlwaysOutsideStatesTheProgramRunsOutside(t *testing.
 
 func TestProgramConfirm_WordingPerOption(t *testing.T) {
 	const (
-		grantWarn   = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
-		grantEdit   = "WARNING - Edit capable program: this grant authorizes EVERY subcommand, including ones that permanently delete data or rewrite history."
-		outsideWarn = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project."
-		outsideEdit = "WARNING - Edit capable program: this matches EVERY subcommand, including ones that permanently delete data or rewrite history."
+		grantWarn   = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
+		outsideWarn = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project, including ones that change or permanently delete files."
 	)
 	a := New(nil)
 	for _, tc := range []struct {
-		opt                PromptOption
-		warn, edit, button string
+		opt                 PromptOption
+		warn, other, button string
 	}{
-		{OptionAllowSession, grantWarn, grantEdit, "Confirm program-wide grant"},
-		{OptionAllowFolder, grantWarn, grantEdit, "Confirm program-wide grant"},
-		{OptionAllowGlobal, grantWarn, grantEdit, "Confirm program-wide grant"},
-		{OptionAlwaysOutside, outsideWarn, outsideEdit, "Save program-wide pattern"},
+		{OptionAllowSession, grantWarn, outsideWarn, "Confirm program-wide grant"},
+		{OptionAllowFolder, grantWarn, outsideWarn, "Confirm program-wide grant"},
+		{OptionAllowGlobal, grantWarn, outsideWarn, "Confirm program-wide grant"},
+		{OptionAlwaysOutside, outsideWarn, grantWarn, "Save program-wide pattern"},
 	} {
-		for _, req := range []PromptRequest{fullPromptRequest(), benignProgramRequest()} {
-			flagged := permissions.IsDestructiveProgram(req.CanonicalProgram)
-			overlay, list := a.buildProgramConfirm(req, tc.opt, req.CanonicalProgram+" :*", make(chan PromptDecision, 1), tview.NewList())
+		for _, program := range []string{"rm", "find"} {
+			req := fullPromptRequest()
+			req.CanonicalProgram = program
+			overlay, list := a.buildProgramConfirm(req, tc.opt, program+" :*", make(chan PromptDecision, 1), tview.NewList())
 			out := screenText(drawPrimitive(t, overlay, 200, 24))
-			name := fmt.Sprintf("option %d program %s", tc.opt, req.CanonicalProgram)
+			name := fmt.Sprintf("option %d program %s", tc.opt, program)
 			if label, _ := list.GetItemText(0); label != tc.button {
 				t.Errorf("%s: confirm button = %q, want %q", name, label, tc.button)
 			}
-			for text, want := range map[string]bool{
-				grantWarn:   tc.warn == grantWarn,
-				outsideWarn: tc.warn == outsideWarn,
-				grantEdit:   flagged && tc.edit == grantEdit,
-				outsideEdit: flagged && tc.edit == outsideEdit,
-			} {
-				if strings.Contains(out, text) != want {
-					t.Errorf("%s: shows %q = %v, want %v\n%s", name, text, !want, want, out)
+			if !strings.Contains(out, tc.warn) {
+				t.Errorf("%s: missing %q\n%s", name, tc.warn, out)
+			}
+			for _, banned := range []string{tc.other, "Edit capable program"} {
+				if strings.Contains(out, banned) {
+					t.Errorf("%s: shows %q\n%s", name, banned, out)
 				}
 			}
 		}
@@ -5741,9 +5703,9 @@ func TestProgramConfirm_WordingPerOption(t *testing.T) {
 func TestScopeChooser_WordingPerOptionAt80x24(t *testing.T) {
 	const (
 		grantFirst   = "Choose the subject scope this grant stores:"
-		grantWarn    = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
+		grantWarn    = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
 		outsideFirst = "Choose which commands always run outside the sandbox:"
-		outsideWarn  = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project."
+		outsideWarn  = "⚠ Program scope matches ANY invocation of this program with ANY arguments in this project, including ones that change or permanently delete files."
 		note1        = "A choice ending in :* matches any command that starts with the words before :*."
 		note2        = "Example: go test :* matches go test -v, but not go build."
 	)
@@ -5927,7 +5889,7 @@ func TestScopeChooser_PathRowWholeBeforeAndAfterLeftArrowAt80x24(t *testing.T) {
 func TestScopeChooser_ShortTerminalClipsHelpNotRows(t *testing.T) {
 	const (
 		firstHelp = "Choose the subject scope this grant stores:"
-		lastHelp  = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
+		lastHelp  = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
 	)
 	h := openChooserAt(t, New(nil), miseCheckPromptRequest("check"), promptScopePage, 80, 12)
 	screen := requireRowsOnScreen(t, h, 80, 12, focusedRowLabels(h)...)

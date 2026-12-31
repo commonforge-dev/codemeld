@@ -364,9 +364,7 @@ const hostDirectHTTPDisclosure = "This is a plain http:// request. https:// is t
 
 const hostFreshConfirmationNotice = "⚠ Non-default scheme or port: this needs a one-time confirmation. Any approval you already gave this host does not apply here, and no approval is stored."
 
-const scopeProgramWarning = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope."
-
-const scopeDestructiveProgramWarning = "WARNING - Edit capable program: this grant authorizes EVERY subcommand, including ones that permanently delete data or rewrite history."
+const scopeProgramWarning = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
 
 // promptSummaryRows routes through the same permissions owner the interactive prompt uses, so
 // both surfaces report identical shape counts for a request.
@@ -633,7 +631,7 @@ func (p *terminalPrompter) readDirectScope(ctx context.Context, req permissions.
 
 	selected := choices[index]
 	if selected.RequiresConfirmation() {
-		p.renderProgramConfirm(req, model.Program, selected.Subject, persisted)
+		p.renderProgramConfirm(req, selected.Subject, persisted)
 		confirmed, err := p.readConfirm(ctx)
 		if err != nil {
 			return permissions.PromptOutcome{}, err
@@ -735,13 +733,10 @@ func recommendedMark(recommended bool) string {
 
 // renderProgramConfirm is a distinct acknowledgement against the visible warning: one further
 // choice, never a retype of the program name.
-func (p *terminalPrompter) renderProgramConfirm(req permissions.MatchRequest, program, subject string, persisted bool) {
+func (p *terminalPrompter) renderProgramConfirm(req permissions.MatchRequest, subject string, persisted bool) {
 	p.outMu.Lock()
 	defer p.outMu.Unlock()
 	_, _ = fmt.Fprintln(p.out)
-	if permissions.IsDestructiveProgram(program) {
-		_, _ = fmt.Fprintf(p.out, "  %s\n", scopeDestructiveProgramWarning)
-	}
 	_, _ = fmt.Fprintf(p.out, "  %s\n", scopeProgramWarning)
 	_, _ = fmt.Fprintf(p.out, "  effective grant: %s (direct command)\n", permissions.SingleLineControlEscape(subject))
 	if persisted {

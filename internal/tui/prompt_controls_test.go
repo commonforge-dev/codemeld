@@ -297,6 +297,7 @@ func TestPromptOverlay_HostileControlsInEveryDisplayedField(t *testing.T) {
 	for _, variant := range hostileOverlayVariants() {
 		for _, hv := range hostileControls() {
 			t.Run(variant.name+"/"+hv.name, func(t *testing.T) {
+				t.Parallel()
 				req, raw, bounded := variant.build(hv.value)
 				a := New(nil)
 				mountHostilePrompt(a, req)
@@ -320,6 +321,7 @@ func TestScopeChooser_HostileControlsThroughProgramConfirmation(t *testing.T) {
 	for _, flow := range flows {
 		for _, hv := range hostileControls() {
 			t.Run(flow.name+"/"+hv.name, func(t *testing.T) {
+				t.Parallel()
 				req, _ := withHostileFacts(hostileDirectRequest(hv.value), hv.value)
 				if flow.noCoverage {
 					req.FolderCoverage = ""
@@ -354,6 +356,7 @@ func TestScopeChooser_HostileControlsThroughProgramConfirmation(t *testing.T) {
 func TestScopeChooser_HostileControlsInThePathBoundary(t *testing.T) {
 	for _, hv := range hostileControls() {
 		t.Run(hv.name, func(t *testing.T) {
+			t.Parallel()
 			if strings.ContainsRune(hv.value, 0) {
 				t.Skip("unrepresentable: U+0000 cannot occur in a filename, so no real boundary can carry it")
 			}
@@ -416,6 +419,7 @@ func TestScopeChooser_HostileControlsInThePathBoundary(t *testing.T) {
 func TestCompoundChooser_HostileControlsInStageTokens(t *testing.T) {
 	for _, hv := range hostileControls() {
 		t.Run(hv.name, func(t *testing.T) {
+			t.Parallel()
 			sc := permissions.SimpleCompound{
 				Stages:    [][]string{{marked("S1", hv.value), marked("A1", hv.value)}, {marked("S2", hv.value), "x"}},
 				Operators: []string{"&&"},
@@ -456,6 +460,7 @@ func TestCompoundChooser_HostileControlsInStageTokens(t *testing.T) {
 func TestQuestionPrompt_HostileControlsInEveryDisplayedField(t *testing.T) {
 	for _, hv := range hostileControls() {
 		t.Run(hv.name, func(t *testing.T) {
+			t.Parallel()
 			v := hv.value
 			hostileContext := marked("CT", v)
 			spec := QuestionSpec{

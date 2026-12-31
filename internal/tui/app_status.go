@@ -124,6 +124,7 @@ func (a *App) resizeTranscript(screenWidth, screenHeight int) {
 		return
 	}
 	a.renderStatusLine(screenWidth)
+	a.setQueueRows(screenWidth)
 	avail := screenHeight - a.chromeRows(screenWidth, screenHeight)
 	if avail < 0 {
 		avail = 0
@@ -231,11 +232,11 @@ func (a *App) renderStatusLine(width int) {
 		a.statusBar.SetText("")
 		return
 	}
-	line := RenderStatusLine(a.statusLineState)
+	line := fitStatusLine(a.statusLineState, width)
 	if percent, ok := readFreeContext(a.statusLineState); ok {
-		suffix := " " + freeContextLabel(percent)
-		if tview.TaggedStringWidth(line)+uniseg.StringWidth(suffix) <= width {
-			line += suffix
+		withFree := RenderStatusLine(a.statusLineState) + " " + freeContextLabel(percent)
+		if tview.TaggedStringWidth(withFree) <= width {
+			line = withFree
 		}
 	}
 	a.statusBar.SetText(line)

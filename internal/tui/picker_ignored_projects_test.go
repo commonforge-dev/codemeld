@@ -37,7 +37,7 @@ func openIgnoredSettings(a *App, f *fakeIgnoredProjects) {
 func openIgnoredPage(t *testing.T, a *App, f *fakeIgnoredProjects) *ignoredProjectsPage {
 	t.Helper()
 	openIgnoredSettings(a, f)
-	pressEnterOnRow(t, a, 1)
+	pressEnterOnRow(t, a, 5)
 	page := a.settingsPicker.ignored
 	if !a.pages.HasPage(settingsIgnoredProjectsPage) || page == nil {
 		t.Fatal("Enter on the ignored projects row opened no page")
@@ -58,18 +58,18 @@ func TestIgnoredProjects_SettingsRowCountsAndOpensThePage(t *testing.T) {
 		fake *fakeIgnoredProjects
 		want string
 	}{
-		{name: "two", fake: twoIgnoredProjects(), want: "ignored projects   2 ignored ›"},
-		{name: "unreadable", fake: &fakeIgnoredProjects{unreadable: "bad yaml"}, want: "ignored projects   unreadable ›"},
+		{name: "two", fake: twoIgnoredProjects(), want: "ignored projects             2 ignored ›"},
+		{name: "unreadable", fake: &fakeIgnoredProjects{unreadable: "bad yaml"}, want: "ignored projects             unreadable ›"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
 			openIgnoredSettings(a, tc.fake)
-			assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default", tc.want})
-			a.settingsPicker.list.SetCurrentItem(1)
+			assertRows(t, a, permTabIndexSettings, defaultSettingsRows(retentionDefaultRow, tc.want))
+			a.settingsPicker.list.SetCurrentItem(5)
 			if got, want := a.settingsPicker.help.GetText(false), "Projects you chose not to be asked about; Enter lists them"; got != want {
 				t.Errorf("help on the row = %q, want %q", got, want)
 			}
-			pressEnterOnRow(t, a, 1)
+			pressEnterOnRow(t, a, 5)
 			if !a.pages.HasPage(settingsIgnoredProjectsPage) || a.settingsPicker.ignored == nil {
 				t.Fatal("Enter on the row opened no page")
 			}
@@ -80,7 +80,7 @@ func TestIgnoredProjects_SettingsRowCountsAndOpensThePage(t *testing.T) {
 func TestIgnoredProjects_RowAbsentWithoutTheSeam(t *testing.T) {
 	a := New(nil)
 	a.openSettingsPicker(nil, SettingsDeps{tab: permTabIndexSettings}, SessionSettings{})
-	assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default"})
+	assertRows(t, a, permTabIndexSettings, defaultSettingsRows())
 }
 
 func TestIgnoredProjects_RowFollowsTheConcurrencyRow(t *testing.T) {
@@ -89,12 +89,12 @@ func TestIgnoredProjects_RowFollowsTheConcurrencyRow(t *testing.T) {
 		AgentMaxConcurrency: func() (int, string) { return 4, "default" },
 		IgnoredProjects:     twoIgnoredProjects().seam(),
 	})
-	assertRows(t, a, permTabIndexSettings, []string{
-		"session retention (days)   default",
-		"agent max concurrency   4 (default)",
-		"ignored projects   2 ignored ›",
-	})
-	pressEnterOnRow(t, a, 2)
+	assertRows(t, a, permTabIndexSettings, defaultSettingsRows(
+		retentionDefaultRow,
+		"agent max concurrency        4 (default)",
+		"ignored projects             2 ignored ›",
+	))
+	pressEnterOnRow(t, a, 6)
 	if a.settingsPicker.ignored == nil {
 		t.Fatal("Enter on the last row did not open the ignored projects page")
 	}
@@ -200,7 +200,7 @@ func TestIgnoredProjects_EscGoesBackOneLevelAtATime(t *testing.T) {
 	if a.pages.HasPage(settingsIgnoredProjectsPage) || pp.ignored != nil {
 		t.Fatal("Esc from the page left it open")
 	}
-	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 1 || a.app.GetFocus() != pp.list {
+	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 5 || a.app.GetFocus() != pp.list {
 		t.Fatalf("after Esc from the page: open=%v tab=%d cursor=%d, want the settings tab with the cursor on the row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
 	}
 

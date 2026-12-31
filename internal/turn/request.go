@@ -3,6 +3,7 @@ package turn
 
 import (
 	"encoding/json"
+	"strconv"
 
 	"codemeld.dev/codemeld/internal/model"
 	"codemeld.dev/codemeld/internal/provider"
@@ -200,12 +201,16 @@ func userContentParts(parts []sessions.ContentPart) []provider.ContentPart {
 		case "image_url":
 			var w struct {
 				Type     string `json:"type"`
+				Path     string `json:"path"`
 				ImageURL struct {
 					URL string `json:"url"`
 				} `json:"image_url"`
 			}
 			if err := json.Unmarshal(p.Raw, &w); err != nil || w.Type != "image_url" || w.ImageURL.URL == "" {
 				continue // malformed image_url part (bad JSON, wrong discriminator, or no url): skip
+			}
+			if w.Path != "" {
+				out = append(out, provider.ContentPart{Type: "text", Text: "Attached image file: " + strconv.Quote(w.Path)})
 			}
 			out = append(out, provider.ContentPart{Type: "image_url", ImageURL: w.ImageURL.URL})
 		default:

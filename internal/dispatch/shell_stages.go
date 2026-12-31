@@ -114,7 +114,7 @@ func dispatchDirect(ctx context.Context, stages []permissions.StageNormalization
 	}
 
 	// Pass 1: authorize every stage before any runs. A denied stage denies the whole pipeline.
-	auto, unasked, err := authorizeStages(ctx, stages, scope, home, batch, modeCtx, pipeline, mergedFrom, asks)
+	auto, unasked, err := authorizeStages(ctx, stages, scope, home, batch, run, modeCtx, pipeline, mergedFrom, asks)
 	if err != nil {
 		return tools.Result{}, err
 	}
@@ -129,7 +129,8 @@ func dispatchDirect(ctx context.Context, stages []permissions.StageNormalization
 
 // authorizeStages returns, per stage, whether the active mode allowed it because it classified
 // read-only, and whether it was allowed without asking the user.
-func authorizeStages(ctx context.Context, stages []permissions.StageNormalization, scope string, home string, batch BatchAuthorizer, modeCtx permissions.ModeContext, pipeline string, mergedFrom string, asks []bool) ([]bool, []bool, error) {
+func authorizeStages(ctx context.Context, stages []permissions.StageNormalization, scope string, home string, batch BatchAuthorizer, run Runner, modeCtx permissions.ModeContext, pipeline string, mergedFrom string, asks []bool) ([]bool, []bool, error) {
+	matcher, _ := run.(OutsideEntryMatcher)
 	reqs := make([]BatchAuthRequest, len(stages))
 	for i, stage := range stages {
 		req, err := stageRequest(stage, scope, home, modeCtx, pipeline)
@@ -137,6 +138,9 @@ func authorizeStages(ctx context.Context, stages []permissions.StageNormalizatio
 			return nil, nil, err
 		}
 		req.ModeCtx.ShellPathAsk = i < len(asks) && asks[i]
+		if matcher != nil {
+			_, req.ModeCtx.OutsideEntry = matcher.MatchOutsideEntry(ctx, req.Req)
+		}
 		if mergedFrom != "" {
 			req.Display.Body = "Whole command: " + mergedFrom
 		}
@@ -202,7 +206,7 @@ func dispatchStaged(ctx context.Context, stages []permissions.StageNormalization
 	if err != nil {
 		return tools.Result{}, err
 	}
-	auto, unasked, err := authorizeStages(ctx, stages, scope, home, batch, modeCtx, "", mergedFrom, asks)
+	auto, unasked, err := authorizeStages(ctx, stages, scope, home, batch, run, modeCtx, "", mergedFrom, asks)
 	if err != nil {
 		return tools.Result{}, err
 	}

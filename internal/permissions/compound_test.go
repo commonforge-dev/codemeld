@@ -1,6 +1,6 @@
 // Tests for simple-compound recognition, the generalized literal-subject encode/decode, and
 // generalized matching: positive decomposition, the adversarial negative table,
-// the destructive-program gate, malformed fail-closed handling, and per-stage widened matching.
+// malformed fail-closed handling, and per-stage widened matching.
 package permissions
 
 import (
@@ -233,8 +233,7 @@ func TestRecognizeSimpleCompound_Negative(t *testing.T) {
 }
 
 // TestEncodeDecodeRoundTrip proves the generalized subject is deterministic and round-trips through
-// the shared encoder/decoder, and that the destructive-program gate refuses to encode a compound that
-// contains a destructive program (Done-when items 1 and 3, plus invariant 8's deterministic form).
+// the shared encoder/decoder.
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	enc, err := EncodeCompoundSubject(true, []string{"gofmt :*", "go build :*"}, []string{"&&"})
 	if err != nil {
@@ -266,19 +265,23 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	}
 }
 
-// TestEncodeCompoundSubject_DestructiveGate proves invariant 4: a compound containing any
-// destructive program offers no widened grant — the encoder refuses it, forcing byte-exact.
-func TestEncodeCompoundSubject_DestructiveGate(t *testing.T) {
+func TestEncodeCompoundSubject_RemovalAndVCSStagesRoundTrip(t *testing.T) {
 	for _, prog := range []string{"rm", "rmdir", "git", "hg"} {
-		t.Run(prog, func(t *testing.T) {
-			if _, err := EncodeCompoundSubject(false, []string{"gofmt :*", prog + " :*"}, []string{"&&"}); err == nil {
-				t.Fatalf("EncodeCompoundSubject with destructive %q succeeded, want refusal", prog)
-			}
-			// Even an exact-scoped destructive stage is ineligible: the whole compound must stay byte-exact.
-			if _, err := EncodeCompoundSubject(false, []string{"gofmt :*", prog + " -rf x"}, []string{"&&"}); err == nil {
-				t.Fatalf("EncodeCompoundSubject with exact destructive %q succeeded, want refusal", prog)
-			}
-		})
+		for _, stage := range []string{prog + " :*", prog + " -rf x"} {
+			t.Run(stage, func(t *testing.T) {
+				enc, err := EncodeCompoundSubject(false, []string{"gofmt :*", stage}, []string{"&&"})
+				if err != nil {
+					t.Fatalf("EncodeCompoundSubject error: %v", err)
+				}
+				dec, err := decodeCompoundSubject(enc)
+				if err != nil {
+					t.Fatalf("decodeCompoundSubject(%q) error: %v", enc, err)
+				}
+				if want := []string{"gofmt :*", stage}; dec.wrapped || !reflect.DeepEqual(dec.stageSubjects, want) || !reflect.DeepEqual(dec.operators, []string{"&&"}) {
+					t.Fatalf("decoded = %+v, want bare stages %v joined by &&", dec, want)
+				}
+			})
+		}
 	}
 }
 
@@ -298,7 +301,6 @@ func TestDecodeCompoundSubject_Malformed(t *testing.T) {
 		{"empty semicolon stage", "compound/v1 W gofmt :* ; ; go build :*"},
 		{"disallowed redirection", "compound/v1 W gofmt :* > out"},
 		{"disallowed command substitution", "compound/v1 W echo $(date)"},
-		{"destructive program", "compound/v1 W gofmt :* && rm :*"},
 		{"bare compound single stage", "compound/v1 B gofmt :*"},
 		{"non-canonical stage spacing", "compound/v1 W gofmt  -w  a.go"},
 		{"bare wildcard stage", "compound/v1 W :*"},
@@ -377,8 +379,8 @@ func TestMatchesCompoundSubject_ExactStagePins(t *testing.T) {
 // TestMatchesCompoundSubject_FailsClosedOnBadGrant proves a grant subject that does not decode never
 // matches, regardless of the request.
 func TestMatchesCompoundSubject_FailsClosedOnBadGrant(t *testing.T) {
-	if matchesCompoundSubject(canon(t, "gofmt -w x && go build ./..."), "compound/v1 W rm :* && go build :*") {
-		t.Fatalf("a grant widening a destructive program must never match")
+	if matchesCompoundSubject(canon(t, "gofmt -w x && go build ./..."), "compound/v1 X gofmt :* && go build :*") {
+		t.Fatalf("a malformed grant must never match")
 	}
 }
 
@@ -1468,7 +1470,6 @@ func TestDecodeCompoundSubject_MalformedHomeForm(t *testing.T) {
 		{"environment envelope", "compound/v2 W " + ShellQuote(envPayload) + " ; echo done"},
 		{"home envelope around a containment scope", "compound/v2 W " + ShellQuote(testHomeEnvelope(t, under, []int{}, []int{1})) + " ; echo done"},
 		{"home envelope around another envelope", "compound/v2 W " + ShellQuote(testHomeEnvelope(t, envelope, []int{}, []int{1})) + " ; echo done"},
-		{"destructive program inside the envelope", "compound/v2 W " + ShellQuote(testHomeEnvelope(t, "rm '~/f'", []int{}, []int{1})) + " ; echo done"},
 		{"missing state position", "compound/v2 W " + ShellQuote(testHomeEnvelope(t, "cat '~/f'", []int{}, []int{})) + " ; echo done"},
 		{"duplicate state position", "compound/v2 W " + ShellQuote(testHomeEnvelope(t, "cat '~/f'", []int{1}, []int{1})) + " ; echo done"},
 		{"state on a non-home argument", "compound/v2 W " + ShellQuote(testHomeEnvelope(t, "cat '~/f' x", []int{}, []int{1, 2})) + " ; echo done"},

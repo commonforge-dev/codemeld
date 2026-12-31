@@ -545,3 +545,44 @@ func TestValidateSettingsBytes_RejectsMisshapedDomainGrantsInEveryLayer(t *testi
 		}
 	}
 }
+
+func TestPersistLocal_ModeKeepsTheSharedFileAndOwnComments(t *testing.T) {
+	project := t.TempDir()
+	path := LocalSettingsPath(project)
+	created, reason, _, err := PersistLocal(project, KeyModeLocked, false)
+	if !created || reason != ReasonNone || err != nil {
+		t.Fatalf("PersistLocal = (%v, %q, %v), want a created file", created, reason, err)
+	}
+	if got := readAt(t, path); got != "mode:\n  locked: false\n" {
+		t.Fatalf("created file = %q", got)
+	}
+	shared := filepath.Join(filepath.Dir(path), "settings.yaml")
+	if _, err := os.Stat(shared); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a local write touched %s (stat err %v)", shared, err)
+	}
+
+	writeAt(t, path, "# mine\nmode:\n  locked: false # for now\n")
+	if created, reason, _, err = PersistLocal(project, KeyModeDefault, "build"); created || reason != ReasonNone || err != nil {
+		t.Fatalf("PersistLocal = (%v, %q, %v), want an update", created, reason, err)
+	}
+	const want = "# mine\nmode:\n  locked: false # for now\n  default: build\n"
+	if got := readAt(t, path); got != want {
+		t.Fatalf("updated file = %q, want %q", got, want)
+	}
+	if _, cat, err := ValidateLocalSettingsBytes([]byte(want), path); cat != LoadOK || err != nil {
+		t.Fatalf("written file does not validate: (%q, %v)", cat, err)
+	}
+
+	const twoLines = "mode:\n  default: \"pl\\\n    an\"\n"
+	writeAt(t, path, twoLines)
+	raw, cat, err := ValidateLocalSettingsBytes([]byte(twoLines), path)
+	if cat != LoadOK || err != nil || !reflect.DeepEqual(raw["mode"], map[string]any{"default": "plan"}) {
+		t.Fatalf("two-line value = (%v, %q, %v), want a valid plan", raw, cat, err)
+	}
+	if _, reason, _, err = PersistLocal(project, KeyModeDefault, "build"); reason == ReasonNone || err == nil {
+		t.Fatal("PersistLocal rewrote a value that spans two lines")
+	}
+	if got := readAt(t, path); got != twoLines {
+		t.Fatalf("refused write changed the file to %q", got)
+	}
+}

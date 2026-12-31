@@ -730,6 +730,42 @@ func TestChatGPTClient_EmptyEffortOmitsReasoning(t *testing.T) {
 	}
 }
 
+func TestChatGPTClient_VerbositySentOnlyWhenSet(t *testing.T) {
+	for _, tc := range []struct{ verbosity, wantText string }{
+		{"low", `{"verbosity":"low"}`},
+		{"", ""},
+	} {
+		t.Run("verbosity="+tc.verbosity, func(t *testing.T) {
+			var captured capturedRequest
+			srv := sseServer(t, &captured, http.StatusOK, `{"type":"response.completed","response":{}}`)
+			c := NewChatGPTClient(ChatGPTClientConfig{
+				AccessToken: "t",
+				AccountID:   "a",
+				Verbosity:   tc.verbosity,
+				HTTPClient:  chatGPTToServer(t, srv),
+			})
+			if _, err := c.ChatCompletion(context.Background(), Request{
+				Model:    "gpt-6.3-astra",
+				Stream:   true,
+				Effort:   EffortMedium,
+				Messages: []Message{{Role: "user", Content: "hi"}},
+			}); err != nil {
+				t.Fatalf("ChatCompletion() error = %v", err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(captured.body, &fields); err != nil {
+				t.Fatalf("decode request body: %v\nbody=%s", err, captured.body)
+			}
+			if got := string(fields["text"]); got != tc.wantText {
+				t.Fatalf("text = %q, want %q", got, tc.wantText)
+			}
+			if got := string(fields["reasoning"]); got != `{"effort":"medium"}` {
+				t.Fatalf("reasoning = %s, want medium effort whatever the verbosity", got)
+			}
+		})
+	}
+}
+
 // --- streaming bridge -------------------------------------------------------
 
 func TestChatGPTClient_StreamsTextThenUsage(t *testing.T) {

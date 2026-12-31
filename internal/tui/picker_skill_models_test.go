@@ -56,7 +56,7 @@ func openSkillModelsPage(t *testing.T, a *App, f *fakeSkillModels) *skillModelsP
 		IgnoredProjects: twoIgnoredProjects().seam(),
 		SkillModels:     f.seam(),
 	})
-	pressEnterOnRow(t, a, 2)
+	pressEnterOnRow(t, a, 6)
 	page := a.settingsPicker.skillModels
 	if !a.pages.HasPage(settingsSkillModelsPage) || page == nil || a.app.GetFocus() != page.list {
 		t.Fatal("Enter on the skill child agent models row did not open and focus the page")
@@ -73,30 +73,29 @@ func assertSkillModelRows(t *testing.T, page *skillModelsPage, want ...string) {
 }
 
 func TestSkillModels_SettingsRowCountsSettings(t *testing.T) {
-	const retention = "session retention (days)   default"
 	for _, tc := range []struct {
 		name string
 		seam SkillModelSettings
 		want []string
 	}{
-		{name: "two set", want: []string{retention, "Skill child agent models   2 set"}, seam: (&fakeSkillModels{rows: []SkillModelRow{
+		{name: "two set", want: defaultSettingsRows(retentionDefaultRow, "Skill child agent models     2 set ›"), seam: (&fakeSkillModels{rows: []SkillModelRow{
 			{Skill: "plan", Installed: true},
 			{Skill: "review", Model: "openai/gpt-6 at xhigh", Installed: true},
 			{Skill: "ship", Model: "openai/gpt-6 at low", Installed: true},
 		}}).seam()},
-		{name: "none", want: []string{retention, "Skill child agent models   none"}, seam: (&fakeSkillModels{rows: []SkillModelRow{{Skill: "plan", Installed: true}}}).seam()},
-		{name: "unreadable", want: []string{retention, "Skill child agent models   unreadable"}, seam: (&fakeSkillModels{unreadable: "bad yaml"}).seam()},
-		{name: "no seam", want: []string{retention}},
+		{name: "none", want: defaultSettingsRows(retentionDefaultRow, "Skill child agent models     none ›"), seam: (&fakeSkillModels{rows: []SkillModelRow{{Skill: "plan", Installed: true}}}).seam()},
+		{name: "unreadable", want: defaultSettingsRows(retentionDefaultRow, "Skill child agent models     unreadable ›"), seam: (&fakeSkillModels{unreadable: "bad yaml"}).seam()},
+		{name: "no seam", want: defaultSettingsRows()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
 			a.openSettingsPicker(nil, SettingsDeps{tab: permTabIndexSettings}, SessionSettings{SkillModels: tc.seam})
 			assertRows(t, a, permTabIndexSettings, tc.want)
-			if len(tc.want) == 1 {
+			if tc.seam.List == nil {
 				return
 			}
-			a.settingsPicker.list.SetCurrentItem(1)
-			if got, want := a.settingsPicker.help.GetText(false), "Enter picks the model and effort a skill's child agents use when you type its command"; got != want {
+			a.settingsPicker.list.SetCurrentItem(5)
+			if got, want := a.settingsPicker.help.GetText(false), "Model and effort for a skill's child agents when you type its command"; got != want {
 				t.Errorf("help on the row = %q, want %q", got, want)
 			}
 		})
@@ -291,7 +290,7 @@ func TestSkillModels_EscGoesBackOneLevelAtATime(t *testing.T) {
 	if a.pages.HasPage(settingsSkillModelsPage) || pp.skillModels != nil {
 		t.Fatal("Esc left the page open")
 	}
-	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 2 || a.app.GetFocus() != pp.list {
+	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 6 || a.app.GetFocus() != pp.list {
 		t.Fatalf("after Esc: open=%v tab=%d cursor=%d, want the settings tab with the cursor on the row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
 	}
 	a.HandleEsc()

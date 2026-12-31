@@ -41,9 +41,14 @@ func (a *App) overlays() []overlay {
 			dismiss: func() { a.finishMCPElicit(MCPElicitAnswer{Action: mcpElicitCancel}) },
 		},
 		{
-			name:    "panel",
-			isOpen:  func() bool { return a.panelOpen },
-			dismiss: func() { a.dismissPanel() },
+			name:   "panel",
+			isOpen: func() bool { return a.panelOpen },
+			dismiss: func() {
+				if a.dismissSkillsPicker() {
+					return
+				}
+				a.dismissPanel()
+			},
 		},
 		{
 			name:    "effortPicker",
@@ -94,6 +99,12 @@ func (a *App) overlays() []overlay {
 					return
 				}
 				if a.dismissSkillModelsPage() {
+					return
+				}
+				if a.closePermissionsArea() {
+					return
+				}
+				if a.clearSettingsSearch() {
 					return
 				}
 				a.dismissSettingsPicker()

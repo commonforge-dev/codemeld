@@ -1409,7 +1409,7 @@ func TestAuthorize_GeneralizedCompoundGrantPersistAndReadBack(t *testing.T) {
 	}
 }
 
-func TestAuthorize_DestructiveCompoundGrantStaysByteExact(t *testing.T) {
+func TestAuthorize_CompoundWithEmptyStoredSubjectStaysByteExact(t *testing.T) {
 	reqSubject := canon(t, "gofmt -w a.go && git add .")
 
 	f := newFixture(neverPrompt, nil)
@@ -1428,7 +1428,7 @@ func TestAuthorize_DestructiveCompoundGrantStaysByteExact(t *testing.T) {
 	}
 	got := f.cap.appends[0]
 	if isCompoundSubject(got.Subject) {
-		t.Errorf("destructive compound persisted a generalized subject %q, want byte-exact", got.Subject)
+		t.Errorf("compound with an empty StoredSubject persisted a generalized subject %q, want byte-exact", got.Subject)
 	}
 	if got.Subject != reqSubject {
 		t.Errorf("stored grant subject = %q, want the byte-exact request subject %q", got.Subject, reqSubject)
@@ -7024,6 +7024,119 @@ func TestAuthorizeConstrainedAutoOrdinaryShellRecordsConfined(t *testing.T) {
 		f := newFixture(neverPrompt, nil)
 		assertConfinedOnce(t, f, req, mustAuthorizeMode(t, req, mc, f.deps))
 	})
+}
+
+func TestAuthorizeConstrainedAutoSavedOutsideCommandRecordsModeAuto(t *testing.T) {
+	for _, tc := range []struct {
+		input    string
+		readOnly bool
+	}{{"touch a", false}, {"pwd", true}} {
+		t.Run(tc.input, func(t *testing.T) {
+			req, mc := constrainedAutoShell(t, tc.input)
+			mc.OutsideEntry = true
+			f := newFixture(neverPrompt, nil)
+			d := mustAuthorizeMode(t, req, mc, f.deps)
+			wantKinds(t, f.cap.kinds(), []string{"permission_matched"})
+			if ev := f.cap.events[0]; ev.outcomeSource != "mode_auto" || ev.outcome != "once" {
+				t.Fatalf("event = %+v, want one mode_auto once", ev)
+			}
+			if d.Outcome != "once" || d.Grant != nil || d.ReadOnlyAuto != tc.readOnly || d.WithoutAsking != tc.readOnly {
+				t.Fatalf("decision = %+v, want once with ReadOnlyAuto and WithoutAsking %v", d, tc.readOnly)
+			}
+			if len(f.cap.records)+len(f.cap.appends)+len(f.cap.persists) != 0 {
+				t.Fatalf("records=%v appends=%v persists=%v; want no cache entry or grant", f.cap.records, f.cap.appends, f.cap.persists)
+			}
+		})
+	}
+	t.Run("plan", func(t *testing.T) {
+		req, mc := constrainedAutoShell(t, "touch a")
+		mc.Mode, mc.OutsideEntry = modePlan, true
+		f := newFixture(neverPrompt, nil)
+		assertConfinedOnce(t, f, req, mustAuthorizeMode(t, req, mc, f.deps))
+	})
+	t.Run("broken settings", func(t *testing.T) {
+		req, mc := constrainedAutoShell(t, "touch a")
+		mc.SettingsBroken, mc.OutsideEntry = true, true
+		f := newFixture(func(context.Context, ScopeEscalation) (PromptOutcome, error) {
+			return PromptOutcome{Choice: PromptDeny}, nil
+		}, nil)
+		if d := mustAuthorizeMode(t, req, mc, f.deps); f.cap.prompts != 1 || d.DenyEnvelope == "" {
+			t.Fatalf("prompts = %d, decision = %+v; want the command asked and denied", f.cap.prompts, d)
+		}
+	})
+}
+
+type mustAskGrants struct {
+	*orchGrants
+	subject string
+}
+
+func (g mustAskGrants) MustAsk(req MatchRequest) bool { return req.Subject == g.subject }
+
+func TestAuthorizeConstrainedAutoMustAskReachesThePromptWithoutTheSystemOneCheck(t *testing.T) {
+	setup := func(t *testing.T, mode, input, mustAsk string) (BatchRequest, *orchFixture, *int) {
+		t.Helper()
+		req, mc := constrainedAutoShell(t, input)
+		mc.Mode = mode
+		f := newFixture(choose(PromptAllowOnce), nil)
+		f.deps.Grants = mustAskGrants{f.grants, mustAsk}
+		f.deps.PromptBatch = func(context.Context, []BatchPromptRequest) (PromptOutcome, error) {
+			f.cap.prompts++
+			return PromptOutcome{Choice: PromptAllowOnce}, nil
+		}
+		checks := 0
+		f.deps.PrePromptCheck = func(context.Context, MatchRequest, ModeContext) PrePromptResult {
+			checks++
+			return PrePromptResult{Allow: true}
+		}
+		return BatchRequest{Req: req, ModeCtx: mc}, f, &checks
+	}
+	entries := map[string]func(BatchRequest, AuthorizeDeps) (Decision, error){
+		"Authorize": func(r BatchRequest, deps AuthorizeDeps) (Decision, error) {
+			return Authorize(context.Background(), r.Req, r.ModeCtx, deps)
+		},
+		"AuthorizeBatch": func(r BatchRequest, deps AuthorizeDeps) (Decision, error) {
+			decs, err := AuthorizeBatch(context.Background(), []BatchRequest{r}, deps)
+			if err != nil {
+				return Decision{}, err
+			}
+			return decs[0], nil
+		},
+	}
+	for name, authorize := range entries {
+		for _, broken := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/must ask/broken=%v", name, broken), func(t *testing.T) {
+				r, f, checks := setup(t, "auto_edits", "touch a", "touch a")
+				r.ModeCtx.SettingsBroken = broken
+				d, err := authorize(r, f.deps)
+				if err != nil || d.Outcome != "once" || d.WithoutAsking || f.cap.prompts != 1 || *checks != 0 {
+					t.Fatalf("decision = %+v, %v, prompts = %d, checks = %d; want one answered prompt and no check", d, err, f.cap.prompts, *checks)
+				}
+				wantKinds(t, f.cap.kinds(), []string{"permission_prompt_shown", "permission_decision"})
+			})
+		}
+		t.Run(name+"/another subject", func(t *testing.T) {
+			r, f, _ := setup(t, "auto_edits", "touch b", "touch a")
+			d, err := authorize(r, f.deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertConfinedOnce(t, f, r.Req, d)
+		})
+		t.Run(name+"/cached deny", func(t *testing.T) {
+			r, f, _ := setup(t, "auto_edits", "touch a", "touch a")
+			f.cache.hits[turnCacheKeyOf(r.Req)] = "deny"
+			if d, err := authorize(r, f.deps); err != nil || d.Outcome != "deny" || f.cap.prompts != 0 {
+				t.Fatalf("decision = %+v, %v, prompts = %d; want the cached deny without a prompt", d, err, f.cap.prompts)
+			}
+		})
+		t.Run(name+"/build", func(t *testing.T) {
+			r, f, _ := setup(t, "build", "pwd", "pwd")
+			if d, err := authorize(r, f.deps); err != nil || !d.ReadOnlyAuto || f.cap.prompts != 0 {
+				t.Fatalf("decision = %+v, %v, prompts = %d; want Build's read-only allow unchanged", d, err, f.cap.prompts)
+			}
+		})
+	}
 }
 
 func TestAuthorizeConstrainedAutoNetworkRunsConfinedOverGrantsAndCache(t *testing.T) {

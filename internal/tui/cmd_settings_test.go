@@ -75,7 +75,7 @@ func TestOpenRouterAndSettingsHandlers_RequestTheirTabAfterFlushingTheirOwnEvent
 		command string
 		tab     int
 	}{
-		{"openrouter", permTabIndexOpenRouter},
+		{"openrouter", permTabIndexSettings},
 		{"settings", 0},
 	} {
 		t.Run(tc.command, func(t *testing.T) {

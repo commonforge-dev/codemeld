@@ -242,21 +242,27 @@ func TestOverlayBackground_RoutesToChildThroughPages(t *testing.T) {
 
 func TestOverlayBackground_KeepsClicksFromThePageUnderneath(t *testing.T) {
 	under := tview.NewTextArea()
-	overlay := centeredModal(tview.NewInputField())
+	box := tview.NewInputField()
+	overlay := centeredModal(box)
 
 	pages := tview.NewPages()
 	pages.AddPage("main", under, true, true)
 	pages.AddPage("overlay", wrapOverlayPage(overlay), true, true)
-	pages.SetRect(0, 0, 40, 20)
+	pages.SetRect(0, 0, 120, 60)
 	screen := tcell.NewSimulationScreen("UTF-8")
 	if err := screen.Init(); err != nil {
 		t.Fatal(err)
 	}
-	screen.SetSize(40, 20)
+	screen.SetSize(120, 60)
 	pages.Draw(screen)
 
+	const clickX, clickY = 0, 59
+	if box.InRect(clickX, clickY) {
+		x, y, w, h := box.GetRect()
+		t.Fatalf("click cell (%d,%d) is inside the box at (%d,%d) %dx%d", clickX, clickY, x, y, w, h)
+	}
 	var focused tview.Primitive
-	consumed, _ := pages.MouseHandler()(tview.MouseLeftDown, tcell.NewEventMouse(0, 19, tcell.Button1, tcell.ModNone), func(p tview.Primitive) { focused = p })
+	consumed, _ := pages.MouseHandler()(tview.MouseLeftDown, tcell.NewEventMouse(clickX, clickY, tcell.Button1, tcell.ModNone), func(p tview.Primitive) { focused = p })
 	if !consumed {
 		t.Error("a click outside the overlay's box was not kept by the overlay page")
 	}

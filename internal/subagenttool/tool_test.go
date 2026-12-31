@@ -126,7 +126,7 @@ const parentPrompt = "you are the parent\n<environment>cwd=/repo</environment>"
 func parentToolSurface(extra ...string) []provider.ToolDefinition {
 	names := []string{
 		"ask_user", "bash", "create", ToolName, "delete", "edit", "file_count", "glob",
-		"grep", "list", "mkdir", "move", "read", "read_image", "suggest_followup", "tree",
+		"grep", "list", "mkdir", "move", "read", "read_image", "skill", "suggest_followup", "tree",
 		"web_fetch", "web_search",
 	}
 	names = append(names, extra...)
@@ -841,7 +841,7 @@ func declaredReadOnly(spec vcs.ActionSpec) vcs.ActionSpec {
 
 var pinnedChildTools = []string{
 	"create", "delete", "edit", "file_count", "general_agent", "glob", "grep", "list", "mkdir", "move",
-	"read", "read_image", "tree",
+	"read", "read_image", "skill", "tree",
 }
 
 func vcsChildCases(t *testing.T) []struct {
@@ -3470,7 +3470,7 @@ func TestGeneralAgent_AReadOnlyChildIsNeitherOfferedNorAllowedAWriteTool(t *test
 			t.Errorf("read-only child was offered %q; offered=%v", write[0], offered)
 		}
 	}
-	for _, want := range []string{"read", "glob", "grep", "list", "tree", "file_count", ToolName} {
+	for _, want := range []string{"read", "glob", "grep", "list", "tree", "file_count", "skill", ToolName} {
 		if !slices.Contains(offered, want) {
 			t.Errorf("read-only child was not offered %q; offered=%v", want, offered)
 		}

@@ -243,8 +243,7 @@ func (f *toolRegistryFactory) realize(cache *config.Cache, turnStore func() *ses
 			}
 		}
 	}
-	if len(f.skills.Loaded) > 0 {
-		skill := skilltool.New(f.skills.Loaded, cache.AgentInstructionsMaxFileBytes(), home, cache.ProjectRoot(), guard.Blocked, turnStore)
+	if skill := newSkillTool(f.skills, cache, turnStore, home, guard); skill != nil {
 		if err := reg.Register(tools.BuiltinSource, skill); err != nil {
 			return nil, err
 		}
@@ -271,6 +270,13 @@ func (f *toolRegistryFactory) realize(cache *config.Cache, turnStore func() *ses
 		return nil, err
 	}
 	return reg, nil
+}
+
+func newSkillTool(set skills.Set, cache *config.Cache, turnStore func() *sessions.Store, home string, guard securitystate.Policy) *skilltool.Tool {
+	if len(set.Loaded) == 0 {
+		return nil
+	}
+	return skilltool.New(set.Loaded, cache.AgentInstructionsMaxFileBytes(), home, cache.ProjectRoot(), guard.Blocked, turnStore)
 }
 
 // newVCSActionRunner builds the command runner the registered vcs_<action> tools execute

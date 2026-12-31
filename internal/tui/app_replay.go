@@ -205,11 +205,11 @@ func askUserBlocks(calls []sessions.ToolCall, results map[string][]string) []str
 }
 
 // A saved session is arbitrary content by the time /resume reads it, so a matching call id is
-// not enough: the call has to be one the live form would have mounted — the same provider
-// checker production dispatch runs — and the result has to be bytes the form could have
-// written. Every prompt the record shows comes from the saved call rather than from the result.
+// not enough: the call has to be one a live form would have mounted when it was saved, and the
+// result has to be bytes the form could have written. Every prompt the record shows comes from
+// the saved call rather than from the result.
 func askUserReplayBlock(arguments, result string) string {
-	call, err := provider.DecodeAskUserRequest(arguments)
+	call, err := provider.DecodeSavedAskUserRequest(arguments)
 	if err != nil {
 		return ""
 	}

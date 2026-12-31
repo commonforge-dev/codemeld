@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
@@ -680,38 +681,105 @@ func TestModelPicker_ProviderHeaderBoldDefaultColor(t *testing.T) {
 	}
 }
 
-// TestModelPicker_CompactCenteredSizing pins step 6: the picker body is laid out as
-// a centered box ~50% wide / ~60% tall — not full screen — by centeredModal, with
-// near-symmetric margins on both axes.
 func TestModelPicker_CompactCenteredSizing(t *testing.T) {
 	a := New(nil)
 	cat := selectedModelCatalog()
 	body, _ := a.buildModelPicker(cat.rows, 0, "medium", cat.target, cat)
+	modal := centeredModal(body)
 
-	const w, h = 100, 40
-	drawPrimitive(t, centeredModal(body), w, h)
-	x, y, bw, bh := body.GetRect()
-
-	if bw < w*2/5 || bw > w*3/5 {
-		t.Errorf("centered body width = %d, want ~%d (≈50%% of %d)", bw, w/2, w)
-	}
-	if bh < h*11/20 || bh > h*13/20 {
-		t.Errorf("centered body height = %d, want ~%d (≈60%% of %d)", bh, h*3/5, h)
-	}
-	if bw >= w || bh >= h {
-		t.Errorf("body %dx%d fills the %dx%d screen, want a compact box", bw, bh, w, h)
-	}
-	absDiff := func(a, b int) int {
-		if a < b {
-			return b - a
+	for _, tc := range []struct{ w, h, boxW, boxH int }{
+		{60, 24, 60, 24},
+		{40, 10, 40, 10},
+		{80, 24, 80, 24},
+		{100, 40, 80, 24},
+		{120, 60, 80, 36},
+		{240, 60, 96, 36},
+		{209, 44, 84, 27},
+		{60, 24, 60, 24},
+	} {
+		drawPrimitive(t, modal, tc.w, tc.h)
+		x, y, bw, bh := body.GetRect()
+		if bw != tc.boxW || bh != tc.boxH {
+			t.Errorf("box on a %dx%d terminal = %dx%d, want %dx%d", tc.w, tc.h, bw, bh, tc.boxW, tc.boxH)
 		}
-		return a - b
+		if d := x - (tc.w - x - bw); d < -1 || d > 1 {
+			t.Errorf("box on a %dx%d terminal is not horizontally centered: left=%d right=%d", tc.w, tc.h, x, tc.w-x-bw)
+		}
+		if d := y - (tc.h - y - bh); d < -1 || d > 1 {
+			t.Errorf("box on a %dx%d terminal is not vertically centered: top=%d bottom=%d", tc.w, tc.h, y, tc.h-y-bh)
+		}
 	}
-	if d := absDiff(x, w-(x+bw)); d > 1 {
-		t.Errorf("body not horizontally centered: left=%d right=%d (diff %d)", x, w-(x+bw), d)
+}
+
+func TestModelPicker_LongModelIDShownWholeAt60x24(t *testing.T) {
+	const id = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+	a := New(nil)
+	cat := &providerModelCatalogFake{rows: []ProviderModel{{Provider: "openrouter", ModelID: id}}}
+	a.SetModelPickerDeps(ModelPickerDeps{Catalog: cat, Applier: &providerModelApplierFake{}})
+	a.openModelPicker()
+
+	rows := screenRows(drawPrimitive(t, a.pages, 60, 24))
+	if rowContaining(rows, id) < 0 {
+		t.Errorf("no row shows the whole id %q:\n%s", id, strings.Join(rows, "\n"))
 	}
-	if d := absDiff(y, h-(y+bh)); d > 1 {
-		t.Errorf("body not vertically centered: top=%d bottom=%d (diff %d)", y, h-(y+bh), d)
+}
+
+func TestModelPicker_WholeKeyHintsVisible(t *testing.T) {
+	const hints = "Enter confirm · ↑/↓ model · ←/→ effort · Ctrl-F favorite · Ctrl-P view · Ctrl-R refresh · Esc cancel"
+	unspaced := func(s string) string { return strings.ReplaceAll(s, " ", "") }
+	a := New(nil)
+	a.SetModelPickerDeps(ModelPickerDeps{Catalog: refreshRebuildCatalog(), Applier: &providerModelApplierFake{}, RefreshCatalog: (&refreshCatalogFake{}).refresh})
+	a.openModelPicker()
+
+	for _, tc := range []struct{ w, h, hintRows int }{
+		{60, 24, 2},
+		{80, 24, 2},
+		{40, 24, 3},
+		{260, 60, 1},
+	} {
+		screen := drawPrimitive(t, a.pages, tc.w, tc.h)
+		rows := screenRows(screen)
+		shown := strings.Join(rows, "\n")
+		if !strings.Contains(unspaced(overlayText(screen)), unspaced(hints)) {
+			t.Errorf("%dx%d does not show the whole key hints:\n%s", tc.w, tc.h, shown)
+			continue
+		}
+		if got := rowContaining(rows, "Esc cancel") - rowContaining(rows, "Enter confirm") + 1; got != tc.hintRows {
+			t.Errorf("key hints at %dx%d use %d rows, want %d:\n%s", tc.w, tc.h, got, tc.hintRows, shown)
+		}
+		if end, border := rowContaining(rows, "Esc cancel"), rowContaining(rows, "╚"); border != end+1 {
+			t.Errorf("key hints at %dx%d end on row %d, want them just above the bottom border on row %d:\n%s", tc.w, tc.h, end, border, shown)
+		}
+		last := -1
+		for _, text := range []string{"alpha-1", "alpha-2", "beta-1", "effort:", "refreshing openai models…", "Enter confirm"} {
+			row := rowContaining(rows, text)
+			if row <= last {
+				t.Errorf("%dx%d shows %q on row %d, want it below row %d:\n%s", tc.w, tc.h, text, row, last, shown)
+			}
+			last = row
+		}
+	}
+}
+
+func titledBoxWidth(t *testing.T, screen tcell.SimulationScreen, title string) int {
+	t.Helper()
+	rows := screenRows(screen)
+	for _, row := range rows {
+		before, after, ok := strings.Cut(row, title)
+		left, right := strings.LastIndexAny(before, "┌╔"), strings.IndexAny(after, "┐╗")
+		if ok && left >= 0 && right >= 0 {
+			return utf8.RuneCountInString(before[left:]+title+after[:right]) + 1
+		}
+	}
+	t.Fatalf("no box titled %q on screen:\n%s", title, strings.Join(rows, "\n"))
+	return 0
+}
+
+func TestModelPicker_ViewChooserFillsA60ColumnTerminal(t *testing.T) {
+	a, _, _, _ := viewPickerApp()
+	a.openModelViewChooser()
+	if got := titledBoxWidth(t, drawPrimitive(t, a.pages, 60, 24), " view "); got != 60 {
+		t.Errorf("view chooser width = %d, want 60", got)
 	}
 }
 

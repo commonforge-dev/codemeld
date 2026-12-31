@@ -5,6 +5,7 @@ package tui
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -436,6 +437,58 @@ func TestImageAttachRoutes_AttachNothingFromSwappedFile(t *testing.T) {
 			}
 			if len(got) != 0 {
 				t.Fatalf("attached %d images, want none: %v", len(got), got)
+			}
+		})
+	}
+}
+
+func TestSubmitCurrent_ImagePartStoresFilePath(t *testing.T) {
+	cases := []struct {
+		name     string
+		attach   func(t *testing.T, a *App)
+		wantFile bool
+	}{
+		{"typed path", func(_ *testing.T, a *App) { a.input.SetText("see docs/photo.png") }, true},
+		{"pasted path", func(_ *testing.T, a *App) { pasteInto(a.input, "docs/photo.png") }, true},
+		{"'@' picker", func(t *testing.T, a *App) {
+			field, _ := openFilePickerWithRows(t, a, "", "docs/photo.png")
+			pressPickerKey(field, tcell.KeyEnter)
+		}, true},
+		{"clipboard image", func(t *testing.T, a *App) {
+			att, err := newClipboardAttachment([]byte(pngMagic + "data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.input.addAttachment(att, "Image 1")
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotText []string
+			var gotParts [][]sessions.ContentPart
+			a := New(recordingPartsHook(true, &gotText, &gotParts))
+			root := realDir(t)
+			a.statusLineState = &statusStateFake{projectRoot: root}
+			a.SetHome(t.TempDir())
+			writeFile(t, filepath.Join(root, "docs", "photo.png"), pngMagic+"data")
+
+			tc.attach(t, a)
+			if !a.submitCurrent() {
+				t.Fatal("submitCurrent rejected the prompt")
+			}
+			if len(gotParts) != 1 || len(gotParts[0]) != 1 {
+				t.Fatalf("submitted parts = %v, want one image part", gotParts)
+			}
+			var stored map[string]any
+			if err := json.Unmarshal(gotParts[0][0].Raw, &stored); err != nil {
+				t.Fatal(err)
+			}
+			got, hasPath := stored["path"]
+			if hasPath != tc.wantFile {
+				t.Fatalf("stored path = %v (present %v), want present %v", got, hasPath, tc.wantFile)
+			}
+			if want := filepath.Join(root, "docs", "photo.png"); tc.wantFile && got != want {
+				t.Fatalf("stored path = %v, want %q", got, want)
 			}
 		})
 	}

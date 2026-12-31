@@ -2,6 +2,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
@@ -192,7 +193,7 @@ func TestAskUserToolDefinition_NameAndSchema(t *testing.T) {
 	if !ok {
 		t.Fatalf("question properties = %T, want map[string]any", item["properties"])
 	}
-	wantFields := []string{"allow_custom", "context", "id", "multi_select", "options", "prompt"}
+	wantFields := []string{"context", "id", "multi_select", "options", "prompt"}
 	if got := slices.Sorted(maps.Keys(fields)); !reflect.DeepEqual(got, wantFields) {
 		t.Fatalf("question properties keys = %v, want exactly %v", got, wantFields)
 	}
@@ -202,7 +203,6 @@ func TestAskUserToolDefinition_NameAndSchema(t *testing.T) {
 		"context":      "string",
 		"options":      "array",
 		"multi_select": "boolean",
-		"allow_custom": "boolean",
 	} {
 		field, ok := fields[name].(map[string]any)
 		if !ok {
@@ -458,7 +458,7 @@ func TestDecodeAskUserRequest_ReturnsTheAcceptedCallVerbatim(t *testing.T) {
 	req, err := DecodeAskUserRequest(`{"questions":[` +
 		`{"id":"storage","prompt":"Where should sessions be stored?","context":"Sessions are replayed on /resume.\n\nWhere they live decides what survives.",` +
 		`"options":[{"label":"Local disk","description":"Fast, lost with the machine"},{"label":"Object store"}],"multi_select":true},` +
-		`{"id":"name","prompt":"What should it be called?","options":[{"label":"ask"}],"allow_custom":true}]}`)
+		`{"id":"name","prompt":"What should it be called?","options":[{"label":"ask"}]}]}`)
 
 	if err != nil {
 		t.Fatalf("DecodeAskUserRequest error = %v, want nil", err)
@@ -466,12 +466,28 @@ func TestDecodeAskUserRequest_ReturnsTheAcceptedCallVerbatim(t *testing.T) {
 	want := AskUserRequest{
 		Questions: []AskUserQuestion{
 			{ID: "storage", Prompt: "Where should sessions be stored?", Context: "Sessions are replayed on /resume.\n\nWhere they live decides what survives.",
-				Options: []string{"Local disk", "Object store"}, OptionDescriptions: []string{"Fast, lost with the machine", ""}, MultiSelect: true},
+				Options: []string{"Local disk", "Object store"}, OptionDescriptions: []string{"Fast, lost with the machine", ""}, MultiSelect: true, AllowCustom: true},
 			{ID: "name", Prompt: "What should it be called?", Options: []string{"ask"}, OptionDescriptions: []string{""}, AllowCustom: true},
 		},
 	}
 	if !reflect.DeepEqual(req, want) {
 		t.Errorf("request = %+v, want %+v", req, want)
+	}
+}
+
+func TestAskUserToolDefinition_NeverMentionsAllowCustom(t *testing.T) {
+	def := AskUserToolDefinition()
+	parameters, err := json.Marshal(def.Parameters)
+	if err != nil {
+		t.Fatalf("marshal parameters: %v", err)
+	}
+	for part, text := range map[string]string{"description": def.Description, "parameters": string(parameters)} {
+		if strings.Contains(strings.ToLower(text), "allow_custom") {
+			t.Errorf("%s = %s, want no mention of allow_custom", part, text)
+		}
+	}
+	if !strings.Contains(def.Description, `Every question also offers "Type your own answer"`) {
+		t.Errorf("description = %q, want it to state that a typed answer is always available", def.Description)
 	}
 }
 
@@ -502,7 +518,6 @@ func TestDecodeAskUserRequest_RefusesARepeatedMember(t *testing.T) {
 		{"label in an option", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x","label":"y"}]}]}`},
 		{"description in an option", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x","description":"d","description":"e"}]}]}`},
 		{"multi_select in a question", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"multi_select":false,"multi_select":true}]}`},
-		{"allow_custom in a question", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":false,"allow_custom":true}]}`},
 		{"a member of the second question", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}]},{"id":"b","prompt":"q","prompt":"r","options":[{"label":"y"}]}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

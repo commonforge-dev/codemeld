@@ -6136,7 +6136,7 @@ func TestStartTUI_AuthorizerCarriesTheSelfTestResultAtEverySite(t *testing.T) {
 			swapResolveExecutionCapability(t, tc.resolution)
 			var auth *productionAuthorizer
 			production := newSettingsDeps
-			newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+			newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, a *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 				auth = a
 				return production(app, cache, active, a, writable, loaded)
 			}
@@ -7378,7 +7378,7 @@ func TestProductionAuthorizer_BuildOutsidePromptCarriesTheLastRunsRefusals(t *te
 		t.Fatalf("ordinary prompt outside reasons = %q, want none", got)
 	}
 	want := []string{
-		"sandbox likely refused write: /home/u/sbtest/a.txt (touch; to allow, add the writable folder /home/u/sbtest in /settings, settings tab, writable folders, key a)",
+		"sandbox likely refused write: /home/u/sbtest/a.txt (touch; to allow, add the writable folder /home/u/sbtest in /settings, permissions tab, writable folders, key a)",
 		"network refused: a.test:80 (not approved (no one to ask))",
 	}
 	if got := prompts.shown[1].OutsideReasons; !slices.Equal(got, want) {

@@ -56,14 +56,12 @@ var (
 // it reuses the catalog's display-name constant.
 const chatGPTProviderName = chatGPTDisplayName
 
-// ChatGPTClientConfig carries the per-turn ChatGPT credentials the adapter needs.
-// The production wiring loads and, where needed, refreshes the stored
-// auth.openai-chatgpt session and supplies the already-resolved access token and
-// account id here; the adapter never reads global settings, chooses providers, or
+// ChatGPTClientConfig expects an already-refreshed access token: the adapter never
 // refreshes tokens itself.
 type ChatGPTClientConfig struct {
 	AccessToken string
 	AccountID   string
+	Verbosity   string
 	// HTTPClient is optional and lets tests point the adapter at a stub server. It
 	// changes only the transport, never the pinned origin: the request
 	// URL stays chatgpt.com so a test redirects with a RoundTripper, not a base-URL
@@ -79,6 +77,7 @@ type ChatGPTClientConfig struct {
 type chatGPTClient struct {
 	accessToken string
 	accountID   string
+	verbosity   string
 	// baseURL is the adapter-owned origin; NewChatGPTClient pins it to
 	// chatGPTCodexBaseURL and only in-package tests override it.
 	baseURL string
@@ -100,6 +99,7 @@ func NewChatGPTClient(cfg ChatGPTClientConfig) Client {
 	return &chatGPTClient{
 		accessToken: cfg.AccessToken,
 		accountID:   cfg.AccountID,
+		verbosity:   cfg.Verbosity,
 		baseURL:     chatGPTCodexBaseURL,
 		httpClient:  pinRedirects(hc),
 	}
@@ -135,7 +135,7 @@ func (c *chatGPTClient) ChatCompletion(ctx context.Context, req Request) (Respon
 		return Response{}, err
 	}
 
-	responsesReq := buildResponsesRequest(req)
+	responsesReq := buildResponsesRequest(req, c.verbosity)
 	body, err := json.Marshal(responsesReq)
 	if err != nil {
 		return Response{}, fmt.Errorf("openai-chatgpt: encode request: %w", err)
@@ -344,11 +344,16 @@ type responsesRequest struct {
 	Stream         bool                `json:"stream"`
 	Store          bool                `json:"store"`
 	Reasoning      *responsesReasoning `json:"reasoning,omitempty"`
+	Text           *responsesText      `json:"text,omitempty"`
 	PromptCacheKey string              `json:"prompt_cache_key,omitempty"`
 }
 
 type responsesReasoning struct {
 	Effort string `json:"effort"`
+}
+
+type responsesText struct {
+	Verbosity string `json:"verbosity"`
 }
 
 // responsesTool is one function tool advertised to the Responses API. The
@@ -389,7 +394,7 @@ type responsesContent struct {
 // body, mirroring openAIClient.ChatCompletion's tool and effort handling: tools are
 // advertised with automatic tool choice only when non-empty, and tool names are sent
 // verbatim (they are already provider-safe and validated before this point).
-func buildResponsesRequest(req Request) responsesRequest {
+func buildResponsesRequest(req Request, verbosity string) responsesRequest {
 	tools := responsesToolsFromDefs(req.Tools)
 	instructions, input := responsesInstructionsAndInput(req.Messages)
 	out := responsesRequest{
@@ -406,6 +411,9 @@ func buildResponsesRequest(req Request) responsesRequest {
 	}
 	if req.Effort != "" {
 		out.Reasoning = &responsesReasoning{Effort: req.Effort}
+	}
+	if verbosity != "" {
+		out.Text = &responsesText{Verbosity: verbosity}
 	}
 	return out
 }

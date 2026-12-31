@@ -1042,20 +1042,23 @@ func TestTerminalPrompter_DirectFolderChoiceShowsCrossModeMarkerNotice(t *testin
 func TestTerminalPrompter_DirectProgramScopeNeedsDistinctConfirmation(t *testing.T) {
 	d := projectDisclosure("/proj")
 
-	benign := directRequest("/proj", "ls", "-la")
-	got, outcome := promptDirect(t, "3\n3\n1\n", benign, d)
-	if outcome.Choice != permissions.PromptAllowSession || outcome.StoredSubject != "ls :*" {
-		t.Fatalf("outcome = %+v, want a session grant storing %q", outcome, "ls :*")
+	const warning = "⚠ Program scope authorizes ANY invocation of this program with ANY arguments within the chosen path scope, including ones that change or permanently delete files."
+	const confirmOpening = "codemeld: choose 1-3: \n  " + warning + "\n  effective grant: "
+
+	find := directRequest("/proj", "find", "-H")
+	got, outcome := promptDirect(t, "3\n3\n1\n", find, d)
+	if outcome.Choice != permissions.PromptAllowSession || outcome.StoredSubject != "find :*" {
+		t.Fatalf("outcome = %+v, want a session grant storing %q", outcome, "find :*")
+	}
+	if !strings.Contains(got, confirmOpening) {
+		t.Fatalf("find confirm does not open with exactly the program warning %q:\n%s", confirmOpening, got)
 	}
 	confirm := got[strings.LastIndex(got, scopeProgramWarning):]
-	if !strings.Contains(confirm, "effective grant: ls :* (direct command)") {
+	if !strings.Contains(confirm, "effective grant: find :* (direct command)") {
 		t.Fatalf("confirm did not restate the effective grant:\n%s", confirm)
 	}
 	if !strings.Contains(confirm, "confirm program-wide grant") {
 		t.Fatalf("confirm is not a distinct acknowledgement choice:\n%s", confirm)
-	}
-	if strings.Contains(got, "Edit capable program") {
-		t.Fatalf("non-destructive program carried the destructive advisory:\n%s", got)
 	}
 	const note = "\n  A choice ending in :* matches any command that starts with the words before :*.\n  Example: go test :* matches go test -v, but not go build.\n"
 	if !strings.Contains(got, note) {
@@ -1065,22 +1068,15 @@ func TestTerminalPrompter_DirectProgramScopeNeedsDistinctConfirmation(t *testing
 		t.Fatalf("session Program confirmation claimed a persistence target:\n%s", confirm)
 	}
 
-	destructive := directRequest("/proj", "rm", "notes.txt")
-	loud, outcome := promptDirect(t, "4\n3\n1\n", destructive, d)
+	rm := directRequest("/proj", "rm", "notes.txt")
+	loud, outcome := promptDirect(t, "4\n3\n1\n", rm, d)
 	if outcome.Choice != permissions.PromptAllowFolder || outcome.StoredSubject != "rm :*" {
 		t.Fatalf("outcome = %+v, want a folder grant storing %q", outcome, "rm :*")
 	}
-	const editWarning = "\n  WARNING - Edit capable program: this grant authorizes EVERY subcommand, including ones that permanently delete data or rewrite history.\n"
-	if !strings.Contains(loud, editWarning) || strings.Contains(loud, "this matches EVERY") {
-		t.Fatalf("destructive confirm does not carry exactly the approval warning %q:\n%s", editWarning, loud)
+	if !strings.Contains(loud, confirmOpening) {
+		t.Fatalf("rm confirm does not open with exactly the program warning %q:\n%s", confirmOpening, loud)
 	}
-	tail := loud[strings.LastIndex(loud, scopeDestructiveProgramWarning):]
-	if !strings.Contains(tail, scopeProgramWarning) {
-		t.Fatalf("destructive advisory replaced the breadth warning instead of preceding it:\n%s", tail)
-	}
-	if strings.Index(loud, scopeDestructiveProgramWarning) > strings.LastIndex(loud, scopeProgramWarning) {
-		t.Fatalf("destructive advisory is not above the breadth warning:\n%s", loud)
-	}
+	tail := loud[strings.LastIndex(loud, scopeProgramWarning):]
 	for _, want := range []string{
 		"effective grant: rm :* (direct command)",
 		"saved to: " + filepath.Join("/proj", ".codemeld", "settings.yaml"),
@@ -1091,7 +1087,7 @@ func TestTerminalPrompter_DirectProgramScopeNeedsDistinctConfirmation(t *testing
 		}
 	}
 
-	_, declined := promptDirect(t, "4\n3\n2\n", destructive, d)
+	_, declined := promptDirect(t, "4\n3\n2\n", rm, d)
 	if declined.Choice != permissions.PromptDeny || declined.StoredSubject != "" {
 		t.Fatalf("declined confirm = %+v, want a deny with no stored subject", declined)
 	}

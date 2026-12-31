@@ -1,0 +1,28 @@
+name: Question
+description: Ask how to use codemeld or how it behaves
+title: "question: "
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not ask about a suspected vulnerability here. Use the "Security report"
+        link on the "New issue" page instead. Redact API keys, session tokens and
+        local paths you do not want public.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Say what you are trying to do and what you have already tried or read.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: codemeld version (optional)
+      description: The version `/status` shows in an interactive session.
+    validations:
+      required: false

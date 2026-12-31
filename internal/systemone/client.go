@@ -32,6 +32,7 @@ type Model struct {
 var Models = []Model{
 	{Name: "openrouter:typesafe/jev-1.13", Provider: "openrouter", ModelID: "typesafe/jev-1.13", ReadOnly: 0.9, Secrets: 0.3, Code: 0.2},
 	{Name: "venice:jev-latest", Provider: "venice", ModelID: "jev-latest", ReadOnly: 0.9, Secrets: 0.3, Code: 0.2},
+	{Name: "openrouter:liquid/d1.3", Provider: "openrouter", ModelID: "liquid/d1.3", ReadOnly: 0.8, Secrets: 0.3, Code: 0.2},
 }
 
 func Lookup(name string) (Model, bool) {

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/gdamore/tcell/v2"
@@ -81,10 +80,6 @@ func (a *App) openRouterModelRows() []openRouterModelRow {
 	}
 	slices.SortFunc(rows, func(x, y openRouterModelRow) int { return strings.Compare(x.model, y.model) })
 	return rows
-}
-
-func (a *App) modelsRow() string {
-	return modelsRowLabel + ": " + strconv.Itoa(len(a.openRouterModelRows())) + " configured"
 }
 
 func (a *App) openOpenRouterModels() {

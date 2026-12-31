@@ -18,6 +18,7 @@ internal/fsutil/atomic.go SetBeforeCleanupForTest
 internal/fsutil/move.go SetRenameNoReplaceAtForTest
 internal/fsutil/move.go SetBeforeMoveRenameForTest
 internal/filetools/walk.go SetWalkBeforeRootOpenForTest
+internal/skills/github_transport.go SetGitHubNetworkForTest
 
 # --prompt-for-approval wiring observability: the run test asserts the flag bound
 # interactive terminal escalation onto the real HeadlessDriver. Production reads the field

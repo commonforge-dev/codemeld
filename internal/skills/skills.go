@@ -20,6 +20,11 @@ import (
 	"codemeld.dev/codemeld/internal/permissions"
 )
 
+const (
+	skillFile      = "SKILL.md"
+	unfinishedFile = skillFile + ".uninstalling"
+)
+
 type Layer string
 
 const (
@@ -30,15 +35,17 @@ const (
 type Reason string
 
 const (
-	OutsideFolder       Reason = "outside_folder"
-	Unreadable          Reason = "unreadable"
-	TooLarge            Reason = "too_large"
-	BadFrontMatter      Reason = "bad_front_matter"
-	BadName             Reason = "bad_name"
-	NameMismatch        Reason = "name_mismatch"
-	MissingDescription  Reason = "missing_description"
-	BuiltinClash        Reason = "builtin_clash"
-	OverriddenByProject Reason = "overridden_by_project"
+	OutsideFolder        Reason = "outside_folder"
+	Unreadable           Reason = "unreadable"
+	TooLarge             Reason = "too_large"
+	BadFrontMatter       Reason = "bad_front_matter"
+	BadName              Reason = "bad_name"
+	NameMismatch         Reason = "name_mismatch"
+	MissingDescription   Reason = "missing_description"
+	BuiltinClash         Reason = "builtin_clash"
+	OverriddenByProject  Reason = "overridden_by_project"
+	PauseStateUnreadable Reason = "pause_state_unreadable"
+	PauseStateInvalid    Reason = "pause_state_invalid"
 )
 
 type Skill struct {
@@ -48,6 +55,8 @@ type Skill struct {
 	Folder         string
 	Body           string
 	ModelInvocable bool
+	Paused         bool
+	Uninstalling   bool
 }
 
 type Skipped struct {
@@ -56,8 +65,10 @@ type Skipped struct {
 }
 
 type Set struct {
-	Loaded  []Skill
-	Skipped []Skipped
+	Installed []Skill
+	Loaded    []Skill
+	Skipped   []Skipped
+	Fatal     bool
 }
 
 var (
@@ -86,21 +97,40 @@ func RootAllowed(home, resolvedRoot string) bool {
 
 type loader struct {
 	home         string
+	projectRoot  string
+	pauses       *pauses
 	reserved     map[string]bool
 	maxFileBytes int
+	installed    []Skill
 	loaded       map[string]Skill
 	skipped      []Skipped
+	fatal        bool
 }
 
 func Load(home, projectRoot string, reserved map[string]bool, maxFileBytes int) Set {
-	l := &loader{home: home, reserved: reserved, maxFileBytes: maxFileBytes, loaded: map[string]Skill{}}
+	l := &loader{home: home, projectRoot: projectRoot, reserved: reserved, maxFileBytes: maxFileBytes, loaded: map[string]Skill{}}
+	var bad Reason
+	if l.pauses, bad = loadPauses(home); bad != "" {
+		l.failRoot(filepath.Join(home, ".codemeld", pausesFile), bad)
+	}
 	globalRoot := l.scan(filepath.Join(home, ".codemeld", "skills"), Global, nil)
 	l.scan(filepath.Join(projectRoot, ".codemeld", "skills"), Project, globalRoot)
 
-	set := Set{Skipped: l.skipped}
-	for _, s := range l.loaded {
-		set.Loaded = append(set.Loaded, s)
+	set := Set{Installed: l.installed, Skipped: l.skipped, Fatal: l.fatal}
+	if !l.fatal {
+		for _, s := range l.loaded {
+			if !s.Paused {
+				set.Loaded = append(set.Loaded, s)
+			}
+		}
 	}
+	slices.SortFunc(set.Installed, func(a, b Skill) int {
+		return cmp.Or(
+			strings.Compare(a.Name, b.Name),
+			strings.Compare(string(b.Layer), string(a.Layer)),
+			strings.Compare(a.Folder, b.Folder),
+		)
+	})
 	slices.SortFunc(set.Loaded, func(a, b Skill) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(set.Skipped, func(a, b Skipped) int {
 		return cmp.Or(
@@ -116,6 +146,11 @@ func (l *loader) skip(path string, reason Reason) {
 	l.skipped = append(l.skipped, Skipped{Path: path, Reason: reason})
 }
 
+func (l *loader) failRoot(path string, reason Reason) {
+	l.fatal = true
+	l.skip(path, reason)
+}
+
 func (l *loader) scan(rootPath string, layer Layer, scanned fs.FileInfo) fs.FileInfo {
 	root, info, resolved := l.openRoot(rootPath)
 	if root == nil {
@@ -127,13 +162,13 @@ func (l *loader) scan(rootPath string, layer Layer, scanned fs.FileInfo) fs.File
 	}
 	dir, err := root.Open(".")
 	if err != nil {
-		l.skip(rootPath, Unreadable)
+		l.failRoot(rootPath, Unreadable)
 		return info
 	}
 	entries, err := dir.ReadDir(-1)
 	_ = dir.Close()
 	if err != nil {
-		l.skip(rootPath, Unreadable)
+		l.failRoot(rootPath, Unreadable)
 		return info
 	}
 	for _, e := range entries {
@@ -148,30 +183,30 @@ func (l *loader) openRoot(path string) (*os.Root, fs.FileInfo, string) {
 		return nil, nil, ""
 	}
 	if err != nil {
-		l.skip(path, Unreadable)
+		l.failRoot(path, Unreadable)
 		return nil, nil, ""
 	}
 	validated, err := os.Lstat(resolved)
 	if err != nil {
-		l.skip(path, Unreadable)
+		l.failRoot(path, Unreadable)
 		return nil, nil, ""
 	}
 	if !RootAllowed(l.home, resolved) {
-		l.skip(path, OutsideFolder)
+		l.failRoot(path, OutsideFolder)
 		return nil, nil, ""
 	}
 	root, err := openRoot(resolved)
 	if err != nil {
-		l.skip(path, Unreadable)
+		l.failRoot(path, Unreadable)
 		return nil, nil, ""
 	}
 	opened, err := root.Stat(".")
 	if err != nil || !os.SameFile(validated, opened) {
 		_ = root.Close()
 		if err != nil {
-			l.skip(path, Unreadable)
+			l.failRoot(path, Unreadable)
 		} else {
-			l.skip(path, OutsideFolder)
+			l.failRoot(path, OutsideFolder)
 		}
 		return nil, nil, ""
 	}
@@ -180,8 +215,9 @@ func (l *loader) openRoot(path string) (*os.Root, fs.FileInfo, string) {
 
 func (l *loader) candidate(root *os.Root, resolved, rootPath, name string, layer Layer) {
 	folder := filepath.Join(rootPath, name)
-	data, reason, ok := readSkillFile(root, resolved, filepath.Join(name, "SKILL.md"), l.maxFileBytes)
+	data, reason, ok := readSkillFile(root, resolved, filepath.Join(name, skillFile), l.maxFileBytes)
 	if !ok {
+		l.unfinished(root, folder, name, layer)
 		return
 	}
 	var skill Skill
@@ -196,10 +232,23 @@ func (l *loader) candidate(root *os.Root, resolved, rootPath, name string, layer
 		return
 	}
 	skill.Layer, skill.Folder = layer, folder
+	skill.Paused = l.pauses.paused(l.projectRoot, layer, skill.Name)
+	l.installed = append(l.installed, skill)
 	if global, ok := l.loaded[skill.Name]; ok {
 		l.skip(global.Folder, OverriddenByProject)
 	}
 	l.loaded[skill.Name] = skill
+}
+
+func (l *loader) unfinished(root *os.Root, folder, name string, layer Layer) {
+	info, err := root.Lstat(filepath.Join(name, unfinishedFile))
+	if err != nil || !info.Mode().IsRegular() || !validName(name) {
+		return
+	}
+	l.installed = append(l.installed, Skill{
+		Name: name, Layer: layer, Folder: folder, Uninstalling: true,
+		Paused: l.pauses.paused(l.projectRoot, layer, name),
+	})
 }
 
 // os.Root refuses every absolute symlink, even one whose target lies inside it, so Within follows
@@ -310,7 +359,7 @@ func validate(header, body, folder string) (Skill, Reason) {
 	if name == "" {
 		name = folder
 	}
-	if len(name) > 64 || !namePattern.MatchString(name) {
+	if !validName(name) {
 		return Skill{}, BadName
 	}
 	if name != folder {
@@ -324,6 +373,10 @@ func validate(header, body, folder string) (Skill, Reason) {
 		return Skill{}, BadFrontMatter
 	}
 	return Skill{Name: name, Description: description, Body: body, ModelInvocable: !disabled}, ""
+}
+
+func validName(name string) bool {
+	return len(name) <= 64 && namePattern.MatchString(name)
 }
 
 func field[T any](fields map[string]any, key string) (T, bool) {

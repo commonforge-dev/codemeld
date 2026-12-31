@@ -6344,7 +6344,7 @@ func TestDispatchShell_SavedCommandWithMergedStderrRunsAsStagesWithOnlyTheFirstM
 				}
 				run := &entryMatchingRunner{}
 				auth := dispatchOne(tc.command, run)
-				plain := dispatchOne(tc.plain, &fakePipelineRunner{})
+				plain := dispatchOne(tc.plain, &entryMatchingRunner{})
 
 				if !reflect.DeepEqual(auth.requests, plain.requests) || !reflect.DeepEqual(auth.modeCtxs, plain.modeCtxs) {
 					t.Fatalf("requests = %+v in %+v, want those of %q: %+v in %+v", auth.requests, auth.modeCtxs, tc.plain, plain.requests, plain.modeCtxs)
@@ -6635,6 +6635,35 @@ func TestDispatchShell_CallsThatRunTheSavedCommandOutsideOrNeverNameItAreNotRefu
 			}
 		}
 	})
+}
+
+func TestDispatchShell_MarksOnlyTheStagesThatMatchASavedOutsideEntry(t *testing.T) {
+	prependFixturePrograms(t, "mise", "tail", "echo")
+	for _, tc := range []struct {
+		command string
+		run     Runner
+		want    []bool
+	}{
+		{"mise run check", &savedEntryRunner{entries: []string{"mise run check"}}, []bool{true}},
+		{"mise run check | tail -60", &savedEntryRunner{entries: []string{"mise run check"}}, []bool{true, false}},
+		{"mise run check 2>&1 | tail -60", &savedEntryRunner{entries: []string{"mise run check"}}, []bool{true, false}},
+		{"echo x; mise run check", &savedEntryRunner{entries: []string{"mise run check"}}, []bool{false, true}},
+		{"mise run check", &fakePipelineRunner{}, []bool{false}},
+	} {
+		t.Run(fmt.Sprintf("%s/%T", tc.command, tc.run), func(t *testing.T) {
+			auth := &fakeAuthorizer{fallback: &authBehavior{decision: grantDecision()}}
+			if _, err := DispatchShell(context.Background(), tc.command, t.TempDir(), t.TempDir(), auth, tc.run); err != nil {
+				t.Fatalf("DispatchShell: %v", err)
+			}
+			var got []bool
+			for _, mc := range auth.modeCtxs {
+				got = append(got, mc.OutsideEntry)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("OutsideEntry per authorized stage = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestDispatchShell_CommentHidesTheRestOfTheCallInEveryMode(t *testing.T) {

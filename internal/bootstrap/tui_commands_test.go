@@ -322,7 +322,7 @@ func TestF600_PermissionsCommand_OpensOverlayWithComposedCacheGrants(t *testing.
 	}
 }
 
-func TestOpenRouterCommand_OpensSettingsOnOpenRouterTabThroughProductionWiring(t *testing.T) {
+func TestOpenRouterCommand_OpensTheSettingsTabThroughProductionWiring(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	cfg := map[string]any{
@@ -344,7 +344,7 @@ func TestOpenRouterCommand_OpensSettingsOnOpenRouterTabThroughProductionWiring(t
 		t.Fatalf("/openrouter rejected; notice %q", app.NoticeText())
 	}
 	if app.SettingsOverlayText() == "" || app.SortRowForTest() == "" {
-		t.Fatalf("/openrouter overlay %q sort row %q, want the overlay open on the OpenRouter tab", app.SettingsOverlayText(), app.SortRowForTest())
+		t.Fatalf("/openrouter overlay %q sort row %q, want the overlay open on the settings tab", app.SettingsOverlayText(), app.SortRowForTest())
 	}
 	app.HandleEsc()
 	if app.SettingsOverlayText() != "" {
@@ -391,7 +391,7 @@ func TestF1210_PermissionsSettingsTab_TogglesAttributionThroughRealWiring(t *tes
 		t.Fatal("/settings rejected; the production registry did not bind the handler")
 	}
 
-	if row := app.ToggleAttributionForTest(); row != "attribution   off" {
+	if row := app.ToggleAttributionForTest(); row != "openrouter attribution         off" {
 		t.Fatalf("settings row after the toggle = %q, want it off in the live session", row)
 	}
 	if notice := app.NoticeText(); notice != "" {
@@ -406,7 +406,7 @@ func TestF1210_PermissionsSettingsTab_TogglesAttributionThroughRealWiring(t *tes
 		t.Fatalf("global settings =\n%q\nwant\n%q", got, want)
 	}
 
-	if row := app.ToggleAttributionForTest(); row != "attribution   on" {
+	if row := app.ToggleAttributionForTest(); row != "openrouter attribution         on" {
 		t.Fatalf("settings row after toggling back = %q, want it on", row)
 	}
 	got, err = os.ReadFile(global)
@@ -454,7 +454,7 @@ func TestF1210_PermissionsSettingsTab_FailedWriteKeepsSessionAndDisk(t *testing.
 	row := app.ToggleAttributionForTest()
 	restoreSync()
 
-	if row != "attribution   on" {
+	if row != "openrouter attribution         on" {
 		t.Errorf("settings row after a failed write = %q, want the unchanged on-disk value", row)
 	}
 	if notice := app.NoticeText(); !strings.Contains(notice, "couldn't change the openrouter attribution setting") {
@@ -518,6 +518,7 @@ func TestSystemOneCommand_WritesGlobalFileAndShowsEachChange(t *testing.T) {
 	for _, step := range []struct{ name, confirm, status string }{
 		{"venice:jev-latest", "System One set to venice:jev-latest", "System One: venice:jev-latest (provider venice, model jev-latest); "},
 		{"openrouter:typesafe/jev-1.13", "System One set to openrouter:typesafe/jev-1.13", "System One: openrouter:typesafe/jev-1.13 (provider openrouter, model typesafe/jev-1.13); "},
+		{"openrouter:liquid/d1.3", "System One set to openrouter:liquid/d1.3", "System One: openrouter:liquid/d1.3 (provider openrouter, model liquid/d1.3); "},
 		{"off", "System One turned off", "System One: off; "},
 	} {
 		if !app.SubmitInput("/systemone " + step.name) {
@@ -540,7 +541,7 @@ func TestSystemOneCommand_WritesGlobalFileAndShowsEachChange(t *testing.T) {
 	if app.SubmitInput("/systemone foo") {
 		t.Fatal("/systemone foo accepted")
 	}
-	usage := "usage: /systemone <off|openrouter:typesafe/jev-1.13|venice:jev-latest>"
+	usage := "usage: /systemone <off|openrouter:typesafe/jev-1.13|venice:jev-latest|openrouter:liquid/d1.3>"
 	if got := app.NoticeText(); got != usage {
 		t.Fatalf("notice = %q, want %q", got, usage)
 	}
@@ -554,13 +555,13 @@ func TestSystemOneCommand_WritesGlobalFileAndShowsEachChange(t *testing.T) {
 			records = append(records, c)
 		}
 	}
-	if len(records) != 4 {
-		t.Fatalf("systemone records = %+v, want 4", records)
+	if len(records) != 5 {
+		t.Fatalf("systemone records = %+v, want 5", records)
 	}
 	if ok := records[0]; ok.Outcome != "success" || ok.ErrorDetail != "" {
 		t.Errorf("selection record = %+v, want success with no detail", ok)
 	}
-	if bad := records[3]; bad.Outcome != "error" || bad.ErrorDetail != usage {
+	if bad := records[4]; bad.Outcome != "error" || bad.ErrorDetail != usage {
 		t.Errorf("refusal record = %+v, want error with the usage notice", bad)
 	}
 }
@@ -819,7 +820,7 @@ func TestF1730_SettingsRetentionPersistsOnlyAcceptedWrites(t *testing.T) {
 		{"14", true, 14},
 	} {
 		row := app.SetRetentionForTest(step.text, step.confirm)
-		if want := fmt.Sprintf("session retention (days)   %d", step.days); row != want {
+		if want := fmt.Sprintf("session retention (days)       %d", step.days); row != want {
 			t.Fatalf("SetRetentionForTest(%q, %t) row = %q, want %q", step.text, step.confirm, row, want)
 		}
 		if got := cache.RetentionDays(); got != step.days {
@@ -875,7 +876,7 @@ func startPermissionsSettingsTUIWithDiscovered(t *testing.T, seed string, sel *m
 	}
 	var cache *config.Cache
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		cache = c
 		return production(app, c, active, authorizer, writable, loaded)
 	}
@@ -987,14 +988,14 @@ func TestF1570_PermissionsSettingsTab_RoutingRowsWriteGlobalFileAndReachRequests
 		sort    string
 		request map[string]any
 	}{
-		{app.ToggleDataCollectionForTest, "data collection   deny", map[string]any{"data_collection": "deny"}, "default", nil},
-		{app.ToggleDataCollectionForTest, "data collection   allow", map[string]any{"data_collection": "allow"}, "default", nil},
-		{app.StepSortForTest, "sort   throughput", map[string]any{"data_collection": "allow", "sort": "throughput"}, "throughput", nil},
+		{app.ToggleDataCollectionForTest, "openrouter data collection     deny", map[string]any{"data_collection": "deny"}, "default", nil},
+		{app.ToggleDataCollectionForTest, "openrouter data collection     allow", map[string]any{"data_collection": "allow"}, "default", nil},
+		{app.StepSortForTest, "openrouter sort                throughput", map[string]any{"data_collection": "allow", "sort": "throughput"}, "throughput", nil},
 		{
-			app.StepSortForTest, "sort   best value", map[string]any{"data_collection": "allow", "sort": "best_value"}, "best_value",
+			app.StepSortForTest, "openrouter sort                best value", map[string]any{"data_collection": "allow", "sort": "best_value"}, "best_value",
 			map[string]any{"data_collection": "allow", "order": []any{"b/fp8"}},
 		},
-		{app.StepSortForTest, "sort   default", map[string]any{"data_collection": "allow"}, "default", nil},
+		{app.StepSortForTest, "openrouter sort                default", map[string]any{"data_collection": "allow"}, "default", nil},
 	} {
 		if row := step.act(); row != step.row {
 			t.Fatalf("settings row = %q, want %q", row, step.row)
@@ -1027,8 +1028,8 @@ func TestF1570_PermissionsSettingsTab_RoutingRowsWithoutOpenRouterChangeNothing(
 		row    string
 		notice string
 	}{
-		{app.ToggleDataCollectionForTest, "data collection   allow", "couldn't change the openrouter data collection setting: config: provider.openrouter.routing.data_collection needs a configured provider.openrouter entry"},
-		{app.StepSortForTest, "sort   default", "couldn't change the openrouter sort setting: config: provider.openrouter.routing.sort needs a configured provider.openrouter entry"},
+		{app.ToggleDataCollectionForTest, "openrouter data collection     allow", "couldn't change the openrouter data collection setting: config: provider.openrouter.routing.data_collection needs a configured provider.openrouter entry"},
+		{app.StepSortForTest, "openrouter sort                default", "couldn't change the openrouter sort setting: config: provider.openrouter.routing.sort needs a configured provider.openrouter entry"},
 	} {
 		if row := tc.act(); row != tc.row {
 			t.Errorf("settings row = %q, want the unchanged default %q", row, tc.row)
@@ -1058,8 +1059,8 @@ func TestF1570_PermissionsSettingsTab_FailedRoutingWriteKeepsDiskCacheAndRequest
 		row    string
 		notice string
 	}{
-		{app.ToggleDataCollectionForTest, "data collection   deny", "couldn't change the openrouter data collection setting: "},
-		{app.StepSortForTest, "sort   latency", "couldn't change the openrouter sort setting: "},
+		{app.ToggleDataCollectionForTest, "openrouter data collection     deny", "couldn't change the openrouter data collection setting: "},
+		{app.StepSortForTest, "openrouter sort                latency", "couldn't change the openrouter sort setting: "},
 	} {
 		restoreSync := fsutil.SetSyncFileForTest(func(*os.File) error { return errors.New("forced temp-file sync failure") })
 		row := tc.act()
@@ -1134,7 +1135,7 @@ func TestF1630_PermissionsSettingsTab_MaxPriceReachesNextTurnClientConfig(t *tes
 		if rows := app.OpenRouterModelsForTest(); !slices.Equal(rows, step.rows) {
 			t.Fatalf("table rows = %q, want %q", rows, step.rows)
 		}
-		if row := app.OpenRouterModelsCountRowForTest(); row != "models: 1 configured" {
+		if row := app.OpenRouterModelsCountRowForTest(); row != "openrouter models              1 configured ›" {
 			t.Fatalf("models row = %q", row)
 		}
 		wantPersisted := map[string]any{"max_price": map[string]any{"m": step.persisted}}
@@ -1152,7 +1153,7 @@ func TestF1630_PermissionsSettingsTab_MaxPriceReachesNextTurnClientConfig(t *tes
 	if rows := app.OpenRouterModelsForTest(); !slices.Equal(rows, []string{openRouterModelsHeader, "(no models configured)"}) {
 		t.Fatalf("table rows after removal = %q", rows)
 	}
-	if row := app.OpenRouterModelsCountRowForTest(); row != "models: 0 configured" {
+	if row := app.OpenRouterModelsCountRowForTest(); row != "openrouter models              0 configured ›" {
 		t.Fatalf("models row after removal = %q", row)
 	}
 	if _, ok := persistedProviderEntry(t, global, "openrouter")["routing"]; ok {
@@ -1198,7 +1199,7 @@ func TestF1930_OpenRouterModelsDialog_QuantizationsPersistThroughProductionDeps(
 	if got := app.OpenRouterModelsForTest(); !slices.Equal(got, rows) {
 		t.Fatalf("table rows = %q, want %q", got, rows)
 	}
-	if row := app.OpenRouterModelsCountRowForTest(); row != "models: 3 configured" {
+	if row := app.OpenRouterModelsCountRowForTest(); row != "openrouter models              3 configured ›" {
 		t.Fatalf("models row = %q", row)
 	}
 
@@ -1259,7 +1260,7 @@ func TestF1930_OpenRouterModelsDialog_ExternalQuantizationsSurviveButStayOutOfTh
 	if got := app.OpenRouterModelsForTest(); !slices.Equal(got, rows) {
 		t.Fatalf("table rows = %q, want %q", got, rows)
 	}
-	if row := app.OpenRouterModelsCountRowForTest(); row != "models: 2 configured" {
+	if row := app.OpenRouterModelsCountRowForTest(); row != "openrouter models              2 configured ›" {
 		t.Fatalf("models row = %q", row)
 	}
 }
@@ -1284,7 +1285,7 @@ func TestF1920_OpenRouterModelsTable_ListsLaunchCapsAndIgnoresExternalEdits(t *t
 	if rows := app.OpenRouterModelsForTest(); !slices.Equal(rows, []string{openRouterModelsHeader, "a/one | $1 | none | none", "m | $2 | none | none"}) {
 		t.Fatalf("table rows after an external edit and an in-process add = %q", rows)
 	}
-	if row := app.OpenRouterModelsCountRowForTest(); row != "models: 2 configured" {
+	if row := app.OpenRouterModelsCountRowForTest(); row != "openrouter models              2 configured ›" {
 		t.Fatalf("models row = %q", row)
 	}
 }
@@ -1328,7 +1329,7 @@ func TestF495_PermissionsRevoke_RemovesFromDiskAndLiveSession(t *testing.T) {
 		t.Fatal("precondition: seeded grant should be on disk before revoke")
 	}
 
-	if !app.RevokeHighlightedPermissionForTest() {
+	if !app.SelectPermissionForTest(entry) || !app.RevokeHighlightedPermissionForTest() {
 		t.Fatal("no highlighted grant to revoke through the production overlay")
 	}
 
@@ -1371,7 +1372,7 @@ func TestPermissionsRevoke_SessionGrantIsDurableWithoutTouchingSettings(t *testi
 
 	var live *syncGrants
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, cache *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		live = authorizer.grants
 		return production(app, cache, active, authorizer, writable, loaded)
 	}
@@ -1457,7 +1458,7 @@ func TestPermissionsRevoke_HandledSessionWriteFailureKeepsOneQueuedEvent(t *test
 		t.Fatalf("put a directory at the session path: %v", err)
 	}
 
-	if !app.RevokeHighlightedPermissionForTest() {
+	if !app.SelectPermissionForTest(entry) || !app.RevokeHighlightedPermissionForTest() {
 		t.Fatal("no highlighted grant to revoke through the production overlay")
 	}
 
@@ -3899,7 +3900,7 @@ func startEstimateTUI(t *testing.T, baseURL string, sel *model.Selection, store 
 	t.Cleanup(func() { openRouterEndpoints = prevStore })
 	h := &estimateTUI{t: t}
 	production := newSettingsDeps
-	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded []skills.Skill) tui.SettingsDeps {
+	newSettingsDeps = func(app *tui.App, c *config.Cache, active *model.ActiveState, authorizer *productionAuthorizer, writable writableFolders, loaded func() []skills.Skill) tui.SettingsDeps {
 		h.cache = c
 		return production(app, c, active, authorizer, writable, loaded)
 	}
@@ -3950,7 +3951,7 @@ func (h *estimateTUI) showSettings() string {
 	h.t.Helper()
 	var row string
 	h.onLoop(func() {
-		if !h.app.ShowOpenRouterTabForTest() {
+		if !h.app.ShowSettingsTabForTest() {
 			h.t.Error("permissions overlay is not open")
 		}
 		row = h.app.SortRowForTest()
@@ -3978,7 +3979,7 @@ func openRouterModel(id string) *model.Selection {
 	return &model.Selection{Provider: "openrouter", ID: id, Effort: model.EffortDefault}
 }
 
-func TestF1950_OpenRouterTabAndModelsTableMakeNoEndpointsRequest(t *testing.T) {
+func TestF1950_SettingsTabAndModelsTableMakeNoEndpointsRequest(t *testing.T) {
 	srv := newEndpointsBodyServer(t, func(string) (string, bool) { return `{"data":{"endpoints":[]}}`, true })
 	client, rejected := guardedEstimateClient(srv)
 	h := startEstimateTUI(t, srv.srv.URL+"/api/v1", openRouterModel("m"), &provider.OpenRouterEndpointStore{HTTPClient: client}, map[string]any{
@@ -3994,18 +3995,18 @@ func TestF1950_OpenRouterTabAndModelsTableMakeNoEndpointsRequest(t *testing.T) {
 	}
 	expectNone("at startup")
 
-	if row := h.showSettings(); row != "sort   best value" {
+	if row := h.showSettings(); row != "openrouter sort                best value" {
 		t.Fatalf("sort row = %q, want the mode alone", row)
 	}
-	expectNone("after opening the OpenRouter tab")
+	expectNone("after opening the settings tab")
 
 	h.screen.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
 	h.awaitSortRow("")
 	h.reopen()
-	if row := h.showSettings(); row != "sort   best value" {
+	if row := h.showSettings(); row != "openrouter sort                best value" {
 		t.Fatalf("sort row on the reopened tab = %q, want the mode alone", row)
 	}
-	expectNone("after reopening the OpenRouter tab")
+	expectNone("after reopening the settings tab")
 
 	var rows []string
 	h.onLoop(func() { rows = h.app.OpenRouterModelsForTest() })
@@ -4041,7 +4042,7 @@ func TestSettingsTabEstimate_BestValueRequestPickHonorsIgnoredProviders(t *testi
 	}))
 	t.Cleanup(srv.Close)
 	h := startEstimateTUI(t, srv.URL+"/api/v1", openRouterModel("m"), &provider.OpenRouterEndpointStore{HTTPClient: srv.Client()}, map[string]any{"sort": "best_value"})
-	if row := h.showSettings(); row != "sort   best value" {
+	if row := h.showSettings(); row != "openrouter sort                best value" {
 		t.Fatalf("sort row = %q, want the mode alone", row)
 	}
 	time.Sleep(50 * time.Millisecond)
@@ -4125,7 +4126,7 @@ func TestF1940_OpenRouterModelsDialog_OfferedLevelsThroughProductionDepsAndStore
 		}
 	}
 
-	if row := h.showSettings(); row != "sort   default" {
+	if row := h.showSettings(); row != "openrouter sort                default" {
 		t.Fatalf("sort row = %q, want the mode alone", row)
 	}
 	var rows []string
@@ -4364,6 +4365,48 @@ func TestStartTUI_SkillChildModelIsSetAppliedAndCleared(t *testing.T) {
 	app.HandleEsc()
 	submitTurn(t, app, &turns, "/review")
 	assertChildStarts(t, result.Session, "openai/gpt-6/xhigh chosen=true", "openai/gpt-5.5/high chosen=false", "openai/gpt-5.5/high chosen=false")
+}
+
+func TestStartTUI_HeldSkillShowsItsChildModelWhenItsTurnStarts(t *testing.T) {
+	var turns heldTurns
+	defer swapGoTurn(func(fn func()) { turns = append(turns, fn) })()
+	var app *tui.App
+	var duringFirstTurn string
+	first := delegatingTurnRounds()
+	lastReply := first[len(first)-1]
+	first[len(first)-1] = func(req provider.Request) []byte {
+		duringFirstTurn = app.NoticeText()
+		return lastReply(req)
+	}
+	script := newGeneralAgentScript(append(first, delegatingTurnRounds()...)...)
+	defer script.install()()
+	result, settings := skillModelResult(t)
+	seedReviewModel(t, settings, reviewSkillSHA256)
+	app, restore := startCaptured(t, context.Background(), result, io.Discard)
+	defer restore()
+
+	const notice = "/review: child agents this turn run on openai/gpt-6 at xhigh (skill setting)"
+	if !app.SubmitInput("first prompt") {
+		t.Fatal("the first prompt was rejected")
+	}
+	if !app.SubmitInput("/review") {
+		t.Fatalf("/review was rejected: %s", app.NoticeText())
+	}
+	if got := app.NoticeText(); !app.HasQueuedPrompt() || strings.Contains(got, notice) {
+		t.Fatalf("queued = %v, notice = %q; want /review held without its notice", app.HasQueuedPrompt(), got)
+	}
+
+	turns.runWaiting(t)
+	if strings.Contains(duringFirstTurn, notice) {
+		t.Fatalf("notice during the first turn = %q, want no skill notice", duringFirstTurn)
+	}
+	if got := app.NoticeText(); got != notice {
+		t.Fatalf("notice after the first turn = %q, want %q", got, notice)
+	}
+	assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false")
+
+	turns.runWaiting(t)
+	assertChildStarts(t, result.Session, "openai/gpt-5.5/high chosen=false", "openai/gpt-6/xhigh chosen=true")
 }
 
 func TestStartTUI_SkillChildModelRefusesUnlistedText(t *testing.T) {

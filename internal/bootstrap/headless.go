@@ -255,7 +255,18 @@ type DeniedCall struct {
 	Source           string
 	Exceptional      bool
 	TerminalApprover bool
+	Case             DenialCase
 }
+
+type DenialCase string
+
+const (
+	DenialWebSearch         DenialCase = "web_search"
+	DenialFreshFetch        DenialCase = "fresh_fetch"
+	DenialHistoryStore      DenialCase = "history_store"
+	DenialBrokenSettings    DenialCase = "broken_settings"
+	DenialUnapprovedProject DenialCase = "unapproved_project"
+)
 
 // DeclaredScope reports whether the run's declared file scopes produced this denial — the one class
 // no permission grant and no --prompt-for-approval can widen.
@@ -422,6 +433,11 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 	for _, line := range skillLines {
 		stderr.line(line)
 	}
+	for _, s := range result.Skills.Skipped {
+		if isPauseFailure(s) {
+			stderr.line(fmt.Sprintf("skill pause file \"%s\" not loaded: %s", singleLine(s.Path), skillSkipExplanations[s.Reason]))
+		}
+	}
 	conf = launchConfinement(execution, owned.folder(), modeActive, cache, result.Home, guard, inherited)
 	conf.own(owned)
 	systemOne := newSystemOneCheck(cache, guard.Blocked)
@@ -451,6 +467,8 @@ func (d *HeadlessDriver) Run(ctx context.Context, result *BootstrapResult) (retE
 	authorizer := newHeadlessAuthorizer(cache, storeAccessor, modeActive, terminal, stderrNoticeRenderer{w: stderr})
 	authorizer.globalSettingsPath = SettingsPath(result.Home)
 	authorizer.projectTrusted = result.TrustDecision.Trusted
+	// Not !Trusted: saving a first grant in a project with nothing to approve makes it need approval.
+	authorizer.projectUnapproved = result.TrustDecision.Reason != trust.ReasonTrusted
 	authorizer.declaredWrite = declaredWrite
 	authorizer.declaredDelete = declaredDelete
 	authorizer.executionConstrained = execution.SelfTestPassed
@@ -885,6 +903,7 @@ type headlessAuthorizer struct {
 	localSettingsPath  string
 	globalSettingsPath string
 	projectTrusted     bool
+	projectUnapproved  bool
 	notices            tui.NoticeRenderer
 	declaredCommands   []permissions.DeclaredCommand
 	declaredWrite      map[string]bool
@@ -1047,6 +1066,7 @@ func (a *headlessAuthorizer) Authorize(ctx context.Context, req permissions.Matc
 		Source:           dec.DenialSource,
 		Exceptional:      disp.ExceptionalAuthority != "",
 		TerminalApprover: a.terminal != nil,
+		Case:             a.denialCase(req, modeCtx, dec),
 	})
 	if a.terminal != nil {
 		return dec, nil
@@ -1064,6 +1084,22 @@ func (a *headlessAuthorizer) Authorize(ctx context.Context, req permissions.Matc
 	}
 	dec.DenyEnvelope = permissions.BuildUnattendedDenyEnvelope(reason)
 	return a.capRefusals(dec, req, disp), nil
+}
+
+func (a *headlessAuthorizer) denialCase(req permissions.MatchRequest, modeCtx permissions.ModeContext, dec permissions.Decision) DenialCase {
+	switch {
+	case isWebSearchRequest(req):
+		return DenialWebSearch
+	case req.FreshConfirmation:
+		return DenialFreshFetch
+	case dec.HistoryStoreDenied:
+		return DenialHistoryStore
+	case permissions.SettingsBrokenConfinedShell(req, modeCtx):
+		return DenialBrokenSettings
+	case a.projectUnapproved:
+		return DenialUnapprovedProject
+	}
+	return ""
 }
 
 func (a *headlessAuthorizer) capRefusals(dec permissions.Decision, req permissions.MatchRequest, disp dispatch.PromptDisplay) permissions.Decision {

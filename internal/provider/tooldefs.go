@@ -131,7 +131,7 @@ func AskUserToolDefinition() ToolDefinition {
 		Description: "Ask the user one or more multiple-choice questions and wait for the answers. " +
 			"Whenever this tool is advertised it is the required way to ask the user for a decision, a preference, or a missing detail: ask through it instead of writing the questions as prose and asking the user to type a reply. " +
 			"Send every open question in one call — they are shown together in a single form — and never guess, infer, or pre-pick an answer you have not been given. " +
-			"Each question needs a stable `id`, the `prompt` to show, and the `options` to choose from; set `multi_select` when more than one option may be chosen, and `allow_custom` when a typed answer instead of the listed options makes sense. " +
+			"Each question needs a stable `id`, the `prompt` to show, and the `options` to choose from; set `multi_select` when more than one option may be chosen. Every question also offers \"Type your own answer\" after its options, so the user can always answer in their own words. " +
 			"Every id, prompt, option label and option description is shown in a terminal, so each must contain visible text: a value that is blank, or that carries a control or zero-width character, is refused. " +
 			"Set a question's `context` whenever a reasonable person could need to know why you are asking it, what the choice affects, or what a technical term in it means — without it the user is deciding blind. Each question's `context` is shown only on that question's screen, so it explains that question alone; never put background for another question in it. Leave it out only for a question that explains itself. " +
 			"Put the trade-offs between choices in each option's `description` rather than in the context, so the user reads each consequence beside the choice it belongs to. " +
@@ -194,10 +194,6 @@ func AskUserToolDefinition() ToolDefinition {
 							"multi_select": map[string]any{
 								"type":        "boolean",
 								"description": "True when the user may choose any number of the options; false or absent allows at most one listed option (the user may still leave the question unanswered or answer it in their own words).",
-							},
-							"allow_custom": map[string]any{
-								"type":        "boolean",
-								"description": "True to offer \"Type your own answer\" so the user can answer this question in their own words.",
 							},
 						},
 						"required":             []string{"id", "prompt", "options"},
@@ -286,14 +282,14 @@ func BashToolDefinition() ToolDefinition {
 // `"ID"` — which the schema rejects — from mounting a form.
 var (
 	askUserTopKeys      = []string{"questions"}
-	askUserQuestionKeys = []string{"id", "prompt", "context", "options", "multi_select", "allow_custom"}
+	askUserQuestionKeys = []string{"id", "prompt", "context", "options", "multi_select"}
 	askUserOptionKeys   = []string{"label", "description"}
 )
 
 // AskUserQuestion and AskUserRequest are one accepted `ask_user` call. They are the single
 // definition of what a valid call is: production dispatch maps an accepted request onto the
 // TUI form, and /resume replay runs a saved call's raw arguments back through the same
-// checker, so a call the live form would refuse can never render on replay.
+// checker, which there alone also accepts the `allow_custom` flag older sessions carry.
 type AskUserQuestion struct {
 	ID                 string
 	Prompt             string
@@ -309,6 +305,14 @@ type AskUserRequest struct {
 }
 
 func DecodeAskUserRequest(arguments string) (AskUserRequest, error) {
+	return decodeAskUserRequest(arguments, false)
+}
+
+func DecodeSavedAskUserRequest(arguments string) (AskUserRequest, error) {
+	return decodeAskUserRequest(arguments, true)
+}
+
+func decodeAskUserRequest(arguments string, saved bool) (AskUserRequest, error) {
 	dec := json.NewDecoder(strings.NewReader(arguments))
 	var root map[string]json.RawMessage
 	if err := dec.Decode(&root); err != nil {
@@ -356,14 +360,19 @@ func DecodeAskUserRequest(arguments string) (AskUserRequest, error) {
 			ids[id] = index
 			at = askUserNamed(id)
 		}
+		allowCustom := true
+		if raw, ok := q["allow_custom"]; ok && saved {
+			flag, err := askUserFlag(raw, at, "allow_custom")
+			faults.collect(err)
+			allowCustom = flag
+			delete(q, "allow_custom")
+		}
 		faults.collect(askUserExactKeys(q, askUserQuestionKeys, at))
 		prompt, err := askUserText(q["prompt"], at, "prompt")
 		faults.collect(err)
 		questionContext, err := askUserContext(q["context"], at)
 		faults.collect(err)
 		multiSelect, err := askUserFlag(q["multi_select"], at, "multi_select")
-		faults.collect(err)
-		allowCustom, err := askUserFlag(q["allow_custom"], at, "allow_custom")
 		faults.collect(err)
 		options, descriptions := askUserOptions(q["options"], at, &faults)
 		if len(faults) != before {

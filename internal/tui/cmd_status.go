@@ -342,6 +342,111 @@ func RenderStatusLine(state StatusState) string {
 		tail
 }
 
+type statusLineFields struct {
+	provider, model, effort, folder, sandbox string
+}
+
+func (f statusLineFields) render() string {
+	var b strings.Builder
+	pill := func(capBg, bodyBg, text string) {
+		b.WriteString(statusSegment(capBg, bodyBg, tview.Escape(text)))
+	}
+	if f.provider != "" {
+		pill(statusSegmentCap1, statusSegmentBody1, f.provider)
+	}
+	if f.model != "" {
+		pill(statusSegmentCap2, statusSegmentBody2, f.model)
+	}
+	if f.effort != "" {
+		pill(statusSegmentCap3, statusSegmentBody3, f.effort)
+	}
+	if f.folder != "" {
+		pill(statusSegmentCap4, statusSegmentBody4, f.folder)
+	}
+	if f.sandbox != "" {
+		pill(statusSegmentCap5, statusSegmentBody5, "sandbox: "+f.sandbox)
+	}
+	return b.String()
+}
+
+func fitStatusLine(state StatusState, width int) string {
+	full := RenderStatusLine(state)
+	if width <= 0 || tview.TaggedStringWidth(full) <= width {
+		return full
+	}
+
+	provider, modelID, effort := state.Selection()
+	sandbox, _, _ := state.SandboxStatus()
+	f := statusLineFields{
+		provider: permissions.SingleLineControlEscape(provider),
+		model:    permissions.SingleLineControlEscape(modelID),
+		effort:   permissions.SingleLineControlEscape(effort),
+		folder:   permissions.SingleLineControlEscape(state.LaunchDir()),
+		sandbox:  permissions.SingleLineControlEscape(sandbox),
+	}
+	hasModel := modelID != ""
+	if !hasModel {
+		f.provider, f.effort = "no model selected", ""
+	}
+
+	dropSandbox := func() { f.sandbox = "" }
+	lastFolder := func() { f.folder = lastPathParts(f.folder, 1) }
+	dropFolder := func() { f.folder = "" }
+
+	steps := []func(){func() { f.folder = lastPathParts(f.folder, 2) }}
+	if hasModel {
+		steps = append(steps, func() { f.provider = providerCode(f.provider) })
+	}
+	if sandbox == "on" {
+		steps = append(steps, dropSandbox, lastFolder, dropFolder)
+	} else {
+		steps = append(steps, lastFolder, dropFolder, dropSandbox)
+	}
+	if hasModel {
+		steps = append(steps, func() { f.provider = "" })
+	}
+	for _, step := range steps {
+		step()
+		if line := f.render(); tview.TaggedStringWidth(line) <= width {
+			return line
+		}
+	}
+	if !hasModel {
+		return f.render()
+	}
+
+	fullModel := f.model
+	f.model = ""
+	pillPadding := tview.TaggedStringWidth(statusSegment("", "", ""))
+	left := width - tview.TaggedStringWidth(f.render()) - pillPadding
+	if left >= 2 {
+		f.model = truncateCells(fullModel, left-1) + "…"
+	}
+	return f.render()
+}
+
+func lastPathParts(path string, n int) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) <= n {
+		return path
+	}
+	return strings.Join(parts[len(parts)-n:], "/")
+}
+
+func providerCode(id string) string {
+	switch id {
+	case "openai-chatgpt":
+		return "CG"
+	case "openai":
+		return "OA"
+	case "openrouter":
+		return "OR"
+	case "venice":
+		return "VE"
+	}
+	return id
+}
+
 // statusSegment renders one status field as a two-tone filled rectangular segment: a
 // darker one-character leading cap (capBg) immediately before a lighter body (bodyBg)
 // carrying white text padded with one space on each side, so each pill reads as a "stub +

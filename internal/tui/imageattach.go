@@ -286,34 +286,23 @@ func imagePathIgnored(projectRoot, home, real string) (bool, error) {
 	}
 }
 
-// imagePart builds the persisted image_url content part for this attachment in the
-// exact raw shape the provider send path consumes — {"type":"image_url","image_url":
-// {"url":"data:…"}} — plus a codemeld-private "name" sibling carrying the display name
-// (basename, or a clipboard image's "Image N") for the transcript placeholder.
-// The send path's userContentParts reads
-// only type and image_url.url, so "name" never reaches the provider wire; it is
-// preserved verbatim in the session record (sessions.ContentPart holds the raw part
-// object) so /resume replay can render the same placeholder the live echo shows. No
-// schema_version change: this uses the existing list-valued content shape.
+// "name" and "path" are codemeld-private session-record keys, not part of the provider's image_url shape.
 func (a imageAttachment) imagePart() sessions.ContentPart {
-	return imageURLContentPart(a.dataURI, a.displayName())
+	return imageURLContentPart(a.dataURI, a.displayName(), a.real)
 }
 
-// imageURLContentPart marshals one image_url content part: the send-path-consumed
-// {"type":"image_url","image_url":{"url":url}} plus the codemeld-private "name"
-// sibling for the transcript placeholder (see imagePart). Field order is type,
-// name, image_url (struct declaration order). The marshal cannot fail for these
-// string fields, so the error is discarded.
-func imageURLContentPart(url, name string) sessions.ContentPart {
+func imageURLContentPart(url, name, path string) sessions.ContentPart {
 	raw, _ := json.Marshal(struct {
 		Type     string `json:"type"`
 		Name     string `json:"name,omitempty"`
+		Path     string `json:"path,omitempty"`
 		ImageURL struct {
 			URL string `json:"url"`
 		} `json:"image_url"`
 	}{
 		Type: "image_url",
 		Name: name,
+		Path: path,
 		ImageURL: struct {
 			URL string `json:"url"`
 		}{URL: url},

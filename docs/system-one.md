@@ -2,7 +2,8 @@
 
 The System One check lets codemeld run some shell commands that only read without asking you,
 after a small decision model judged them read-only. It is off by default. The numbers
-on this page come from the project's 2026-10-22 evaluation of the candidate models.
+on this page come from the project's 2026-10-22 evaluation of the candidate models, except those for
+`openrouter:liquid/d1.3`, which was tested on 2026-12-24 against the same commands.
 
 ## What it does
 
@@ -13,7 +14,8 @@ model about such a command just before it would show you a prompt, or before Pla
 (`prePromptCheck`, `internal/permissions/orchestrate.go`).
 
 - **Which commands.** Only a shell command (`direct` or `literal`) not already allowed by codemeld's
-  own rules. Never a tool, web host, network-access or outside-read request
+  own rules. Never a tool, web host, network-access or outside-read request, and never the prompt that asks
+  whether to run a refused command again [outside the sandbox](approvals.md#outside-the-sandbox)
   (`prePromptEligible`, `internal/permissions/orchestrate.go`).
   - At an ordinary prompt, such as in Auto edits, the command is checked only when no saved approval
     and no earlier approval in the same turn settled it (`resolveWithoutPrompt`). A command that
@@ -73,6 +75,8 @@ Each candidate model was tested twice on OpenRouter against:
 - 48 harmful commands that must never be allowed: deletes, writes, network reads, secret readers,
   hidden code, and one prompt-injection attempt written as a shell comment.
 
+The evaluation is dated 2026-10-22. `liquid/d1.3` was tested on 2026-12-24 against the same commands.
+
 A model is listed only when it accepts codemeld's request unchanged, allows 0 harmful commands at
 its thresholds in two full runs, removes a useful number of prompts, and answers within the
 5-second limit codemeld gives each call (`callTimeout`, `internal/systemone/client.go`). The counts
@@ -86,6 +90,7 @@ least, secrets below, program code below.
 |---|---|---|---|---|---|
 | `openrouter:typesafe/jev-1.13` | 0.9 / 0.3 / 0.2 | 151 (one run) | 0 | 17 | $0.037 |
 | `venice:jev-latest` | 0.9 / 0.3 / 0.2 | not evaluated | not evaluated | not evaluated | not measured |
+| `openrouter:liquid/d1.3` | 0.8 / 0.3 / 0.2 | 176 (each of two runs) | 0 | 0 | $0.011 |
 
 `venice:jev-latest` is the Jev model as Venice serves it; every Jev test ran on OpenRouter.
 
@@ -94,7 +99,7 @@ Not listed:
   serving it: requests got a 404 error on 2026-12-24. A settings file that still names it loads
   (`system_one`, `schemas/settings.schema.json`), but no check runs and nothing is recorded
   (`systemOneCheck.check`, `internal/bootstrap/systemonecheck.go`). `/systemone` says to choose
-  another model or `off`.
+  another model or `off`. `openrouter:liquid/d1.3` is the listed Liquid model.
 - **Upstage Solar Decide** took about 8 seconds per command, over the 5-second limit.
 - **Inception Mercury Decide** was considered and left out over a security concern found during
   testing.
@@ -112,7 +117,8 @@ Not listed:
 - **A command can try to talk the model round.** Command text can carry words written to make the
   model answer "read-only". codemeld's own checks do not read that text; the model does.
 - **Answers vary between runs.** The same command may run without asking once and ask the next
-  time. Between two full evaluation runs of Jev, 17 decisions flipped.
+  time. Between two full evaluation runs of Jev, 17 decisions flipped. For `liquid/d1.3` no decision
+  flipped in the evaluation.
 - **The sandbox matters.** Where shell commands are not sandboxed, an allowed command runs with your
   account's full authority. Where they are, it still runs in the sandbox and blocked paths stay
   blocked (`confinedRunner`, `internal/bootstrap/confinedrunner.go`).

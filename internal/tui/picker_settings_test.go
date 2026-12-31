@@ -57,6 +57,19 @@ func openEntryPicker(a *App, entries []permissions.PermissionEntry, revoke func(
 	a.openSettingsPicker(unlayeredPermissionRows(entries), deps, SessionSettings{})
 }
 
+const (
+	areaCommands = iota
+	areaFolders
+	areaHosts
+	writableRow
+)
+
+func openArea(a *App, row int) {
+	a.closePermissionsArea()
+	a.settingsPicker.list.SetCurrentItem(row)
+	a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone))
+}
+
 func highlightedEntry(a *App) (permissions.PermissionEntry, bool) {
 	row, ok := a.settingsHighlightedRow()
 	return row.Entry, ok
@@ -322,7 +335,7 @@ func listItems(l interface{ GetItemCount() int }, get func(int) string) []string
 }
 
 func TestSettingsTabBar_DrawsEveryTabAsItsOwnChip(t *testing.T) {
-	labels := []string{"commands / tool grants", "folders", "project hosts", "openrouter", "settings"}
+	labels := []string{"permissions", "settings"}
 	for active := range permTabCount {
 		chips := make([]string, len(labels))
 		for i, label := range labels {
@@ -338,10 +351,10 @@ func TestSettingsTabBar_DrawsEveryTabAsItsOwnChip(t *testing.T) {
 }
 
 func TestSettingsTabBar_FitsOneRowOfAnEightyColumnOverlay(t *testing.T) {
-	plain := strings.Join([]string{permTabGlobal, permTabFolders, permTabHosts, permTabOpenRouter, permTabSettings}, " │ ")
+	const plain = "permissions │ settings"
 	for active := range permTabCount {
-		if got := tview.TaggedStringWidth(settingsTabBar(active)); got != 72 {
-			t.Errorf("tab bar width with tab %d active = %d cells, want 72", active, got)
+		if got := tview.TaggedStringWidth(settingsTabBar(active)); got != 22 {
+			t.Errorf("tab bar width with tab %d active = %d cells, want 22", active, got)
 		}
 	}
 
@@ -360,7 +373,7 @@ func TestSettingsTabBar_FitsOneRowOfAnEightyColumnOverlay(t *testing.T) {
 		screen.Show()
 		rows := screenRows(screen)
 		if !strings.Contains(rows[1], plain) {
-			t.Errorf("tab %d active: tab bar row = %q, want all five tabs %q unclipped", active, rows[1], plain)
+			t.Errorf("tab %d active: tab bar row = %q, want both tabs %q unclipped", active, rows[1], plain)
 		}
 		if strings.Contains(rows[2], permTabSettings) {
 			t.Errorf("tab %d active: row below the tab bar = %q, want no wrapped tab text", active, rows[2])
@@ -368,9 +381,10 @@ func TestSettingsTabBar_FitsOneRowOfAnEightyColumnOverlay(t *testing.T) {
 	}
 }
 
-func TestSettingsPicker_TabsListReadably(t *testing.T) {
+func TestSettingsPicker_AreasListReadably(t *testing.T) {
 	a := New(nil)
 	openEntryPicker(a, permissionsFixture(), nil, nil)
+	openArea(a, areaCommands)
 
 	pp := a.settingsPicker
 	if pp == nil {
@@ -382,14 +396,13 @@ func TestSettingsPicker_TabsListReadably(t *testing.T) {
 
 	get := func(i int) string { s, _ := pp.list.GetItemText(i); return s }
 
-	// Global tab: the two globally-scoped grants, capability and legacy, both readable.
 	globalRows := listItems(pp.list, get)
 	wantGlobal := []string{
 		"allow the grep tool — globally",
 		"allow writing (create + edit) — globally",
 	}
 	if len(globalRows) != len(wantGlobal) {
-		t.Fatalf("global tab rows = %v, want %v", globalRows, wantGlobal)
+		t.Fatalf("commands area rows = %v, want %v", globalRows, wantGlobal)
 	}
 	for i, w := range wantGlobal {
 		if globalRows[i] != w {
@@ -397,18 +410,14 @@ func TestSettingsPicker_TabsListReadably(t *testing.T) {
 		}
 	}
 
-	// Switch to the folders tab and check its two folder-scoped grants.
-	a.stepSettingsTab(1)
-	if pp.activeTab != permTabIndexFolders {
-		t.Fatalf("activeTab = %d after toggle, want %d", pp.activeTab, permTabIndexFolders)
-	}
+	openArea(a, areaFolders)
 	folderRows := listItems(pp.list, get)
 	wantFolders := []string{
 		"allow reading/searching (read + grep + glob + list + tree + file_count) — in /home/me/project",
 		"run npm test — in /home/me/project",
 	}
 	if len(folderRows) != len(wantFolders) {
-		t.Fatalf("folders tab rows = %v, want %v", folderRows, wantFolders)
+		t.Fatalf("folders area rows = %v, want %v", folderRows, wantFolders)
 	}
 	for i, w := range wantFolders {
 		if folderRows[i] != w {
@@ -422,10 +431,9 @@ func permissionsRowsOnTab(a *App) []string {
 	return listItems(pp.list, func(i int) string { s, _ := pp.list.GetItemText(i); return s })
 }
 
-func TestSettingsPicker_HostTabListsToolAndHost(t *testing.T) {
+func TestSettingsPicker_HostAreaListsToolAndHost(t *testing.T) {
 	a := New(nil)
 	openEntryPicker(a, permissionsHostFixture(), nil, nil)
-	pp := a.settingsPicker
 
 	wantGlobal := []string{
 		"allow the grep tool — globally",
@@ -442,37 +450,15 @@ func TestSettingsPicker_HostTabListsToolAndHost(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		tab  int
+		area int
 		want []string
 	}{
-		{tab: 0, want: wantGlobal},
-		{tab: permTabIndexFolders, want: wantFolders},
-		{tab: permTabIndexHosts, want: wantHosts},
+		{area: areaCommands, want: wantGlobal},
+		{area: areaFolders, want: wantFolders},
+		{area: areaHosts, want: wantHosts},
 	} {
-		if pp.activeTab != tc.tab {
-			t.Fatalf("activeTab = %d, want %d", pp.activeTab, tc.tab)
-		}
-		got := permissionsRowsOnTab(a)
-		if len(got) != len(tc.want) {
-			t.Fatalf("tab %d rows = %v, want %v", tc.tab, got, tc.want)
-		}
-		for i, w := range tc.want {
-			if got[i] != w {
-				t.Errorf("tab %d row %d = %q, want %q", tc.tab, i, got[i], w)
-			}
-		}
-		a.stepSettingsTab(1)
-	}
-	if pp.activeTab != permTabIndexOpenRouter {
-		t.Fatalf("activeTab after the grant tabs = %d, want the openrouter tab %d", pp.activeTab, permTabIndexOpenRouter)
-	}
-	a.stepSettingsTab(1)
-	if pp.activeTab != permTabIndexSettings {
-		t.Fatalf("activeTab after the openrouter tab = %d, want the settings tab %d", pp.activeTab, permTabIndexSettings)
-	}
-	a.stepSettingsTab(1)
-	if pp.activeTab != 0 {
-		t.Errorf("activeTab after cycling all tabs = %d, want 0", pp.activeTab)
+		openArea(a, tc.area)
+		assertRows(t, a, tc.area, tc.want)
 	}
 
 	for _, row := range wantHosts {
@@ -498,7 +484,7 @@ func permissionsUnorderedFixture() []permissions.PermissionEntry {
 	}
 }
 
-func wantUnorderedRowsByTab() [][]string {
+func wantUnorderedRowsByArea() [][]string {
 	return [][]string{
 		{
 			"allow the grep tool — globally",
@@ -531,16 +517,13 @@ func assertRows(t *testing.T, a *App, tab int, want []string) {
 	}
 }
 
-func TestSettingsPicker_TabsAreAlphabetical(t *testing.T) {
+func TestSettingsPicker_AreasAreAlphabetical(t *testing.T) {
 	a := New(nil)
 	openEntryPicker(a, permissionsUnorderedFixture(), nil, nil)
 
-	for tab, want := range wantUnorderedRowsByTab() {
-		if a.settingsPicker.activeTab != tab {
-			t.Fatalf("activeTab = %d, want %d", a.settingsPicker.activeTab, tab)
-		}
-		assertRows(t, a, tab, want)
-		a.stepSettingsTab(1)
+	for area, want := range wantUnorderedRowsByArea() {
+		openArea(a, area)
+		assertRows(t, a, area, want)
 	}
 }
 
@@ -550,12 +533,11 @@ func TestSettingsPicker_SortedRevokeKeepsRowIdentity(t *testing.T) {
 	revoke, relist, calls := removingRevoke(&grants)
 	openEntryPicker(a, relist(), revoke, relist)
 
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
+	openArea(a, areaHosts)
 	a.settingsPicker.list.SetCurrentItem(1)
 	entry, ok := highlightedEntry(a)
 	if !ok {
-		t.Fatal("no highlighted grant on the hosts tab")
+		t.Fatal("no highlighted grant in the hosts area")
 	}
 	if entry.Subject != "web_fetch" || entry.HostScope != "zulu.example.com" {
 		t.Fatalf("highlighted host grant = %+v, want web_fetch/zulu.example.com", entry)
@@ -565,16 +547,14 @@ func TestSettingsPicker_SortedRevokeKeepsRowIdentity(t *testing.T) {
 	if len(*calls) != 1 || (*calls)[0].DedupKey() != entry.DedupKey() {
 		t.Fatalf("revoke calls = %+v, want one for the highlighted host grant %+v", *calls, entry)
 	}
-	assertRows(t, a, permTabIndexHosts, []string{
+	assertRows(t, a, areaHosts, []string{
 		"allow the web_fetch tool — alpha.example.com",
 		"allow the web_search tool — zeta.example.com",
 	})
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
-	assertRows(t, a, 0, wantUnorderedRowsByTab()[0])
-	a.stepSettingsTab(1)
-	assertRows(t, a, permTabIndexFolders, wantUnorderedRowsByTab()[1])
+	openArea(a, areaCommands)
+	assertRows(t, a, areaCommands, wantUnorderedRowsByArea()[0])
+	openArea(a, areaFolders)
+	assertRows(t, a, areaFolders, wantUnorderedRowsByArea()[1])
 }
 
 func TestSplitPermissionGrants_EqualRowsKeepSourceOrder(t *testing.T) {
@@ -590,29 +570,25 @@ func TestSplitPermissionGrants_EqualRowsKeepSourceOrder(t *testing.T) {
 	}
 }
 
-func TestSettingsPicker_EmptyHostTabIsPlaceholderAndInert(t *testing.T) {
+func TestSettingsPicker_EmptyHostAreaIsPlaceholderAndInert(t *testing.T) {
 	a := New(nil)
 	fixture := permissionsFixture()
 	calls := 0
 	openEntryPicker(a, fixture, func(permissions.PermissionEntry) { calls++ }, func() []permissions.PermissionEntry { return fixture })
 
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
-	if a.settingsPicker.activeTab != permTabIndexHosts {
-		t.Fatalf("activeTab = %d, want the hosts tab %d", a.settingsPicker.activeTab, permTabIndexHosts)
-	}
+	openArea(a, areaHosts)
 	if rows := permissionsRowsOnTab(a); len(rows) != 1 || rows[0] != settingsEmptyRow {
-		t.Fatalf("empty hosts tab rows = %v, want just %q", rows, settingsEmptyRow)
+		t.Fatalf("empty hosts area rows = %v, want just %q", rows, settingsEmptyRow)
 	}
 	if _, ok := highlightedEntry(a); ok {
-		t.Error("placeholder row on the empty hosts tab backs a grant, want none")
+		t.Error("placeholder row on the empty hosts area backs a grant, want none")
 	}
 	a.showSettingsDelete()
 	if a.pages.HasPage(settingsDeletePage) {
-		t.Error("revoke confirm shown for the empty hosts tab placeholder")
+		t.Error("revoke confirm shown for the empty hosts area placeholder")
 	}
 	if calls != 0 {
-		t.Errorf("revoke seam called %d times on an empty hosts tab, want 0", calls)
+		t.Errorf("revoke seam called %d times on an empty hosts area, want 0", calls)
 	}
 }
 
@@ -622,12 +598,11 @@ func TestSettingsPicker_RevokeHostRemovesOnlyThatEntry(t *testing.T) {
 	revoke, relist, calls := removingRevoke(&grants)
 	openEntryPicker(a, relist(), revoke, relist)
 
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
+	openArea(a, areaHosts)
 	a.settingsPicker.list.SetCurrentItem(0)
 	entry, ok := highlightedEntry(a)
 	if !ok {
-		t.Fatal("no highlighted grant on the hosts tab")
+		t.Fatal("no highlighted grant in the hosts area")
 	}
 	if entry.Subject != "web_fetch" || entry.HostScope != "docs.example.org" {
 		t.Fatalf("highlighted host grant = %+v, want web_fetch/docs.example.org", entry)
@@ -650,13 +625,11 @@ func TestSettingsPicker_RevokeHostRemovesOnlyThatEntry(t *testing.T) {
 			t.Errorf("hosts row %d after revoke = %q, want %q", i, got[i], w)
 		}
 	}
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
+	openArea(a, areaCommands)
 	if rows := permissionsRowsOnTab(a); len(rows) != 2 {
 		t.Errorf("global rows after a host revoke = %v, want both path grants kept", rows)
 	}
-	a.stepSettingsTab(1)
+	openArea(a, areaFolders)
 	if rows := permissionsRowsOnTab(a); len(rows) != 2 {
 		t.Errorf("folder rows after a host revoke = %v, want both path grants kept", rows)
 	}
@@ -668,8 +641,7 @@ func TestSettingsPicker_HostRevokeSkipKeepsRow(t *testing.T) {
 	calls := 0
 	openEntryPicker(a, fixture, func(permissions.PermissionEntry) { calls++ }, func() []permissions.PermissionEntry { return fixture })
 
-	a.stepSettingsTab(1)
-	a.stepSettingsTab(1)
+	openArea(a, areaHosts)
 	entry, _ := highlightedEntry(a)
 	a.applySettingsRevoke(PermissionRow{Entry: entry})
 
@@ -681,6 +653,14 @@ func TestSettingsPicker_HostRevokeSkipKeepsRow(t *testing.T) {
 	}
 }
 
+func grantCountRows(commands, folders, hosts int) []string {
+	return []string{
+		fmt.Sprintf("commands and tools   %d grants ›", commands),
+		fmt.Sprintf("folders              %d grants ›", folders),
+		fmt.Sprintf("project hosts        %d grants ›", hosts),
+	}
+}
+
 func TestSettingsPicker_TabKeysNavigateBothDirections(t *testing.T) {
 	a := New(nil)
 	openEntryPicker(a, permissionsUnorderedFixture(), nil, nil)
@@ -689,16 +669,12 @@ func TestSettingsPicker_TabKeysNavigateBothDirections(t *testing.T) {
 		key  tcell.Key
 		want int
 	}{
-		{key: tcell.KeyTab, want: permTabIndexFolders},
-		{key: tcell.KeyRight, want: permTabIndexHosts},
-		{key: tcell.KeyRight, want: permTabIndexOpenRouter},
 		{key: tcell.KeyTab, want: permTabIndexSettings},
 		{key: tcell.KeyRight, want: 0},
 		{key: tcell.KeyLeft, want: permTabIndexSettings},
-		{key: tcell.KeyLeft, want: permTabIndexOpenRouter},
-		{key: tcell.KeyLeft, want: permTabIndexHosts},
-		{key: tcell.KeyLeft, want: permTabIndexFolders},
 		{key: tcell.KeyLeft, want: 0},
+		{key: tcell.KeyRight, want: permTabIndexSettings},
+		{key: tcell.KeyTab, want: 0},
 	} {
 		if ev := a.settingsPickerKeys(tcell.NewEventKey(tc.key, 0, tcell.ModNone)); ev != nil {
 			t.Fatalf("key %v reached the list, want it consumed by the picker", tc.key)
@@ -706,15 +682,11 @@ func TestSettingsPicker_TabKeysNavigateBothDirections(t *testing.T) {
 		if got := a.settingsPicker.activeTab; got != tc.want {
 			t.Fatalf("activeTab after %v = %d, want %d", tc.key, got, tc.want)
 		}
-		switch tc.want {
-		case permTabIndexOpenRouter:
-			assertRows(t, a, tc.want, []string{"attribution   on", "data collection   allow", "sort   default", modelsEmptyRow})
-			continue
-		case permTabIndexSettings:
-			assertRows(t, a, tc.want, []string{retentionDefaultRow})
+		if tc.want == permTabIndexSettings {
+			assertRows(t, a, tc.want, defaultSettingsRows())
 			continue
 		}
-		assertRows(t, a, tc.want, wantUnorderedRowsByTab()[tc.want])
+		assertRows(t, a, tc.want, grantCountRows(3, 3, 3))
 	}
 }
 
@@ -723,7 +695,7 @@ func TestOpenRouterAndSettingsCommands_OpenTheRealPickerOnTheirTab(t *testing.T)
 	picker := NewSettingsPicker(a, (&fakeOpenRouterSettings{on: true, dc: "allow", sort: "default"}).seam(), (&fakeRetention{days: 30}).seam())
 	grants := permissionsUnorderedFixture()
 	reg := newSettingsAndOpenRouterRegistry(SettingsDeps{Lister: &fakePermissionLister{entries: grants}, Picker: picker})
-	openRouterRows := []string{"attribution   on", "data collection   allow", "sort   default", modelsEmptyRow}
+	settingsRows := defaultSettingsRows("session retention (days)     30")
 	dispatch := func(input string) {
 		t.Helper()
 		if res := reg.DispatchSlashInput(input, newFakeHost()); res.Status != StatusHandled || res.Err != nil {
@@ -735,12 +707,12 @@ func TestOpenRouterAndSettingsCommands_OpenTheRealPickerOnTheirTab(t *testing.T)
 	}
 
 	dispatch("/openrouter")
-	if got := a.settingsPicker.activeTab; got != permTabIndexOpenRouter {
-		t.Fatalf("/openrouter activeTab = %d, want %d", got, permTabIndexOpenRouter)
+	if got := a.settingsPicker.activeTab; got != permTabIndexSettings {
+		t.Fatalf("/openrouter activeTab = %d, want %d", got, permTabIndexSettings)
 	}
-	assertRows(t, a, permTabIndexOpenRouter, openRouterRows)
-	if got := a.settingsPicker.list.GetCurrentItem(); got != 0 {
-		t.Fatalf("/openrouter selected row %d, want 0", got)
+	assertRows(t, a, permTabIndexSettings, settingsRows)
+	if _, highlighted, _ := settingsScreenList(t, a); highlighted != attributionOnRow {
+		t.Fatalf("/openrouter highlights %q, want the attribution row", highlighted)
 	}
 	a.dismissSettingsPicker()
 
@@ -748,44 +720,40 @@ func TestOpenRouterAndSettingsCommands_OpenTheRealPickerOnTheirTab(t *testing.T)
 	if got := a.settingsPicker.activeTab; got != 0 {
 		t.Fatalf("/settings after /openrouter activeTab = %d, want 0", got)
 	}
-	assertRows(t, a, 0, wantUnorderedRowsByTab()[0])
-	for range permTabIndexOpenRouter {
-		a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyTab, 0, tcell.ModNone))
+	assertRows(t, a, 0, grantCountRows(3, 3, 3))
+	a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyTab, 0, tcell.ModNone))
+	if got := a.settingsPicker.activeTab; got != permTabIndexSettings {
+		t.Fatalf("Tab from /settings reached tab %d, want %d", got, permTabIndexSettings)
 	}
-	if got := a.settingsPicker.activeTab; got != permTabIndexOpenRouter {
-		t.Fatalf("Tab from /settings reached tab %d, want %d", got, permTabIndexOpenRouter)
-	}
-	assertRows(t, a, permTabIndexOpenRouter, openRouterRows)
+	assertRows(t, a, permTabIndexSettings, settingsRows)
 }
 
 func TestSettingsPicker_RevokeKeepsNearestSelection(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		tab        int
+		area       int
 		start      int
 		wantCursor int
 		wantRow    string
 	}{
-		{name: "global middle", tab: 0, start: 1, wantCursor: 0, wantRow: "allow the grep tool — globally"},
-		{name: "global first", tab: 0, start: 0, wantCursor: 0, wantRow: "run apt update — globally"},
-		{name: "global last", tab: 0, start: 2, wantCursor: 1, wantRow: "run apt update — globally"},
-		{name: "folders middle", tab: permTabIndexFolders, start: 1, wantCursor: 0, wantRow: "allow the grep tool — in /home/me/zeta"},
-		{name: "hosts first", tab: permTabIndexHosts, start: 0, wantCursor: 0, wantRow: "allow the web_fetch tool — zulu.example.com"},
-		{name: "hosts last", tab: permTabIndexHosts, start: 2, wantCursor: 1, wantRow: "allow the web_fetch tool — zulu.example.com"},
+		{name: "global middle", area: areaCommands, start: 1, wantCursor: 0, wantRow: "allow the grep tool — globally"},
+		{name: "global first", area: areaCommands, start: 0, wantCursor: 0, wantRow: "run apt update — globally"},
+		{name: "global last", area: areaCommands, start: 2, wantCursor: 1, wantRow: "run apt update — globally"},
+		{name: "folders middle", area: areaFolders, start: 1, wantCursor: 0, wantRow: "allow the grep tool — in /home/me/zeta"},
+		{name: "hosts first", area: areaHosts, start: 0, wantCursor: 0, wantRow: "allow the web_fetch tool — zulu.example.com"},
+		{name: "hosts last", area: areaHosts, start: 2, wantCursor: 1, wantRow: "allow the web_fetch tool — zulu.example.com"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
 			grants := permissionsUnorderedFixture()
 			revoke, relist, calls := removingRevoke(&grants)
 			openEntryPicker(a, relist(), revoke, relist)
-			for i := 0; i < tc.tab; i++ {
-				a.stepSettingsTab(1)
-			}
+			openArea(a, tc.area)
 			pp := a.settingsPicker
 			pp.list.SetCurrentItem(tc.start)
 			entry, ok := highlightedEntry(a)
 			if !ok {
-				t.Fatalf("no highlighted grant at row %d on tab %d", tc.start, tc.tab)
+				t.Fatalf("no highlighted grant at row %d in area %d", tc.start, tc.area)
 			}
 
 			a.applySettingsRevoke(PermissionRow{Entry: entry})
@@ -815,10 +783,11 @@ func TestSettingsPicker_RevokeOnlyRowLeavesInertPlaceholder(t *testing.T) {
 	grants := []permissions.PermissionEntry{{Kind: "literal", Subject: "apt update", PathScope: "*", GrantKind: "global"}}
 	revoke, relist, calls := removingRevoke(&grants)
 	openEntryPicker(a, relist(), revoke, relist)
+	openArea(a, areaCommands)
 
 	entry, ok := highlightedEntry(a)
 	if !ok {
-		t.Fatal("no highlighted grant on the one-row global tab")
+		t.Fatal("no highlighted grant in the one-row commands area")
 	}
 	a.applySettingsRevoke(PermissionRow{Entry: entry})
 
@@ -845,6 +814,7 @@ func TestSettingsPicker_SkippedRevokeKeepsSelection(t *testing.T) {
 	fixture := permissionsUnorderedFixture()
 	calls := 0
 	openEntryPicker(a, fixture, func(permissions.PermissionEntry) { calls++ }, func() []permissions.PermissionEntry { return fixture })
+	openArea(a, areaCommands)
 
 	pp := a.settingsPicker
 	pp.list.SetCurrentItem(2)
@@ -901,14 +871,13 @@ func TestSettingsPicker_BorderTitleIsSettings(t *testing.T) {
 	}
 }
 
-// TestSettingsPicker_EmptyTabShowsPlaceholder confirms a tab with no grants renders the
-// placeholder rather than an empty list.
-func TestSettingsPicker_EmptyTabShowsPlaceholder(t *testing.T) {
+func TestSettingsPicker_EmptyAreaShowsPlaceholder(t *testing.T) {
 	a := New(nil)
 	openEntryPicker(a, nil, nil, nil)
+	openArea(a, areaCommands)
 	pp := a.settingsPicker
 	if got := pp.list.GetItemCount(); got != 1 {
-		t.Fatalf("empty global tab item count = %d, want 1 placeholder", got)
+		t.Fatalf("empty commands area item count = %d, want 1 placeholder", got)
 	}
 	if s, _ := pp.list.GetItemText(0); s != settingsEmptyRow {
 		t.Errorf("placeholder = %q, want %q", s, settingsEmptyRow)
@@ -976,7 +945,7 @@ func TestSettingsPicker_EscDismissesAndRestoresFocus(t *testing.T) {
 func TestSettingsPicker_RevokeSkipNoticeNoDeadlockOnEventLoop(t *testing.T) {
 	a := New(nil)
 	fixture := permissionsFixture()
-	// The list shows the active (global) tab; a skip removes nothing, so its row count is unchanged.
+	// The list shows the commands area; a skip removes nothing, so its row count is unchanged.
 	globalGrants, _, _ := splitPermissionGrants(unlayeredPermissionRows(fixture))
 	wantRows := len(globalGrants)
 	skipText := RenderRevokeSkipNotice("/home/me/project/.codemeld/settings.yaml", PermissionRow{})
@@ -994,6 +963,7 @@ func TestSettingsPicker_RevokeSkipNoticeNoDeadlockOnEventLoop(t *testing.T) {
 	a.app.QueueUpdate(func() {
 		a.app.SetFocus(a.input)
 		openEntryPicker(a, fixture, revoke, relist)
+		openArea(a, areaCommands)
 		close(opened)
 	})
 	select {
@@ -1076,10 +1046,11 @@ func TestSettingsPicker_RevokeRefreshesFromLiveList(t *testing.T) {
 	grants := permissionsFixture()
 	revoke, relist, calls := removingRevoke(&grants)
 	openEntryPicker(a, relist(), revoke, relist)
+	openArea(a, areaCommands)
 
 	entry, ok := highlightedEntry(a)
 	if !ok {
-		t.Fatal("no highlighted grant on the global tab")
+		t.Fatal("no highlighted grant in the commands area")
 	}
 	a.applySettingsRevoke(PermissionRow{Entry: entry})
 
@@ -1101,6 +1072,7 @@ func TestSettingsPicker_RevokeSkipKeepsRow(t *testing.T) {
 	revoke := func(permissions.PermissionEntry) { calls++ } // seam skips: live list unchanged
 	relist := func() []permissions.PermissionEntry { return fixture }
 	openEntryPicker(a, fixture, revoke, relist)
+	openArea(a, areaCommands)
 
 	entry, _ := highlightedEntry(a)
 	a.applySettingsRevoke(PermissionRow{Entry: entry})
@@ -1122,6 +1094,7 @@ func TestSettingsPicker_RevokeCancelNoWrite(t *testing.T) {
 	fixture := permissionsFixture()
 	relist := func() []permissions.PermissionEntry { return fixture }
 	openEntryPicker(a, fixture, revoke, relist)
+	openArea(a, areaCommands)
 
 	a.showSettingsDelete()
 	if !a.pages.HasPage(settingsDeletePage) {
@@ -1146,6 +1119,7 @@ func TestSettingsPicker_RevokeCancelNoWrite(t *testing.T) {
 func TestSettingsPicker_NoRevokeSeamIsInert(t *testing.T) {
 	a := New(nil)
 	openEntryPicker(a, permissionsFixture(), nil, nil)
+	openArea(a, areaCommands)
 	a.showSettingsDelete()
 	if a.pages.HasPage(settingsDeletePage) {
 		t.Error("revoke confirm shown with no revoke seam wired, want the overlay read-only")
@@ -1154,7 +1128,8 @@ func TestSettingsPicker_NoRevokeSeamIsInert(t *testing.T) {
 
 // TestSettingsPicker_DeleteConfirmOwnsEsc drives the real app-level ESC capture: r opens
 // the confirm, the first ESC cancels only the confirm (the overlay stays open), and the
-// second ESC dismisses the overlay and restores input focus — no revoke fires on either ESC.
+// second ESC closes the area, and the third dismisses the overlay and restores input focus —
+// no revoke fires on any of them.
 func TestSettingsPicker_DeleteConfirmOwnsEsc(t *testing.T) {
 	a := New(nil)
 	calls := 0
@@ -1187,6 +1162,7 @@ func TestSettingsPicker_DeleteConfirmOwnsEsc(t *testing.T) {
 	a.app.QueueUpdate(func() {
 		a.app.SetFocus(a.input)
 		openEntryPicker(a, fixture, revoke, relist)
+		openArea(a, areaCommands)
 	})
 	waitPage(settingsPickerPage, true)
 
@@ -1201,7 +1177,7 @@ func TestSettingsPicker_DeleteConfirmOwnsEsc(t *testing.T) {
 		t.Fatal("first ESC dismissed the whole overlay, want only the confirm cancelled")
 	}
 
-	// Second ESC: dismisses the overlay and restores input focus.
+	screen.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
 	screen.InjectKey(tcell.KeyEscape, 0, tcell.ModNone)
 	waitPage(settingsPickerPage, false)
 
@@ -1209,7 +1185,7 @@ func TestSettingsPicker_DeleteConfirmOwnsEsc(t *testing.T) {
 	a.app.QueueUpdate(func() { done <- a.app.GetFocus() == a.input && calls == 0 })
 	if !<-done {
 		a.app.Stop()
-		t.Fatal("after ESC-ESC: focus not restored to input, or a revoke fired")
+		t.Fatal("after three ESCs: focus not restored to input, or a revoke fired")
 	}
 	a.app.Stop()
 	if err := <-errc; err != nil {
@@ -1250,6 +1226,7 @@ func TestSettingsPicker_RevokeConfirmButtonRevokes(t *testing.T) {
 	a.app.QueueUpdate(func() {
 		a.app.SetFocus(a.input)
 		openEntryPicker(a, relist(), revoke, relist)
+		openArea(a, areaCommands)
 	})
 	waitPage(settingsPickerPage, true)
 
@@ -1315,6 +1292,7 @@ func TestSettingsPicker_RevokeConfirmArrowSelectsCancel(t *testing.T) {
 	a.app.QueueUpdate(func() {
 		a.app.SetFocus(a.input)
 		openEntryPicker(a, relist(), revoke, relist)
+		openArea(a, areaCommands)
 	})
 	waitPage(settingsPickerPage, true)
 
@@ -1347,6 +1325,7 @@ func TestSettingsPicker_DismissRemovesConfirmChildBeforeRestoringFocus(t *testin
 	grants := permissionsFixture()
 	revoke, relist, _ := removingRevoke(&grants)
 	openEntryPicker(a, relist(), revoke, relist)
+	openArea(a, areaCommands)
 	a.showSettingsDelete()
 	if !a.pages.HasPage(settingsDeletePage) {
 		t.Fatal("revoke confirmation not mounted; the teardown ordering is untested")
@@ -1400,9 +1379,19 @@ type fakeOpenRouterSettings struct {
 }
 
 const (
-	modelsEmptyRow      = "models: 0 configured"
-	retentionDefaultRow = "session retention (days)   default"
+	attributionOnRow    = "openrouter attribution       on"
+	collectionAllowRow  = "openrouter data collection   allow"
+	sortDefaultRow      = "openrouter sort              default"
+	modelsEmptyRow      = "openrouter models            0 configured ›"
+	retentionDefaultRow = "session retention (days)     default"
 )
+
+func defaultSettingsRows(fromRetention ...string) []string {
+	if len(fromRetention) == 0 {
+		fromRetention = []string{retentionDefaultRow}
+	}
+	return append([]string{attributionOnRow, collectionAllowRow, sortDefaultRow, modelsEmptyRow}, fromRetention...)
+}
 
 func maxPriceWrite(model string, p provider.MaxPrice) string {
 	return fmt.Sprintf("max_price[%s]=%+v", model, p)
@@ -1486,7 +1475,7 @@ func openSettingsTab(a *App, f *fakeOpenRouterSettings) {
 		a.openRouterSettings = f.seam()
 	}
 	openEntryPicker(a, permissionsFixture(), nil, nil)
-	a.settingsPicker.activeTab = permTabIndexOpenRouter
+	a.settingsPicker.activeTab = permTabIndexSettings
 	a.renderSettingsTab()
 }
 
@@ -1513,29 +1502,35 @@ func TestSettingsPicker_SettingsTabShowsLiveValues(t *testing.T) {
 	}{
 		{
 			fake: fakeOpenRouterSettings{on: true, dc: "allow", sort: "default"},
-			want: []string{"attribution   on", "data collection   allow", "sort   default", modelsEmptyRow},
+			want: defaultSettingsRows(),
 		},
 		{
 			fake: fakeOpenRouterSettings{on: false, dc: "deny", sort: "latency"},
-			want: []string{"attribution   off", "data collection   deny", "sort   latency", modelsEmptyRow},
+			want: []string{
+				"openrouter attribution       off",
+				"openrouter data collection   deny",
+				"openrouter sort              latency",
+				modelsEmptyRow,
+				retentionDefaultRow,
+			},
 		},
 	} {
 		a := New(nil)
 		openSettingsTab(a, &tc.fake)
-		assertRows(t, a, permTabIndexOpenRouter, tc.want)
+		assertRows(t, a, permTabIndexSettings, tc.want)
 	}
 }
 
 func TestSettingsPicker_SettingsTabWithoutSeamShowsDefaultsAndIsInert(t *testing.T) {
 	a := New(nil)
 	openSettingsTab(a, nil)
-	want := []string{"attribution   on", "data collection   allow", "sort   default", modelsEmptyRow}
-	assertRows(t, a, permTabIndexOpenRouter, want)
+	want := defaultSettingsRows()
+	assertRows(t, a, permTabIndexSettings, want)
 
 	for row := range want {
 		pressEnterOnRow(t, a, row)
 	}
-	assertRows(t, a, permTabIndexOpenRouter, want)
+	assertRows(t, a, permTabIndexSettings, want)
 	if a.NoticeText() != "" {
 		t.Errorf("notice = %q, want none for an inert toggle", a.NoticeText())
 	}
@@ -1559,7 +1554,7 @@ func TestSettingsPicker_EnterTogglesAttributionThroughTheSeam(t *testing.T) {
 	openSettingsTab(a, f)
 
 	pressEnter(t, a)
-	if rows := permissionsRowsOnTab(a); rows[0] != "attribution   off" {
+	if rows := permissionsRowsOnTab(a); rows[0] != "openrouter attribution       off" {
 		t.Errorf("row after opting out = %q, want it off", rows[0])
 	}
 	if a.NoticeText() != "" {
@@ -1567,22 +1562,22 @@ func TestSettingsPicker_EnterTogglesAttributionThroughTheSeam(t *testing.T) {
 	}
 
 	pressEnter(t, a)
-	if rows := permissionsRowsOnTab(a); rows[0] != "attribution   on" {
+	if rows := permissionsRowsOnTab(a); rows[0] != attributionOnRow {
 		t.Errorf("row after opting back in = %q, want it on", rows[0])
 	}
 	if want := []string{"attribution=false", "attribution=true"}; !slices.Equal(f.wrote, want) {
 		t.Fatalf("writes = %v, want %v", f.wrote, want)
 	}
 
-	for _, tab := range []int{0, permTabIndexFolders, permTabIndexHosts} {
-		a.settingsPicker.activeTab = tab
-		a.renderSettingsTab()
+	a.stepSettingsTab(1)
+	for _, area := range []int{areaCommands, areaFolders, areaHosts} {
+		openArea(a, area)
 		if ev := a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone)); ev == nil {
-			t.Errorf("Enter consumed on grant tab %d, want it to reach the list", tab)
+			t.Errorf("Enter consumed in area %d, want it to reach the list", area)
 		}
 	}
 	if len(f.wrote) != 2 {
-		t.Errorf("writes = %v, want Enter on a grant tab to write nothing", f.wrote)
+		t.Errorf("writes = %v, want Enter in an area to write nothing", f.wrote)
 	}
 }
 
@@ -1593,7 +1588,7 @@ func TestSettingsPicker_DataCollectionFlipsAndWritesExplicitAllow(t *testing.T) 
 
 	for _, want := range []string{"deny", "allow"} {
 		pressEnterOnRow(t, a, settingsRowDataCollection)
-		if rows := permissionsRowsOnTab(a); rows[settingsRowDataCollection] != "data collection   "+want {
+		if rows := permissionsRowsOnTab(a); rows[settingsRowDataCollection] != "openrouter data collection   "+want {
 			t.Errorf("data collection row = %q, want %q", rows[settingsRowDataCollection], want)
 		}
 	}
@@ -1613,7 +1608,7 @@ func TestSettingsPicker_SortCyclesBackToDefault(t *testing.T) {
 		{"default", sortHelpDefault},
 	} {
 		pressEnterOnRow(t, a, settingsRowSort)
-		if rows := permissionsRowsOnTab(a); rows[settingsRowSort] != "sort   "+want.row {
+		if rows := permissionsRowsOnTab(a); rows[settingsRowSort] != "openrouter sort              "+want.row {
 			t.Errorf("sort row = %q, want %q", rows[settingsRowSort], want.row)
 		}
 		if got := permissionsHelp(a); got != want.help {
@@ -1646,7 +1641,7 @@ func TestSettingsPicker_SortRowShowsEachModeWithItsHelp(t *testing.T) {
 		a := New(nil)
 		openSettingsTab(a, &fakeOpenRouterSettings{on: true, dc: "allow", sort: tc.stored, activeProvider: "openrouter", activeModel: maxPriceModelID})
 		a.settingsPicker.list.SetCurrentItem(settingsRowSort)
-		if rows := permissionsRowsOnTab(a); rows[settingsRowSort] != "sort   "+tc.row {
+		if rows := permissionsRowsOnTab(a); rows[settingsRowSort] != "openrouter sort              "+tc.row {
 			t.Errorf("stored %s: sort row = %q, want %q", tc.stored, rows[settingsRowSort], tc.row)
 		}
 		if got := permissionsHelp(a); got != tc.help {
@@ -1662,7 +1657,7 @@ func TestSettingsPicker_HandSetLatencySortEnterGoesToDefault(t *testing.T) {
 
 	pressEnterOnRow(t, a, settingsRowSort)
 
-	if rows := permissionsRowsOnTab(a); rows[settingsRowSort] != "sort   default" {
+	if rows := permissionsRowsOnTab(a); rows[settingsRowSort] != sortDefaultRow {
 		t.Errorf("sort row = %q, want default", rows[settingsRowSort])
 	}
 	if got := permissionsHelp(a); got != sortHelpDefault {
@@ -1673,7 +1668,7 @@ func TestSettingsPicker_HandSetLatencySortEnterGoesToDefault(t *testing.T) {
 	}
 }
 
-func TestSettingsPicker_HelpOnlyOnTheOpenRouterAndSettingsTabs(t *testing.T) {
+func TestSettingsPicker_HelpFollowsTheRowOnBothTabs(t *testing.T) {
 	a := New(nil)
 	a.openRouterSettings = (&fakeOpenRouterSettings{on: true, dc: "allow", sort: "throughput"}).seam()
 	openEntryPicker(a, permissionsUnorderedFixture(), nil, nil)
@@ -1681,10 +1676,10 @@ func TestSettingsPicker_HelpOnlyOnTheOpenRouterAndSettingsTabs(t *testing.T) {
 		a.settingsPicker.list.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(tview.Primitive) {})
 	}
 	want := func(tab, row int) string {
-		if id, ok := settingsRowID(a.settingsPicker.deps, tab, row); ok {
-			return rowHelpWant(id, sortHelpThroughput)
+		if tab != permTabIndexSettings {
+			return []string{helpCommands, helpFolders, helpHosts}[row]
 		}
-		return ""
+		return []string{helpAttribution, helpDataCollection, sortHelpThroughput, helpModels, helpRetention}[row]
 	}
 
 	for tab := range permTabCount {
@@ -1698,8 +1693,8 @@ func TestSettingsPicker_HelpOnlyOnTheOpenRouterAndSettingsTabs(t *testing.T) {
 				t.Errorf("help on tab %d row %d = %q, want %q", tab, row, got, w)
 			}
 		}
-		if tab == permTabIndexOpenRouter && a.settingsPicker.list.GetCurrentItem() != settingsRowSort {
-			t.Fatalf("openrouter cursor = %d, want the walk to end on the sort row", a.settingsPicker.list.GetCurrentItem())
+		if tab == permTabIndexSettings && a.settingsPicker.list.GetCurrentItem() != settingsRowSort {
+			t.Fatalf("settings cursor = %d, want the walk to end on the sort row", a.settingsPicker.list.GetCurrentItem())
 		}
 		a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyTab, 0, tcell.ModNone))
 		next := a.settingsPicker.activeTab
@@ -1707,9 +1702,20 @@ func TestSettingsPicker_HelpOnlyOnTheOpenRouterAndSettingsTabs(t *testing.T) {
 			t.Errorf("help after switching from tab %d to %d = %q, want %q", tab, next, got, w)
 		}
 	}
+
+	for _, area := range []int{areaCommands, areaFolders, areaHosts} {
+		openArea(a, area)
+		moveCursor(tcell.KeyDown)
+		if got := permissionsHelp(a); got != "" {
+			t.Errorf("help in area %d = %q, want none", area, got)
+		}
+	}
 }
 
 const (
+	helpCommands       = "Allowed commands and tools, and commands run unsandboxed; Enter manages them"
+	helpFolders        = "Grants that apply to one folder and what is below it; Enter manages them"
+	helpHosts          = "Hosts you allowed network tools to reach; Enter manages them"
 	helpAttribution    = "Identify codemeld to OpenRouter on chat requests (app URL, name, categories)"
 	helpDataCollection = "allow: may use providers that store or train on prompts; deny: avoid them"
 	helpModels         = "Price caps and quantizations, per OpenRouter model; Enter edits them"
@@ -1743,53 +1749,62 @@ func openSettingsPickerOnTab(a *App, sort string, tab int) {
 }
 
 func TestSettingsPicker_EveryListedSettingsRowHasHelp(t *testing.T) {
-	for _, tab := range []int{permTabIndexOpenRouter, permTabIndexSettings} {
-		a := New(nil)
-		openSettingsPickerOnTab(a, "default", tab)
-		n := a.settingsPicker.list.GetItemCount()
-		if n == 0 {
-			t.Fatalf("tab %d lists no rows", tab)
-		}
-		for i := range n {
-			a.settingsPicker.list.SetCurrentItem(i)
-			a.updateRowHelp(i)
-			if got := permissionsHelp(a); got == "" {
-				t.Errorf("tab %d row %d: help is empty", tab, i)
-			}
+	a := New(nil)
+	openEverySettingsRow(a, nil)
+	n := a.settingsPicker.list.GetItemCount()
+	if n != 11 {
+		t.Fatalf("settings tab lists %d rows, want 11", n)
+	}
+	for i := range n {
+		a.settingsPicker.list.SetCurrentItem(i)
+		if got := permissionsHelp(a); got == "" {
+			t.Errorf("row %d: help is empty", i)
 		}
 	}
 }
 
+func TestSettingsPicker_EveryRowHelpFitsTheHelpRow(t *testing.T) {
+	const width = 78
+	a := New(nil)
+	check := func(id int) {
+		if got := a.settingsRowHelp(id); got == "" || utf8.RuneCountInString(got) > width {
+			t.Errorf("row %d: help %q has %d characters, want 1 to %d", id, got, utf8.RuneCountInString(got), width)
+		}
+	}
+	for id := range settingsRowCount {
+		check(id)
+	}
+	for _, id := range []int{permissionsRowCommands, permissionsRowFolders, permissionsRowHosts, permissionsRowWritable} {
+		check(id)
+	}
+	for _, v := range sortHelpVariants {
+		a.openRouterSettings.Sort = func() string { return v.stored }
+		check(settingsRowSort)
+	}
+}
+
 func TestSettingsPicker_RowHelpWording(t *testing.T) {
-	type place struct{ tab, row int }
 	type helpCase struct {
 		sort string
-		at   place
+		row  int
 		want string
 	}
 	cases := []helpCase{
-		{"default", place{permTabIndexOpenRouter, 0}, helpAttribution},
-		{"default", place{permTabIndexOpenRouter, 1}, helpDataCollection},
-		{"default", place{permTabIndexOpenRouter, 3}, helpModels},
-		{"default", place{permTabIndexSettings, 0}, helpRetention},
+		{"default", 0, helpAttribution},
+		{"default", 1, helpDataCollection},
+		{"default", 3, helpModels},
+		{"default", 4, helpRetention},
 	}
 	for _, v := range sortHelpVariants {
-		cases = append(cases, helpCase{v.stored, place{permTabIndexOpenRouter, 2}, v.help})
+		cases = append(cases, helpCase{v.stored, 2, v.help})
 	}
-	shown := map[place]string{}
 	for _, tc := range cases {
 		a := New(nil)
-		openSettingsPickerOnTab(a, tc.sort, tc.at.tab)
-		a.settingsPicker.list.SetCurrentItem(tc.at.row)
-		a.updateRowHelp(tc.at.row)
-		got := permissionsHelp(a)
-		if got != tc.want {
-			t.Errorf("sort %s, tab %d row %d: help = %q, want %q", tc.sort, tc.at.tab, tc.at.row, got, tc.want)
+		openSettingsPickerOnTab(a, tc.sort, permTabIndexSettings)
+		a.settingsPicker.list.SetCurrentItem(tc.row)
+		if got := permissionsHelp(a); got != tc.want {
+			t.Errorf("sort %s, row %d: help = %q, want %q", tc.sort, tc.row, got, tc.want)
 		}
-		shown[tc.at] = got
-	}
-	if or, st := shown[place{permTabIndexOpenRouter, 0}], shown[place{permTabIndexSettings, 0}]; or == st {
-		t.Errorf("openrouter row 0 and settings row 0 both show help %q, want each its own", or)
 	}
 }
 
@@ -1815,7 +1830,7 @@ func TestSettingsPicker_ModelsHelpIsTheSameWithOrWithoutAnOpenRouterModel(t *tes
 		a := New(nil)
 		tc.setup(a)
 		openEntryPicker(a, permissionsFixture(), nil, nil)
-		a.settingsPicker.activeTab = permTabIndexOpenRouter
+		a.settingsPicker.activeTab = permTabIndexSettings
 		a.renderSettingsTab()
 		_, i := settingsRowPlace(SettingsDeps{}, settingsRowModels)
 		a.settingsPicker.list.SetCurrentItem(i)
@@ -1857,7 +1872,7 @@ func TestSettingsPicker_RowHelpFitsTheHelpRowOfAnEightyColumnOverlay(t *testing.
 }
 
 func TestSettingsPicker_FailedSettingWriteKeepsRowsAndNotifies(t *testing.T) {
-	stored := []string{"attribution   on", "data collection   allow", "sort   default", modelsEmptyRow}
+	stored := defaultSettingsRows()
 	for row, label := range []string{"attribution", "data collection", "sort"} {
 		a := New(nil)
 		f := &fakeOpenRouterSettings{on: true, dc: "allow", sort: "default", err: errors.New("write_error: no\nspace left")}
@@ -1868,37 +1883,38 @@ func TestSettingsPicker_FailedSettingWriteKeepsRowsAndNotifies(t *testing.T) {
 		if len(f.wrote) != 1 {
 			t.Fatalf("row %d writes = %v, want exactly one attempt", row, f.wrote)
 		}
-		assertRows(t, a, permTabIndexOpenRouter, stored)
+		assertRows(t, a, permTabIndexSettings, stored)
 		if want := "couldn't change the openrouter " + label + " setting: write_error: no space left"; a.NoticeText() != want {
 			t.Errorf("notice = %q, want %q", a.NoticeText(), want)
 		}
 	}
 }
 
-func TestSettingsPicker_RevokeAndShareKeysAreInertOnNonGrantTabs(t *testing.T) {
-	for _, tab := range []int{permTabIndexOpenRouter, permTabIndexSettings} {
-		for _, key := range []rune{'r', 's'} {
-			var revoked, shared []PermissionRow
-			a := New(nil)
-			a.openRouterSettings = (&fakeOpenRouterSettings{on: true, dc: "allow", sort: "default"}).seam()
-			a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
-				Rows:     layeredRowsFixture,
-				Revoke:   func(row PermissionRow) { revoked = append(revoked, row) },
-				Share:    func(row PermissionRow) ShareResult { shared = append(shared, row); return ShareResult{} },
-				Approved: true,
-			}, SessionSettings{})
-			a.settingsPicker.activeTab = tab
-			a.renderSettingsTab()
+func TestSettingsPicker_RevokeAndShareKeysAreInertOutsideAnArea(t *testing.T) {
+	for _, tc := range []struct {
+		key rune
+		tab int
+	}{{'r', 0}, {'s', 0}, {'r', permTabIndexSettings}, {'s', permTabIndexSettings}} {
+		key := tc.key
+		var revoked, shared []PermissionRow
+		a := New(nil)
+		a.openRouterSettings = (&fakeOpenRouterSettings{on: true, dc: "allow", sort: "default"}).seam()
+		a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
+			Rows:     layeredRowsFixture,
+			Revoke:   func(row PermissionRow) { revoked = append(revoked, row) },
+			Share:    func(row PermissionRow) ShareResult { shared = append(shared, row); return ShareResult{} },
+			Approved: true,
+			tab:      tc.tab,
+		}, SessionSettings{})
 
-			if ev := a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyRune, key, tcell.ModNone)); ev != nil {
-				t.Fatalf("tab %d: %c reached the list, want the picker to consume it", tab, key)
-			}
-			if a.pages.HasPage(settingsDeletePage) {
-				t.Errorf("tab %d: %c opened a confirmation", tab, key)
-			}
-			if len(revoked) != 0 || len(shared) != 0 {
-				t.Errorf("tab %d: %c called revoke %v / share %v", tab, key, revoked, shared)
-			}
+		if ev := a.settingsPickerKeys(tcell.NewEventKey(tcell.KeyRune, key, tcell.ModNone)); ev != nil {
+			t.Fatalf("%c reached the list, want the picker to consume it", key)
+		}
+		if a.pages.HasPage(settingsDeletePage) {
+			t.Errorf("%c opened a confirmation on tab %d", key, tc.tab)
+		}
+		if len(revoked) != 0 || len(shared) != 0 {
+			t.Errorf("%c called revoke %v / share %v", key, revoked, shared)
 		}
 	}
 }
@@ -1917,10 +1933,10 @@ func TestSettingsPicker_ModelsRowCountsTheCapsAndQuantizationsUnion(t *testing.T
 		quants map[string]provider.Quantization
 		want   string
 	}{
-		{nil, nil, "models: 0 configured"},
-		{map[string]provider.MaxPrice{"a/x": capA}, nil, "models: 1 configured"},
-		{nil, map[string]provider.Quantization{"hand/edited": quant}, "models: 1 configured"},
-		{map[string]provider.MaxPrice{"a/x": capA, "b/y": capA}, map[string]provider.Quantization{"a/x": quant, "c/z": quant}, "models: 3 configured"},
+		{nil, nil, "openrouter models            0 configured ›"},
+		{map[string]provider.MaxPrice{"a/x": capA}, nil, "openrouter models            1 configured ›"},
+		{nil, map[string]provider.Quantization{"hand/edited": quant}, "openrouter models            1 configured ›"},
+		{map[string]provider.MaxPrice{"a/x": capA, "b/y": capA}, map[string]provider.Quantization{"a/x": quant, "c/z": quant}, "openrouter models            3 configured ›"},
 	} {
 		a := New(nil)
 		f := maxPriceSettings(tc.prices)
@@ -2294,7 +2310,7 @@ func settingsEditorTitle(t *testing.T, a *App, page string) string {
 func TestSettingsPicker_RetentionEditorKeepsItsTitle(t *testing.T) {
 	b := New(nil)
 	openRetentionTab(t, b, &fakeRetention{days: 30})
-	pressEnterOnRow(t, b, 0)
+	pressEnterOnRow(t, b, 4)
 	if got, want := settingsEditorTitle(t, b, settingsDeletePage), " session retention (days) "; got != want {
 		t.Errorf("retention editor title = %q, want %q", got, want)
 	}
@@ -2330,12 +2346,12 @@ func openRetentionTab(t *testing.T, a *App, f *fakeRetention) {
 }
 
 func retentionRow(a *App) string {
-	return permissionsRowsOnTab(a)[0]
+	return permissionsRowsOnTab(a)[4]
 }
 
 func submitRetentionEditor(t *testing.T, a *App, text string) {
 	t.Helper()
-	pressEnterOnRow(t, a, 0)
+	pressEnterOnRow(t, a, 4)
 	field := a.settingsPicker.retention
 	if !a.pages.HasPage(settingsDeletePage) || field == nil || a.app.GetFocus() != field {
 		t.Fatal("Enter on the retention row opened no focused editor")
@@ -2353,10 +2369,10 @@ func answerRetentionConfirm(t *testing.T, a *App, key tcell.Key) {
 	modal.InputHandler()(tcell.NewEventKey(key, 0, tcell.ModNone), func(p tview.Primitive) { a.app.SetFocus(p) })
 }
 
-func TestSettingsPicker_SettingsTabListsOnlyRetention(t *testing.T) {
+func TestSettingsPicker_SettingsTabListsOpenRouterThenRetention(t *testing.T) {
 	a := New(nil)
 	openRetentionTab(t, a, &fakeRetention{days: 30})
-	assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   30"})
+	assertRows(t, a, permTabIndexSettings, defaultSettingsRows("session retention (days)     30"))
 }
 
 func TestSettingsPicker_EnterOnRetentionNeverTogglesAttribution(t *testing.T) {
@@ -2366,7 +2382,7 @@ func TestSettingsPicker_EnterOnRetentionNeverTogglesAttribution(t *testing.T) {
 	NewSettingsPicker(a, or.seam(), f.seam()).Present(unlayeredPermissionRows(permissionsFixture()), SettingsDeps{})
 	a.stepSettingsTab(-1)
 
-	pressEnterOnRow(t, a, 0)
+	pressEnterOnRow(t, a, 4)
 	if !a.pages.HasPage(settingsDeletePage) || a.settingsPicker.retention == nil {
 		t.Fatal("Enter on the retention row opened no retention editor")
 	}
@@ -2378,7 +2394,7 @@ func TestSettingsPicker_EnterOnRetentionNeverTogglesAttribution(t *testing.T) {
 	if len(or.wrote) != 0 || !slices.Equal(f.wrote, []int{45}) {
 		t.Errorf("writes = %v / %v, want only retention 45", or.wrote, f.wrote)
 	}
-	assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   45"})
+	assertRows(t, a, permTabIndexSettings, defaultSettingsRows("session retention (days)     45"))
 }
 
 func TestSettingsPicker_RetentionEditorRaisesWithoutConfirm(t *testing.T) {
@@ -2387,7 +2403,7 @@ func TestSettingsPicker_RetentionEditorRaisesWithoutConfirm(t *testing.T) {
 		f := &fakeRetention{days: 30}
 		openRetentionTab(t, a, f)
 
-		pressEnterOnRow(t, a, 0)
+		pressEnterOnRow(t, a, 4)
 		if got := a.settingsPicker.retention.GetText(); got != "30" {
 			t.Fatalf("editor text = %q, want the current value", got)
 		}
@@ -2401,10 +2417,10 @@ func TestSettingsPicker_RetentionEditorRaisesWithoutConfirm(t *testing.T) {
 		if a.pages.HasPage(settingsDeletePage) {
 			t.Fatalf("%q left a page open, want no confirmation when not lowering", text)
 		}
-		if got := retentionRow(a); got != "session retention (days)   "+want {
+		if got := retentionRow(a); got != "session retention (days)     "+want {
 			t.Errorf("retention row = %q, want %s", got, want)
 		}
-		if a.app.GetFocus() != a.settingsPicker.list || a.settingsPicker.list.GetCurrentItem() != 0 {
+		if a.app.GetFocus() != a.settingsPicker.list || a.settingsPicker.list.GetCurrentItem() != 4 {
 			t.Error("submit did not return focus to the retention row")
 		}
 		if a.NoticeText() != "" {
@@ -2430,7 +2446,7 @@ func TestSettingsPicker_RetentionEditorRejectsInvalidInput(t *testing.T) {
 		if want := fmt.Sprintf("couldn't change the session retention (days) setting: %q is not a whole number of at least 1", text); a.NoticeText() != want {
 			t.Errorf("notice = %q, want %q", a.NoticeText(), want)
 		}
-		if got := retentionRow(a); got != "session retention (days)   30" {
+		if got := retentionRow(a); got != "session retention (days)     30" {
 			t.Errorf("retention row = %q, want it unchanged", got)
 		}
 	}
@@ -2449,7 +2465,7 @@ func TestSettingsPicker_RetentionLoweringAsksFirst(t *testing.T) {
 	if len(f.wrote) != 0 || a.pages.HasPage(settingsDeletePage) {
 		t.Fatalf("cancel wrote %v or left the confirmation open", f.wrote)
 	}
-	if got := retentionRow(a); got != "session retention (days)   30" {
+	if got := retentionRow(a); got != "session retention (days)     30" {
 		t.Errorf("retention row after cancel = %q, want it unchanged", got)
 	}
 	if a.app.GetFocus() != a.settingsPicker.list {
@@ -2464,10 +2480,10 @@ func TestSettingsPicker_RetentionLoweringAsksFirst(t *testing.T) {
 	if a.pages.HasPage(settingsDeletePage) {
 		t.Fatal("confirming left the confirmation open")
 	}
-	if got := retentionRow(a); got != "session retention (days)   14" {
+	if got := retentionRow(a); got != "session retention (days)     14" {
 		t.Errorf("retention row after confirming = %q, want 14", got)
 	}
-	if a.app.GetFocus() != a.settingsPicker.list || a.settingsPicker.list.GetCurrentItem() != 0 {
+	if a.app.GetFocus() != a.settingsPicker.list || a.settingsPicker.list.GetCurrentItem() != 4 {
 		t.Error("confirming did not return focus to the retention row")
 	}
 }
@@ -2489,7 +2505,7 @@ func TestSettingsPicker_RetentionFailedWriteKeepsRowAndNotifies(t *testing.T) {
 	if !slices.Equal(f.wrote, []int{60}) {
 		t.Fatalf("writes = %v, want exactly one attempt", f.wrote)
 	}
-	if got := retentionRow(a); got != "session retention (days)   30" {
+	if got := retentionRow(a); got != "session retention (days)     30" {
 		t.Errorf("retention row = %q, want the getter's value", got)
 	}
 	if want := "couldn't change the session retention (days) setting: write_error: no space left"; a.NoticeText() != want {
@@ -2498,7 +2514,7 @@ func TestSettingsPicker_RetentionFailedWriteKeepsRowAndNotifies(t *testing.T) {
 }
 
 func TestSettingsFooterHint_NamesTheToggleKey(t *testing.T) {
-	for _, want := range []string{"tab switch", "revoke r", "toggle enter", "esc close"} {
+	for _, want := range []string{"revoke r", "toggle enter", "esc back"} {
 		if !strings.Contains(settingsFooterHint, want) {
 			t.Errorf("footer hint = %q, want it to mention %q", settingsFooterHint, want)
 		}
@@ -2532,7 +2548,7 @@ func layeredRowsFixture() []PermissionRow {
 func selectPermissionRow(t *testing.T, a *App, row PermissionRow) {
 	t.Helper()
 	if !a.SelectPermissionForTest(row.Entry) {
-		t.Fatalf("no tab lists %+v", row.Entry)
+		t.Fatalf("no area lists %+v", row.Entry)
 	}
 	for i, r := range a.settingsPicker.activeRows() {
 		if samePermissionRow(r, row) {
@@ -2553,20 +2569,19 @@ func TestSettingsPicker_RowsShowLayerKindAndPath(t *testing.T) {
 
 	read := "allow reading/searching (read + grep + glob + list + tree + file_count) — in /proj"
 	for _, tc := range []struct {
-		tab  int
+		area int
 		want []string
 	}{
-		{tab: 0, want: []string{"allow the grep tool — globally — " + shareGlobalPath + " [global]"}},
-		{tab: permTabIndexFolders, want: []string{
+		{area: areaCommands, want: []string{"allow the grep tool — globally — " + shareGlobalPath + " [global]"}},
+		{area: areaFolders, want: []string{
 			read + " — " + shareLocalPath + " [local]",
 			read + " — " + shareProjectPath + " [project]",
 			"run npm test — in /proj",
 		}},
-		{tab: permTabIndexHosts, want: []string{"allow the web_fetch tool — docs.example.com — " + shareLocalPath + " [local]"}},
+		{area: areaHosts, want: []string{"allow the web_fetch tool — docs.example.com — " + shareLocalPath + " [local]"}},
 	} {
-		a.settingsPicker.activeTab = tc.tab
-		a.renderSettingsTab()
-		assertRows(t, a, tc.tab, tc.want)
+		openArea(a, tc.area)
+		assertRows(t, a, tc.area, tc.want)
 	}
 
 	selectPermissionRow(t, a, sessionRow)
@@ -2581,7 +2596,8 @@ func TestSettingsPicker_ShareOfferedOnlyOnApprovedLocalRow(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		rows     []PermissionRow
-		tab      int
+		open     func(*App)
+		hint     string
 		selected *PermissionRow
 		approved bool
 		share    func(PermissionRow) ShareResult
@@ -2593,9 +2609,9 @@ func TestSettingsPicker_ShareOfferedOnlyOnApprovedLocalRow(t *testing.T) {
 		{name: "approved local MCP row", rows: append(layeredRowsFixture(), localMCPRow), selected: &localMCPRow, approved: true, share: share},
 		{name: "global row", rows: layeredRowsFixture(), selected: &globalRow, approved: true, share: share},
 		{name: "unlayered session row", rows: layeredRowsFixture(), selected: &sessionRow, approved: true, share: share},
-		{name: "empty tab placeholder", rows: []PermissionRow{localFolderRow}, tab: permTabIndexHosts, approved: true, share: share},
-		{name: "openrouter tab", rows: layeredRowsFixture(), tab: permTabIndexOpenRouter, approved: true, share: share},
-		{name: "settings tab", rows: layeredRowsFixture(), tab: permTabIndexSettings, approved: true, share: share},
+		{name: "empty area placeholder", rows: []PermissionRow{localFolderRow}, open: func(a *App) { openArea(a, areaHosts) }, approved: true, share: share},
+		{name: "permissions tab", rows: layeredRowsFixture(), open: func(*App) {}, hint: "tab switch   open enter   esc close", approved: true, share: share},
+		{name: "settings tab", rows: layeredRowsFixture(), open: func(a *App) { a.stepSettingsTab(1) }, hint: "tab switch   search /   change enter   esc close", approved: true, share: share},
 		{name: "local row without an explicit approval", rows: layeredRowsFixture(), selected: &localFolderRow, share: share},
 		{name: "local row with no share seam", rows: layeredRowsFixture(), selected: &localFolderRow, approved: true},
 	} {
@@ -2623,13 +2639,15 @@ func TestSettingsPicker_ShareOfferedOnlyOnApprovedLocalRow(t *testing.T) {
 			if tc.selected != nil {
 				selectPermissionRow(t, a, *tc.selected)
 			} else {
-				a.settingsPicker.activeTab = tc.tab
-				a.renderSettingsTab()
+				tc.open(a)
 			}
 
-			wantHint := settingsFooterHint
-			if tc.offered {
-				wantHint = settingsShareFooterHint
+			wantHint := "revoke r   toggle enter   esc back"
+			switch {
+			case tc.offered:
+				wantHint = "revoke r   share s   toggle enter   esc back"
+			case tc.hint != "":
+				wantHint = tc.hint
 			}
 			if got := a.settingsPicker.footer.GetText(false); got != wantHint {
 				t.Fatalf("footer = %q, want %q", got, wantHint)
@@ -2724,9 +2742,8 @@ func TestSettingsPicker_RenameOnMCPPageRefreshesPermissionRows(t *testing.T) {
 	if pp == nil || pp.mcp != nil {
 		t.Fatal("Esc did not return from the MCP page to /settings")
 	}
-	pp.activeTab = 0
-	a.renderSettingsTab()
-	pp.list.SetCurrentItem(0)
+	a.stepSettingsTab(1)
+	openArea(a, areaCommands)
 	if got, _ := pp.list.GetItemText(0); !strings.HasPrefix(got, "allow every tool of docs2 (d1) — in this project") {
 		t.Fatalf("permission row = %q, want docs2 (d1)", got)
 	}
@@ -2747,15 +2764,15 @@ func TestSettingsPicker_FooterFollowsTheCursor(t *testing.T) {
 	a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
 		Share: func(PermissionRow) ShareResult { return ShareResult{} }, Approved: true,
 	}, SessionSettings{})
-	a.stepSettingsTab(1)
+	openArea(a, areaFolders)
 	footer := a.settingsPicker.footer
 	for _, tc := range []struct {
 		row  int
 		want string
 	}{
-		{row: 1, want: settingsFooterHint},
-		{row: 0, want: settingsShareFooterHint},
-		{row: 2, want: settingsFooterHint},
+		{row: 1, want: "revoke r   toggle enter   esc back"},
+		{row: 0, want: "revoke r   share s   toggle enter   esc back"},
+		{row: 2, want: "revoke r   toggle enter   esc back"},
 	} {
 		a.settingsPicker.list.SetCurrentItem(tc.row)
 		if got := footer.GetText(false); got != tc.want {
@@ -2981,7 +2998,7 @@ func TestSettingsPicker_ShareOutcomeNotices(t *testing.T) {
 				Approved: true,
 				Boundary: tc.boundary,
 			}, SessionSettings{})
-			a.stepSettingsTab(1)
+			openArea(a, areaFolders)
 
 			a.applySettingsShare(localFolderRow)
 
@@ -2991,7 +3008,7 @@ func TestSettingsPicker_ShareOutcomeNotices(t *testing.T) {
 			if got := a.NoticeText(); got != tc.wantNotice {
 				t.Errorf("notice = %q\nwant     %q", got, tc.wantNotice)
 			}
-			assertRows(t, a, permTabIndexFolders, tc.wantRows)
+			assertRows(t, a, areaFolders, tc.wantRows)
 		})
 	}
 }
@@ -3016,7 +3033,7 @@ func TestSettingsPicker_ShareRetryClearsEarlierFailureNotice(t *testing.T) {
 		},
 		Approved: true,
 	}, SessionSettings{})
-	a.stepSettingsTab(1)
+	openArea(a, areaFolders)
 
 	a.applySettingsShare(localFolderRow)
 	if want := RenderShareLocalRemovalFailedNotice(shareProjectPath, shareLocalPath, "read-only file system", false); a.NoticeText() != want {
@@ -3027,7 +3044,7 @@ func TestSettingsPicker_ShareRetryClearsEarlierFailureNotice(t *testing.T) {
 	if got := a.NoticeText(); got != "" {
 		t.Errorf("after successful retry notice = %q, want it cleared", got)
 	}
-	assertRows(t, a, permTabIndexFolders, []string{read + " — " + shareProjectPath + " [project]"})
+	assertRows(t, a, areaFolders, []string{read + " — " + shareProjectPath + " [project]"})
 }
 
 func TestRevokeConfirmText(t *testing.T) {
@@ -3082,13 +3099,13 @@ func TestSettingsPicker_ProjectRowRevokeCancelKeepsFileAndRow(t *testing.T) {
 		t.Fatalf("cancel revoked %+v", revoked)
 	}
 	read := "allow reading/searching (read + grep + glob + list + tree + file_count) — in /proj"
-	assertRows(t, a, permTabIndexFolders, []string{read + " — " + shareLocalPath + " [local]", read + " — " + sharedFile + " [project]"})
+	assertRows(t, a, areaFolders, []string{read + " — " + shareLocalPath + " [local]", read + " — " + sharedFile + " [project]"})
 
 	a.applySettingsRevoke(row)
 	if len(revoked) != 1 || revoked[0] != row {
 		t.Fatalf("revoked %+v, want the project row", revoked)
 	}
-	assertRows(t, a, permTabIndexFolders, []string{read + " — " + shareLocalPath + " [local]"})
+	assertRows(t, a, areaFolders, []string{read + " — " + shareLocalPath + " [local]"})
 }
 
 type writableFake struct {
@@ -3112,7 +3129,6 @@ func openWritableFolders(a *App, grants []PermissionRow, f *writableFake, mod fu
 			return "removed " + row.Entry
 		},
 	}}
-	deps.tab = permTabIndexSettings
 	if mod != nil {
 		mod(&deps)
 	}
@@ -3122,7 +3138,7 @@ func openWritableFolders(a *App, grants []PermissionRow, f *writableFake, mod fu
 func openWritablePage(t *testing.T, a *App, f *writableFake) {
 	t.Helper()
 	openWritableFolders(a, nil, f, nil)
-	pressEnterOnRow(t, a, 1)
+	pressEnterOnRow(t, a, writableRow)
 	if !a.pages.HasPage(settingsWritablePage) || a.settingsPicker.writableList == nil {
 		t.Fatal("Enter on the writable folders row opened no page")
 	}
@@ -3140,22 +3156,22 @@ func pageRune(a *App, r rune) {
 	sendFocusedKey(a, tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone))
 }
 
-func TestSettingsPicker_WritableRowOnTheSettingsTab(t *testing.T) {
+func TestSettingsPicker_WritableRowOnThePermissionsTab(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		view WritableFoldersView
 		want string
 	}{
-		{name: "two entries", view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/a"}, {Entry: "/a", Local: true}}}, want: "writable folders   2 listed ›"},
-		{name: "none", want: "writable folders   0 listed ›"},
-		{name: "unreadable", view: WritableFoldersView{Unreadable: "bad yaml"}, want: "writable folders   unreadable ›"},
+		{name: "two entries", view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/a"}, {Entry: "/a", Local: true}}}, want: "writable folders     2 listed ›"},
+		{name: "none", want: "writable folders     0 listed ›"},
+		{name: "unreadable", view: WritableFoldersView{Unreadable: "bad yaml"}, want: "writable folders     unreadable ›"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
 			openWritableFolders(a, nil, &writableFake{view: tc.view}, nil)
-			assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default", tc.want})
-			a.settingsPicker.list.SetCurrentItem(1)
-			want := "Folders outside the project that sandboxed commands may write; Enter manages them"
+			assertRows(t, a, 0, append(grantCountRows(0, 0, 0), tc.want))
+			a.settingsPicker.list.SetCurrentItem(writableRow)
+			want := "Extra folders that sandboxed commands may write to; Enter manages them"
 			if got := a.settingsPicker.help.GetText(false); got != want {
 				t.Errorf("help on the writable folders row = %q, want %q", got, want)
 			}
@@ -3221,9 +3237,9 @@ func TestSettingsPicker_WritablePageNamesTheIgnoredListForAnIgnoredProject(t *te
 				return []IgnoredProjectRow{{Root: "/src/x", Current: tc.current}}, ""
 			}}
 			a := New(nil)
-			deps := SettingsDeps{tab: permTabIndexSettings, Writable: WritableFolderDeps{List: func() WritableFoldersView { return f.view }}}
+			deps := SettingsDeps{Writable: WritableFolderDeps{List: func() WritableFoldersView { return f.view }}}
 			a.openSettingsPicker(nil, deps, SessionSettings{IgnoredProjects: ignored})
-			pressEnterOnRow(t, a, 1)
+			pressEnterOnRow(t, a, writableRow)
 			if got := writablePageRows(a); !slices.Equal(got, []string{tc.want}) {
 				t.Fatalf("page rows = %q, want [%q]", got, tc.want)
 			}
@@ -3269,7 +3285,7 @@ func TestSettingsPicker_WritablePageDrawsItsLinesWithManyEntries(t *testing.T) {
 	}
 	for _, want := range []string{
 		"writable folders",
-		"sandboxed commands may write here; folder grants cover file tools only",
+		"sandboxed commands may write here; the folders page covers file tools only",
 		"  /data/d00 (settings.yaml)",
 		"+ add writable folder (a: settings.yaml, l: settings.local.yaml)",
 		"add a   add local l   remove r   esc back",
@@ -3278,8 +3294,8 @@ func TestSettingsPicker_WritablePageDrawsItsLinesWithManyEntries(t *testing.T) {
 			t.Errorf("page does not show %q:\n%s", want, screen)
 		}
 	}
-	if strings.Contains(screen, "session retention") {
-		t.Errorf("settings tab rows show through the page:\n%s", screen)
+	if strings.Contains(screen, "project hosts") {
+		t.Errorf("permissions tab rows show through the page:\n%s", screen)
 	}
 }
 
@@ -3412,11 +3428,11 @@ func TestSettingsPicker_WritablePageEscGoesBackOneLevelAtATime(t *testing.T) {
 	if a.pages.HasPage(settingsWritablePage) || pp.writableList != nil {
 		t.Fatal("Esc from the page left it open")
 	}
-	if !a.settingsPickerOpen || pp.activeTab != permTabIndexSettings || pp.list.GetCurrentItem() != 1 || a.app.GetFocus() != pp.list {
-		t.Fatalf("after Esc from the page: open=%v tab=%d cursor=%d, want the settings tab with the cursor on the writable row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
+	if !a.settingsPickerOpen || pp.activeTab != 0 || pp.list.GetCurrentItem() != writableRow || a.app.GetFocus() != pp.list {
+		t.Fatalf("after Esc from the page: open=%v tab=%d cursor=%d, want the permissions tab with the cursor on the writable row", a.settingsPickerOpen, pp.activeTab, pp.list.GetCurrentItem())
 	}
-	if got := permissionsRowsOnTab(a)[1]; got != "writable folders   2 listed ›" {
-		t.Fatalf("writable row after the page closed = %q, want the current count", got)
+	if _, highlighted, _ := settingsScreenList(t, a); highlighted != "writable folders     2 listed ›" {
+		t.Fatalf("highlighted row after the page closed = %q, want the writable row with the current count", highlighted)
 	}
 
 	a.HandleEsc()
@@ -3425,12 +3441,12 @@ func TestSettingsPicker_WritablePageEscGoesBackOneLevelAtATime(t *testing.T) {
 	}
 }
 
-func TestSettingsPicker_WritablePageKeepsTheSettingsTab(t *testing.T) {
+func TestSettingsPicker_WritablePageKeepsThePermissionsTab(t *testing.T) {
 	a := New(nil)
 	openWritablePage(t, a, &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/p"}}}})
 	for _, key := range []tcell.Key{tcell.KeyTab, tcell.KeyLeft, tcell.KeyRight} {
 		sendFocusedKey(a, tcell.NewEventKey(key, 0, tcell.ModNone))
-		if a.settingsPicker.activeTab != permTabIndexSettings || !a.pages.HasPage(settingsWritablePage) {
+		if a.settingsPicker.activeTab != 0 || !a.pages.HasPage(settingsWritablePage) {
 			t.Fatalf("%s on the page switched the tab or closed the page", tcell.KeyNames[key])
 		}
 	}
@@ -3445,7 +3461,7 @@ func TestSettingsPicker_DismissRemovesTheWritablePage(t *testing.T) {
 	}
 }
 
-func TestSettingsPicker_FoldersTabShowsOnlyFolderGrants(t *testing.T) {
+func TestSettingsPicker_FoldersAreaShowsOnlyFolderGrants(t *testing.T) {
 	f := &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/existing"}}}}
 	var revoked []PermissionRow
 	a := New(nil)
@@ -3453,36 +3469,44 @@ func TestSettingsPicker_FoldersTabShowsOnlyFolderGrants(t *testing.T) {
 		d.Share = func(PermissionRow) ShareResult { return ShareResult{} }
 		d.Approved = true
 		d.Revoke = func(row PermissionRow) { revoked = append(revoked, row) }
-		d.tab = permTabIndexFolders
 	})
+	openArea(a, areaFolders)
 	pp := a.settingsPicker
 
 	if got := permissionsRowsOnTab(a); len(got) != len(pp.folders) {
-		t.Fatalf("folders tab rows = %q, want only the %d folder grants", got, len(pp.folders))
+		t.Fatalf("folders area rows = %q, want only the %d folder grants", got, len(pp.folders))
 	}
 	_, rows := drawSettings(t, a, ' ')
 	if screen := strings.Join(rows, "\n"); strings.Contains(screen, "writable") || strings.Contains(screen, "/existing") {
-		t.Fatalf("folders tab shows the writable section:\n%s", screen)
+		t.Fatalf("folders area shows the writable section:\n%s", screen)
 	}
 	for _, tc := range []struct {
 		row  PermissionRow
 		want string
 	}{
-		{row: projectFolderRow, want: settingsFooterHint},
-		{row: localFolderRow, want: settingsShareFooterHint},
+		{row: projectFolderRow, want: "revoke r   toggle enter   esc back"},
+		{row: localFolderRow, want: "revoke r   share s   toggle enter   esc back"},
 	} {
 		selectPermissionRow(t, a, tc.row)
 		if got := pp.footer.GetText(false); got != tc.want {
 			t.Errorf("footer on %s row = %q, want %q", tc.row.Layer, got, tc.want)
 		}
 	}
-	for _, tab := range []int{0, permTabIndexFolders, permTabIndexHosts, permTabIndexOpenRouter, permTabIndexSettings} {
-		pp.activeTab = tab
+	for name, open := range map[string]func(){
+		"commands and tools": func() { openArea(a, areaCommands) },
+		"folders":            func() { openArea(a, areaFolders) },
+		"project hosts":      func() { openArea(a, areaHosts) },
+		"permissions tab":    func() {},
+		"settings tab":       func() { a.ShowSettingsTabForTest() },
+	} {
+		a.closePermissionsArea()
+		pp.activeTab = 0
 		a.renderSettingsTab()
+		open()
 		for _, r := range []rune{'a', 'l'} {
 			pressSettingsKey(a, r)
 			if a.pages.HasPage(settingsDeletePage) || a.pages.HasPage(settingsWritablePage) {
-				t.Fatalf("%c on tab %d opened a dialog or page", r, tab)
+				t.Fatalf("%c in %s opened a dialog or page", r, name)
 			}
 		}
 	}
@@ -3582,11 +3606,11 @@ func assertSettingsDialogOpaque(t *testing.T, a *App) {
 func TestSettingsPicker_RetentionDialogIsOpaque(t *testing.T) {
 	a := New(nil)
 	openRetentionTab(t, a, &fakeRetention{days: 30})
-	pressEnterOnRow(t, a, 0)
+	pressEnterOnRow(t, a, 4)
 	assertSettingsDialogOpaque(t, a)
 }
 
-const wantOutsideHeader = "run outside the sandbox (Build): these commands skip the sandbox; each still needs its approval"
+const wantOutsideHeader = "run outside the sandbox: these commands skip the sandbox; Build still asks, Auto edits does not"
 
 var outsideGrep = PermissionRow{Entry: permissions.PermissionEntry{Kind: "tool", Subject: "grep", PathScope: "*", GrantKind: "global"}}
 
@@ -3604,9 +3628,10 @@ func openOutsideCommands(a *App, grants []PermissionRow, rows *[]WritableFolderR
 		},
 	}
 	a.openSettingsPicker(grants, deps, SessionSettings{})
+	openArea(a, areaCommands)
 }
 
-func TestSettingsPicker_CommandsTabListsOutsideCommands(t *testing.T) {
+func TestSettingsPicker_CommandsAreaListsOutsideCommands(t *testing.T) {
 	rows := []WritableFolderRow{{Entry: "mise run check"}, {Entry: "bad\n\tentry", Invalid: "subject\nhas a newline"}}
 	cases := []struct {
 		name       string
@@ -3627,11 +3652,11 @@ func TestSettingsPicker_CommandsTabListsOutsideCommands(t *testing.T) {
 			openOutsideCommands(a, tc.grants, &listed, tc.unreadable, &removed)
 
 			if got := permissionsRowsOnTab(a); !slices.Equal(got, tc.want) {
-				t.Fatalf("commands tab rows = %q, want %q", got, tc.want)
+				t.Fatalf("commands area rows = %q, want %q", got, tc.want)
 			}
-			a.stepSettingsTab(1)
+			openArea(a, areaFolders)
 			if got := permissionsRowsOnTab(a); slices.Contains(got, wantOutsideHeader) {
-				t.Fatalf("folders tab rows = %q, want no outside-sandbox section", got)
+				t.Fatalf("folders area rows = %q, want no outside-sandbox section", got)
 			}
 		})
 	}
@@ -3721,6 +3746,7 @@ func TestSettingsPicker_LongGrantWrapsWholeAt80x24(t *testing.T) {
 	const subject = "go test ./internal/permissions/broker/sandbox -run TestLandlockDeniesWritesOutsideTheProjectRoot -count=1 [red]alert"
 	a := New(nil)
 	openEntryPicker(a, []permissions.PermissionEntry{{Kind: "literal", Subject: subject, PathScope: "*", GrantKind: "global"}}, nil, nil)
+	openArea(a, areaCommands)
 	if got := overlayText(drawPrimitive(t, a.pages, 80, 24)); !strings.Contains(got, subject) {
 		t.Fatalf("screen does not show the whole subject %q:\n%s", subject, got)
 	}
@@ -3736,9 +3762,9 @@ func TestSettingsPicker_ClickOnARowChangesNothing(t *testing.T) {
 			a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
 				Share: func(PermissionRow) ShareResult { return ShareResult{} }, Approved: true,
 			}, SessionSettings{})
-			a.stepSettingsTab(1)
+			openArea(a, areaFolders)
 		}, 1, 0},
-		{"openrouter help", func(a *App) { openSettingsPickerOnTab(a, "default", permTabIndexOpenRouter) }, 0, 1},
+		{"settings help", func(a *App) { openSettingsPickerOnTab(a, "default", permTabIndexSettings) }, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
@@ -3765,7 +3791,7 @@ func TestSettingsPicker_ClickOnTheFooterKeepsKeysOnTheList(t *testing.T) {
 	a.openSettingsPicker(layeredRowsFixture(), SettingsDeps{
 		Share: func(PermissionRow) ShareResult { return ShareResult{} }, Approved: true,
 	}, SessionSettings{})
-	a.stepSettingsTab(1)
+	openArea(a, areaFolders)
 	pp := a.settingsPicker
 	pp.list.SetCurrentItem(0)
 	before := pp.footer.GetText(false)
@@ -3837,9 +3863,8 @@ func TestSettingsPicker_ConcurrencyRowShowsValueSourceAndHelp(t *testing.T) {
 	for _, source := range []string{"default", "global", "project"} {
 		a := New(nil)
 		openConcurrencyTab(t, a, (&fakeConcurrency{n: 6, source: source}).seam())
-		assertRows(t, a, permTabIndexSettings, []string{"session retention (days)   default", "agent max concurrency   6 (" + source + ")"})
-		a.settingsPicker.list.SetCurrentItem(1)
-		a.updateRowHelp(1)
+		assertRows(t, a, permTabIndexSettings, defaultSettingsRows(retentionDefaultRow, "agent max concurrency        6 ("+source+")"))
+		a.settingsPicker.list.SetCurrentItem(5)
 		if got := permissionsHelp(a); got != rowHelpWant(settingsRowConcurrency, "") {
 			t.Errorf("help = %q, want %q", got, helpConcurrency)
 		}
@@ -3853,10 +3878,10 @@ func TestSettingsPicker_ConcurrencyRowFollowsHiddenEnvRow(t *testing.T) {
 	session.HiddenEnv.Rows = func() []HiddenEnvRow { return nil }
 	openConcurrencyTab(t, a, session)
 	rows := permissionsRowsOnTab(a)
-	if len(rows) != 3 || rows[2] != "agent max concurrency   3 (default)" {
+	if len(rows) != 7 || rows[6] != "agent max concurrency          3 (default)" {
 		t.Fatalf("rows = %v, want the concurrency row after the hidden env row", rows)
 	}
-	field, _ := openConcurrencyEditor(t, a, 2)
+	field, _ := openConcurrencyEditor(t, a, 6)
 	field.SetText("2")
 	sendFieldKey(a, field, tcell.KeyEnter)
 	if want := []concurrencyWrite{{2, false}}; !slices.Equal(f.wrote, want) {
@@ -3869,7 +3894,7 @@ func TestSettingsPicker_ConcurrencyEditorRejectsInvalidInput(t *testing.T) {
 		a := New(nil)
 		f := &fakeConcurrency{n: 3, source: "default", projectPath: "/p/.codemeld/settings.yaml"}
 		openConcurrencyTab(t, a, f.seam())
-		field, _ := openConcurrencyEditor(t, a, 1)
+		field, _ := openConcurrencyEditor(t, a, 5)
 		field.SetText(text)
 		sendFieldKey(a, field, tcell.KeyEnter)
 		if len(f.wrote) != 0 {
@@ -3878,7 +3903,7 @@ func TestSettingsPicker_ConcurrencyEditorRejectsInvalidInput(t *testing.T) {
 		if got := a.NoticeText(); !strings.HasPrefix(got, "couldn't change the agent max concurrency setting: ") {
 			t.Errorf("%q notice = %q, want the failed-setting notice", text, got)
 		}
-		if got := permissionsRowsOnTab(a)[1]; got != "agent max concurrency   3 (default)" {
+		if got := permissionsRowsOnTab(a)[5]; got != "agent max concurrency        3 (default)" {
 			t.Errorf("%q row = %q, want unchanged", text, got)
 		}
 	}
@@ -3899,7 +3924,7 @@ func TestSettingsPicker_ConcurrencyEditorTargets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := New(nil)
 			openConcurrencyTab(t, a, (&fakeConcurrency{n: 4, source: tc.source, projectPath: tc.projectPath}).seam())
-			_, target := openConcurrencyEditor(t, a, 1)
+			_, target := openConcurrencyEditor(t, a, 5)
 			var options []string
 			for i := range target.GetOptionCount() {
 				target.SetCurrentOption(i)
@@ -3907,7 +3932,7 @@ func TestSettingsPicker_ConcurrencyEditorTargets(t *testing.T) {
 				options = append(options, label)
 			}
 			a.cancelSettingsDelete()
-			_, target = openConcurrencyEditor(t, a, 1)
+			_, target = openConcurrencyEditor(t, a, 5)
 			if !slices.Equal(options, tc.wantOptions) {
 				t.Errorf("targets = %v, want %v", options, tc.wantOptions)
 			}
@@ -3922,7 +3947,7 @@ func TestSettingsPicker_ConcurrencyEditorWritesTheChosenTarget(t *testing.T) {
 	a := New(nil)
 	f := &fakeConcurrency{n: 3, source: "default", projectPath: "/p/.codemeld/settings.yaml"}
 	openConcurrencyTab(t, a, f.seam())
-	field, target := openConcurrencyEditor(t, a, 1)
+	field, target := openConcurrencyEditor(t, a, 5)
 	field.SetText(" 2 ")
 	sendFieldKey(a, field, tcell.KeyTab)
 	if a.app.GetFocus() != target {
@@ -3936,7 +3961,7 @@ func TestSettingsPicker_ConcurrencyEditorWritesTheChosenTarget(t *testing.T) {
 	if a.pages.HasPage(settingsDeletePage) {
 		t.Error("editor still open after submit")
 	}
-	if got := permissionsRowsOnTab(a)[1]; got != "agent max concurrency   2 (project)" {
+	if got := permissionsRowsOnTab(a)[5]; got != "agent max concurrency        2 (project)" {
 		t.Errorf("row = %q", got)
 	}
 	if a.NoticeText() != "" {
@@ -3948,7 +3973,7 @@ func TestSettingsPicker_ConcurrencyShadowedGlobalWriteNotifies(t *testing.T) {
 	a := New(nil)
 	f := &fakeConcurrency{n: 6, source: "project", projectPath: "/p/.codemeld/settings.yaml", shadow: true}
 	openConcurrencyTab(t, a, f.seam())
-	field, target := openConcurrencyEditor(t, a, 1)
+	field, target := openConcurrencyEditor(t, a, 5)
 	target.SetCurrentOption(0)
 	field.SetText("2")
 	sendFieldKey(a, field, tcell.KeyEnter)
@@ -3959,7 +3984,649 @@ func TestSettingsPicker_ConcurrencyShadowedGlobalWriteNotifies(t *testing.T) {
 	if got := a.NoticeText(); got != want {
 		t.Errorf("notice = %q, want %q", got, want)
 	}
-	if got := permissionsRowsOnTab(a)[1]; got != "agent max concurrency   6 (project)" {
+	if got := permissionsRowsOnTab(a)[5]; got != "agent max concurrency        6 (project)" {
 		t.Errorf("row = %q, want the project value unchanged", got)
 	}
+}
+
+func openEverySettingsRow(a *App, mod func(*SessionSettings)) {
+	session := (&fakeRetention{days: 30}).seam()
+	session.HiddenEnv.Rows = hiddenEnvFixture
+	session.AgentMaxConcurrency = func() (int, string) { return 4, "default" }
+	session.IgnoredProjects = twoIgnoredProjects().seam()
+	session.SkillModels = everySkillModel().seam()
+	session.ProjectMode = (&fakeProjectMode{}).seam()
+	if mod != nil {
+		mod(&session)
+	}
+	a.openRouterSettings = maxPriceSettings(capsFixture()).seam()
+	a.openSettingsPicker(nil, SettingsDeps{
+		tab:      permTabIndexSettings,
+		Writable: WritableFolderDeps{List: func() WritableFoldersView { return WritableFoldersView{} }},
+		MCP:      MCPPageDeps{View: fixedMCPView(twoMCPRows())},
+	}, session)
+}
+
+func typeSettingsSearch(t *testing.T, a *App, text string) {
+	t.Helper()
+	pageRune(a, '/')
+	if a.app.GetFocus() != a.settingsPicker.search {
+		t.Fatal("/ did not focus the search field")
+	}
+	for _, r := range text {
+		pageRune(a, r)
+	}
+}
+
+func settingsScreenList(t *testing.T, a *App) (rows []string, highlighted, help string) {
+	t.Helper()
+	screen, lines := drawSettings(t, a, ' ')
+	for y := 3; y < 21; y++ {
+		text := strings.TrimSpace(strings.Trim(lines[y], "║"))
+		if strings.HasPrefix(text, "filter:") {
+			continue
+		}
+		if text == "" {
+			break
+		}
+		rows = append(rows, text)
+		_, style, _ := screen.Get(1, y)
+		if _, _, attrs := style.Decompose(); attrs&tcell.AttrReverse != 0 {
+			highlighted = text
+		}
+	}
+	return rows, highlighted, strings.TrimSpace(strings.Trim(lines[21], "║"))
+}
+
+func TestSettingsTab_ListsEveryRowWithValuesInOneColumn(t *testing.T) {
+	a := New(nil)
+	openEverySettingsRow(a, nil)
+	want := []string{
+		"openrouter attribution         on",
+		"openrouter data collection     allow",
+		"openrouter sort                default",
+		"openrouter models              3 configured ›",
+		"session retention (days)       30",
+		"MCP servers                    2 configured ›",
+		"hidden environment variables   3 hidden ›",
+		"agent max concurrency          4 (default)",
+		"ignored projects               2 ignored ›",
+		"Skill child agent models       3 set ›",
+		"default mode and lock          plan (project), not locked (local) ›",
+	}
+	rows, highlighted, help := settingsScreenList(t, a)
+	if !slices.Equal(rows, want) {
+		t.Fatalf("settings rows = %q, want %q", rows, want)
+	}
+	if highlighted != want[0] || help != helpAttribution {
+		t.Errorf("highlighted %q with help %q, want the attribution row", highlighted, help)
+	}
+	_, lines := drawSettings(t, a, ' ')
+	if !strings.Contains(lines[3], "filter: ") {
+		t.Errorf("row above the list = %q, want the search field", lines[3])
+	}
+	if want := "tab switch   search /   change enter   esc close"; !strings.Contains(lines[22], want) {
+		t.Errorf("footer = %q, want %q", lines[22], want)
+	}
+	a.stepSettingsTab(1)
+	if _, lines = drawSettings(t, a, ' '); !strings.Contains(lines[3], "commands and tools   0 grants ›") {
+		t.Errorf("row under the tab bar on the permissions tab = %q, want the list with no search field", lines[3])
+	}
+	if want := "tab switch   open enter   esc close"; !strings.Contains(lines[22], want) {
+		t.Errorf("permissions tab footer = %q, want %q", lines[22], want)
+	}
+}
+
+func TestSettingsSearch_NarrowsTheListIgnoringCase(t *testing.T) {
+	a := New(nil)
+	openEverySettingsRow(a, nil)
+	typeSettingsSearch(t, a, "SORT")
+	if rows, highlighted, help := settingsScreenList(t, a); !slices.Equal(rows, []string{"openrouter sort                default"}) || highlighted != rows[0] || help != sortHelpDefault {
+		t.Fatalf("SORT shows %q, highlighted %q, help %q; want only the sort row", rows, highlighted, help)
+	}
+
+	a.settingsPicker.search.SetText("mcp")
+	if rows, _, _ := settingsScreenList(t, a); !slices.Equal(rows, []string{"MCP servers                    2 configured ›"}) {
+		t.Fatalf("mcp shows %q, want only the MCP servers row", rows)
+	}
+
+	a.settingsPicker.search.SetText("openrouter")
+	want := []string{
+		"openrouter attribution         on",
+		"openrouter data collection     allow",
+		"openrouter sort                default",
+		"openrouter models              3 configured ›",
+	}
+	for _, step := range []struct {
+		key tcell.Key
+		row int
+	}{
+		{tcell.KeyDown, 1},
+		{tcell.KeyUp, 0},
+		{tcell.KeyPgDn, 3},
+		{tcell.KeyPgUp, 0},
+		{tcell.KeyLeft, 0},
+		{tcell.KeyRight, 0},
+		{tcell.KeyDown, 1},
+	} {
+		drawSettings(t, a, ' ')
+		sendFocusedKey(a, keyEv(step.key))
+		rows, highlighted, help := settingsScreenList(t, a)
+		if !slices.Equal(rows, want) || highlighted != want[step.row] {
+			t.Fatalf("after %s: rows %q, highlighted %q; want the openrouter rows on %q", tcell.KeyNames[step.key], rows, highlighted, want[step.row])
+		}
+		if wantHelp := []string{helpAttribution, helpDataCollection, sortHelpDefault, helpModels}[step.row]; help != wantHelp {
+			t.Errorf("after %s: help = %q, want %q", tcell.KeyNames[step.key], help, wantHelp)
+		}
+		if a.app.GetFocus() != a.settingsPicker.search {
+			t.Fatalf("%s left the search field", tcell.KeyNames[step.key])
+		}
+	}
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	if a.app.GetFocus() != a.settingsPicker.list || a.settingsPicker.search.GetText() != "openrouter" {
+		t.Fatal("Enter in the search field did not return to the filtered list")
+	}
+}
+
+func TestSettingsSearch_NoMatchShowsAnInertRow(t *testing.T) {
+	a := New(nil)
+	f := &fakeOpenRouterSettings{on: true, dc: "allow", sort: "default"}
+	openSettingsTab(a, f)
+	typeSettingsSearch(t, a, "zzz")
+	if rows, _, help := settingsScreenList(t, a); !slices.Equal(rows, []string{"(no matching settings)"}) || help != "" {
+		t.Fatalf("rows = %q, help %q; want only the placeholder", rows, help)
+	}
+	pages := a.pages.GetPageCount()
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	if len(f.wrote) != 0 || a.pages.GetPageCount() != pages || a.settingsPicker.search.GetText() != "zzz" {
+		t.Fatalf("Enter on the placeholder wrote %q or opened a page", f.wrote)
+	}
+}
+
+func TestSettingsSearch_EnterActsOnTheHighlightedRow(t *testing.T) {
+	a := New(nil)
+	f := &fakeOpenRouterSettings{on: true, dc: "allow", sort: "default"}
+	openSettingsTab(a, f)
+	typeSettingsSearch(t, a, "sort")
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	for _, want := range []string{"throughput", "best value"} {
+		sendFocusedKey(a, keyEv(tcell.KeyEnter))
+		if rows, highlighted, _ := settingsScreenList(t, a); len(rows) != 1 || highlighted != "openrouter sort              "+want {
+			t.Fatalf("rows = %q, highlighted %q, want the sort row on %s", rows, highlighted, want)
+		}
+	}
+	if want := []string{"sort=throughput", "sort=best_value"}; !slices.Equal(f.wrote, want) {
+		t.Fatalf("writes = %q, want %q", f.wrote, want)
+	}
+
+	a = New(nil)
+	r := &fakeRetention{days: 30}
+	openRetentionTab(t, a, r)
+	typeSettingsSearch(t, a, "tion")
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	pressEnterOnRow(t, a, 2)
+	a.settingsPicker.retention.SetText("45")
+	sendFocusedKey(a, keyEv(tcell.KeyEnter))
+	if rows, highlighted, help := settingsScreenList(t, a); len(rows) != 3 || highlighted != "session retention (days)     45" || help != helpRetention {
+		t.Fatalf("after the change: rows %q, highlighted %q, help %q; want the retention row among the three matches", rows, highlighted, help)
+	}
+	if !slices.Equal(r.wrote, []int{45}) {
+		t.Fatalf("retention writes = %v, want [45]", r.wrote)
+	}
+}
+
+func TestSettingsSearch_OpeningAPageClearsItAndEscReturnsToTheRow(t *testing.T) {
+	for _, tc := range []struct{ label, page string }{
+		{"openrouter models", openRouterModelsPage},
+		{"MCP servers", settingsMCPPage},
+		{"hidden environment variables", settingsHiddenEnvPage},
+		{"ignored projects", settingsIgnoredProjectsPage},
+		{"Skill child agent models", settingsSkillModelsPage},
+	} {
+		for _, hidden := range []bool{true, false} {
+			if !hidden && tc.page == settingsHiddenEnvPage {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, hidden env %t", tc.label, hidden), func(t *testing.T) {
+				a := New(nil)
+				openEverySettingsRow(a, func(s *SessionSettings) {
+					if !hidden {
+						s.HiddenEnv.Rows = nil
+					}
+				})
+				all, _, _ := settingsScreenList(t, a)
+				typeSettingsSearch(t, a, "s")
+				sendFocusedKey(a, keyEv(tcell.KeyEnter))
+				filtered := permissionsRowsOnTab(a)
+				i := slices.IndexFunc(filtered, func(row string) bool { return strings.HasPrefix(row, tc.label) })
+				if i < 0 || len(filtered) >= len(all) {
+					t.Fatalf("filtered rows = %q, want fewer than %d with %q among them", filtered, len(all), tc.label)
+				}
+				a.settingsPicker.list.SetCurrentItem(i)
+				sendFocusedKey(a, keyEv(tcell.KeyEnter))
+				if !a.pages.HasPage(tc.page) || a.app.GetFocus() == a.settingsPicker.list {
+					t.Fatal("Enter did not open and focus the page")
+				}
+				if got := a.settingsPicker.search.GetText(); got != "" {
+					t.Errorf("search = %q with the page open, want it cleared", got)
+				}
+				a.HandleEsc()
+				if a.pages.HasPage(tc.page) || !a.settingsPickerOpen || a.app.GetFocus() != a.settingsPicker.list {
+					t.Fatal("Esc did not close the page back to the focused list")
+				}
+				rows, highlighted, _ := settingsScreenList(t, a)
+				if !slices.Equal(rows, all) || !strings.HasPrefix(highlighted, tc.label) {
+					t.Fatalf("after Esc: rows %q, highlighted %q; want the full list on %q", rows, highlighted, tc.label)
+				}
+			})
+		}
+	}
+}
+
+func TestSettingsSearch_EscClearsItBeforeClosingSettings(t *testing.T) {
+	for _, fromList := range []bool{false, true} {
+		t.Run(fmt.Sprintf("from list %t", fromList), func(t *testing.T) {
+			a := New(nil)
+			openRetentionTab(t, a, &fakeRetention{days: 30})
+			pp := a.settingsPicker
+			typeSettingsSearch(t, a, "retention")
+			if fromList {
+				sendFocusedKey(a, keyEv(tcell.KeyEnter))
+				sendFocusedKey(a, keyEv(tcell.KeyEnter))
+				if a.app.GetFocus() != pp.retention {
+					t.Fatal("Enter on the retention row opened no dialog")
+				}
+				a.HandleEsc()
+				if a.pages.HasPage(settingsDeletePage) || pp.search.GetText() != "retention" || a.app.GetFocus() != pp.list {
+					t.Fatal("Esc with the dialog open did not close only the dialog")
+				}
+			}
+			a.HandleEsc()
+			if !a.settingsPickerOpen || pp.search.GetText() != "" || a.app.GetFocus() != pp.list {
+				t.Fatal("Esc did not clear the search and focus the list with /settings open")
+			}
+			assertRows(t, a, permTabIndexSettings, defaultSettingsRows("session retention (days)     30"))
+			a.HandleEsc()
+			if a.settingsPickerOpen || a.pages.HasPage(settingsPickerPage) {
+				t.Fatal("a second Esc did not close /settings")
+			}
+		})
+	}
+}
+
+func TestSettingsSearch_SwitchingTabClearsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		text     string
+		fromList bool
+		key      tcell.Key
+		tab      int
+	}{
+		{"Tab in the field", "sort", false, tcell.KeyTab, 0},
+		{"Tab in the empty field", "", false, tcell.KeyTab, 0},
+		{"Tab on the list", "sort", true, tcell.KeyTab, 0},
+		{"Left on the list", "sort", true, tcell.KeyLeft, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(nil)
+			openSettingsTab(a, nil)
+			pp := a.settingsPicker
+			typeSettingsSearch(t, a, tc.text)
+			if tc.fromList {
+				sendFocusedKey(a, keyEv(tcell.KeyEnter))
+			}
+			sendFocusedKey(a, keyEv(tc.key))
+			if pp.activeTab != tc.tab || pp.search.GetText() != "" || a.app.GetFocus() != pp.list {
+				t.Fatalf("tab %d, search %q; want tab %d with the search cleared and the list focused", pp.activeTab, pp.search.GetText(), tc.tab)
+			}
+			pageRune(a, '/')
+			if a.app.GetFocus() != pp.list {
+				t.Fatal("/ on the permissions tab moved focus off the list")
+			}
+			a.ShowSettingsTabForTest()
+			assertRows(t, a, permTabIndexSettings, defaultSettingsRows())
+		})
+	}
+}
+
+func TestSettingsSearch_ClickOnTheFieldFocusesTheList(t *testing.T) {
+	a := New(nil)
+	openSettingsTab(a, nil)
+	typeSettingsSearch(t, a, "sort")
+	drawPrimitive(t, a.pages, 80, 24)
+	x, y, _, _ := a.settingsPicker.search.GetRect()
+	clickPages(a, x+9, y)
+	if a.app.GetFocus() != a.settingsPicker.list {
+		t.Fatalf("focus after a click on the search field = %T, want the list", a.app.GetFocus())
+	}
+}
+
+func grantsFixture() []PermissionRow {
+	return append(unlayeredPermissionRows(permissionsUnorderedFixture()), localFolderRow)
+}
+
+func TestPermissionsTab_ListsItsRowsWithValuesInOneColumn(t *testing.T) {
+	for _, writable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("writable %t", writable), func(t *testing.T) {
+			a := New(nil)
+			openWritableFolders(a, grantsFixture(), &writableFake{view: WritableFoldersView{Rows: []WritableFolderRow{{Entry: "/p"}, {Entry: "/q"}}}}, func(d *SettingsDeps) {
+				if !writable {
+					d.Writable.List = nil
+				}
+			})
+			want := []string{
+				"commands and tools   3 grants ›",
+				"folders              4 grants ›",
+				"project hosts        3 grants ›",
+			}
+			if writable {
+				want = append(want, "writable folders     2 listed ›")
+			}
+			for i, help := range []string{helpCommands, helpFolders, helpHosts} {
+				rows, highlighted, gotHelp := settingsScreenList(t, a)
+				if !slices.Equal(rows, want) || highlighted != want[i] || gotHelp != help {
+					t.Fatalf("rows %q, highlighted %q, help %q; want %q on row %d with help %q", rows, highlighted, gotHelp, want, i, help)
+				}
+				sendFocusedKey(a, keyEv(tcell.KeyDown))
+			}
+			_, lines := drawSettings(t, a, ' ')
+			if got := strings.TrimSpace(strings.Trim(lines[1], "║")); got != "permissions │ settings" {
+				t.Errorf("tab bar = %q, want both tabs", got)
+			}
+			if got := strings.TrimSpace(strings.Trim(lines[22], "║")); got != "tab switch   open enter   esc close" {
+				t.Errorf("footer = %q", got)
+			}
+		})
+	}
+}
+
+func TestPermissionsArea_OpensItsGrantsAndKeepsTheTab(t *testing.T) {
+	for _, tc := range []struct {
+		row  int
+		bar  string
+		want []string
+	}{
+		{0, "permissions › commands and tools", []string{
+			"allow the grep tool — globally",
+			"run apt update — globally",
+			"run zsh lint — globally",
+			"run outside the sandbox: these commands skip the sandbox; Build still asks,",
+			"Auto edits does not",
+			"mise run check",
+		}},
+		{1, "permissions › folders", wantUnorderedRowsByArea()[1]},
+		{2, "permissions › project hosts", wantUnorderedRowsByArea()[2]},
+	} {
+		t.Run(tc.bar, func(t *testing.T) {
+			a := New(nil)
+			a.openSettingsPicker(unlayeredPermissionRows(permissionsUnorderedFixture()), SettingsDeps{
+				Outside: OutsideCommandDeps{List: func() ([]WritableFolderRow, string) {
+					return []WritableFolderRow{{Entry: "mise run check"}}, ""
+				}},
+			}, SessionSettings{})
+			before, _, _ := settingsScreenList(t, a)
+			for range tc.row {
+				sendFocusedKey(a, keyEv(tcell.KeyDown))
+			}
+			sendFocusedKey(a, keyEv(tcell.KeyEnter))
+			for _, key := range []tcell.Key{tcell.KeyEnter, tcell.KeyTab, tcell.KeyLeft, tcell.KeyRight} {
+				sendFocusedKey(a, keyEv(key))
+				rows, highlighted, help := settingsScreenList(t, a)
+				if !slices.Equal(rows, tc.want) || highlighted != tc.want[0] || help != "" {
+					t.Fatalf("after %s: rows %q, highlighted %q, help %q; want %q on the first row", tcell.KeyNames[key], rows, highlighted, help, tc.want)
+				}
+				_, lines := drawSettings(t, a, ' ')
+				if got := strings.TrimSpace(strings.Trim(lines[1], "║")); got != tc.bar {
+					t.Fatalf("after %s: tab-bar row = %q, want %q", tcell.KeyNames[key], got, tc.bar)
+				}
+				if got := strings.TrimSpace(strings.Trim(lines[22], "║")); got != "revoke r   toggle enter   esc back" {
+					t.Fatalf("after %s: footer = %q", tcell.KeyNames[key], got)
+				}
+			}
+
+			a.HandleEsc()
+			rows, highlighted, help := settingsScreenList(t, a)
+			if !slices.Equal(rows, before) || highlighted != before[tc.row] || help != []string{helpCommands, helpFolders, helpHosts}[tc.row] {
+				t.Fatalf("after Esc: rows %q, highlighted %q, help %q; want the permissions tab on %q", rows, highlighted, help, before[tc.row])
+			}
+			_, lines := drawSettings(t, a, ' ')
+			if !strings.Contains(lines[1], "permissions │ settings") || !strings.Contains(lines[22], "tab switch   open enter   esc close") {
+				t.Fatalf("after Esc: tab bar %q, footer %q", lines[1], lines[22])
+			}
+		})
+	}
+}
+
+func TestPermissionsArea_EscClosesTheConfirmThenTheAreaThenSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		area  int
+		row   int
+		key   rune
+		after string
+	}{
+		{"revoke", areaFolders, 0, 'r', "folders              1 grants ›"},
+		{"share", areaFolders, 0, 's', "folders              2 grants ›"},
+		{"remove outside entry", areaCommands, 2, 'r', "commands and tools   1 grants ›"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []PermissionRow{localFolderRow, sessionRow, globalRow}
+			outside := []WritableFolderRow{{Entry: "mise run check"}}
+			var done []string
+			a := New(nil)
+			a.openSettingsPicker(rows, SettingsDeps{
+				Rows: func() []PermissionRow { return rows },
+				Revoke: func(row PermissionRow) {
+					done = append(done, "revoke")
+					rows = slices.DeleteFunc(slices.Clone(rows), func(r PermissionRow) bool { return r == row })
+				},
+				Share: func(PermissionRow) ShareResult {
+					done = append(done, "share")
+					return ShareResult{}
+				},
+				Approved: true,
+				Outside: OutsideCommandDeps{
+					List: func() ([]WritableFolderRow, string) { return outside, "" },
+					Remove: func(string) string {
+						done = append(done, "remove outside entry")
+						outside = nil
+						return ""
+					},
+				},
+			}, SessionSettings{})
+			pp := a.settingsPicker
+			openArea(a, tc.area)
+			listed := permissionsRowsOnTab(a)
+			pp.list.SetCurrentItem(tc.row)
+
+			pageRune(a, tc.key)
+			if !a.pages.HasPage(settingsDeletePage) {
+				t.Fatalf("%c opened no confirm", tc.key)
+			}
+			a.HandleEsc()
+			if a.pages.HasPage(settingsDeletePage) || len(done) != 0 || a.app.GetFocus() != pp.list || !slices.Equal(permissionsRowsOnTab(a), listed) {
+				t.Fatalf("Esc on the confirm: calls %q, rows %q; want only the confirm closed", done, permissionsRowsOnTab(a))
+			}
+
+			pageRune(a, tc.key)
+			sendFocusedKey(a, keyEv(tcell.KeyEnter))
+			if !slices.Equal(done, []string{tc.name}) {
+				t.Fatalf("confirming called %q, want %q once", done, tc.name)
+			}
+			a.HandleEsc()
+			if _, highlighted, _ := settingsScreenList(t, a); highlighted != tc.after || a.app.GetFocus() != pp.list {
+				t.Fatalf("after Esc from the area: highlighted %q, want %q with the list focused", highlighted, tc.after)
+			}
+			a.HandleEsc()
+			if a.settingsPickerOpen || a.pages.HasPage(settingsPickerPage) {
+				t.Fatal("Esc on the permissions tab did not close /settings")
+			}
+		})
+	}
+}
+
+type fakeProjectMode struct{ wrote []string }
+
+func (f *fakeProjectMode) seam() ProjectModeSettings {
+	record := func(key string, value any, local bool) string {
+		f.wrote = append(f.wrote, fmt.Sprintf("%s=%v local=%t", key, value, local))
+		return "saved " + key
+	}
+	return ProjectModeSettings{
+		Default: "plan", DefaultSource: "project", LockedSource: "local",
+		SetDefault: func(mode string, local bool) string { return record("default", mode, local) },
+		SetLocked:  func(locked, local bool) string { return record("locked", locked, local) },
+	}
+}
+
+func openProjectModeChoices(t *testing.T, approved bool) (*App, *fakeProjectMode) {
+	t.Helper()
+	f := &fakeProjectMode{}
+	a := New(nil)
+	picker := WithProjectMode(NewSettingsPicker(a, OpenRouterSettings{}, SessionSettings{}), f.seam())
+	picker.Present(nil, SettingsDeps{tab: permTabIndexSettings, Approved: approved})
+	pressEnterOnRow(t, a, 5)
+	if !a.pages.HasPage(settingsDeletePage) || a.app.GetFocus() == a.settingsPicker.list {
+		t.Fatal("Enter on the mode row did not open and focus its choices")
+	}
+	return a, f
+}
+
+func TestSettingsPicker_ProjectModeRowShowsBothValuesAndTheirSources(t *testing.T) {
+	for _, tc := range []struct {
+		mode ProjectModeSettings
+		want string
+	}{
+		{ProjectModeSettings{Default: "build", DefaultSource: "default", LockedSource: "default"}, "build (default), not locked (default) ›"},
+		{ProjectModeSettings{Default: "auto_edits", DefaultSource: "project", LockedSource: "local"}, "auto-edits (project), not locked (local) ›"},
+		{ProjectModeSettings{Default: "plan", DefaultSource: "global", Locked: true, LockedSource: "project"}, "plan (global), locked (project) ›"},
+	} {
+		a := New(nil)
+		tc.mode.SetDefault = func(string, bool) string { return "" }
+		a.openSettingsPicker(nil, SettingsDeps{tab: permTabIndexSettings}, SessionSettings{ProjectMode: tc.mode})
+		a.settingsPicker.list.SetCurrentItem(5)
+		_, highlighted, help := settingsScreenList(t, a)
+		if want := "default mode and lock        " + tc.want; highlighted != want {
+			t.Errorf("row = %q, want %q", highlighted, want)
+		}
+		if want := "Mode codemeld starts in, and whether it is locked; Enter changes them"; help != want {
+			t.Errorf("help = %q, want %q", help, want)
+		}
+	}
+}
+
+func TestSettingsPicker_ProjectModeChoicesNameTheFileOfEachValue(t *testing.T) {
+	long := "/home/someone/" + strings.Repeat("a-long-folder/", 8) + ".codemeld/settings.local.yaml"
+	for _, tc := range []struct {
+		mode ProjectModeSettings
+		want []string
+	}{
+		{ProjectModeSettings{Default: "build", DefaultSource: "default", LockedSource: "default"},
+			[]string{"now build: default, set in no file", "now not locked: default, set in no file"}},
+		{ProjectModeSettings{Default: "auto_edits", DefaultSource: "project", DefaultFile: "/p/.codemeld/settings.yaml", LockedSource: "local", LockedFile: long},
+			[]string{"now auto-edits: project, /p/.codemeld/settings.yaml", "now not locked: local, " + long}},
+	} {
+		a := New(nil)
+		tc.mode.SetDefault = func(string, bool) string { return "" }
+		a.openSettingsPicker(nil, SettingsDeps{tab: permTabIndexSettings}, SessionSettings{ProjectMode: tc.mode})
+		pressEnterOnRow(t, a, 5)
+		_, lines := drawSettings(t, a, ' ')
+		screen := withoutSpaces(strings.Join(lines, "\n"))
+		for _, want := range append(tc.want, "do not lock the mode", "save local l   esc back") {
+			if !strings.Contains(screen, withoutSpaces(want)) {
+				t.Errorf("screen lacks %q:\n%s", want, strings.Join(lines, "\n"))
+			}
+		}
+	}
+}
+
+func TestSettingsPicker_ProjectModeSavesTheChosenValueToTheChosenFile(t *testing.T) {
+	for i, choice := range []struct{ label, write string }{
+		{"start in plan", "default=plan"},
+		{"start in build", "default=build"},
+		{"start in auto-edits", "default=auto_edits"},
+		{"lock the mode", "locked=true"},
+		{"do not lock the mode", "locked=false"},
+	} {
+		for _, local := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, local %t", choice.label, local), func(t *testing.T) {
+				a, f := openProjectModeChoices(t, true)
+				_, lines := drawSettings(t, a, ' ')
+				screen := strings.Join(lines, "\n")
+				for _, want := range []string{
+					choice.label, "save shared a   save local l   esc back",
+					"changes apply at the next launch; settings.local.yaml wins over settings.yaml",
+				} {
+					if !strings.Contains(screen, want) {
+						t.Fatalf("screen lacks %q:\n%s", want, screen)
+					}
+				}
+				for range i {
+					sendFocusedKey(a, keyEv(tcell.KeyDown))
+				}
+				if local {
+					pageRune(a, 'l')
+				} else {
+					pageRune(a, 'a')
+					modal, ok := a.pages.GetPage(settingsDeletePage).(*tview.Modal)
+					if !ok || len(f.wrote) != 0 {
+						t.Fatalf("a wrote %q before a confirmation was answered", f.wrote)
+					}
+					text := withoutSpaces(modalScreenText(t, modal))
+					for _, want := range []string{"Save for the team: " + choice.label + "?", ".codemeld/settings.yaml", "applies at the next launch"} {
+						if !strings.Contains(text, withoutSpaces(want)) {
+							t.Fatalf("confirmation %q lacks %q", text, want)
+						}
+					}
+					keyModal(a, modal, tcell.KeyEnter)
+				}
+				if want := []string{fmt.Sprintf("%s local=%t", choice.write, local)}; !slices.Equal(f.wrote, want) {
+					t.Fatalf("writes = %q, want %q", f.wrote, want)
+				}
+				if got, want := a.NoticeText(), "saved "+strings.Split(choice.write, "=")[0]; got != want {
+					t.Errorf("notice = %q, want %q", got, want)
+				}
+				if a.pages.HasPage(settingsDeletePage) || a.app.GetFocus() != a.settingsPicker.list {
+					t.Error("saving did not return to the settings list")
+				}
+			})
+		}
+	}
+}
+
+func TestSettingsPicker_ProjectModeDeclinedOrUnapprovedWritesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		back func(a *App)
+	}{
+		{"esc on the choices", func(a *App) { a.HandleEsc() }},
+		{"esc on the confirmation", func(a *App) { pageRune(a, 'a'); a.HandleEsc() }},
+		{"cancel on the confirmation", func(a *App) {
+			pageRune(a, 'a')
+			keyModal(a, a.pages.GetPage(settingsDeletePage).(*tview.Modal), tcell.KeyRight, tcell.KeyEnter)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, f := openProjectModeChoices(t, true)
+			tc.back(a)
+			if len(f.wrote) != 0 || a.NoticeText() != "" {
+				t.Fatalf("writes = %q, notice = %q; want none", f.wrote, a.NoticeText())
+			}
+			if !a.settingsPickerOpen || a.pages.HasPage(settingsDeletePage) || a.app.GetFocus() != a.settingsPicker.list {
+				t.Fatal("did not return to the settings list")
+			}
+		})
+	}
+	t.Run("unapproved project", func(t *testing.T) {
+		a, f := openProjectModeChoices(t, false)
+		pageRune(a, 'a')
+		if _, asked := a.pages.GetPage(settingsDeletePage).(*tview.Modal); asked || len(f.wrote) != 0 {
+			t.Fatalf("a in an unapproved project asked = %t, wrote %q; want neither", asked, f.wrote)
+		}
+		_, lines := drawSettings(t, a, ' ')
+		if screen := strings.Join(lines, "\n"); strings.Contains(screen, "save shared") || !strings.Contains(screen, "save local l   esc back") {
+			t.Fatalf("footer offers the shared file in an unapproved project:\n%s", screen)
+		}
+	})
 }

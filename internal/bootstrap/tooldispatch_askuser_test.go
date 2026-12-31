@@ -49,9 +49,9 @@ func TestProductionDispatcher_AskUserReturnsTheSubmittedAnswersAsTheToolResult(t
 		t.Fatalf("form mounts = %d, want 1", asker.callCount())
 	}
 	if got := asker.req.Questions; len(got) != 2 ||
-		got[0].ID != "storage" || got[0].MultiSelect || got[0].AllowCustom ||
+		got[0].ID != "storage" || got[0].MultiSelect || !got[0].AllowCustom ||
 		got[1].ID != "targets" || !got[1].MultiSelect || !got[1].AllowCustom {
-		t.Errorf("decoded questions = %+v, want both questions with their declared response modes", got)
+		t.Errorf("decoded questions = %+v, want both questions with their declared multi_select and typed answers enabled", got)
 	}
 }
 
@@ -405,8 +405,8 @@ func TestProductionDispatcher_AskUserWaitsOnTheTurnsOwnContext(t *testing.T) {
 	}
 }
 
-func TestProductionDispatcher_AskUserKeepsExplicitlyFalseResponseModes(t *testing.T) {
-	args := `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"multi_select":false,"allow_custom":false}]}`
+func TestProductionDispatcher_AskUserKeepsAnExplicitlyFalseMultiSelect(t *testing.T) {
+	args := `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"multi_select":false}]}`
 
 	asker := &fakeQuestionAsker{}
 	d := dispatcherFor(t, tools.NewRegistry(), &fakeDispatchRunner{}, &recordingAuthorizer{decision: allow()})
@@ -416,10 +416,10 @@ func TestProductionDispatcher_AskUserKeepsExplicitlyFalseResponseModes(t *testin
 		t.Fatalf("Dispatch error = %v, want nil", err)
 	}
 	if asker.callCount() != 1 {
-		t.Fatalf("form mounts = %d, want 1 (explicit false is a valid response mode)", asker.callCount())
+		t.Fatalf("form mounts = %d, want 1 (explicit false is valid)", asker.callCount())
 	}
-	if got := asker.req.Questions[0]; got.MultiSelect || got.AllowCustom {
-		t.Errorf("decoded response modes = %+v, want both false: a question sent as single-select must not become multi-select", got)
+	if got := asker.req.Questions[0]; got.MultiSelect || !got.AllowCustom {
+		t.Errorf("decoded question = %+v, want single-select with typed answers enabled", got)
 	}
 }
 
@@ -462,7 +462,7 @@ func TestProductionDispatcher_AskUserInvalidPayloadsNeverMountTheForm(t *testing
 		{"wrong-case prompt", `{"questions":[{"id":"a","Prompt":"p","options":[{"label":"x"}]}]}`, `question "a": unknown fields: 1`},
 		{"wrong-case options", `{"questions":[{"id":"a","prompt":"p","Options":["x"]}]}`, `question "a": unknown fields: 1`},
 		{"wrong-case multi_select", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"Multi_Select":true}]}`, `question "a": unknown fields: 1`},
-		{"wrong-case allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"Allow_Custom":true}]}`, `question "a": unknown fields: 1`},
+		{"wrong-case allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"Allow_Custom":true}]}`, `question "a": unknown fields: 1 (allowed: id, prompt, context, options, multi_select)`},
 		{"no questions", `{"questions":[]}`, `missing "questions"`},
 		{"missing questions key", `{}`, `missing "questions"`},
 		// null takes its own conversion path per target type: into a map or slice it leaves
@@ -488,8 +488,11 @@ func TestProductionDispatcher_AskUserInvalidPayloadsNeverMountTheForm(t *testing
 		{"trailing garbage", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}]}]} nope`, "trailing content"},
 		{"null multi_select", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"multi_select":null}]}`, `question "a": "multi_select" must be true or false`},
 		{"string multi_select", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"multi_select":"true"}]}`, `question "a": "multi_select" must be true or false`},
-		{"null allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":null}]}`, `question "a": "allow_custom" must be true or false`},
-		{"numeric allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":1}]}`, `question "a": "allow_custom" must be true or false`},
+		{"true allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":true}]}`, `question "a": unknown fields: 1 (allowed: id, prompt, context, options, multi_select)`},
+		{"false allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":false}]}`, `question "a": unknown fields: 1 (allowed: id, prompt, context, options, multi_select)`},
+		{"null allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":null}]}`, `question "a": unknown fields: 1 (allowed: id, prompt, context, options, multi_select)`},
+		{"numeric allow_custom", `{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":1}]}`, `question "a": unknown fields: 1 (allowed: id, prompt, context, options, multi_select)`},
+		{"allow_custom in a later question", `{"questions":[{"id":"b","prompt":"p","options":[{"label":"x"}]},{"id":"a","prompt":"p","options":[{"label":"x"}],"allow_custom":true}]}`, `question "a": unknown fields: 1 (allowed: id, prompt, context, options, multi_select)`},
 		{"questions is not an array", `{"questions":{"id":"a"}}`, `"questions" must be an array of question objects`},
 		{"question is not an object", `{"questions":["a"]}`, `question 0: must be a JSON object`},
 		{"id is not a string", `{"questions":[{"id":5,"prompt":"p","options":[{"label":"x"}]}]}`, `question 0: "id" must be a string`},
@@ -600,7 +603,7 @@ func TestDecodeAskUserRequest_ArgumentErrorsLocateEveryViolation(t *testing.T) {
 			"unknown field, bad flag and repeated option in one question",
 			`{"questions":[{"id":"a","prompt":"p","options":[{"label":"x"},{"label":"x"}],"multi_select":"yes","style":"grid"}]}`,
 			`invalid ask_user arguments: question "a": unknown fields: 1 ` +
-				`(allowed: id, prompt, context, options, multi_select, allow_custom); ` +
+				`(allowed: id, prompt, context, options, multi_select); ` +
 				`question "a": "multi_select" must be true or false; question "a" option 1: repeats the label of option 0`,
 		},
 		{
@@ -693,8 +696,13 @@ func TestProductionDispatcher_AskUserAcceptsTheAdvertisedMaxima(t *testing.T) {
 	if got[0].Options[0] != atBound {
 		t.Errorf("a %d-rune option was altered or dropped", provider.MaxAskUserTextRunes)
 	}
-	if got[0].MultiSelect || got[0].AllowCustom {
-		t.Error("omitted response-mode fields did not default to false")
+	if got[0].MultiSelect {
+		t.Error("an omitted multi_select did not default to false")
+	}
+	for i, q := range got {
+		if !q.AllowCustom {
+			t.Errorf("question %d does not enable a typed answer", i)
+		}
 	}
 }
 

@@ -53,7 +53,7 @@
       "description": "Whether outbound OpenRouter chat-completion requests identify codemeld via the HTTP-Referer, X-Title, and X-OpenRouter-Categories headers. Defaults to true when omitted, is global-only (a per-project settings file carrying it fails to load), and affects no other provider. The /settings overlay toggles it."
     },
     "system_one": {
-      "enum": ["off", "openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1"],
+      "enum": ["off", "openrouter:typesafe/jev-1.13", "venice:jev-latest", "openrouter:liquid/d1.3", "openrouter:liquid/d1"],
       "description": "Which validated System One model checks otherwise-prompted shell commands for read-only use, written <provider>:<model id>, or off. Defaults to off when omitted and is global-only (a per-project settings file carrying it fails to load). The value openrouter:liquid/d1 is accepted only so that older settings files still load; no check runs with it. The /systemone command shows and changes it."
     },
     "skill_child_models": {

@@ -163,7 +163,7 @@ func ParseEntry(raw map[string]any, filePath string, index int) (PermissionEntry
 		if isCompoundSubject(subject) {
 			// A generalized compound subject pins programs, operators, and the
 			// non-widened arguments; its argument_hash already hashes that pinned encoding (checked
-			// above). It must decode cleanly — a malformed or destructive-program generalized subject
+			// above). It must decode cleanly — a malformed generalized subject
 			// is rejected at load rather than ever matching (fail closed) — and it must NOT be run
 			// through literal canonicalization, which would mangle the encoding's operators and `:*`
 			// wildcards.

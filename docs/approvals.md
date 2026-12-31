@@ -11,13 +11,14 @@ checks off.
 ## Modes
 
 A mode sets how much the agent may do before it stops to ask. It never replaces the permission
-checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
+checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab, unless the project
+[locks the mode](#default-mode-and-lock).
 
 | Mode | Reads | Changes through codemeld's own tools | Shell commands |
 |---|---|---|---|
 | **Plan** | Allowed | Refused without a prompt. Write tools are not offered to the model; `web_search` and `web_fetch` are, when web research is on, and ask unless that tool is already allowed for that host (an unapproved project [blocks `web_search`](#web-access) instead); some requests (an unusual port, a redirect that changes scheme or port) ask again. [MCP servers](mcp.md#modes) are the exception: approved ones start in every mode, local ones unconfined, and tools of a server you enabled for Plan can make changes, each call asked or covered by a saved grant. | Sandboxed where available (your files are never changed and network goes only through codemeld's [proxy](#sandboxed-network), approved per destination; commands may write a private temp folder; cleanup is attempted, but the folder may remain); elsewhere only read-only commands run: proven read-only by codemeld's rules, or, with the opt-in [System One check](system-one.md), judged read-only by a model for one run |
 | **Build** (default) | Allowed | Asked, unless a saved approval covers the request | Sandboxed where available, with Auto edits' reach for files, [history stores](#history-stores) and network; asked unless read-only or already approved, as without the sandbox |
-| **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
+| **Auto edits** | Allowed | Create, edit, make-folder and move inside the project run without asking; with the sandbox on, no settings file broken and the project's settings admitted by [project approval](#project-approval-for-cloned-repositories) at launch, so do create, edit and make-folder in a declared writable folder, the folder itself included, and a move with each end inside the project or a declared writable folder, but not a move of the declared folder itself; with the sandbox on and no settings file broken, so does a delete inside the project or a declared writable folder, and so does a [version-control write action](#vcs-write-actions) from a product-authored template; other calls follow the ordinary rules, including saved grants, declared scopes and open reads | Sandboxed where available, and then run without asking, except while a settings file is broken; a command you saved to [always run outside the sandbox](#outside-sandbox-commands) runs there, also without asking; network goes through codemeld's [proxy](#sandboxed-network), approved per destination, or through a [direct connection](#connect-grants) a connect grant or the connect prompt allows or to a loopback TCP endpoint the command bound itself; a history rewrite runs but cannot write the [protected history stores](#history-stores); elsewhere as in Build, plus the project's `declared_commands` |
 
 - Auto edits approves only a target that is inside the project after symlinks are resolved, apart
   from the declared folders in [Writing outside the project](#writing-outside-the-project). A move
@@ -35,6 +36,32 @@ checks. Switch with `/mode <plan|build|auto-edits>` or shift+tab.
   effect from the next tool call.
 - A tool call keeps the mode it started with until it finishes, including every stage of a shell
   command. A mode switch applies to later calls.
+
+### Default mode and lock
+
+Two settings control the mode a project starts in:
+
+- `mode.default` is the mode codemeld starts in: `plan`, `build` or `auto_edits`. Without it,
+  codemeld starts in Build. A resumed session starts in it too, not in the mode it was last in.
+- `mode.locked: true` keeps the session in that mode: `/mode` and shift+tab refuse to switch.
+
+Both can be set in the project's shared `.codemeld/settings.yaml` and in your own
+`.codemeld/settings.local.yaml`. Each key is looked up separately: your local file wins over the
+shared file, and the shared file wins over the global settings file. So when the shared file locks
+the mode, `mode.locked: false` in your local file unlocks it for you. In an
+[unapproved project](#project-approval-for-cloned-repositories), codemeld ignores both project files.
+
+When the mode is locked, the footer still shows `shift+tab to cycle`. Trying to switch leaves the
+mode as it is and shows a notice that names the lock and the two ways out:
+
+- `codemeld run --mode <mode>`, which overrides both settings for that run.
+- `mode.locked: false` in `.codemeld/settings.local.yaml`, then a restart.
+
+To change either setting in the app, open `/settings`, go to the settings tab and open
+`default mode and lock`. It shows the values this session started with and where each came from.
+Pick a value, then press `a` to save it to the shared file, after a confirmation, or `l` to save it
+to your local file. `a` is offered only in an approved project. Changes apply at the next launch
+(`projectModeSettings` in `internal/bootstrap/starttui.go`).
 
 ## Approving a request
 
@@ -86,16 +113,16 @@ extra confirmation). A command codemeld judges as one piece (below) is stored ex
 simple compound: plain commands joined by `&&`, `||`, `;` or `|`, written bare (`go build ./... &&
 gofmt -w a.go`) or as a plain `sh -c '<body>'` with nothing in the body that expands. There you
 choose what is stored for each of its stages (`RecognizeSimpleCompoundForGrant`,
-`internal/permissions/compound.go`). If a stage runs a
-program codemeld treats as destructive, the whole command is stored exactly. Apart from a
-global approval, an approval applies in its folder and below.
+`internal/permissions/compound.go`). Apart from a global approval, an
+approval applies in its folder and below.
 
 codemeld writes the shared `.codemeld/settings.yaml` only when you share an approval into it or
 remove one through `/settings`, add a shared entry with `/blocked add`, remove a shared entry
 in `/blocked` after you confirm it, add or remove a `writable_folders` entry on the `/settings`
 writable folders page, add, rename or remove a shared (`settings.yaml`) MCP server on the
-[MCP page](mcp.md#the-mcp-page), or set agent max concurrency for this project on `/settings`
-(`SetAgentMaxConcurrency` in `internal/config/cache.go`).
+[MCP page](mcp.md#the-mcp-page), set agent max concurrency for this project on `/settings`
+(`SetAgentMaxConcurrency` in `internal/config/cache.go`), or save the project's
+[default mode or lock](#default-mode-and-lock) there with `a`.
 
 ## Reviewing and revoking approvals
 
@@ -158,7 +185,10 @@ with the sandbox on and no settings file broken there is one exception: a filena
 with a wildcard or `-`, such as `ls logs/*.txt 2>/dev/null` or `cat logs/run-*/out.txt 2>/dev/null`,
 runs without asking, because the sandbox refuses blocked files whatever the wildcard matches
 (`modePosture`, `internal/permissions/orchestrate.go`). Outside the sandbox, a
-command you approve is not checked against blocked paths.
+command you approve is not checked against blocked paths. A command you allow to
+[run outside the sandbox](#outside-the-sandbox) can therefore read them, and "always run outside the
+sandbox in this project" allows that for every later run of a matching command outside the sandbox
+(`confinement.savedOutside`, `internal/bootstrap/confinedrunner.go`).
 
 ## Writing outside the project
 
@@ -182,7 +212,7 @@ and moves inside a declared folder through `general_agent`'s `files`, `files_mkd
 `files_move`, read from `writable_folders` at each call (`internal/subagenttool/tool.go`). A child's
 `files_delete` stays inside the project.
 
-On the `/settings` settings tab, the `writable folders` row shows how many entries are listed;
+On the `/settings` permissions tab, the `writable folders` row shows how many entries are listed;
 Enter opens the writable folders page, which lists the `writable_folders` entries from both
 `.codemeld/settings.yaml` and `.codemeld/settings.local.yaml`, showing which file each comes from
 (`writableFolders` in `internal/bootstrap/writabledeps.go`). `a` adds to `settings.yaml`, shared
@@ -191,7 +221,7 @@ removes an entry from the file it came from. The page marks each entry active in
 for sandboxed Build commands (command approval still required), or why it does not apply. An entry
 may use `$NAME` or `${NAME}` for a variable from the environment codemeld was started in (for
 example `$GOCACHE`); the page shows the folder it resolves to, and an unset or empty variable drops
-the entry with a notice. The folder grants on the folders tab of `/settings` cover the file tools
+the entry with a notice. The folder grants on the folders page of the permissions tab cover the file tools
 only and do not widen what sandboxed commands may write. An entry takes effect only when its
 file was admitted at launch (`newWritableFoldersReader` in `internal/bootstrap/blockedpaths.go`): a
 project settings file created or first approved after launch needs a restart and project approval,
@@ -201,7 +231,7 @@ a restart and project approval.
 
 In Auto edits and Build, when a sandboxed command fails and codemeld saw it try to write outside the
 folders the sandbox allows, it shows a notice naming the folder, once per folder per session: "sandbox likely blocked
-writes to `<folder>`", with how to allow it (`/settings`, settings tab, `writable folders`, press `a`). If an
+writes to `<folder>`", with how to allow it (`/settings`, permissions tab, `writable folders`, press `a`). If an
 environment variable such as `GOCACHE` names a folder that holds the refused write, the notice
 suggests that whole folder rather than one subfolder. Refused writes from one program in one
 failed command are merged into the deepest folder they share, so a cache split into many hashed
@@ -294,7 +324,8 @@ piece and needs an approval of the whole command (a simple compound, bare or in 
 can be approved stage by stage, see [Approving a request](#approving-a-request)), except with the
 sandbox in Auto edits and
 valid settings. There,
-every command codemeld accepts runs in the sandbox without asking, and its network access is decided
+every command codemeld accepts first runs without asking, in the sandbox unless you
+[saved it to run outside](#outside-sandbox-commands), and a sandboxed command's network access is decided
 per destination by the [proxy](#sandboxed-network), never by the program's name. While a settings
 file is broken, every sandboxed command asks, and a command with a stage that deletes files,
 rewrites history or names a network program (such as `curl` or `git push`) is asked with allow once
@@ -358,7 +389,8 @@ judges and runs the rest of the command with that folder as its scope.
 
 **The Linux sandbox.** On a Linux amd64 or arm64 host that passes codemeld's startup self-test,
 Plan and Auto edits commands run inside a sandbox, and the sandbox, not a prompt, is what allows
-them. Plan commands never change your files and reach the network only through codemeld's
+them, apart from an Auto edits command you [saved to run outside](#outside-sandbox-commands) or
+approved to [run there once](#outside-the-sandbox) after a refusal. Plan commands never change your files and reach the network only through codemeld's
 [proxy](#sandboxed-network). They may write only
 `/dev/null` and a private temp folder for the session (their `TMPDIR`, which also holds Go's build cache), so
 temporary build and test files work while project outputs, module
@@ -375,8 +407,8 @@ removed mid-session applies from the next command without a restart; a command a
 keeps the folders it started with. That holds only when the project settings file was admitted at
 launch (`newWritableFoldersReader` in `internal/bootstrap/blockedpaths.go`); a newly created or
 not yet approved project settings file needs a restart and project approval. The list can be
-managed from the `/settings` writable folders page (settings tab, `writable folders` row); the
-folder grants on the folders tab do not widen what sandboxed commands may write. While the project settings file cannot be read or is invalid,
+managed from the `/settings` writable folders page (permissions tab, `writable folders` row); the
+folder grants on the folders page do not widen what sandboxed commands may write. While the project settings file cannot be read or is invalid,
 or any settings file is broken, commands get none of the declared folders, and the next command
 after the settings are fixed gets them back. git stops on a global config file it cannot read, so
 while `blocked_paths` covers `~/.gitconfig` or `~/.config/git/config`, sandboxed commands get
@@ -398,7 +430,7 @@ own entry in the global file. If a settings write fails, codemeld prints the set
 reason and continues the launch; entries already removed stay removed, the answer may not be
 recorded, and a later launch asks again only if an entry is left to remove.
 
-<a id="history-stores"></a>Auto edits shell commands cannot write the Git or Mercurial history
+<a id="history-stores"></a>Sandboxed Auto edits shell commands cannot write the Git or Mercurial history
 store of a repository at the project root or at a declared `writable_folders` root, including a
 worktree's or submodule's `.git` pointer file (`permissions.HistoryStores`, `withHistoryStores` in
 `internal/bootstrap/confinedrunner.go`). A history rewrite or a shell `git commit` that writes one
@@ -506,8 +538,9 @@ that any command ran sandboxed. The records written by an in-process `/clear`, `
 compact do not repeat it, because those do not take a new snapshot of the process environment;
 for those, read the record written when that codemeld process started.
 
-In Auto edits with valid settings, every sandboxed command runs without asking
-(`autoEditsPosture`): file deletion such as `rm`, a history rewrite such as `git reset --hard` or
+In Auto edits with valid settings, every sandboxed command runs without asking, and so does a command
+saved to [run outside the sandbox](#outside-sandbox-commands) (`autoEditsPosture`). In the sandbox that
+covers file deletion such as `rm`, a history rewrite such as `git reset --hard` or
 `hg strip`, a command codemeld cannot split, and a script or program it does not recognize, so any
 of them can delete or rewrite files inside the writable folders. Version control brings back
 committed content only: a deleted file loses its uncommitted edits, and an untracked or ignored
@@ -517,10 +550,22 @@ deletion, history rewrite or network program is asked with allow once or deny on
 (`exceptionalAuthority`, `internal/bootstrap/promptgate.go`). An approved command still reaches the
 network only as described under [Sandboxed network](#sandboxed-network).
 
-<a id="outside-the-sandbox"></a>**Running a command once outside the sandbox.** In Build, when a sandboxed command fails and the
-sandbox refused it a network destination or a file, codemeld asks right away, in the same tool call,
-whether to run the command again outside the sandbox, unless Build runs it without asking as
-read-only (`productionToolDispatcher.Dispatch`, `internal/bootstrap/tooldispatch.go`). The prompt
+<a id="outside-the-sandbox"></a>**Running a command once outside the sandbox.** In Build and Auto edits, when a sandboxed command
+fails and the sandbox refused it a network destination or a file, codemeld asks right away, in the same
+tool call, whether to run the command again outside the sandbox
+(`productionToolDispatcher.Dispatch`, `internal/bootstrap/tooldispatch.go`). A refused read of a
+[blocked path](#blocked-paths) also leads to this prompt. codemeld recognizes it from the command's
+error text, a line that says "permission denied" or `EACCES` and names the path; a program that does
+not name the path in its error is not recognized (`blockedReadsIn`,
+`internal/bootstrap/confinedrunner.go`). codemeld does not ask about:
+
+- a read-only command: in Build one that ran without asking as read-only, in Auto edits any command
+  codemeld classifies as read-only;
+- a child agent's command, in either mode;
+- any command in Auto edits while a settings file is broken.
+
+These keep the sandboxed result (`confinedShellRunner.offersOutside`,
+`internal/bootstrap/confinedrunner.go`). Plan never asks. The prompt
 offers allow once or deny, plus a third choice for a single direct command in an approved project,
 and warns that nothing but your user account limits what the command can read, write or reach
 (`markOutside`, `internal/bootstrap/promptgate.go`). The prompt's "always run outside the sandbox in
@@ -529,7 +574,8 @@ a prefix form, and runs the command again outside; headless runs have no such ch
 or an earlier approval of that command does not skip this prompt (`withoutOutsideApprovals`), while
 a command saved in `outside_sandbox_commands` runs outside the sandbox in the cases described below.
 Otherwise nothing runs outside the sandbox without this prompt: allow once runs the command again,
-once, without the sandbox, and the model gets that run's result; deny keeps the sandboxed result and
+once, without the sandbox and with codemeld's full environment, secret-looking names included
+([details](#unasked-command-env)), and the model gets that run's result; deny keeps the sandboxed result and
 tells the model you chose not to run it outside. Nothing is remembered after the tool call, so an
 identical run later is sandboxed again (`confinedFailure.forget`). A
 [headless run](#headless-runs-codemeld-run) without `--prompt-for-approval` does not ask and returns
@@ -539,7 +585,7 @@ the sandboxed result (`HeadlessDriver.Run`, `internal/bootstrap/headless.go`).
 per-user `.codemeld/settings.local.yaml` can list commands under `outside_sandbox_commands`, for
 commands that can never pass in the sandbox, such as a test suite that starts its own sandbox. Each
 entry matches like a saved direct command grant, for example `mise run check` or `go test :*`. In
-Build, when every command in a shell call matches an entry, the whole call runs outside the sandbox
+Build and Auto edits, when every command in a shell call matches an entry, the whole call runs outside the sandbox
 from its first run. Otherwise codemeld decides for each command: one that matches runs outside only
 when it is first in its pipe group (the commands joined by `|`), so it takes no piped input, and
 every other command stays sandboxed. In `mise run check | tail -60` only the check runs outside;
@@ -558,7 +604,7 @@ command followed by `2>&1`, either at the end of the call (`mise run check 2>&1`
 call as separate commands under the rules above (`savedMergedStages`,
 `internal/dispatch/shell.go`), with the matching command's
 stderr sent into its stdout (`runPipeGroup`, `internal/dispatch/shell_stages.go`;
-`DirectExecRunner.Exec`, `internal/runner/runner.go`). Each command then needs its own approval: an
+`DirectExecRunner.Exec`, `internal/runner/runner.go`). In Build each command then needs its own approval: an
 approval of `mise run check` covers it here too, and an approval saved for the whole line is not
 used. Each of these command prompts also shows the whole command (`authorizeStages`,
 `internal/dispatch/shell_stages.go`); a later connection or network prompt shows only its
@@ -569,7 +615,7 @@ commands do: a builtin that also exists as a program, such as `echo`, or `cd` on
 as that program (`verifyStagePrograms`, `internal/dispatch/shell_env.go`), and an option wildcard
 matching no file is passed as typed (`StageNeedsShell`, `internal/permissions/shellpaths.go`).
 
-In Build, codemeld refuses, before any approval prompt, a call that names a matching command but would
+In Build and Auto edits, codemeld refuses, before any approval prompt, a call that names a matching command but would
 keep it in the sandbox, where it cannot pass; nothing runs, and the refusal names the entry and what to
 send instead (`refuseLiteralEntry` and `refusePipedEntry`, `internal/dispatch/shell.go`). It refuses
 two cases: a call it hands to the shell whole, other than the two forms above, in which it can still
@@ -588,12 +634,21 @@ launch, and is re-read when the file changes (`newWritableFoldersReader` and
 `writableFoldersReader.outsideSandboxEntries`, `internal/bootstrap/blockedpaths.go`). A list in the
 committed `.codemeld/settings.yaml` is ignored, so a repository cannot make its own commands skip the
 sandbox through that file; the global settings file refuses the key
-(`rejectGlobalOutsideSandboxCommands`, `internal/config/load.go`). It changes nothing in Plan or Auto
-edits, and it never approves a command: each still needs its ordinary approval. Headless runs honor it
-too. The command's stderr, and its `tool_exec_end` record, begin with `codemeld: ran outside the
+(`rejectGlobalOutsideSandboxCommands`, `internal/config/load.go`). It changes nothing in Plan.
+In Build it never approves a command: each still needs its ordinary approval. In Auto edits the saved
+entry is the approval: the command runs outside the sandbox from its first run without asking
+(`autoEditsPosture`, `internal/permissions/orchestrate.go`), and can then change anything your account
+can. Auto edits can also change project files without asking, so a saved `mise run check` runs whatever
+the project's tasks and tests contain at that moment. The command gets the environment it gets in Build:
+codemeld's full environment, secret-looking names included, unless it is read-only
+([details](#unasked-command-env)). While a settings file is broken, Auto edits ignores the list: the
+command asks and stays sandboxed (`confinement.honorsSavedOutside`,
+`internal/bootstrap/confinedrunner.go`). Unattended `codemeld run` (`HeadlessDriver.Run`,
+`internal/bootstrap/headless.go`) and child agents (`generalAgentBinding.deps`,
+`internal/bootstrap/tooldispatch.go`) follow the rule of the mode they run in. The command's stderr, and its `tool_exec_end` record, begin with `codemeld: ran outside the
 sandbox: matches outside_sandbox_commands entry "<entry>" in .codemeld/settings.local.yaml`
 (`outsideEntryNote`, `internal/bootstrap/tooldispatch_shell.go`). `/settings` lists the saved entries
-in `.codemeld/settings.local.yaml` at the end of its commands / tool grants tab, marking invalid ones,
+in `.codemeld/settings.local.yaml` at the end of the commands and tools page on the permissions tab, marking invalid ones,
 and `r` removes the selected entry from that file (`newSettingsDeps`, `internal/bootstrap/starttui.go`).
 
 <a id="sandboxed-network"></a>**Sandboxed network.** A sandboxed command reaches

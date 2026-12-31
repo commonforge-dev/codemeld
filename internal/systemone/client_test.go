@@ -35,6 +35,7 @@ func TestModels_MatchValidatedList(t *testing.T) {
 	want := []Model{
 		{"openrouter:typesafe/jev-1.13", "openrouter", "typesafe/jev-1.13", 0.9, 0.3, 0.2},
 		{"venice:jev-latest", "venice", "jev-latest", 0.9, 0.3, 0.2},
+		{"openrouter:liquid/d1.3", "openrouter", "liquid/d1.3", 0.8, 0.3, 0.2},
 	}
 	if len(Models) != len(want) {
 		t.Fatalf("Models = %v, want %v", Models, want)

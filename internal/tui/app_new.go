@@ -170,6 +170,9 @@ func New(submit SubmitFunc) *App {
 	// (RefreshModeHint); the row is seeded with that default pill + hint here.
 	a.statusBar = tview.NewTextView()
 	a.statusBar.SetDynamicColors(true)
+	a.statusBar.SetWrap(false)
+	// tview gives an undrawn view a width of 15, which RefreshStatusLine would fit the line to.
+	a.statusBar.SetRect(0, 0, 0, 0)
 	a.statusModeRow = tview.NewTextView()
 	a.statusModeRow.SetDynamicColors(true)
 	a.RefreshModeHint(modeKeyPlan)

@@ -1771,14 +1771,14 @@ func TestProductionDispatcher_ACallThatWouldKeepASavedCommandSandboxedIsRefusedI
 	}
 }
 
-func TestProductionDispatcher_OnlyBuildInTheSandboxWithAMatchingEntryRefuses(t *testing.T) {
+func TestProductionDispatcher_SavedCommandIsNotRefusedWhereTheListDoesNotApply(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		mode  mode.Mode
 		setup func(t *testing.T, h pinShellHarness)
 	}{
 		{"plan", mode.Plan, nil},
-		{"auto edits", mode.AutoEdits, nil},
+		{"auto edits with broken settings", mode.AutoEdits, func(t *testing.T, h pinShellHarness) { h.breakSettings(t) }},
 		{"no sandbox", mode.Build, func(_ *testing.T, h pinShellHarness) { h.d.confinement.constrained = false }},
 		{"no matching entry", mode.Build, func(t *testing.T, h pinShellHarness) {
 			h.d.confinement.writable = savedOutsideReader(t, h.d.processCWD, "mise run check-dev")
@@ -1799,6 +1799,427 @@ func TestProductionDispatcher_OnlyBuildInTheSandboxWithAMatchingEntryRefuses(t *
 				}
 			})
 		}
+	}
+}
+
+func (h pinShellHarness) breakSettings(t *testing.T) {
+	t.Helper()
+	h.d.confinement.blocked = brokenSettingsBlocked(t)
+	h.spy.blocked = h.d.confinement.blocked
+}
+
+func newSavedCheckHarness(t *testing.T, m mode.Mode, entries ...string) pinShellHarness {
+	t.Helper()
+	h := newPinShellHarness(t, mode.NewActiveState(m, mode.SourceDefault), nil, savedOutsidePrograms...)
+	h.d.confinement.writable = savedOutsideReader(t, h.d.processCWD, append([]string{"mise run check"}, entries...)...)
+	h.d.confinement.outside = &outsideSubjects{}
+	h.spy.outside = h.d.confinement.outside
+	t.Setenv("PATH", h.d.confinement.lookupPath+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return h
+}
+
+func TestProductionDispatcher_AutoEditsRunsASavedCommandOutsideWithoutAsking(t *testing.T) {
+	const note = `codemeld: ran outside the sandbox: matches outside_sandbox_commands entry "mise run check" in .codemeld/settings.local.yaml`
+	check := []string{"mise run check"}
+	for _, tc := range []struct {
+		mode               mode.Mode
+		command            string
+		outside, sandboxed []string
+		sources            []string
+	}{
+		{mode.AutoEdits, "mise run check", check, nil, []string{"mise run check mode_auto"}},
+		{mode.AutoEdits, "mise run check 2>&1 | tail -60", check, []string{"tail -60"}, []string{"mise run check mode_auto", "tail -60 confined"}},
+		{mode.AutoEdits, "mise run check; touch x", check, []string{"touch x"}, []string{"mise run check mode_auto", "touch x confined"}},
+		{mode.AutoEdits, "touch x", nil, []string{"touch x"}, []string{"touch x confined"}},
+		{mode.Plan, "mise run check", nil, check, []string{"mise run check confined"}},
+	} {
+		t.Run(string(tc.mode)+"/"+tc.command, func(t *testing.T) {
+			h := newSavedCheckHarness(t, tc.mode)
+			res, err := h.d.Dispatch(context.Background(), bashCall("c1", tc.command))
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if len(*h.shown) != 0 || len(h.spy.grants.Permissions()) != 0 {
+				t.Fatalf("prompts = %+v, grants = %+v; want neither", *h.shown, h.spy.grants.Permissions())
+			}
+			var outside, sandboxed []string
+			for _, spec := range h.inner.execs {
+				outside = append(outside, strings.Join(spec.Argv, " "))
+			}
+			for _, spec := range h.inner.bounded {
+				sandboxed = append(sandboxed, strings.Join(append([]string{filepath.Base(spec.Argv[2])}, spec.Argv[3:]...), " "))
+			}
+			if len(h.inner.pipelines) != 0 || !slices.Equal(outside, tc.outside) || !slices.Equal(sandboxed, tc.sandboxed) {
+				t.Fatalf("pipelines %d, outside %q, sandboxed %q; want none, %q, %q", len(h.inner.pipelines), outside, sandboxed, tc.outside, tc.sandboxed)
+			}
+			if stderr := dispatchedStderr(t, res.Content); strings.HasPrefix(stderr, note) != (tc.outside != nil) {
+				t.Fatalf("stderr = %q, want it to start with the saved-entry note only for an outside run", stderr)
+			}
+			var sources []string
+			for _, m := range decodeStoreEvents[events.PermissionMatched](t, h.spy.activeStore(), events.KindPermissionMatched) {
+				sources = append(sources, m.Subject+" "+m.OutcomeSource)
+			}
+			if !slices.Equal(sources, tc.sources) {
+				t.Fatalf("permission records = %q, want %q", sources, tc.sources)
+			}
+		})
+	}
+}
+
+const wantOutsideTitle = "Command failed in the sandbox; run it again outside the sandbox"
+
+func newRefusedShellHarness(t *testing.T, m mode.Mode, choice tui.PromptOption) pinShellHarness {
+	t.Helper()
+	h := newPinShellHarness(t, mode.NewActiveState(m, mode.SourceDefault), func(pr tui.PromptRequest) tui.PromptDecision {
+		if pr.ExceptionalAuthority == "" {
+			return tui.PromptDecision{Option: tui.OptionAllowOnce}
+		}
+		d := tui.PromptDecision{Option: choice}
+		if choice == tui.OptionAlwaysOutside {
+			d.StoredSubject = pr.Subject
+		}
+		return d
+	})
+	conf := proxyRouteUnitConfinement(t, h.d.processCWD, append([]string{"ls"}, savedOutsidePrograms...)...)
+	conf.mode = fixedMode(string(m))
+	conf.outside = &outsideSubjects{}
+	conf.writable = savedOutsideReader(t, h.d.processCWD)
+	h.d.confinement = conf
+	h.spy.outside, h.spy.blocked = conf.outside, conf.blocked
+	h.spy.display.projectApproved = true
+	h.spy.saveOutside = func(subject string) (string, bool) { return addOutsideCommand(h.d.processCWD, true, subject) }
+	h.inner.exitCode, h.inner.stderr = 1, []byte("boom")
+	t.Setenv("PATH", conf.lookupPath+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return h
+}
+
+func (h pinShellHarness) run(t *testing.T, command string) string {
+	t.Helper()
+	res, err := h.d.Dispatch(context.Background(), bashCall("c1", command))
+	if err != nil || res.Denied {
+		t.Fatalf("Dispatch(%q) = %+v, %v; want a result", command, res, err)
+	}
+	if left := h.d.confinement.outside.subjects; len(left) != 0 {
+		t.Fatalf("remembered after the call = %v, want nothing", left)
+	}
+	return dispatchedStderr(t, res.Content)
+}
+
+func (h pinShellHarness) wantRuns(t *testing.T, outside, sandboxed []string) {
+	t.Helper()
+	var ranOutside, ranSandboxed []string
+	for _, spec := range h.inner.execs {
+		ranOutside = append(ranOutside, strings.Join(spec.Argv, " "))
+	}
+	for _, spec := range h.inner.bounded {
+		ranSandboxed = append(ranSandboxed, strings.Join(append([]string{filepath.Base(spec.Argv[2])}, spec.Argv[3:]...), " "))
+	}
+	if len(h.inner.pipelines) != 0 || !slices.Equal(ranOutside, outside) || !slices.Equal(ranSandboxed, sandboxed) {
+		t.Fatalf("pipelines %d, outside %q, sandboxed %q; want none, %q, %q", len(h.inner.pipelines), ranOutside, ranSandboxed, outside, sandboxed)
+	}
+}
+
+func (h pinShellHarness) wantOutsidePrompts(t *testing.T, n int) {
+	t.Helper()
+	if len(*h.shown) != n {
+		t.Fatalf("prompts = %+v, want %d", *h.shown, n)
+	}
+	for _, pr := range *h.shown {
+		if title := tui.PromptAction(pr.Action, pr.ExceptionalAuthority); title != wantOutsideTitle {
+			t.Fatalf("prompt title = %q, want %q", title, wantOutsideTitle)
+		}
+	}
+}
+
+func TestProductionDispatcher_AutoEditsAsksToRunARefusedCommandOutside(t *testing.T) {
+	refused := []refusal{{Host: "a.test", Port: "80", Reason: "not approved (no one to ask)"}}
+
+	t.Run("allow once", func(t *testing.T) {
+		setSecretEnv(t)
+		swapInvocationRefusals(t, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAllowOnce)
+		if got, want := h.run(t, "touch a"), wantOutsideRetriedLine+"boom"; got != want {
+			t.Fatalf("stderr = %q, want %q", got, want)
+		}
+		h.wantOutsidePrompts(t, 1)
+		pr := (*h.shown)[0]
+		if want := []string{"network refused: a.test:80 (not approved (no one to ask))"}; !slices.Equal(pr.OutsideReasons, want) || !pr.OfferAlwaysOutside {
+			t.Fatalf("reasons = %q, offers always = %v; want %q and the offer", pr.OutsideReasons, pr.OfferAlwaysOutside, want)
+		}
+		h.wantRuns(t, []string{"touch a"}, []string{"touch a"})
+		if env := h.inner.execs[0].Env; env != nil && !slices.Contains(env, "GITHUB_TOKEN=gh-token-value") {
+			t.Fatalf("outside environment = %q, want codemeld's full environment", env)
+		}
+	})
+
+	t.Run("deny", func(t *testing.T) {
+		swapInvocationRefusals(t, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionDeny)
+		if got, want := h.run(t, "touch a"), "boom\n"+refusedLine("a.test:80", "not approved (no one to ask)")+"\n"+confinedFailureNote+"\n"+wantOutsideDeclinedLine; got != want {
+			t.Fatalf("stderr = %q, want %q", got, want)
+		}
+		h.wantOutsidePrompts(t, 1)
+		h.run(t, "touch a")
+		h.wantOutsidePrompts(t, 1)
+		h.wantRuns(t, nil, []string{"touch a", "touch a"})
+	})
+
+	t.Run("always", func(t *testing.T) {
+		swapInvocationRefusals(t, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAlwaysOutside)
+		h.run(t, "touch a")
+		h.run(t, "touch a")
+		h.wantOutsidePrompts(t, 1)
+		h.wantRuns(t, []string{"touch a", "touch a"}, []string{"touch a"})
+		saved, err := outsideCommands{projectRoot: h.d.processCWD}.entries()
+		if err != nil || !slices.Equal(saved, []string{"touch a"}) {
+			t.Fatalf("saved = %q, %v; want touch a", saved, err)
+		}
+	})
+
+	t.Run("earlier approvals", func(t *testing.T) {
+		swapInvocationRefusals(t, refused, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAllowOnce)
+		h.run(t, "touch a")
+		h.spy.grants.AppendPermission(permissions.PermissionEntry{Kind: "direct", Subject: "touch :*", PathScope: h.d.processCWD, GrantKind: "folder"})
+		h.run(t, "touch a")
+		h.wantOutsidePrompts(t, 2)
+		h.wantRuns(t, []string{"touch a", "touch a"}, []string{"touch a", "touch a"})
+	})
+
+	t.Run("both stages of a pipe", func(t *testing.T) {
+		swapInvocationRefusals(t, refused, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAllowOnce)
+		h.run(t, "touch a | tee b")
+		h.wantOutsidePrompts(t, 1)
+		if pr := (*h.shown)[0]; len(pr.BatchedStages) != 2 || pr.OfferAlwaysOutside {
+			t.Fatalf("stages = %q, offers always = %v; want both stages and no offer", pr.BatchedStages, pr.OfferAlwaysOutside)
+		}
+		h.wantRuns(t, []string{"touch a", "tee b"}, []string{"touch a", "tee b"})
+	})
+
+	t.Run("only the refused command of two", func(t *testing.T) {
+		swapInvocationRefusals(t, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAllowOnce)
+		h.run(t, "touch a; touch b")
+		h.wantOutsidePrompts(t, 1)
+		if pr := (*h.shown)[0]; pr.Subject != "touch a" || len(pr.BatchedStages) != 0 {
+			t.Fatalf("subject = %q, stages = %q; want touch a alone", pr.Subject, pr.BatchedStages)
+		}
+		h.wantRuns(t, []string{"touch a"}, []string{"touch a", "touch b", "touch b"})
+	})
+
+	t.Run("sent to the shell whole", func(t *testing.T) {
+		swapInvocationRefusals(t, refused)
+		h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAllowOnce)
+		h.run(t, "touch a > out.txt")
+		h.wantOutsidePrompts(t, 1)
+		if pr := (*h.shown)[0]; pr.OfferAlwaysOutside {
+			t.Fatal("the prompt offers always, want allow once and deny only")
+		}
+		h.wantRuns(t, []string{"sh -c touch a > out.txt"}, []string{"sh -c touch a > out.txt"})
+	})
+
+	for _, command := range []string{"X=1 ls", "env -i PATH=/usr/bin ls"} {
+		t.Run("not read-only/"+command, func(t *testing.T) {
+			swapInvocationRefusals(t, refused)
+			h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionDeny)
+			h.run(t, command)
+			h.wantOutsidePrompts(t, 1)
+		})
+	}
+
+	for _, command := range []string{"ls", "ls 2>/dev/null", "ls ./*.lock"} {
+		t.Run("read-only/"+command, func(t *testing.T) {
+			swapInvocationRefusals(t, refused)
+			h := newRefusedShellHarness(t, mode.AutoEdits, tui.OptionAllowOnce)
+			if got := h.run(t, command); !strings.Contains(got, "a.test:80") {
+				t.Fatalf("stderr = %q, want the refusal reported", got)
+			}
+			if len(*h.shown) != 0 || len(h.inner.bounded) != 1 || len(h.inner.execs) != 0 {
+				t.Fatalf("prompts = %+v, sandboxed/outside = %d/%d; want one sandboxed run and no prompt", *h.shown, len(h.inner.bounded), len(h.inner.execs))
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		mode     mode.Mode
+		refusals [][]refusal
+		broken   bool
+		ordinary int
+	}{
+		{"no reported refusal", mode.AutoEdits, nil, false, 0},
+		{"broken settings", mode.AutoEdits, [][]refusal{refused}, true, 1},
+		{"plan", mode.Plan, [][]refusal{refused}, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			swapInvocationRefusals(t, tc.refusals...)
+			h := newRefusedShellHarness(t, tc.mode, tui.OptionAllowOnce)
+			if tc.broken {
+				h.breakSettings(t)
+			}
+			h.run(t, "touch a")
+			if len(*h.shown) != tc.ordinary || slices.ContainsFunc(*h.shown, func(pr tui.PromptRequest) bool { return pr.ExceptionalAuthority != "" }) {
+				t.Fatalf("prompts = %+v, want %d ordinary ones and no outside prompt", *h.shown, tc.ordinary)
+			}
+			h.wantRuns(t, nil, []string{"touch a"})
+		})
+	}
+}
+
+func TestProductionDispatcher_RefusedReadOfABlockedPathAsksToRunOutside(t *testing.T) {
+	const denied = "open /h/.config/gh/config.yml: permission denied"
+	const readLines = "\ncodemeld: sandbox probably refused read of blocked path: /h/.config/gh\n" + wantBlockedReadsClosing + "\n"
+	setup := func(t *testing.T, m mode.Mode, choice tui.PromptOption) pinShellHarness {
+		swapInvocationRefusals(t)
+		h := newRefusedShellHarness(t, m, choice)
+		h.d.confinement.blocked = blockedList("/h", "/h/.config/gh")
+		h.inner.stderr = []byte(denied)
+		return h
+	}
+	outsidePrompts := func(h pinShellHarness) (outside []tui.PromptRequest) {
+		for _, pr := range *h.shown {
+			if tui.PromptAction(pr.Action, pr.ExceptionalAuthority) == wantOutsideTitle {
+				outside = append(outside, pr)
+			}
+		}
+		return outside
+	}
+	for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+		t.Run(string(m)+"/allow once", func(t *testing.T) {
+			h := setup(t, m, tui.OptionAllowOnce)
+			h.inner.results = []cmdrunner.RunResult{{ExitCode: 1, Stderr: []byte(denied)}, {Stderr: []byte("read it")}}
+			if got, want := h.run(t, "touch a"), wantOutsideRetriedLine+"read it"; got != want {
+				t.Fatalf("stderr = %q, want %q", got, want)
+			}
+			prompts := outsidePrompts(h)
+			if want := []string{"sandbox probably refused read of blocked path: /h/.config/gh"}; len(prompts) != 1 || !slices.Equal(prompts[0].OutsideReasons, want) {
+				t.Fatalf("outside prompts = %+v, want one with the reasons %q", prompts, want)
+			}
+			h.wantRuns(t, []string{"touch a"}, []string{"touch a"})
+		})
+		t.Run(string(m)+"/deny", func(t *testing.T) {
+			h := setup(t, m, tui.OptionDeny)
+			got := h.run(t, "touch a")
+			if !strings.HasPrefix(got, denied+readLines) || !strings.HasSuffix(got, "\n"+wantOutsideDeclinedLine) {
+				t.Fatalf("stderr = %q, want the sandboxed result, the two read lines and the declined line", got)
+			}
+			if prompts := outsidePrompts(h); len(prompts) != 1 {
+				t.Fatalf("outside prompts = %+v, want one", prompts)
+			}
+			h.wantRuns(t, nil, []string{"touch a"})
+		})
+		t.Run(string(m)+"/success", func(t *testing.T) {
+			h := setup(t, m, tui.OptionAllowOnce)
+			h.inner.exitCode = 0
+			if got := h.run(t, "touch a"); got != denied || len(outsidePrompts(h)) != 0 {
+				t.Fatalf("stderr = %q, prompts = %+v; want the command's own output and no outside prompt", got, *h.shown)
+			}
+		})
+		t.Run(string(m)+"/read-only", func(t *testing.T) {
+			h := setup(t, m, tui.OptionAllowOnce)
+			if got := h.run(t, "ls"); !strings.HasPrefix(got, denied+readLines) || len(*h.shown) != 0 {
+				t.Fatalf("stderr = %q, prompts = %+v; want the read lines and no prompt", got, *h.shown)
+			}
+			h.wantRuns(t, nil, []string{"ls"})
+		})
+		t.Run(string(m)+"/child agent", func(t *testing.T) {
+			h := setup(t, m, tui.OptionAllowOnce)
+			h.d.childInvocationID = ids.NewV7()
+			if got := h.run(t, "touch a"); !strings.HasPrefix(got, denied+readLines) || len(outsidePrompts(h)) != 0 {
+				t.Fatalf("stderr = %q, prompts = %+v; want the read lines and no outside prompt", got, *h.shown)
+			}
+			h.wantRuns(t, nil, []string{"touch a"})
+		})
+	}
+	t.Run("plan", func(t *testing.T) {
+		h := setup(t, mode.Plan, tui.OptionAllowOnce)
+		if got := h.run(t, "touch a"); !strings.HasPrefix(got, denied+"\n") || strings.Contains(got, "blocked path") || len(*h.shown) != 0 {
+			t.Fatalf("stderr = %q, prompts = %+v; want no read line and no prompt", got, *h.shown)
+		}
+		h.wantRuns(t, nil, []string{"touch a"})
+	})
+}
+
+func TestProductionDispatcher_AutoEditsRefusesACallThatWouldKeepASavedCommandSandboxed(t *testing.T) {
+	const instead = "\nInstead: run `mise run check` on its own, or as `mise run check 2>&1 | <command that needs no shell>`"
+	for command, reason := range map[string]string{
+		"mise run check 2>/dev/null": "the call needs the shell",
+		"echo x | mise run check":    "the command receives piped input",
+	} {
+		t.Run(command, func(t *testing.T) {
+			h := newSavedCheckHarness(t, mode.AutoEdits)
+			res, err := h.d.Dispatch(context.Background(), bashCall("c1", command))
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if !strings.Contains(res.Content, sandboxedSavedCommand+"\nReason: "+reason+"."+instead) || len(*h.shown) != 0 || h.inner.calls() != 0 {
+				t.Fatalf("content %q, prompts %d, runs %d; want only the refusal", res.Content, len(*h.shown), h.inner.calls())
+			}
+		})
+	}
+}
+
+func TestProductionDispatcher_AutoEditsWithBrokenSettingsAsksAndSandboxesASavedCommand(t *testing.T) {
+	for _, command := range []string{"mise run check", "mise run check 2>/dev/null", "echo x | mise run check"} {
+		t.Run(command, func(t *testing.T) {
+			h := newSavedCheckHarness(t, mode.AutoEdits)
+			h.breakSettings(t)
+			res, err := h.d.Dispatch(context.Background(), bashCall("c1", command))
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if len(*h.shown) != 1 || len(h.inner.bounded) == 0 || len(h.inner.execs)+len(h.inner.pipelines) != 0 {
+				t.Fatalf("prompts %d, sandboxed %d, outside %d/%d, content %q; want one prompt and only sandboxed runs",
+					len(*h.shown), len(h.inner.bounded), len(h.inner.execs), len(h.inner.pipelines), res.Content)
+			}
+		})
+	}
+}
+
+func TestProductionDispatcher_AutoEditsGivesASavedCommandItsBuildEnvironment(t *testing.T) {
+	setSecretEnv(t)
+	for _, tc := range []struct {
+		command  string
+		filtered bool
+	}{
+		{"mise run check", false},
+		{"cat notes.txt", true},
+		{"git status", true},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			specs := map[mode.Mode]cmdrunner.RunSpec{}
+			for _, m := range []mode.Mode{mode.Build, mode.AutoEdits} {
+				h := newSavedCheckHarness(t, m, "cat :*", "git status")
+				if _, err := h.d.Dispatch(context.Background(), bashCall("c1", tc.command)); err != nil {
+					t.Fatalf("%s Dispatch: %v", m, err)
+				}
+				if len(h.inner.execs) != 1 || len(h.inner.bounded) != 0 {
+					t.Fatalf("%s unconfined/confined = %d/%d, want one run outside", m, len(h.inner.execs), len(h.inner.bounded))
+				}
+				spec := h.inner.execs[0]
+				spec.Env = slices.DeleteFunc(slices.Clone(spec.Env), func(e string) bool { return strings.HasPrefix(e, "PATH=") })
+				specs[m] = spec
+			}
+			build, auto := specs[mode.Build], specs[mode.AutoEdits]
+			if (build.Env == nil) != (auto.Env == nil) || !slices.Equal(build.Env, auto.Env) || !slices.Equal(build.Argv, auto.Argv) {
+				t.Fatalf("auto edits ran %q with %q, want Build's %q with %q", auto.Argv, auto.Env, build.Argv, build.Env)
+			}
+			if !tc.filtered {
+				if auto.Env != nil {
+					t.Fatalf("Env = %q, want nil so the command inherits everything", auto.Env)
+				}
+				return
+			}
+			if len(auto.Env) == 0 {
+				t.Fatal("Env is empty, want a filtered environment")
+			}
+			wantNoSecretValues(t, "Env", strings.Join(auto.Env, "\n"))
+			if safe := slices.Contains(auto.Argv, "core.fsmonitor=false"); safe != strings.HasPrefix(tc.command, "git ") {
+				t.Fatalf("argv = %q, want the read-only git options only for git", auto.Argv)
+			}
+		})
 	}
 }
 

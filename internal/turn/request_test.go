@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -582,6 +583,60 @@ func TestMessagesFromRecords_CarriesUserImageParts(t *testing.T) {
 		if m.Parts[i] != w {
 			t.Fatalf("req.Messages[0].Parts[%d] = %+v, want %+v", i, m.Parts[i], w)
 		}
+	}
+}
+
+func TestMessagesFromRecords_NamesAttachedImageFiles(t *testing.T) {
+	const otherImageURI = "data:image/png;base64,AAAA"
+	image := func(raw string) sessions.ContentPart {
+		return sessions.ContentPart{Type: "image_url", Raw: json.RawMessage(raw)}
+	}
+	cases := []struct {
+		name  string
+		parts []sessions.ContentPart
+		want  []provider.ContentPart
+	}{
+		{
+			"each path directly before its image",
+			[]sessions.ContentPart{
+				textPart("compare these"),
+				image(`{"type":"image_url","name":"a.png","path":"/work/a.png","image_url":{"url":"` + testImageURI + `"}}`),
+				image(`{"type":"image_url","name":"b.png","path":"/work/b.png","image_url":{"url":"` + otherImageURI + `"}}`),
+			},
+			[]provider.ContentPart{
+				{Type: "text", Text: "compare these"},
+				{Type: "text", Text: `Attached image file: "/work/a.png"`},
+				{Type: "image_url", ImageURL: testImageURI},
+				{Type: "text", Text: `Attached image file: "/work/b.png"`},
+				{Type: "image_url", ImageURL: otherImageURI},
+			},
+		},
+		{
+			"no path",
+			[]sessions.ContentPart{image(`{"type":"image_url","name":"a.png","image_url":{"url":"` + testImageURI + `"}}`)},
+			[]provider.ContentPart{{Type: "image_url", ImageURL: testImageURI}},
+		},
+		{
+			"newline and quote escaped",
+			[]sessions.ContentPart{image(`{"type":"image_url","path":"/work/a\n\"b.png","image_url":{"url":"` + testImageURI + `"}}`)},
+			[]provider.ContentPart{
+				{Type: "text", Text: `Attached image file: "/work/a\n\"b.png"`},
+				{Type: "image_url", ImageURL: testImageURI},
+			},
+		},
+		{
+			"path without url",
+			[]sessions.ContentPart{textPart("hello"), image(`{"type":"image_url","path":"/work/a.png","image_url":{}}`)},
+			[]provider.ContentPart{{Type: "text", Text: "hello"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := messagesFromRecords([]sessions.Record{partsUserMsg(tc.parts...)}, model.Selection{})
+			if len(msgs) != 1 || !slices.Equal(msgs[0].Parts, tc.want) {
+				t.Fatalf("messages = %+v, want one user message with parts %+v", msgs, tc.want)
+			}
+		})
 	}
 }
 

@@ -306,10 +306,8 @@ func SimpleCompoundStages(command string) (wrapped bool, stages []StageNormaliza
 // Program direct-subject string such as `gofmt -w a.go` or `go build :*`), and the operators between
 // them. Every stage subject is re-rendered to one canonical spelling so equal generalizations encode
 // byte-identically (and therefore hash and dedup identically). It fails closed — returning an error
-// and no subject — on a malformed shape, an operator that is not simple-compound syntax, a stage that does not
-// parse to a program, or a stage whose program IsDestructiveProgram flags: a destructive program is
-// ineligible for widening, so the whole compound must stay byte-exact and no
-// generalized grant is produced for it.
+// and no subject — on a malformed shape, an operator that is not simple-compound syntax, or a stage that does
+// not parse to a program.
 func EncodeCompoundSubject(wrapped bool, stageSubjects, operators []string) (string, error) {
 	if len(stageSubjects) == 0 {
 		return "", errCompound("no stages")
@@ -355,8 +353,7 @@ func EncodeCompoundSubject(wrapped bool, stageSubjects, operators []string) (str
 
 	encoded := b.String()
 	// Self-check: the encoded subject must decode back to a well-formed compound (this also re-runs
-	// the destructive gate and the operator/program checks), so a subject that would not round-trip
-	// is never stored.
+	// the operator/program checks), so a subject that would not round-trip is never stored.
 	if _, err := decodeCompoundSubject(encoded); err != nil {
 		return "", err
 	}
@@ -367,9 +364,8 @@ func EncodeCompoundSubject(wrapped bool, stageSubjects, operators []string) (str
 // failing closed on any malformation. It is the single decoder every caller (the matcher and the
 // entry-load validator) shares, so a malformed generalized subject can never parse one way at load
 // and another at match. It rejects a missing/garbled sentinel, a missing wrapper flag, a bare
-// compound with fewer than two stages, an empty or unparseable stage, a disallowed construct, and —
-// enforcing the destructive-program widening ban a second time at the load/match boundary — any
-// stage whose program IsDestructiveProgram flags.
+// compound with fewer than two stages, an empty, unparseable or non-canonical stage, a disallowed
+// construct, and a compound/v2 subject whose home state is missing or not canonically spelled.
 func decodeCompoundSubject(encoded string) (decodedCompound, error) {
 	rest, ok := strings.CutPrefix(encoded, compoundSubjectPrefix+" ")
 	homeForm := false
@@ -430,12 +426,8 @@ func decodeCompoundSubject(encoded string) (decodedCompound, error) {
 		if !ok || canon != ss {
 			return decodedCompound{}, errCompound("stage is not a canonical direct subject")
 		}
-		prog, ok := compoundStageProgram(ss)
-		if !ok {
+		if _, ok := compoundStageProgram(ss); !ok {
 			return decodedCompound{}, errCompound("stage is not a valid direct subject")
-		}
-		if IsDestructiveProgram(prog) {
-			return decodedCompound{}, errCompound("destructive program is ineligible for widening")
 		}
 		stageSubjects = append(stageSubjects, stored)
 	}

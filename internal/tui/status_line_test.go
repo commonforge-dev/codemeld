@@ -638,3 +638,216 @@ func TestRenderStatusLine_EndsWithSandboxPill(t *testing.T) {
 		}
 	}
 }
+
+func drawStatusRow(h *appHarness, width int) []tcell.SimCell {
+	h.t.Helper()
+	h.runDraw(func() { h.screen.SetSize(width, 12) })
+	h.runDraw(func() {})
+	var row []tcell.SimCell
+	h.a.app.QueueUpdate(func() {
+		_, y, _, _ := h.a.statusBar.GetRect()
+		cells, w, _ := h.screen.GetContents()
+		row = append(row, cells[y*w:(y+1)*w]...)
+	})
+	if len(row) != width {
+		h.t.Fatalf("footer row is %d cells wide, want %d", len(row), width)
+	}
+	return row
+}
+
+func newStatusLineHarness(t *testing.T, state StatusState) *appHarness {
+	t.Helper()
+	h := newAppHarness(t, 200, 12)
+	h.runDraw(func() { h.a.SetStatusLineState(state) })
+	return h
+}
+
+func statusLineState(provider, modelID, effort, launchDir, sandbox string) *statusStateFake {
+	return &statusStateFake{provider: provider, modelID: modelID, effort: effort, launchDir: launchDir, sandbox: sandbox}
+}
+
+func TestStatusLineFitsWidth(t *testing.T) {
+	const dir = "/data/vcs/codemeld/main"
+	type row struct {
+		width int
+		want  string
+	}
+	for _, tc := range []struct {
+		name  string
+		state *statusStateFake
+		rows  []row
+	}{
+		{"sandbox on", statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", dir, "on"), []row{
+			{80, "  openai-chatgpt   gpt-6.1-sol   medium   /data/vcs/codemeld/main   sandbox: on"},
+			{79, "  openai-chatgpt   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+			{70, "  openai-chatgpt   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+			{69, "  CG   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+			{60, "  CG   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+			{58, "  CG   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+			{57, "  CG   gpt-6.1-sol   medium   codemeld/main"},
+			{44, "  CG   gpt-6.1-sol   medium   codemeld/main"},
+			{43, "  CG   gpt-6.1-sol   medium   main"},
+			{35, "  CG   gpt-6.1-sol   medium   main"},
+			{34, "  CG   gpt-6.1-sol   medium"},
+			{28, "  CG   gpt-6.1-sol   medium"},
+			{27, "  gpt-6.1-sol   medium"},
+			{23, "  gpt-6.1-sol   medium"},
+			{22, "  gpt-6.1-s…   medium"},
+			{14, "  g…   medium"},
+			{13, "  medium"},
+			{9, "  medium"},
+		}},
+		{"sandbox unavailable", statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", dir, "unavailable"), []row{
+			{60, "  CG   gpt-6.1-sol   medium   main   sandbox: unavailable"},
+			{57, "  CG   gpt-6.1-sol   medium   sandbox: unavailable"},
+			{51, "  CG   gpt-6.1-sol   medium   sandbox: unavailable"},
+			{50, "  CG   gpt-6.1-sol   medium"},
+		}},
+		{"openrouter", statusLineState("openrouter", "mistralai/mistral-5-flash", "high", dir, "on"), []row{
+			{60, "  OR   mistralai/mistral-5-flash   high   codemeld/main"},
+		}},
+		{"hyphenated effort", statusLineState("openrouter", "mistralai/ministral-14b-2512", "no-reasoning", dir, "on"), []row{
+			{60, "  OR   mistralai/ministral-14b-2512   no-reasoning   main"},
+			{10, "  no-reaso"},
+		}},
+		{"openai", statusLineState("openai", "gpt-6.1-sol", "medium", dir, "on"), []row{
+			{60, "  OA   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+		}},
+		{"venice", statusLineState("venice", "gpt-6.1-sol", "medium", dir, "on"), []row{
+			{60, "  VE   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+		}},
+		{"provider without a code", statusLineState("myproxy", "gpt-6.1-sol", "medium", dir, "on"), []row{
+			{33, "  myproxy   gpt-6.1-sol   medium"},
+			{32, "  gpt-6.1-sol   medium"},
+		}},
+		{"no model", statusLineState("", "", "", dir, "on"), []row{
+			{60, "  no model selected   /data/vcs/codemeld/main   sandbox: on"},
+			{59, "  no model selected   codemeld/main   sandbox: on"},
+			{49, "  no model selected   codemeld/main"},
+			{26, "  no model selected"},
+			{19, "  no model selected"},
+		}},
+		{"one-part folder", statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", "/launch", "on"), []row{
+			{51, "  CG   gpt-6.1-sol   medium   /launch"},
+			{38, "  CG   gpt-6.1-sol   medium   /launch"},
+			{37, "  CG   gpt-6.1-sol   medium"},
+		}},
+		{"two-part folder", statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", "/work/proj", "on"), []row{
+			{41, "  CG   gpt-6.1-sol   medium   /work/proj"},
+			{40, "  CG   gpt-6.1-sol   medium   proj"},
+		}},
+		{"markup and controls", statusLineState("[red]p", "[red]\x1bmodel", "[red]", "/a/b/[red]c/d\x1be", "on"), []row{
+			{65, "  [red]p   [red]\\x1Bmodel   [red]   [red]c/d\\x1Be   sandbox: on"},
+			{26, "  [red]\\x1Bmodel   [red]"},
+			{17, "  [red]…   [red]"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newStatusLineHarness(t, tc.state)
+			defer h.stop()
+			for _, r := range tc.rows {
+				if got := strings.TrimRight(cellsText(drawStatusRow(h, r.width)), " "); got != r.want {
+					t.Errorf("width %d: footer = %q, want %q", r.width, got, r.want)
+				}
+			}
+		})
+	}
+}
+
+func TestStatusLineCutsWideModelOnWholeCharacters(t *testing.T) {
+	state := statusLineState("openrouter", "模型模型模型模型", "medium", "/work", "on")
+	for width, want := range map[int]string{
+		27: "  模型模型模型模…   medium ",
+		26: "  模型模型模型…   medium ",
+	} {
+		tv := tview.NewTextView().SetDynamicColors(true)
+		tv.SetText(fitStatusLine(state, width))
+		if got := tv.GetText(true); got != want {
+			t.Errorf("width %d: line = %q, want %q", width, got, want)
+		}
+	}
+	for width := 9; width <= 80; width++ {
+		if got := tview.TaggedStringWidth(fitStatusLine(state, width)); got > width {
+			t.Errorf("width %d: line is %d cells wide", width, got)
+		}
+	}
+}
+
+func TestStatusLineBeforeFirstDrawIsFullWithoutFreeContext(t *testing.T) {
+	a := New(nil)
+	a.SetStatusLineState(&freeStatusFake{statusStateFake: statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", "/data/vcs/codemeld/main", "on"), percent: 64, known: true})
+	want := "  openai-chatgpt   gpt-6.1-sol   medium   /data/vcs/codemeld/main   sandbox: on "
+	if got := a.StatusLineText(); got != want {
+		t.Errorf("line before the first draw = %q, want %q", got, want)
+	}
+}
+
+func TestStatusLineNarrowThenWide(t *testing.T) {
+	const full = "  openai-chatgpt   gpt-6.1-sol   medium   /home/u/projects/clients/2026/codemeld/main   sandbox: on"
+	h := newStatusLineHarness(t, &freeStatusFake{statusStateFake: statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", "/home/u/projects/clients/2026/codemeld/main", "on"), percent: 64, known: true})
+	defer h.stop()
+	for _, step := range []struct {
+		width int
+		want  string
+	}{
+		{120, full + "  Free context: 64%"},
+		{99, "  openai-chatgpt   gpt-6.1-sol   medium   codemeld/main   sandbox: on"},
+		{100, full},
+		{120, full + "  Free context: 64%"},
+	} {
+		if got := strings.TrimRight(cellsText(drawStatusRow(h, step.width)), " "); got != step.want {
+			t.Errorf("width %d: footer = %q, want %q", step.width, got, step.want)
+		}
+	}
+}
+
+func TestStatusLineRemainingPillsKeepColors(t *testing.T) {
+	h := newStatusLineHarness(t, statusLineState("openai-chatgpt", "gpt-6.1-sol", "medium", "/data/vcs/codemeld/main", "unavailable"))
+	defer h.stop()
+	type pill struct {
+		cells     int
+		cap, body string
+	}
+	provider, model, effort := pill{5, "#36404d", "#46505d"}, pill{14, "#4d5764", "#5d6774"}, pill{9, "#636f7c", "#737f8c"}
+	folder, sandbox := pill{7, "#7a8693", "#8a96a3"}, pill{23, "#909ca9", "#a0acb9"}
+	for _, tc := range []struct {
+		width int
+		pills []pill
+	}{
+		{58, []pill{provider, model, effort, folder, sandbox}},
+		{51, []pill{provider, model, effort, sandbox}},
+		{23, []pill{model, effort}},
+		{9, []pill{effort}},
+	} {
+		row := drawStatusRow(h, tc.width)
+		x := 0
+		for _, p := range tc.pills {
+			for i := range p.cells {
+				fg, bg, _ := row[x].Style.Decompose()
+				want := p.body
+				if i == 0 {
+					want = p.cap
+				}
+				if bg != tcell.GetColor(want) || (i > 0 && fg != tcell.GetColor("#ffffff")) {
+					t.Fatalf("width %d: cell %d is %v on %v, want white on %s", tc.width, x, fg, bg, want)
+				}
+				x++
+			}
+		}
+	}
+}
+
+func TestProviderCode(t *testing.T) {
+	for id, want := range map[string]string{
+		"openai-chatgpt": "CG",
+		"openai":         "OA",
+		"openrouter":     "OR",
+		"venice":         "VE",
+		"myproxy":        "myproxy",
+		"":               "",
+	} {
+		if got := providerCode(id); got != want {
+			t.Errorf("providerCode(%q) = %q, want %q", id, got, want)
+		}
+	}
+}

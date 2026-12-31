@@ -159,11 +159,7 @@ func TestBuildPromptRequest_Mapping(t *testing.T) {
 			},
 		},
 		{
-			// A compound with a destructive stage (git) is still recognized here — its stages are shown
-			// and, locked to exact by the chooser, the downstream EncodeCompoundSubject refuses to
-			// generalize it so the grant stays byte-exact. Recognition for the prompt flow and the
-			// no-widen persistence guarantee are separate concerns; promptgate does not pre-filter it.
-			name: "recognized destructive-stage compound still carries the decomposition for the prompt flow",
+			name: "recognized compound with a git stage carries the decomposition for the prompt flow",
 			req: permissions.MatchRequest{
 				Kind:      "literal",
 				Subject:   "gofmt -w a.go && git add .",
@@ -2808,7 +2804,7 @@ func TestPromptGateConnectAsker_WithdrawnPromptsRefuseWithTheirReason(t *testing
 	})
 }
 
-func TestMarkOutside_OnlyARememberedBuildShellSubject(t *testing.T) {
+func TestMarkOutside_OnlyARememberedBuildOrAutoEditsShellSubject(t *testing.T) {
 	outside := &outsideSubjects{}
 	outside.add("git rebase main", nil)
 	for _, tc := range []struct {
@@ -2821,7 +2817,9 @@ func TestMarkOutside_OnlyARememberedBuildShellSubject(t *testing.T) {
 		{"build literal", permissions.MatchRequest{Kind: "literal", Subject: "git rebase main"}, mode.Build, "running outside the sandbox"},
 		{"build other subject", permissions.MatchRequest{Kind: "direct", Subject: "git rebase dev"}, mode.Build, ""},
 		{"build tool", permissions.MatchRequest{Kind: "tool", Subject: "git rebase main"}, mode.Build, ""},
-		{"auto edits", permissions.MatchRequest{Kind: "direct", Subject: "git rebase main"}, mode.AutoEdits, ""},
+		{"auto edits direct", permissions.MatchRequest{Kind: "direct", Subject: "git rebase main"}, mode.AutoEdits, "running outside the sandbox"},
+		{"auto edits literal", permissions.MatchRequest{Kind: "literal", Subject: "git rebase main"}, mode.AutoEdits, "running outside the sandbox"},
+		{"auto edits other subject", permissions.MatchRequest{Kind: "direct", Subject: "git rebase dev"}, mode.AutoEdits, ""},
 		{"plan", permissions.MatchRequest{Kind: "direct", Subject: "git rebase main"}, mode.Plan, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
